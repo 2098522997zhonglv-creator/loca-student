@@ -149,6 +149,79 @@ class AuthStallUniqueBlockAcceptance(TestCase):
             f"advance={exit_decision.get('advance')} stage={task.current_stage}",
         )
 
+    def test_v5_auth_block_converges_and_blocks_url_reader_drift(self):
+        from orchestrator_integration.execution_loop_control import (
+            block_skill_not_authorized,
+            persist_stage_skill_requirements,
+            short_circuit_unique_auth_block,
+        )
+
+        task = self._task()
+        persist_stage_skill_requirements(task)
+        block_skill_not_authorized(
+            task,
+            skill_name="loca-stude",
+            message="Skill「loca-stude」不在本任务主类授权内。",
+        )
+        task.refresh_from_db()
+        sc_read = short_circuit_unique_auth_block(
+            task, skill_name="url-reader", action="read_skill_content"
+        )
+        sc_exec = short_circuit_unique_auth_block(
+            task, skill_name="url-reader", action="execute"
+        )
+        sc_expand_other = short_circuit_unique_auth_block(
+            task, skill_name="url-reader", action="expand"
+        )
+        sc_expand_same = short_circuit_unique_auth_block(
+            task, skill_name="loca-stude", action="expand"
+        )
+        frozen = (task.facts or {}).get("stage_skill_requirements") or {}
+        optional = (task.facts or {}).get("stage_skill_optional") or {}
+        self._record(
+            "ASUB-V5-converge-no-url-reader-drift",
+            task.status == "blocked"
+            and sc_read is not None
+            and sc_exec is not None
+            and sc_expand_other is not None
+            and sc_expand_same is None
+            and "url-reader" in (sc_read.get("message") or "")
+            and "loca-stude" in (sc_read.get("message") or "")
+            and bool((task.facts or {}).get("stage_skills_frozen")),
+            f"sc_read={bool(sc_read)} sc_expand_other={bool(sc_expand_other)} "
+            f"sc_expand_same={sc_expand_same} frozen={frozen} optional={optional}",
+        )
+
+    def test_v6_recovery_log_only_on_advance(self):
+        from orchestrator_integration.execution_loop_control import (
+            block_skill_not_authorized,
+        )
+        from orchestrator_integration.runtime.task_store import TaskStore
+
+        task = self._task(status="blocked")
+        block_skill_not_authorized(task, skill_name="playwright-skill")
+        task.refresh_from_db()
+        out = TaskStore().apply_resume_scope(
+            task,
+            goal="继续",
+            relation="continue",
+            continue_like=True,
+            auth_scope={},
+            commission=None,
+        )
+        out.refresh_from_db()
+        recovery = (out.facts or {}).get("last_blocker_recovery") or {}
+        self._record(
+            "ASUB-V6-recovery-not-fake-success",
+            out.status == "blocked"
+            and recovery.get("advanced") is not True
+            and recovery.get("action") == "keep_blocked"
+            and bool(recovery.get("public_task_id"))
+            and out.current_stage == "fetch_conditions"
+            and int((out.budget or {}).get("completed_business_steps") or 0) == 0,
+            f"status={out.status} recovery={recovery}",
+        )
+
     def test_v4_stall_deduped(self):
         from orchestrator_integration.execution_loop_control import (
             apply_loop_block,

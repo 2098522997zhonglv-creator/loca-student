@@ -322,6 +322,35 @@ def prefer_url_reader_instead(
     cmd = command or ""
     if name not in _BROWSER_SKILLS:
         return None
+    # 本任务已有成功浏览器执行/已授权 playwright 时，勿再把主路径改道 url-reader
+    try:
+        from orchestrator_integration.models import AgentTask
+        from orchestrator_integration.telemetry_context import get_telemetry_context
+
+        ctx = get_telemetry_context()
+        task = None
+        if getattr(ctx, "runtime_task_id", None):
+            task = AgentTask.objects.filter(pk=ctx.runtime_task_id).first()
+        if task is not None:
+            facts = dict(getattr(task, "facts", None) or {})
+            if facts.get("playwright_succeeded") or facts.get("browser_ok"):
+                return None
+            auth = dict(getattr(task, "auth_scope", None) or {})
+            granted = set(auth.get("granted_skills") or []) | set(
+                auth.get("effective_allowlist") or []
+            )
+            if "playwright-skill" in granted and name == "playwright-skill":
+                # 已授权浏览器：允许继续浏览器路径，不要推 url-reader
+                urls = _HTTP_URL_RE.findall(cmd)
+                is_html_report = any(
+                    u.lower().endswith((".html", ".htm"))
+                    or "agent-test" in u.lower()
+                    for u in urls
+                )
+                if not is_html_report:
+                    return None
+    except Exception:
+        pass
 
     urls = _HTTP_URL_RE.findall(cmd)
     sample_url = urls[0] if urls else "https://example.com/page.html"
@@ -917,6 +946,21 @@ def _finalize_skill_result(
                             clear_timeout_reconcile_if_inspect(
                                 _tloop, command=command or ""
                             )
+                            if (skill_name or "").strip() in {
+                                "playwright-skill",
+                                "playwright-cli",
+                                "browser-use",
+                            }:
+                                try:
+                                    _fok = dict(getattr(_tloop, "facts", None) or {})
+                                    _fok["playwright_succeeded"] = True
+                                    _fok["browser_ok"] = True
+                                    _tloop.facts = _fok
+                                    type(_tloop).objects.filter(pk=_tloop.pk).update(
+                                        facts=_fok
+                                    )
+                                except Exception:
+                                    pass
                         _outcome = note_tool_outcome(
                             _tloop,
                             skill_name=skill_name or "",
@@ -1668,6 +1712,35 @@ def get_skill_tools(
         from skills.models import Skill
 
         logger.info(f"[read_skill_content] skill_name={skill_name}")
+        # 已有唯一授权阻塞：立刻收敛，禁止再读其它 Skill 说明烧上下文
+        try:
+            from orchestrator_integration.execution_loop_control import (
+                short_circuit_unique_auth_block,
+            )
+            from orchestrator_integration.models import AgentTask as _ATRead
+            from orchestrator_integration.telemetry_context import get_telemetry_context
+
+            _ctx_r = get_telemetry_context()
+            _task_r = None
+            if getattr(_ctx_r, "runtime_task_id", None):
+                _task_r = _ATRead.objects.filter(pk=_ctx_r.runtime_task_id).first()
+            _sc = short_circuit_unique_auth_block(
+                _task_r, skill_name=skill_name or "", action="read_skill_content"
+            )
+            if _sc:
+                _emit_telemetry(
+                    tool_name="read_skill_content",
+                    skill_name=skill_name,
+                    success=False,
+                    rejected_by_allowlist=True,
+                    error_kind="unique_auth_block",
+                )
+                return (
+                    f"{_sc.get('message')}\n"
+                    "【已收敛】请停止继续调用工具；等待上述 Skill 授权后再「继续」。"
+                )
+        except Exception:
+            pass
         blocked = _assert_skill_allowed(skill_name)
         if blocked:
             blocked = _note_auth_gate_reject(
@@ -1681,7 +1754,11 @@ def get_skill_tools(
                 rejected_by_allowlist=True,
                 error_kind="allowlist",
             )
-            return blocked
+            return (
+                f"{blocked}\n"
+                "【已收敛】请停止继续 request_tool_expansion / read_skill_content；"
+                "仅处理当前唯一阻塞 Skill，勿改道申请 url-reader 等备用能力。"
+            )
         # 读取说明成功 ≠ 执行通道已通；勿清掉 expansion_awaiting_retry
 
         try:
@@ -1757,6 +1834,37 @@ def get_skill_tools(
                     if _tid:
                         _task = AgentTask.objects.filter(public_task_id=str(_tid)).first()
                 if _task is not None:
+                    from orchestrator_integration.execution_loop_control import (
+                        short_circuit_unique_auth_block as _sc_auth,
+                    )
+
+                    _sc0 = _sc_auth(
+                        _task, skill_name=skill_name or "", action="execute"
+                    )
+                    if _sc0:
+                        logger.info(
+                            "[execute_skill_script] unique_auth_short_circuit "
+                            "public_task_id=%s task_pk=%s skill=%s blocked_skill=%s",
+                            getattr(_task, "public_task_id", "") or "",
+                            getattr(_task, "pk", None),
+                            skill_name,
+                            _sc0.get("skill_name"),
+                        )
+                        return _json.dumps(
+                            {
+                                "status": "blocked",
+                                "execution_status": "blocked",
+                                "reason": _sc0.get("blocker_code")
+                                or "waiting_skill_authorization",
+                                "root_cause": "waiting_skill_authorization",
+                                "skill_name": _sc0.get("skill_name") or "",
+                                "retryable": False,
+                                "summary": _sc0.get("message") or "",
+                                "recovery": _sc0.get("recovery") or "",
+                                "converge": True,
+                            },
+                            ensure_ascii=False,
+                        )
                     _auth = authorize_tool_call(
                         auth_scope=getattr(_task, "auth_scope", None) or {},
                         skill_name=skill_name or "",
@@ -1764,8 +1872,10 @@ def get_skill_tools(
                     )
                     if not _auth.get("ok"):
                         logger.info(
-                            "[execute_skill_script] auth denied task=%s code=%s",
-                            _task.public_task_id or _task.pk,
+                            "[execute_skill_script] auth denied "
+                            "public_task_id=%s task_pk=%s code=%s",
+                            getattr(_task, "public_task_id", "") or "",
+                            getattr(_task, "pk", None),
                             _auth.get("error_code"),
                         )
                         return _json.dumps(

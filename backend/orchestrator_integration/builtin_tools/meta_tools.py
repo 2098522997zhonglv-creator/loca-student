@@ -31,6 +31,52 @@ def get_meta_tools() -> list:
         ctx = get_telemetry_context()
         commission = ctx.commission
 
+        # 唯一授权阻塞未解除时：禁止改道申请其它 Skill（防 loca-stude→url-reader 漂移）
+        try:
+            from orchestrator_integration.execution_loop_control import (
+                short_circuit_unique_auth_block,
+            )
+            from orchestrator_integration.models import AgentTask
+
+            task = None
+            if getattr(ctx, "runtime_task_id", None):
+                task = AgentTask.objects.filter(pk=ctx.runtime_task_id).first()
+            sc = short_circuit_unique_auth_block(
+                task, skill_name=skill_name or "", action="expand"
+            )
+            if sc:
+                record_tool_telemetry(
+                    zone=ctx.zone,
+                    playbook=ctx.playbook,
+                    tool_name="request_tool_expansion",
+                    skill_name=skill_name,
+                    success=False,
+                    error_kind="unique_auth_block",
+                    attribution="planning",
+                    tools_mounted=ctx.tools_mounted,
+                    session_id=ctx.session_id,
+                    user_id=ctx.user_id,
+                )
+                return json.dumps(
+                    {
+                        "status": "denied",
+                        "reason": "waiting_skill_authorization",
+                        "root_cause": "waiting_skill_authorization",
+                        "skill_name": sc.get("skill_name") or "",
+                        "requested": skill_name,
+                        "message": sc.get("message"),
+                        "recovery": sc.get("recovery"),
+                        "converge": True,
+                        "public_task_id": getattr(task, "public_task_id", "")
+                        if task is not None
+                        else "",
+                        "task_pk": getattr(task, "pk", None) if task is not None else None,
+                    },
+                    ensure_ascii=False,
+                )
+        except Exception as gate_err:
+            logger.debug("expansion unique-block gate skipped: %s", gate_err)
+
         # 新编排路径：request_tool_expansion 适配为二层自动启用（不另维护 Escape 授权）
         orch = getattr(ctx, "orchestrator_mount", None)
         if orch is not None:
