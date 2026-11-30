@@ -547,6 +547,10 @@ def absorb_batch_sub_results_into_facts(
     return out
 
 
+# 跨续跑硬限：同一任务最多读取 N 条用例详情
+MAX_CASE_DETAIL_READS = 3
+
+
 def absorb_discovery_into_facts(
     facts: Optional[Dict[str, Any]],
     text: str,
@@ -568,6 +572,47 @@ def absorb_discovery_into_facts(
     changed = False
     cmd_ctx = _extract_cmd_context(command)
     ctx = dict(out.get("query_context") or {})
+
+    # 详情读取计数（跨续跑硬限）
+    is_detail_cmd = bool(
+        re.search(
+            r"(?i)get_testcase_detail|get_case_detail|"
+            r"(?:--action\s+)?get_testcase(?:\s|$)|"
+            r"--(?:case|testcase)_?id\s+\d+",
+            command or "",
+        )
+    ) and not re.search(r"(?i)get_testcases|list_testcases", command or "")
+    if is_detail_cmd:
+        detail_ids = list(disc.get("detail_reads") or [])
+        cid = cmd_ctx.get("case_id")
+        if cid is None:
+            found = _uniq_ints(
+                [g for m in _CASE_ID_RE.finditer(blob) for g in m.groups() if g]
+            )
+            cid = found[0] if found else None
+        if cid is not None and str(cid) not in {str(x) for x in detail_ids}:
+            if len(detail_ids) >= MAX_CASE_DETAIL_READS:
+                out["detail_read_limit"] = {
+                    "blocker_code": "detail_read_limit",
+                    "limit": MAX_CASE_DETAIL_READS,
+                    "attempted_case_id": cid,
+                    "already": detail_ids[:MAX_CASE_DETAIL_READS],
+                }
+                out = update_checkpoint_evidence(
+                    out,
+                    stage_id=stage_id or "query_cases",
+                    status="blocked",
+                    evidence={"detail_read_limit": out["detail_read_limit"]},
+                    reason="detail_read_limit",
+                )
+                # 超限：保留原文但不继续当作新详情入账
+                disc["detail_limit_hit"] = True
+                disc["updated_at"] = _utcnow_iso()
+                out["discovery_evidence"] = disc
+                return out
+            detail_ids.append(cid)
+            disc["detail_reads"] = detail_ids
+            changed = True
 
     # 列表查询：冻结查询上下文（project/module）
     if re.search(r"(?i)get_testcases|list_testcases|get_modules", command or ""):

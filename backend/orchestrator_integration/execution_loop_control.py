@@ -50,12 +50,20 @@ _ROOT_CAUSE_PRIORITY = {
     "skill_not_authorized": 100,
     "action_not_allowed": 95,
     "action_denied": 95,
-    "data_conflict": 92,
+    "data_conflict": 94,
+    "degraded_draft": 93,
+    "draft_human_handoff": 93,
     "missing_capability": 90,
     "missing_environment": 90,
     "executor_bind_mismatch": 90,
+    "project_context_drift": 88,
+    "detail_read_limit": 85,
     "fetch_conditions_stall": 40,
     "browser_oneshot_exhausted": 30,
+    "evidence_gate_failed": 25,
+    "missing_evidence": 20,
+    "acceptance_failed": 18,
+    "incomplete_checkpoints": 15,
     "no_business_progress_threshold": 10,
 }
 _STOP_CONDITION_CODES = frozenset(
@@ -1600,7 +1608,7 @@ def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
         ),
         acceptance=acceptance,
     )
-    # 授权等待 / 无进展：立即停 agent 循环，禁止再烧模型轮次
+    # 授权等待 / 无进展 / 数据冲突 / 降级：立即停 agent 循环，禁止再烧模型轮次
     if result.get("status") == "blocked" and code in {
         "waiting_skill_authorization",
         "skill_not_authorized",
@@ -1609,6 +1617,15 @@ def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
         "identical_failure_cap",
         "action_not_allowed",
         "action_denied",
+        "data_conflict",
+        "degraded_draft",
+        "draft_human_handoff",
+        "detail_read_limit",
+        "project_context_drift",
+        "same_stage_no_progress",
+        "prep_stall",
+        "evidence_gate_failed",
+        "missing_evidence",
     }:
         try:
             facts = _facts(task)

@@ -383,6 +383,15 @@ export function projectRuntimeProgress(stream: Record<string, any>, event: Recor
       'prep_stall',
       'waiting_skill_authorization',
       'action_not_allowed',
+      'data_conflict',
+      'degraded_draft',
+      'draft_human_handoff',
+      'detail_read_limit',
+      'project_context_drift',
+      'identical_failure_cap',
+      'fetch_conditions_stall',
+      'evidence_gate_failed',
+      'missing_evidence',
     ].includes(waitKind);
   if (settled) {
     stream.liveGeneration = false;
@@ -396,6 +405,15 @@ export function projectRuntimeProgress(stream: Record<string, any>, event: Recor
         'prep_stall',
         'waiting_skill_authorization',
         'action_not_allowed',
+        'data_conflict',
+        'degraded_draft',
+        'draft_human_handoff',
+        'detail_read_limit',
+        'project_context_drift',
+        'identical_failure_cap',
+        'fetch_conditions_stall',
+        'evidence_gate_failed',
+        'missing_evidence',
       ].includes(waitKind)
     ) {
       if (stream.taskStatus !== 'completed' && stream.taskStatus !== 'cancelled') {

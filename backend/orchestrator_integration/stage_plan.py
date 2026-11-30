@@ -356,6 +356,17 @@ def infer_auth_scope(message: str) -> Dict[str, Any]:
             "抽样验收",
             "页面核验",
             "只读浏览器",
+            "禁止运行用例",
+            "禁止执行用例",
+            "不要执行用例",
+            "不执行用例",
+            "勿执行用例",
+            "禁止打开浏览器",
+            "不要打开浏览器",
+            "只读查询",
+            "只读验收",
+            "只核对",
+            "只核验",
         )
     )
     if readonly_goal:
@@ -370,8 +381,15 @@ def infer_auth_scope(message: str) -> Dict[str, Any]:
             "edit",
             "publish",
             "delete",
+            "execute_testcase",
+            "run_testcase",
+            "batch_run",
         ):
             deny.append(d)
+        # 标记：验收条件不得强制执行用例/浏览器实测
+        scope_flags = {"readonly_verify": True, "forbid_case_execution": True}
+    else:
+        scope_flags = {}
     if any(
         k in text
         for k in (
@@ -490,7 +508,7 @@ def infer_auth_scope(message: str) -> Dict[str, Any]:
     method = ""
     if any(k in text for k in ("真实文件选择", "原生", "filechooser", "文件选择器")):
         method = "native_or_filechooser"
-    return {
+    out = {
         "allow_actions": sorted(set(allow)),
         "deny_actions": sorted(set(deny)),
         "deliver_identifiers": sorted(set(deliver)),
@@ -498,3 +516,5 @@ def infer_auth_scope(message: str) -> Dict[str, Any]:
         "requires_wysiwyg_upload": requires_wysiwyg,
         "raw_goal": text[:2000],
     }
+    out.update(scope_flags if isinstance(scope_flags, dict) else {})
+    return out

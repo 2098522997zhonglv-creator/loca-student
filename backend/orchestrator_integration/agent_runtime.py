@@ -1204,6 +1204,33 @@ def task_snapshot(
     )
     has_more = total_after > len(events)
     next_cursor = events[-1]["event_id"] if events else after_event_id or ""
+    # 与进度事件对齐：刷新后恢复 wait_kind / 证据 / 最终报告
+    progress_view: Dict[str, Any] = {}
+    try:
+        from orchestrator_integration.task_state_closure import public_progress_view
+
+        progress_view = public_progress_view(task)
+    except Exception:
+        progress_view = {}
+    acceptance = dict(task.acceptance or {})
+    if progress_view.get("wait_label") and not acceptance.get("wait_label"):
+        acceptance["wait_label"] = progress_view.get("wait_label")
+    if progress_view.get("wait_kind") and not acceptance.get("wait_kind"):
+        acceptance["wait_kind"] = progress_view.get("wait_kind")
+    if progress_view.get("root_cause") and not acceptance.get("root_cause"):
+        acceptance["root_cause"] = progress_view.get("root_cause")
+    if progress_view.get("evidence_summary") and not acceptance.get(
+        "evidence_summary"
+    ):
+        acceptance["evidence_summary"] = progress_view.get("evidence_summary")
+    facts = dict(task.facts or {})
+    last_report = str(facts.get("last_final_report") or "").strip()
+    bound_project = facts.get("bound_project") if isinstance(
+        facts.get("bound_project"), dict
+    ) else {
+        "project_id": getattr(task, "project_id", None),
+        "name": "",
+    }
     return {
         "task_id": task.public_task_id or str(task.id),
         "status": task.status,
@@ -1214,12 +1241,15 @@ def task_snapshot(
         "auth_scope": task.auth_scope,
         "task_scope": task.task_scope,
         "budget": task.budget,
-        "acceptance": task.acceptance,
+        "acceptance": acceptance,
         "facts": task.facts,
         "version": task.version,
         "steps": steps,
         "has_more": has_more,
         "next_cursor": next_cursor,
+        "progress_view": progress_view,
+        "final_report": last_report,
+        "bound_project": bound_project,
         "events": [
             {
                 **e,
@@ -1259,6 +1289,20 @@ def task_snapshot(
                 (task.budget or {}).get("used_tool_steps", 0),
             ),
             "response_locale": (task.budget or {}).get("response_locale", "auto"),
+            "progress_phase": progress_view.get("phase") or "",
+            "phase_label": progress_view.get("phase_label") or "",
+            "wait_kind": progress_view.get("wait_kind") or "",
+            "wait_label": progress_view.get("wait_label") or "",
+            "root_cause": progress_view.get("root_cause") or "",
+            "stop_condition": progress_view.get("stop_condition") or "",
+            "evidence_summary": progress_view.get("evidence_summary") or {},
+            "tool_call_summary": progress_view.get("tool_call_summary") or {},
+            "loop_guard": progress_view.get("loop_guard") or {},
+            "runtime_git": progress_view.get("runtime_git") or "",
+            "runtime_instance_id": progress_view.get("runtime_instance_id") or "",
+            "no_progress_threshold": progress_view.get("no_progress_threshold") or 0,
+            "retry_state": progress_view.get("retry_state") or "",
+            "bound_project": bound_project,
         },
         "pending_approval": pending_approval,
         "deploy": runtime_deploy_info(),

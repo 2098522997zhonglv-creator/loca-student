@@ -161,6 +161,14 @@ const statusLabel = computed(() => {
       'waiting_skill_authorization',
       'action_not_allowed',
       'fetch_conditions_stall',
+      'data_conflict',
+      'degraded_draft',
+      'draft_human_handoff',
+      'detail_read_limit',
+      'project_context_drift',
+      'identical_failure_cap',
+      'evidence_gate_failed',
+      'missing_evidence',
     ].includes(waitKind)
   ) {
     return wait;

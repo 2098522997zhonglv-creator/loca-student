@@ -183,6 +183,18 @@ def public_progress_view(task) -> Dict[str, Any]:
     elif wait_kind == "data_conflict":
         wait_label = "数据冲突（列表与详情归属不一致）"
         label = wait_label
+    elif wait_kind in {"degraded_draft", "draft_human_handoff"}:
+        wait_label = "已降级（人工托管草稿）"
+        label = wait_label
+    elif wait_kind == "detail_read_limit":
+        wait_label = "用例详情读取已达上限"
+        label = wait_label
+    elif wait_kind == "project_context_drift":
+        wait_label = "项目上下文漂移"
+        label = wait_label
+    elif wait_kind in {"evidence_gate_failed", "missing_evidence"}:
+        wait_label = "证据门禁未通过"
+        label = wait_label
     elif st == "blocked" and unique.get("blocker_code"):
         wait_label = str(unique.get("blocker_code"))
     evidence_summary: Dict[str, Any] = {}
@@ -434,31 +446,53 @@ def _block_task(
             "blocker_code": code,
         }
 
-    # 已 blocked 且同一唯一阻塞码 → 不再重复写事件
+    # 已 blocked：同码去重；更高/同级根因不得被 evidence_gate 等次级码覆盖
     facts = dict(getattr(task, "facts", None) or {})
     prev_unique = dict(facts.get("unique_blocker") or {})
-    if st == "blocked" and str(prev_unique.get("blocker_code") or "") == code:
+    prev_code = str(prev_unique.get("blocker_code") or "")
+    if st == "blocked" and prev_code:
         try:
-            facts["unique_blocker"] = {
-                "blocker_code": code,
-                "recovery": recovery,
-                "reasons": acc_reasons[:6],
-                "updated_at": prev_unique.get("updated_at"),
-                "wait_kind": prev_unique.get("wait_kind")
-                or seed.get("wait_kind")
-                or code,
-            }
-            task.facts = facts
-            type(task).objects.filter(pk=task.pk).update(facts=facts)
+            from orchestrator_integration.execution_loop_control import (
+                blocker_priority,
+            )
+
+            keep_prev = prev_code == code or blocker_priority(prev_code) >= blocker_priority(
+                code
+            )
         except Exception:
-            pass
-        return {
-            "action": "already_blocked_same_code",
-            "status": "blocked",
-            "acceptance": acc,
-            "blocker_code": code,
-            "deduped": True,
-        }
+            keep_prev = prev_code == code
+        if keep_prev:
+            try:
+                unique = dict(prev_unique)
+                unique["blocker_code"] = prev_code
+                unique["recovery"] = prev_unique.get("recovery") or recovery
+                unique["reasons"] = list(prev_unique.get("reasons") or acc_reasons)[:6]
+                unique["wait_kind"] = (
+                    prev_unique.get("wait_kind") or seed.get("wait_kind") or prev_code
+                )
+                if prev_code != code:
+                    related = [
+                        str(x)
+                        for x in (unique.get("related_stop_conditions") or [])
+                        if x
+                    ]
+                    if code and code not in related:
+                        related.append(code)
+                    unique["related_stop_conditions"] = related[:8]
+                facts["unique_blocker"] = unique
+                facts["halt_agent_loop"] = True
+                facts["halt_agent_loop_reason"] = prev_code
+                task.facts = facts
+                type(task).objects.filter(pk=task.pk).update(facts=facts)
+            except Exception:
+                pass
+            return {
+                "action": "already_blocked_keep_root",
+                "status": "blocked",
+                "acceptance": acc,
+                "blocker_code": prev_code,
+                "deduped": True,
+            }
 
     evt = apply_acceptance(task, acc)
     try:
@@ -546,6 +580,45 @@ def close_task_after_stream(
             "status": normalize_status(st),
             "acceptance": getattr(task, "acceptance", None) or acceptance,
         }
+
+    # 已 blocked：保持根因，禁止流结束用 evidence_gate/missing_evidence 覆盖
+    if st == "blocked":
+        facts = dict(getattr(task, "facts", None) or {})
+        unique = dict(facts.get("unique_blocker") or {})
+        root = str(
+            unique.get("blocker_code")
+            or (getattr(task, "acceptance", None) or {}).get("unique_blocker_code")
+            or (getattr(task, "acceptance", None) or {}).get("root_cause")
+            or ""
+        )
+        if root:
+            facts["halt_agent_loop"] = True
+            facts["halt_agent_loop_reason"] = root
+            # 持久化本轮最终报告摘要，供刷新恢复
+            if isinstance(acceptance, dict):
+                report = str(
+                    acceptance.get("final_report")
+                    or acceptance.get("summary")
+                    or ""
+                ).strip()
+                if report:
+                    facts["last_final_report"] = report[:8000]
+            try:
+                type(task).objects.filter(pk=task.pk).update(
+                    facts=facts, updated_at=timezone.now()
+                )
+                task.facts = facts
+            except Exception:
+                pass
+            return {
+                "action": "keep_blocked",
+                "status": "blocked",
+                "blocker_code": root,
+                "acceptance": getattr(task, "acceptance", None) or acceptance,
+                "recovery": unique.get("recovery")
+                or (getattr(task, "acceptance", None) or {}).get("recovery")
+                or "",
+            }
 
     if interrupt_detected or st == "awaiting_approval":
         if st != "awaiting_approval":

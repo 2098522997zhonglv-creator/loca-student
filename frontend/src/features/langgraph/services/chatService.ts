@@ -1591,10 +1591,24 @@ export function applyTaskSnapshotToStream(
       runtime_instance_id: String(eff.runtime_instance_id || ''),
       no_progress_threshold: Number(eff.no_progress_threshold ?? 0),
       retry_state: String(eff.retry_state || ''),
+      bound_project:
+        eff.bound_project && typeof eff.bound_project === 'object'
+          ? (eff.bound_project as Record<string, unknown>)
+          : undefined,
     };
     if (stream.effectiveConfig.response_locale) {
       stream.responseLocale = stream.effectiveConfig.response_locale;
     }
+  }
+  // 刷新恢复：最终报告 / 阻塞态不得丢失
+  const report = String(snap.final_report || '').trim();
+  if (report && !String(stream.content || '').trim()) {
+    stream.content = report;
+  }
+  const settledStatuses = ['blocked', 'completed', 'cancelled', 'failed'];
+  if (settledStatuses.includes(status)) {
+    stream.liveGeneration = false;
+    stream.isComplete = true;
   }
   // R28：按 event_id 去重合并；由快照原子恢复完成/审批/取消态
   const events = Array.isArray(snap.events) ? snap.events : [];

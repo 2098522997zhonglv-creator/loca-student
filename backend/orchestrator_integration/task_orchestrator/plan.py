@@ -415,6 +415,74 @@ def _build_nodes(
         )
     )
 
+    # 只读核验：禁止强制 execute_testcase / 浏览器实测证据
+    readonly_verify = (
+        "execute_testcase" in deny
+        or "run_testcase" in deny
+        or any(
+            k in text
+            for k in (
+                "禁止运行用例",
+                "禁止执行用例",
+                "不要执行用例",
+                "不执行用例",
+                "只读验收",
+                "只读查询",
+                "只核对",
+                "只核验",
+            )
+        )
+    )
+    if readonly_verify:
+        return [
+            PlanNode(
+                node_id="query_cases",
+                goal=(
+                    "只读查询模块/用例/环境标识并校验列表与详情归属一致性；"
+                    "禁止 execute_testcase / run_testcase / 打开浏览器登录执行"
+                ),
+                primary_candidates=[
+                    "loca-stude",
+                    "ui-automation",
+                    "execute_skill_script",
+                    "knowledge_search",
+                ],
+                fallback_candidates=["read_skill_content", "report_task_blocked"],
+                output_keys=[
+                    "case_ref",
+                    "testcase_id",
+                    "module_ids",
+                    "discovery_evidence",
+                    "query_context",
+                ],
+                completion_checks=[
+                    "已核对列表与抽样详情归属；冲突记 data_conflict；"
+                    "空查询标明未发现记录，不得冒充零覆盖"
+                ],
+            ),
+            PlanNode(
+                node_id="verify_readonly",
+                goal=(
+                    "按只读授权汇总知识规则、数据核对与 UI 覆盖证据；"
+                    "允许报告冲突/未确证/未通过，禁止要求运行用例才能终态"
+                ),
+                depends_on=["query_cases"],
+                primary_candidates=[
+                    "assert_task_postcondition",
+                    "loca-stude",
+                    "knowledge_search",
+                    "report_task_blocked",
+                ],
+                fallback_candidates=["read_skill_content"],
+                input_refs=["discovery_evidence", "query_context"],
+                output_keys=["assertions", "summary", "coverage_claim"],
+                completion_checks=[
+                    "检查点结论与授权范围一致；通过项有合格证据；"
+                    "失败/冲突/未确证分项写清，不强制 execution_id/record_id"
+                ],
+            ),
+        ]
+
     # 用例执行路径优先：即使话术带「浏览器实测」，也走执行计划（浏览器在二层备用）
     # P1/R12：prepare → 标识登记 → run → assert → cleanup（主流程失败仍清理）
     # 浏览器任务也会要求核对「接口返回字段」；这不是执行平台接口用例。
