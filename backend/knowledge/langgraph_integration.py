@@ -551,16 +551,22 @@ def create_knowledge_tool(
                         facts = dict(task.facts or {})
                         cache = dict(facts.get("knowledge_search_cache") or {})
                         hit = cache.get(qkey)
-                        if isinstance(hit, dict) and hit.get("text"):
+                        if isinstance(hit, dict) and (
+                            hit.get("text") or hit.get("empty")
+                        ):
                             logger.info(
-                                "知识库缓存命中 kb=%s qkey=%s",
+                                "知识库缓存命中 kb=%s qkey=%s empty=%s",
                                 knowledge_base_id,
                                 qkey,
+                                bool(hit.get("empty")),
                             )
-                            return (
-                                "【复用本任务已确认检索，未重复查询】\n"
-                                + str(hit.get("text") or "")
-                            )
+                            prefix = "【复用本任务已确认检索，未重复查询】\n"
+                            if hit.get("empty"):
+                                return prefix + str(
+                                    hit.get("text")
+                                    or "上次同条件检索无新命中，已跳过重复查询。"
+                                )
+                            return prefix + str(hit.get("text") or "")
             except Exception as cache_err:
                 logger.debug("knowledge_search cache lookup skipped: %s", cache_err)
 
@@ -605,24 +611,58 @@ def create_knowledge_tool(
                 if points < 0:
                     from .health import build_kb_unavailable_message
 
-                    return build_kb_unavailable_message()
-                if not counts:
-                    return "当前知识库没有文档，请先上传或同步文档后再查询。"
-                if counts.get("completed", 0) == 0:
-                    return (
+                    empty_msg = build_kb_unavailable_message()
+                elif not counts:
+                    empty_msg = "当前知识库没有文档，请先上传或同步文档后再查询。"
+                elif counts.get("completed", 0) == 0:
+                    empty_msg = (
                         f"当前知识库没有「已完成」的文档（状态分布: {counts}）。"
                         "请到知识库详情中重新处理文档，或执行重建索引。"
                     )
-                if points == 0:
-                    return (
+                elif points == 0:
+                    empty_msg = (
                         "知识库文档已存在，但向量索引为空（Qdrant 点数=0）。"
                         "请在知识库详情执行「重建索引」后再提问。"
                     )
-                return (
-                    f"未检索到与「{query}」足够相似的片段"
-                    f"（阈值={similarity_threshold}, top_k={top_k}, 向量点数={points}）。"
-                    "可尝试换关键词，或降低相似度阈值后重试；若刚同步文档请先重建索引。"
-                )
+                else:
+                    empty_msg = (
+                        f"未检索到与「{query}」足够相似的片段"
+                        f"（阈值={similarity_threshold}, top_k={top_k}, 向量点数={points}）。"
+                        "可尝试换关键词，或降低相似度阈值后重试；若刚同步文档请先重建索引。"
+                    )
+                # 负缓存：同条件空结果不重复烧检索
+                try:
+                    import hashlib
+                    from django.utils import timezone as _tz
+
+                    from orchestrator_integration.models import AgentTask
+                    from orchestrator_integration.telemetry_context import (
+                        get_telemetry_context,
+                    )
+
+                    ctx = get_telemetry_context()
+                    tid = getattr(ctx, "runtime_task_id", None)
+                    if tid:
+                        task = AgentTask.objects.filter(pk=tid).first()
+                        if task is not None:
+                            qkey = hashlib.sha1(
+                                f"{knowledge_base_id}|{(query or '').strip().lower()}".encode(
+                                    "utf-8"
+                                )
+                            ).hexdigest()[:16]
+                            facts = dict(task.facts or {})
+                            cache = dict(facts.get("knowledge_search_cache") or {})
+                            cache[qkey] = {
+                                "query": (query or "")[:200],
+                                "text": empty_msg[:2000],
+                                "empty": True,
+                                "updated_at": _tz.now().isoformat(),
+                            }
+                            facts["knowledge_search_cache"] = cache
+                            AgentTask.objects.filter(pk=task.pk).update(facts=facts)
+                except Exception:
+                    pass
+                return empty_msg
 
             # 格式化结果（返回全部 top_k，避免材料多却只看见 3 条）
             formatted_results = []

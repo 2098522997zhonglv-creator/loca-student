@@ -910,6 +910,20 @@ def _finalize_skill_result(
                                 )
                                 note = (note + "；" if note else "") + cnote
                                 setattr(tr, "_cross_tool_error", cnote)
+                            detail_lim = (
+                                facts.get("detail_read_limit")
+                                if isinstance(facts, dict)
+                                else None
+                            )
+                            if isinstance(detail_lim, dict) and detail_lim:
+                                dnote = (
+                                    f"detail_read_limit：已达 "
+                                    f"{detail_lim.get('limit') or 3} 条详情上限，"
+                                    f"拒绝再读 case_id="
+                                    f"{detail_lim.get('attempted_case_id')}"
+                                )
+                                note = (note + "；" if note else "") + dnote
+                                setattr(tr, "_cross_tool_error", dnote)
                             if facts != dict(task.facts or {}) or note:
                                 task.facts = facts
                                 task.save(update_fields=["facts", "updated_at"])
@@ -957,35 +971,49 @@ def _finalize_skill_result(
                                 logger.debug(
                                     "orch mid-turn advance skipped: %s", orch_adv_err
                                 )
-                            # 冲突：保留已推进检查点，登记唯一阻塞，禁止据此下结论
+                            # 冲突 / 详情上限：保留已推进检查点，登记唯一阻塞
+                            _block_payload = None
                             if isinstance(conflict, dict) and conflict:
+                                _block_payload = {
+                                    "block": True,
+                                    "blocker_code": "data_conflict",
+                                    "wait_kind": "data_conflict",
+                                    "message": note or "列表与详情归属不一致",
+                                    "reasons": list(
+                                        conflict.get("conflicts") or []
+                                    )[:5]
+                                    or [
+                                        "用例详情 module_id/project_id "
+                                        "与查询上下文不一致"
+                                    ],
+                                    "acceptance": {
+                                        "ok": False,
+                                        "root_cause": "data_conflict",
+                                    },
+                                }
+                            elif isinstance(detail_lim, dict) and detail_lim:
+                                _block_payload = {
+                                    "block": True,
+                                    "blocker_code": "detail_read_limit",
+                                    "wait_kind": "detail_read_limit",
+                                    "message": note or "用例详情读取已达上限",
+                                    "reasons": [
+                                        f"最多 {detail_lim.get('limit') or 3} 条详情；"
+                                        f"已读 {detail_lim.get('already')}"
+                                    ],
+                                    "acceptance": {
+                                        "ok": False,
+                                        "root_cause": "detail_read_limit",
+                                    },
+                                }
+                            if _block_payload:
                                 try:
                                     from orchestrator_integration.execution_loop_control import (
                                         apply_loop_block,
                                     )
 
                                     task.refresh_from_db()
-                                    apply_loop_block(
-                                        task,
-                                        {
-                                            "block": True,
-                                            "blocker_code": "data_conflict",
-                                            "wait_kind": "data_conflict",
-                                            "message": note
-                                            or "列表与详情归属不一致",
-                                            "reasons": list(
-                                                conflict.get("conflicts") or []
-                                            )[:5]
-                                            or [
-                                                "用例详情 module_id/project_id "
-                                                "与查询上下文不一致"
-                                            ],
-                                            "acceptance": {
-                                                "ok": False,
-                                                "root_cause": "data_conflict",
-                                            },
-                                        },
-                                    )
+                                    apply_loop_block(task, _block_payload)
                                 except Exception:
                                     pass
                     except Exception as step_err:
@@ -3321,6 +3349,151 @@ def get_skill_tools(
         # 单个执行模式
         if not skill_name or not command:
             return "错误: 单个执行模式需要提供 skill_name 和 command 参数"
+
+        # 详情读取硬限 / 项目漂移：执行前拦截
+        try:
+            from orchestrator_integration.execute_flow_guard import (
+                MAX_CASE_DETAIL_READS,
+                _extract_cmd_context,
+            )
+            from orchestrator_integration.models import AgentTask as _ATPre
+            from orchestrator_integration.telemetry_context import (
+                get_telemetry_context as _gtc_pre,
+            )
+
+            _ctxp = _gtc_pre()
+            _taskp = None
+            if getattr(_ctxp, "runtime_task_id", None):
+                _taskp = _ATPre.objects.filter(pk=_ctxp.runtime_task_id).first()
+            if _taskp is not None:
+                _facts_p = dict(_taskp.facts or {})
+                _cmd_ctx = _extract_cmd_context(command or "")
+                # 绑定任务项目身份
+                bound_pid = getattr(_taskp, "project_id", None)
+                if bound_pid not in (None, ""):
+                    _facts_p.setdefault(
+                        "bound_project",
+                        {
+                            "project_id": int(bound_pid),
+                            "name": str(
+                                getattr(
+                                    getattr(_taskp, "project", None),
+                                    "name",
+                                    "",
+                                )
+                                or (_facts_p.get("bound_project") or {}).get(
+                                    "name"
+                                )
+                                or ""
+                            ),
+                        },
+                    )
+                    cmd_pid = _cmd_ctx.get("project_id")
+                    if (
+                        cmd_pid is not None
+                        and int(cmd_pid) != int(bound_pid)
+                    ):
+                        from orchestrator_integration.execution_loop_control import (
+                            apply_loop_block as _alb_drift,
+                        )
+
+                        _facts_p["project_context_drift"] = {
+                            "bound_project_id": int(bound_pid),
+                            "command_project_id": int(cmd_pid),
+                            "command": (command or "")[:240],
+                        }
+                        _taskp.facts = _facts_p
+                        _taskp.save(update_fields=["facts", "updated_at"])
+                        _alb_drift(
+                            _taskp,
+                            {
+                                "block": True,
+                                "blocker_code": "project_context_drift",
+                                "wait_kind": "project_context_drift",
+                                "message": (
+                                    f"命令 project_id={cmd_pid} 与任务绑定 "
+                                    f"project_id={bound_pid} 不一致"
+                                ),
+                                "reasons": [
+                                    f"bound={bound_pid}",
+                                    f"command={cmd_pid}",
+                                ],
+                                "acceptance": {
+                                    "ok": False,
+                                    "root_cause": "project_context_drift",
+                                },
+                            },
+                        )
+                        return json.dumps(
+                            {
+                                "status": "blocked",
+                                "blocker_code": "project_context_drift",
+                                "bound_project_id": int(bound_pid),
+                                "command_project_id": int(cmd_pid),
+                                "message": "项目上下文漂移，已阻止执行",
+                            },
+                            ensure_ascii=False,
+                        )
+                # 详情上限：已满则直接拒绝再读
+                _disc = dict(_facts_p.get("discovery_evidence") or {})
+                _reads = list(_disc.get("detail_reads") or [])
+                _is_detail = bool(
+                    re.search(
+                        r"(?i)get_testcase_detail|get_case_detail|"
+                        r"(?:--action\s+)?get_testcase(?:\s|$)",
+                        command or "",
+                    )
+                ) and not re.search(
+                    r"(?i)get_testcases|list_testcases", command or ""
+                )
+                if (
+                    _is_detail
+                    and len(_reads) >= MAX_CASE_DETAIL_READS
+                ):
+                    from orchestrator_integration.execution_loop_control import (
+                        apply_loop_block as _alb_lim,
+                    )
+
+                    _lim = {
+                        "blocker_code": "detail_read_limit",
+                        "limit": MAX_CASE_DETAIL_READS,
+                        "already": _reads[:MAX_CASE_DETAIL_READS],
+                        "attempted_case_id": _cmd_ctx.get("case_id"),
+                    }
+                    _facts_p["detail_read_limit"] = _lim
+                    _taskp.facts = _facts_p
+                    _taskp.save(update_fields=["facts", "updated_at"])
+                    _alb_lim(
+                        _taskp,
+                        {
+                            "block": True,
+                            "blocker_code": "detail_read_limit",
+                            "wait_kind": "detail_read_limit",
+                            "message": "用例详情读取已达上限",
+                            "reasons": [
+                                f"最多 {MAX_CASE_DETAIL_READS} 条；已读 {_reads}"
+                            ],
+                            "acceptance": {
+                                "ok": False,
+                                "root_cause": "detail_read_limit",
+                            },
+                        },
+                    )
+                    return json.dumps(
+                        {
+                            "status": "blocked",
+                            "blocker_code": "detail_read_limit",
+                            "limit": MAX_CASE_DETAIL_READS,
+                            "already": _reads,
+                            "message": "详情读取上限已用满，跨续跑不再重复查询",
+                        },
+                        ensure_ascii=False,
+                    )
+                if _facts_p != dict(_taskp.facts or {}):
+                    _taskp.facts = _facts_p
+                    _taskp.save(update_fields=["facts", "updated_at"])
+        except Exception:
+            logger.debug("preflight detail/project skipped", exc_info=True)
 
         blocked = _assert_skill_allowed(skill_name)
         if blocked:

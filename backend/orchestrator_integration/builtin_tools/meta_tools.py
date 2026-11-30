@@ -488,7 +488,30 @@ def get_meta_tools() -> list:
         progress = analyze_execute_progress(
             prior + [summary or "", missing_capability or ""]
         )
-        if (ctx.zone or "").strip() == "execute" and is_premature_blocked(progress):
+        # 只读核验：允许在已有发现/冲突证据后降级，不强迫 execute_testcase
+        readonly_verify = False
+        try:
+            from orchestrator_integration.models import AgentTask as _ATRO
+
+            _tro = None
+            if getattr(ctx, "runtime_task_id", None):
+                _tro = _ATRO.objects.filter(pk=ctx.runtime_task_id).first()
+            if _tro is not None:
+                _auth = dict(_tro.auth_scope or {})
+                _facts_ro = dict(_tro.facts or {})
+                readonly_verify = bool(
+                    _auth.get("readonly_verify")
+                    or _auth.get("forbid_case_execution")
+                    or "execute_testcase" in (_auth.get("deny_actions") or [])
+                    or _facts_ro.get("data_conflict")
+                )
+        except Exception:
+            readonly_verify = False
+        if (
+            (ctx.zone or "").strip() == "execute"
+            and is_premature_blocked(progress)
+            and not readonly_verify
+        ):
             record_tool_telemetry(
                 zone=ctx.zone,
                 playbook=ctx.playbook,
@@ -531,16 +554,57 @@ def get_meta_tools() -> list:
             session_id=ctx.session_id,
             user_id=ctx.user_id,
         )
+        summary_s = (summary or "").strip()[:2000]
+        missing_s = (missing_capability or "").strip()[:500]
+        # 持久化 blocked + halt，避免聊天写 degraded 而任务卡仍「执行中」
+        try:
+            from orchestrator_integration.execution_loop_control import (
+                apply_loop_block,
+            )
+            from orchestrator_integration.models import AgentTask
+
+            task = None
+            if getattr(ctx, "runtime_task_id", None):
+                task = AgentTask.objects.filter(pk=ctx.runtime_task_id).first()
+            if task is not None:
+                # 已有更高优先级根因（如 data_conflict）时挂接，不覆盖
+                apply_loop_block(
+                    task,
+                    {
+                        "block": True,
+                        "blocker_code": "degraded_draft",
+                        "wait_kind": "degraded_draft",
+                        "message": summary_s or "任务降级为人工托管草稿",
+                        "reasons": [
+                            x
+                            for x in (
+                                summary_s[:240] if summary_s else "",
+                                f"missing_capability: {missing_s}" if missing_s else "",
+                            )
+                            if x
+                        ]
+                        or ["draft_human_handoff"],
+                        "acceptance": {
+                            "ok": False,
+                            "root_cause": "degraded_draft",
+                            "mode": "draft_human_handoff",
+                        },
+                    },
+                )
+        except Exception:
+            logger.debug("report_task_blocked persist skipped", exc_info=True)
         payload = {
-            "status": "degraded",
+            "status": "blocked",
             "mode": "draft_human_handoff",
-            "summary": (summary or "").strip()[:2000],
-            "missing_capability": (missing_capability or "").strip()[:500],
+            "blocker_code": "degraded_draft",
+            "wait_kind": "degraded_draft",
+            "summary": summary_s,
+            "missing_capability": missing_s,
             "message": (
-                "任务受阻：把下列进展与技术阻塞原样告知用户，不要再调用执行工具。"
+                "任务已登记为 blocked（degraded_draft / draft_human_handoff）。"
+                "任务卡与持久化状态必须同步为未完成/阻塞，禁止仍显示「执行中」。"
+                "把下列进展与技术阻塞原样告知用户，不要再调用执行工具。"
                 "禁止要求用户重写指令、说「执行」、点名 Skill，或二选一确认目标。"
-                "若 summary 里仍写着可执行的「下一步续跑」步骤，说明过早调用了本工具——"
-                "下次应先同轮自愈执行那些步骤。"
             ),
         }
         return json.dumps(payload, ensure_ascii=False, indent=2)

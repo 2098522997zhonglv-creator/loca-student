@@ -132,14 +132,33 @@ def check_input_refs(
                 missing.append(r)
             continue
         if r in {"execution_id", "record_id"}:
-            # run 之后才有；进入 assert 才强制
+            # run 之后才有；进入 assert 才强制（只读核验跳过）
             if node.node_id in {"assert_and_deliver", "cleanup_data"}:
-                if not (
+                auth = facts if isinstance(facts, dict) else {}
+                scope = (
+                    auth.get("authorization_scope")
+                    or auth.get("auth_scope")
+                    or {}
+                )
+                readonly = isinstance(scope, dict) and (
+                    scope.get("readonly_verify")
+                    or scope.get("forbid_case_execution")
+                    or "execute_testcase" in (scope.get("deny_actions") or [])
+                )
+                if not readonly and not (
                     _fact_value(facts, "execution_id")
                     or _fact_value(facts, "record_id")
                     or _fact_value(facts, "task_execution_id")
                 ):
                     missing.append(r)
+            continue
+        if r in {"discovery_evidence", "query_context"}:
+            # 只读核验：有入账发现即可，不因键缺失硬拦（可能仍在累积）
+            if node.node_id in {"verify_readonly"}:
+                disc = _fact_value(facts, "discovery_evidence")
+                if disc in (None, "", [], {}):
+                    # 允许空，由验收阶段判定 incomplete
+                    continue
             continue
         if _fact_value(facts, r) in (None, "", [], {}):
             missing.append(r)

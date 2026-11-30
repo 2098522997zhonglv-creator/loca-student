@@ -463,7 +463,66 @@ def orch_node_acceptance(
             }
         return {"ok": False, "reason": "missing_execution_ref", "stage_id": sid}
 
+    if sid in {"verify_readonly"}:
+        # 只读核验：有发现证据或明确冲突/未确证结论即可推进；禁止要求 execution_id
+        conflict = (facts or {}).get("data_conflict") if isinstance(facts, dict) else None
+        disc = (
+            (facts or {}).get("discovery_evidence")
+            if isinstance(facts, dict)
+            else None
+        )
+        has_disc = isinstance(disc, dict) and (
+            disc.get("case_ids")
+            or disc.get("module_ids")
+            or disc.get("has_discovery")
+            or disc.get("empty_query")
+        )
+        if conflict:
+            # 冲突已登记：允许阶段收口为「已核验出冲突」，由任务 blocked 承载终态
+            return {
+                "ok": True,
+                "reason": "readonly_conflict_reported",
+                "stage_id": sid,
+                "ids": ids,
+                "conflict": conflict,
+            }
+        if has_disc or re.search(
+            r"(?i)data_conflict|未确证|未发现记录|验收(?:未)?通过|只读",
+            joined or "",
+        ):
+            return {
+                "ok": True,
+                "reason": "readonly_verify_evidence",
+                "stage_id": sid,
+                "ids": ids,
+            }
+        return {
+            "ok": False,
+            "reason": "readonly_verify_incomplete",
+            "stage_id": sid,
+            "ids": ids,
+        }
+
     if sid in {"assert_and_deliver"}:
+        # 只读任务误入此节点时：不得因缺 execution_id 卡死
+        readonly = False
+        if isinstance(facts, dict):
+            auth = facts.get("authorization_scope") or facts.get("auth_scope") or {}
+            if isinstance(auth, dict) and (
+                auth.get("readonly_verify")
+                or auth.get("forbid_case_execution")
+                or "execute_testcase" in (auth.get("deny_actions") or [])
+            ):
+                readonly = True
+        if readonly and not (
+            ids.get("record_id") or ids.get("execution_id") or ids.get("task_execution_id")
+        ):
+            return {
+                "ok": True,
+                "reason": "readonly_assert_without_execution",
+                "stage_id": sid,
+                "ids": ids,
+            }
         if _looks_like_tool_failure(latest, ids):
             return {
                 "ok": False,
