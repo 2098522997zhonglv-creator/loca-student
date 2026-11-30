@@ -136,12 +136,25 @@ def public_progress_view(task) -> Dict[str, Any]:
         label = f"{label} · {phase_label}"
     unique = dict(facts.get("unique_blocker") or {})
     wait_kind = str(unique.get("wait_kind") or unique.get("blocker_code") or "")
+    stop_condition = str(
+        unique.get("stop_condition")
+        or (getattr(task, "acceptance", None) or {}).get("stop_condition")
+        or ""
+    )
+    root_cause = str(
+        unique.get("blocker_code")
+        or (getattr(task, "acceptance", None) or {}).get("root_cause")
+        or wait_kind
+        or ""
+    )
     wait_label = ""
     if wait_kind in {"waiting_skill_authorization", "skill_not_authorized"}:
         wait_label = "等待 Skill 授权"
         skill = str(unique.get("skill_name") or "").strip()
         if skill:
             wait_label = f"等待 Skill 授权（{skill}）"
+        if stop_condition and stop_condition != wait_kind:
+            wait_label = f"{wait_label} · 停止条件 {stop_condition}"
         label = wait_label
     elif wait_kind in {"missing_capability", "missing_environment", "executor_bind_mismatch"}:
         wait_label = "执行环境不可用"
@@ -151,6 +164,9 @@ def public_progress_view(task) -> Dict[str, Any]:
         label = wait_label
     elif wait_kind == "fetch_conditions_stall":
         wait_label = "条件检索停滞（未转入下一阶段）"
+        label = wait_label
+    elif wait_kind == "no_business_progress_threshold":
+        wait_label = "无业务进展已停工具"
         label = wait_label
     elif st == "blocked" and unique.get("blocker_code"):
         wait_label = str(unique.get("blocker_code"))
@@ -163,6 +179,8 @@ def public_progress_view(task) -> Dict[str, Any]:
         "label": label,
         "wait_kind": wait_kind,
         "wait_label": wait_label,
+        "root_cause": root_cause,
+        "stop_condition": stop_condition,
         "phase": phase,
         "phase_label": phase_label,
         "business_progress": {
@@ -578,6 +596,10 @@ def close_task_after_stream(
             effective_tools_without_business_progress,
         )
 
+        from orchestrator_integration.execution_loop_control import (
+            apply_loop_block as _apply_loop_block,
+        )
+
         facts = dict(getattr(task, "facts", None) or {})
         tools_since = effective_tools_without_business_progress(task)
         identical = dict(facts.get("identical_failure") or {})
@@ -586,37 +608,45 @@ def close_task_after_stream(
             and tools_since >= NO_PROGRESS_TOOL_THRESHOLD
             and chk["incomplete"]
         ):
-            return _block_task(
+            return _apply_loop_block(
                 task,
-                blocker_code="no_business_progress_threshold",
-                reasons=chk["reasons"]
-                + [
-                    f"工具调用 {tools_since} 次仍无业务进展"
-                    f"（阈值 {NO_PROGRESS_TOOL_THRESHOLD}）；"
-                    "工具准备/权限检查空转不能继续显示为正常执行。"
-                ],
-                recovery=(
-                    "取得检查点合格证据后再继续；禁止把工具空转告成正常执行中。"
-                ),
-                acceptance=acceptance,
+                {
+                    "block": True,
+                    "blocker_code": "no_business_progress_threshold",
+                    "wait_kind": "no_business_progress_threshold",
+                    "reasons": list(chk["reasons"])
+                    + [
+                        f"工具调用 {tools_since} 次仍无业务进展"
+                        f"（阈值 {NO_PROGRESS_TOOL_THRESHOLD}）；"
+                        "工具准备/权限检查空转不能继续显示为正常执行。"
+                    ],
+                    "recovery": (
+                        "取得检查点合格证据后再继续；禁止把工具空转告成正常执行中。"
+                    ),
+                    "acceptance": acceptance or {},
+                },
             )
         if (
             str(getattr(task, "current_stage", "") or "") == "fetch_conditions"
             and tools_since >= FETCH_CONDITIONS_STALL_TOOLS
             and chk["incomplete"]
         ):
-            return _block_task(
+            return _apply_loop_block(
                 task,
-                blocker_code="fetch_conditions_stall",
-                reasons=chk["reasons"]
-                + [
-                    "条件检索阶段滞留过久；完成后必须转入 check_executable，"
-                    "缺环境时明确阻塞。"
-                ],
-                recovery=(
-                    "推进到可执行性检查，或报告缺失的 Skill/执行器后 blocked。"
-                ),
-                acceptance=acceptance,
+                {
+                    "block": True,
+                    "blocker_code": "fetch_conditions_stall",
+                    "wait_kind": "fetch_conditions_stall",
+                    "reasons": list(chk["reasons"])
+                    + [
+                        "条件检索阶段滞留过久；完成后必须转入 check_executable，"
+                        "缺环境时明确阻塞。"
+                    ],
+                    "recovery": (
+                        "推进到可执行性检查，或报告缺失的 Skill/执行器后 blocked。"
+                    ),
+                    "acceptance": acceptance or {},
+                },
             )
         if int(identical.get("streak") or 0) >= 2 and chk["incomplete"]:
             return _block_task(

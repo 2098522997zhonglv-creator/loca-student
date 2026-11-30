@@ -347,6 +347,16 @@ def factual_blocked_reply_from_task(task) -> str:
         acc["recovery"] = last.get("recovery")
     if unique.get("recovery") and not acc.get("recovery"):
         acc["recovery"] = unique.get("recovery")
+    if unique.get("stop_condition") and not acc.get("stop_condition"):
+        acc["stop_condition"] = unique.get("stop_condition")
+    if unique.get("skill_name") and not acc.get("skill_name"):
+        acc["skill_name"] = unique.get("skill_name")
+    if not acc.get("root_cause"):
+        acc["root_cause"] = (
+            unique.get("blocker_code")
+            or acc.get("unique_blocker_code")
+            or ""
+        )
     return factual_blocked_reply(
         acceptance=acc,
         current_stage=str(getattr(task, "current_stage", "") or ""),
@@ -439,12 +449,40 @@ def factual_blocked_reply(
     if missing_ckpt:
         lines.append(f"{missing_ckpt}。")
     if code == "waiting_skill_authorization":
-        skill = str(unique.get("skill_name") or "").strip()
+        skill = str(
+            unique.get("skill_name")
+            or acc.get("skill_name")
+            or ""
+        ).strip()
         skill_bit = f"「{skill}」" if skill else "所需 Skill"
+        stop = str(
+            unique.get("stop_condition")
+            or acc.get("stop_condition")
+            or ""
+        ).strip()
+        # 与工具结果停因关联展示，避免像两个无关故障
+        if stop and stop != code:
+            head = (
+                f"当前事实是：根因 waiting_skill_authorization（缺少 {skill_bit} 授权），"
+                f"停止条件 {stop}；阶段仍在 {stage}，进度 {biz}，工具 {tools}。"
+            )
+            if missing_ckpt:
+                head += f"{missing_ckpt}。"
+            return (
+                head
+                + "单发「继续」不会放行。"
+                + f"恢复路径：先为 {skill or '所需 Skill'} 请求授权，获批后再续跑。"
+                + "未切到 check_executable、未产生业务证据前，不算任务恢复。"
+            )
         lines.append(
-            f"等待 Skill 授权{skill_bit}；检索到资料不能代替授权。"
+            f"根因：等待 Skill 授权{skill_bit}；检索到资料不能代替授权。"
             "在扩权完成前阶段不会切换。"
         )
+        lines.append(
+            "恢复路径：先请求授权并获批后再续跑；单发「继续」不会放行。"
+            "未切到下一阶段、未产生业务证据前，不算任务恢复。"
+        )
+        return "".join(lines)
     if recovery:
         rec = recovery.rstrip("。.;；") + "。"
         lines.append(f"恢复条件：{rec}")
