@@ -434,12 +434,13 @@ def _build_nodes(
         )
     )
     if readonly_verify:
-        # 三段可验证检查点：知识规则 → 列表+详情核对 → UI 覆盖核验
+        # 三段可验证检查点（与用户要求对齐，禁止压成两项）：
+        # 1 知识库检索 → 2 项目/模块查询 → 3 用例列表 + 首条详情
         return [
             PlanNode(
                 node_id="kb_rules",
                 goal=(
-                    "检索并固化知识库操作规则/来源（如商品中心操作要点）；"
+                    "检索并固化知识库操作规则/来源；"
                     "命中后复用，禁止同条件重复检索"
                 ),
                 primary_candidates=["knowledge_search", "read_skill_content"],
@@ -450,10 +451,10 @@ def _build_nodes(
                 ],
             ),
             PlanNode(
-                node_id="query_cases",
+                node_id="query_modules",
                 goal=(
-                    "只读：先列表查询模块/用例，再抽样 get_testcase_detail 校验归属；"
-                    "列表命中 ≠ 详情已核，禁止因「列表已观察」跳过详情；"
+                    "只读查询目标项目与模块标识（project_id/module_id/模块名）；"
+                    "写入 query_context 与 module_ids，供后续列表/详情对齐；"
                     "禁止 execute_testcase / 打开浏览器登录"
                 ),
                 depends_on=["kb_rules"],
@@ -465,40 +466,45 @@ def _build_nodes(
                 ],
                 fallback_candidates=["report_task_blocked"],
                 output_keys=[
-                    "case_ref",
-                    "testcase_id",
                     "module_ids",
-                    "discovery_evidence",
+                    "module_names",
                     "query_context",
-                    "detail_reads",
+                    "discovery_evidence",
                 ],
                 completion_checks=[
-                    "列表与至少 1 条详情归属已核对（或显式 data_conflict）；"
-                    "空列表标明未发现记录，不得冒充零覆盖"
+                    "已写入至少一个 module_id 或明确空模块结果；"
+                    "与知识库目标范围一致"
                 ],
             ),
             PlanNode(
-                node_id="verify_ui_coverage",
+                node_id="query_cases",
                 goal=(
-                    "核验目标模块 UI 自动化覆盖证据范围与关联依据；"
-                    "空结果写「本次查询未发现记录」，关联缺失写未确证，"
-                    "禁止写成已核验的零覆盖；禁止执行用例"
+                    "只读：按已核模块拉取用例列表，再单独 get_testcase_detail "
+                    "读取列表首条（first_case_id）详情并校验归属；"
+                    "列表命中 ≠ 详情已核；详情业务失败不得记成功、不得跳过；"
+                    "禁止 execute_testcase / 打开浏览器登录"
                 ),
-                depends_on=["query_cases"],
+                depends_on=["query_modules"],
                 primary_candidates=[
-                    "ui-automation",
                     "loca-stude",
+                    "ui-automation",
                     "execute_skill_script",
-                    "assert_task_postcondition",
-                    "report_task_blocked",
+                    "read_skill_content",
                 ],
-                fallback_candidates=["read_skill_content"],
-                input_refs=["discovery_evidence", "query_context"],
-                output_keys=["coverage_claim", "assertions", "summary"],
+                fallback_candidates=["report_task_blocked"],
+                output_keys=[
+                    "case_ref",
+                    "testcase_id",
+                    "first_case_id",
+                    "discovery_evidence",
+                    "query_context",
+                    "detail_reads",
+                    "structured_results",
+                ],
                 completion_checks=[
-                    "coverage_claim 为 verified_zero / query_no_records / "
-                    "unrelated_scope / unsupported 之一；"
-                    "与 structured_results 口径一致"
+                    "列表已入账且 first_case_id 详情成功（或显式 data_conflict/"
+                    "detail_read_failed blocked）；"
+                    "空列表标明未发现记录，不得冒充零覆盖"
                 ],
             ),
         ]

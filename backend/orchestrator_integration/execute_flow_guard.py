@@ -669,6 +669,21 @@ def absorb_batch_sub_results_into_facts(
 MAX_CASE_DETAIL_READS = 3
 
 
+def _blob_looks_like_business_failure(blob: str) -> bool:
+    """工具文本是否为业务失败（不得记成功）。"""
+    text = blob or ""
+    if re.search(r"(?i)业务失败，不得记为成功|business_rejected|不得记为成功", text):
+        return True
+    if re.search(
+        r'(?i)"status"\s*:\s*"(failed|error)"|"execution_status"\s*:\s*"failed"',
+        text,
+    ):
+        return True
+    if re.search(r'(?i)"ok"\s*:\s*false|"success"\s*:\s*false', text):
+        return True
+    return False
+
+
 def absorb_discovery_into_facts(
     facts: Optional[Dict[str, Any]],
     text: str,
@@ -676,10 +691,12 @@ def absorb_discovery_into_facts(
     skill_name: str = "",
     command: str = "",
     stage_id: str = "",
+    tool_succeeded: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """把模块/用例/环境 URL/截图等发现结果写入 facts.discovery_evidence。
 
     工具调用成功本身不推进检查点；这里只做「有效结果入账」，供验收与任务卡引用。
+    详情业务失败不得写入 detail_reads，应记 detail_read_failures 并保持检查点未完成。
     """
     out = dict(facts or {})
     blob = text if isinstance(text, str) else str(text or "")
@@ -691,8 +708,12 @@ def absorb_discovery_into_facts(
     cmd_ctx = _extract_cmd_context(command)
     ctx = dict(out.get("query_context") or {})
     op_kind = classify_readonly_operation(command, skill_name)
+    biz_failed = (
+        tool_succeeded is False
+        or (tool_succeeded is None and _blob_looks_like_business_failure(blob))
+    )
 
-    # 详情读取计数（跨续跑硬限）
+    # 详情读取计数（跨续跑硬限）；失败不得记入成功详情
     is_detail_cmd = bool(
         re.search(
             r"(?i)get_testcase_detail|get_case_detail|"
@@ -709,7 +730,42 @@ def absorb_discovery_into_facts(
                 [g for m in _CASE_ID_RE.finditer(blob) for g in m.groups() if g]
             )
             cid = found[0] if found else None
-        if cid is not None and str(cid) not in {str(x) for x in detail_ids}:
+        if biz_failed:
+            fails = list(disc.get("detail_read_failures") or [])
+            fails.append(
+                {
+                    "case_id": cid,
+                    "op_kind": "detail_case",
+                    "summary": "业务失败，不得记为成功",
+                    "command": (command or "")[:200],
+                    "skill_name": skill_name or "",
+                    "stage_id": stage_id or "query_cases",
+                    "at": _utcnow_iso(),
+                }
+            )
+            disc["detail_read_failures"] = fails[-20:]
+            out["detail_read_failed"] = {
+                "blocker_code": "detail_read_failed",
+                "case_id": cid,
+                "summary": "详情读取业务失败，不得记为成功",
+            }
+            out = update_checkpoint_evidence(
+                out,
+                stage_id=stage_id or "query_cases",
+                status="failed",
+                evidence={
+                    "op_kind": "detail_case",
+                    "object_id": str(cid) if cid is not None else "",
+                    "summary": "详情业务失败，不得记为成功",
+                    "detail_read_failures": disc["detail_read_failures"][-3:],
+                },
+                reason="detail_read_failed",
+            )
+            disc["updated_at"] = _utcnow_iso()
+            out["discovery_evidence"] = disc
+            changed = True
+            # 失败详情不入成功账，继续吸收列表/模块等其它字段
+        elif cid is not None and str(cid) not in {str(x) for x in detail_ids}:
             if len(detail_ids) >= MAX_CASE_DETAIL_READS:
                 out["detail_read_limit"] = {
                     "blocker_code": "detail_read_limit",
@@ -736,6 +792,9 @@ def absorb_discovery_into_facts(
                 return out
             detail_ids.append(cid)
             disc["detail_reads"] = detail_ids
+            # 成功详情后清除「仅失败」阻塞标记
+            if out.get("detail_read_failed"):
+                out.pop("detail_read_failed", None)
             # 操作级追溯：详情读取 ≠ 列表观察
             traces = list(disc.get("op_traces") or [])
             traces.append(
@@ -746,12 +805,25 @@ def absorb_discovery_into_facts(
                     "skill_name": skill_name or "",
                     "stage_id": stage_id or "",
                     "at": _utcnow_iso(),
+                    "status": "succeeded",
                 }
             )
             disc["op_traces"] = traces[-40:]
+            out = update_checkpoint_evidence(
+                out,
+                stage_id=stage_id or "query_cases",
+                status="pending",
+                evidence={
+                    "op_kind": "detail_case",
+                    "object_id": str(cid),
+                    "summary": f"已核详情 case_id={cid}",
+                    "detail_reads": detail_ids[:10],
+                },
+                reason="detail_read_ok",
+            )
             changed = True
 
-    # 列表查询：冻结查询上下文（project/module）
+    # 列表/模块查询：冻结查询上下文（project/module）
     if re.search(r"(?i)get_testcases|list_testcases|get_modules", command or ""):
         if cmd_ctx.get("module_id") is not None:
             ctx["module_id"] = cmd_ctx["module_id"]
@@ -769,6 +841,15 @@ def absorb_discovery_into_facts(
             for cid in list_cases:
                 cmap[str(cid)] = int(mid)
             ctx["case_module_map"] = cmap
+            changed = True
+        # 首条用例：按列表出现顺序，禁止用末条冒充首条
+        if list_cases and re.search(
+            r"(?i)get_testcases|list_testcases", command or ""
+        ):
+            first = list_cases[0]
+            disc["list_case_ids"] = list_cases[:50]
+            disc["first_case_id"] = first
+            ctx["first_case_id"] = first
             changed = True
         out["query_context"] = ctx
 
@@ -988,14 +1069,29 @@ def absorb_discovery_into_facts(
     shots_ok = [
         s for s in shots_now if isinstance(s, dict) and s.get("exists")
     ]
+    disc_now = out.get("discovery_evidence") or {}
+    first_case = (
+        (disc_now or {}).get("first_case_id")
+        or (out.get("query_context") or {}).get("first_case_id")
+        or (
+            case_ids_now[0]
+            if case_ids_now and str(case_ids_now[0]) != "browser_fallback"
+            else None
+        )
+    )
+    detail_fails = list((disc_now or {}).get("detail_read_failures") or [])
     out["structured_results"] = {
         "case_count": len(
             [c for c in case_ids_now if str(c) != "browser_fallback"]
         ),
         "case_ids": case_ids_now[:50],
+        "first_case_id": first_case,
         "module_ids": module_ids_now[:20],
+        "module_count": len(module_ids_now),
         "detail_reads": detail_reads_now[:20],
         "detail_read_count": len(detail_reads_now),
+        "detail_failed": bool(out.get("detail_read_failed") or detail_fails),
+        "detail_read_failures": detail_fails[-5:],
         "coverage_claim": (out.get("discovery_evidence") or {}).get(
             "coverage_claim"
         )
@@ -1053,11 +1149,16 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
             + ("…" if n_cases > 5 else "")
             + "）"
         )
+        first_case = struct.get("first_case_id") or disc.get("first_case_id")
+        if first_case not in (None, ""):
+            parts.append(f"首条用例 ID {first_case}")
         detail_n = int(
             struct.get("detail_read_count")
             or len(disc.get("detail_reads") or [])
         )
-        if detail_n:
+        if struct.get("detail_failed") or disc.get("detail_read_failures"):
+            parts.append("详情读取失败（未完成）")
+        elif detail_n:
             parts.append(f"已核详情 {detail_n} 条")
         else:
             parts.append("详情尚未抽样核验")

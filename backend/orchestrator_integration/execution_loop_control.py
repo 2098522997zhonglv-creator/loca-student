@@ -1621,6 +1621,7 @@ def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
         "degraded_draft",
         "draft_human_handoff",
         "detail_read_limit",
+        "detail_read_failed",
         "project_context_drift",
         "same_stage_no_progress",
         "prep_stall",

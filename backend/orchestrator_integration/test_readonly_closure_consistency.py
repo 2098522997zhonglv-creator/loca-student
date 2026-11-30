@@ -27,11 +27,10 @@ class ReadonlyPlanTests(SimpleTestCase):
             auth_scope=scope,
         )
         ids = [n.node_id for n in plan.nodes]
-        self.assertIn("kb_rules", ids)
-        self.assertIn("query_cases", ids)
-        self.assertIn("verify_ui_coverage", ids)
+        self.assertEqual(ids[:3], ["kb_rules", "query_modules", "query_cases"])
         self.assertNotIn("run_or_browser", ids)
         self.assertNotIn("assert_and_deliver", ids)
+        self.assertNotIn("verify_readonly", ids)
         self.assertEqual(plan.estimated_nodes, 3)
 
 
@@ -116,26 +115,19 @@ class KeepBlockedRootCauseTests(SimpleTestCase):
 
 
 class VerifyReadonlyAcceptanceTests(SimpleTestCase):
-    def test_verify_ui_coverage_accepts_classified_empty_without_execution_id(self):
+    def test_query_modules_accepts_module_binding_without_execution_id(self):
         from orchestrator_integration.task_orchestrator.node_runtime import (
             orch_node_acceptance,
         )
 
         facts = {
-            "discovery_evidence": {
-                "coverage_claim": "query_no_records",
-                "empty_queries": {
-                    "ui_coverage": {
-                        "kind": "query_no_records",
-                        "label": "本次查询未发现记录",
-                    }
-                },
-            }
+            "discovery_evidence": {"module_ids": [35], "module_names": ["常规品"]},
+            "query_context": {"project_id": 1, "module_id": 35},
         }
         v = orch_node_acceptance(
-            "verify_ui_coverage",
-            ['{"status":"success"}'],
+            "query_modules",
+            ['{"status":"success","module_id":35}'],
             facts=facts,
         )
         self.assertTrue(v.get("ok"), msg=v)
-        self.assertEqual(v.get("reason"), "ui_coverage_classified")
+        self.assertEqual(v.get("reason"), "modules_bound")

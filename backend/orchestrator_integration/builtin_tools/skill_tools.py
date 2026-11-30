@@ -892,6 +892,8 @@ def _finalize_skill_result(
                                     skill_name=skill_name or "",
                                     command=command or "",
                                     stage_id=ctx.current_stage or "",
+                                    tool_succeeded=tr.status
+                                    in {"succeeded", "success", "ok"},
                                 )
                             except Exception:
                                 pass
@@ -1005,6 +1007,29 @@ def _finalize_skill_result(
                                         "ok": False,
                                         "root_cause": "detail_read_limit",
                                     },
+                                }
+                            elif isinstance(facts.get("detail_read_failed"), dict):
+                                _drf = facts["detail_read_failed"]
+                                _block_payload = {
+                                    "block": True,
+                                    "blocker_code": "detail_read_failed",
+                                    "wait_kind": "detail_read_failed",
+                                    "message": (
+                                        _drf.get("summary")
+                                        or "详情读取业务失败，检查点未完成"
+                                    ),
+                                    "reasons": [
+                                        "列表已读但详情失败：不得标 query_cases 完成",
+                                        f"case_id={_drf.get('case_id')}",
+                                    ],
+                                    "acceptance": {
+                                        "ok": False,
+                                        "root_cause": "detail_read_failed",
+                                    },
+                                    "recovery": (
+                                        "发送「继续」保留原任务，重试首条用例详情；"
+                                        "或 report_task_blocked 写入明确阻塞终态。"
+                                    ),
                                 }
                             if _block_payload:
                                 try:

@@ -114,9 +114,10 @@ class ReadonlyThreeCheckpointPlanTests(SimpleTestCase):
             auth_scope=scope,
         )
         ids = [n.node_id for n in plan.nodes]
-        self.assertEqual(ids[:3], ["kb_rules", "query_cases", "verify_ui_coverage"])
+        self.assertEqual(ids[:3], ["kb_rules", "query_modules", "query_cases"])
         self.assertEqual(plan.estimated_nodes, 3)
         self.assertNotIn("run_or_browser", ids)
+        self.assertNotIn("verify_readonly", ids)
 
 
 class QueryCasesRequiresDetailReads(SimpleTestCase):
@@ -165,46 +166,133 @@ class QueryCasesRequiresDetailReads(SimpleTestCase):
         self.assertEqual(v.get("reason"), "readonly_list_and_detail")
 
 
-class VerifyUiCoverageNeedsClaim(SimpleTestCase):
-    def test_case_ids_alone_do_not_pass_ui_coverage(self):
+class DetailFailureKeepsCheckpointOpen(SimpleTestCase):
+    def test_failed_detail_not_counted_as_success(self):
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+            summarize_discovery_evidence,
+        )
         from orchestrator_integration.task_orchestrator.node_runtime import (
             orch_node_acceptance,
         )
 
-        facts = {
-            "discovery_evidence": {
-                "case_ids": [584],
-                "has_discovery": True,
-            }
-        }
+        facts = absorb_discovery_into_facts(
+            {},
+            json.dumps(
+                {
+                    "cases": [
+                        {"case_id": 584},
+                        {"case_id": 585},
+                        {"case_id": 603},
+                    ]
+                }
+            ),
+            command="--action get_testcases --module_id 35",
+            stage_id="query_cases",
+            tool_succeeded=True,
+        )
+        self.assertEqual(
+            (facts.get("structured_results") or {}).get("first_case_id"),
+            584,
+        )
+        facts = absorb_discovery_into_facts(
+            facts,
+            "业务失败，不得记为成功\n{\"status\":\"failed\",\"case_id\":584}",
+            command="--action get_testcase_detail --case_id 584",
+            stage_id="query_cases",
+            tool_succeeded=False,
+        )
+        disc = facts.get("discovery_evidence") or {}
+        self.assertEqual(list(disc.get("detail_reads") or []), [])
+        self.assertTrue(disc.get("detail_read_failures"))
+        self.assertTrue(facts.get("detail_read_failed"))
+        summary = summarize_discovery_evidence(facts)
+        self.assertIn("首条用例 ID 584", summary["text"])
+        self.assertIn("详情读取失败", summary["text"])
+        self.assertNotIn("未发现记录", summary["text"])
         v = orch_node_acceptance(
-            "verify_ui_coverage",
-            ['{"status":"success"}'],
-            facts=facts,
+            "query_cases",
+            ['业务失败，不得记为成功'],
+            facts={
+                **facts,
+                "authorization_scope": {"readonly_verify": True},
+                "case_ref": {"case_id": 584, "source_type": "ui_testcase"},
+            },
         )
         self.assertFalse(v.get("ok"), msg=v)
-        self.assertEqual(v.get("reason"), "ui_coverage_incomplete")
+        self.assertEqual(v.get("reason"), "readonly_detail_failed")
 
-    def test_ui_empty_query_passes(self):
+    def test_close_stream_blocks_on_detail_failure_combo(self):
+        from unittest.mock import patch
+
+        from orchestrator_integration.task_state_closure import close_task_after_stream
+
+        task = MagicMock()
+        task.pk = 77
+        task.status = "running"
+        task.acceptance = {}
+        task.facts = {
+            "detail_read_failed": {
+                "blocker_code": "detail_read_failed",
+                "case_id": 584,
+            },
+            "discovery_evidence": {
+                "case_ids": [584, 603],
+                "first_case_id": 584,
+                "detail_reads": [],
+                "detail_read_failures": [{"case_id": 584}],
+            },
+            "structured_results": {
+                "case_count": 2,
+                "first_case_id": 584,
+                "detail_failed": True,
+            },
+            "completed_stage_ids": ["kb_rules", "query_modules"],
+        }
+        task.budget = {
+            "completed_business_steps": 2,
+            "expected_business_steps": 3,
+            "used_tool_actions": 8,
+            "max_tool_actions": 200,
+        }
+        task.stage_plan = [
+            {"stage_id": "kb_rules"},
+            {"stage_id": "query_modules"},
+            {"stage_id": "query_cases"},
+        ]
+        task.current_stage = "query_cases"
+        task.refresh_from_db = MagicMock()
+
+        with patch(
+            "orchestrator_integration.task_state_closure._block_task",
+            return_value={
+                "action": "blocked",
+                "status": "blocked",
+                "blocker_code": "detail_read_failed",
+            },
+        ) as blocked:
+            result = close_task_after_stream(task, acceptance={"ok": False})
+        self.assertEqual(result.get("status"), "blocked")
+        self.assertEqual(result.get("blocker_code"), "detail_read_failed")
+        self.assertEqual(
+            blocked.call_args.kwargs.get("blocker_code"),
+            "detail_read_failed",
+        )
+
+
+class QueryModulesAcceptanceTests(SimpleTestCase):
+    def test_modules_bound_passes(self):
         from orchestrator_integration.task_orchestrator.node_runtime import (
             orch_node_acceptance,
         )
 
-        facts = {
-            "discovery_evidence": {
-                "empty_queries": {
-                    "ui_coverage": {
-                        "kind": "query_no_records",
-                        "label": "本次查询未发现记录",
-                    }
-                },
-                "coverage_claim": "query_no_records",
-            }
-        }
         v = orch_node_acceptance(
-            "verify_ui_coverage",
-            ['{"status":"success"}'],
-            facts=facts,
+            "query_modules",
+            ['{"module_id":35,"module_name":"常规品"}'],
+            facts={
+                "discovery_evidence": {"module_ids": [35]},
+                "query_context": {"project_id": 1, "module_id": 35},
+            },
         )
         self.assertTrue(v.get("ok"), msg=v)
 
@@ -247,8 +335,8 @@ class PublicProgressUsesStructuredResults(SimpleTestCase):
         task.current_stage = "query_cases"
         task.stage_plan = [
             {"stage_id": "kb_rules"},
+            {"stage_id": "query_modules"},
             {"stage_id": "query_cases"},
-            {"stage_id": "verify_ui_coverage"},
         ]
         task.budget = {
             "completed_business_steps": 1,
@@ -259,6 +347,7 @@ class PublicProgressUsesStructuredResults(SimpleTestCase):
         task.facts = {
             "discovery_evidence": {
                 "case_ids": [584, 585],
+                "first_case_id": 584,
                 "detail_reads": [],
                 "screenshot_paths": [{"path": "/x.png", "exists": False}],
                 "has_discovery": True,
@@ -266,12 +355,14 @@ class PublicProgressUsesStructuredResults(SimpleTestCase):
             "structured_results": {
                 "case_count": 2,
                 "case_ids": [584, 585],
+                "first_case_id": 584,
                 "detail_read_count": 0,
                 "screenshot_confirmed": 0,
                 "screenshot_unconfirmed_refs": 1,
             },
             "checkpoint_evidence": {
                 "kb_rules": {"status": "passed"},
+                "query_modules": {"status": "pending"},
                 "query_cases": {"status": "pending"},
             },
         }

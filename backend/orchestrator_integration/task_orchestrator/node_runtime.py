@@ -358,13 +358,26 @@ def orch_node_acceptance(
             for n in nodes
             if isinstance(n, dict)
         }
-        return "kb_rules" in nids or "verify_ui_coverage" in nids
+        return bool(
+            nids
+            & {
+                "kb_rules",
+                "query_modules",
+                "verify_ui_coverage",
+                "verify_readonly",
+            }
+        )
 
     readonly_plan = _is_readonly_plan(facts if isinstance(facts, dict) else None)
 
     # 详情归属冲突：除列表采集阶段外否决推进
     conflict = (facts or {}).get("data_conflict") if isinstance(facts, dict) else None
-    if conflict and sid not in {"query_cases", "fetch_conditions", "kb_rules"}:
+    if conflict and sid not in {
+        "query_cases",
+        "fetch_conditions",
+        "kb_rules",
+        "query_modules",
+    }:
         return {
             "ok": False,
             "reason": "data_conflict",
@@ -402,6 +415,46 @@ def orch_node_acceptance(
         return {
             "ok": False,
             "reason": "kb_rules_incomplete",
+            "stage_id": sid,
+            "ids": ids,
+        }
+
+    if sid in {"query_modules"}:
+        disc = (
+            (facts or {}).get("discovery_evidence")
+            if isinstance(facts, dict)
+            else None
+        )
+        ctx = (
+            (facts or {}).get("query_context")
+            if isinstance(facts, dict)
+            else None
+        )
+        has_mod = bool(
+            (isinstance(disc, dict) and (disc.get("module_ids") or disc.get("module_names")))
+            or (
+                isinstance(ctx, dict)
+                and (
+                    ctx.get("module_id") not in (None, "")
+                    or ctx.get("project_id") not in (None, "")
+                )
+            )
+            or ids.get("module_id") not in (None, "")
+            or re.search(
+                r'(?i)"module_id"\s*:\s*\d+|get_modules|module_name',
+                joined or "",
+            )
+        )
+        if has_mod:
+            return {
+                "ok": True,
+                "reason": "modules_bound",
+                "stage_id": sid,
+                "ids": ids,
+            }
+        return {
+            "ok": False,
+            "reason": "modules_incomplete",
             "stage_id": sid,
             "ids": ids,
         }
@@ -446,7 +499,7 @@ def orch_node_acceptance(
                 has_case = True
                 ids = dict(ids)
                 ids.setdefault("case_id", cref.get("case_id"))
-        # 只读：列表命中后必须有详情读取（或显式冲突）才能通过本检查点
+        # 只读：列表命中后必须有成功详情（或显式冲突）；失败详情不得通过
         if readonly_plan and has_case:
             disc = (
                 (facts or {}).get("discovery_evidence")
@@ -456,6 +509,14 @@ def orch_node_acceptance(
             detail_reads = list(
                 (disc or {}).get("detail_reads") or []
             ) if isinstance(disc, dict) else []
+            detail_fails = list(
+                (disc or {}).get("detail_read_failures") or []
+            ) if isinstance(disc, dict) else []
+            detail_failed_flag = bool(
+                (facts or {}).get("detail_read_failed")
+                if isinstance(facts, dict)
+                else False
+            )
             if conflict:
                 return {
                     "ok": True,
@@ -464,13 +525,25 @@ def orch_node_acceptance(
                     "ids": ids,
                     "conflict": conflict,
                 }
+            if detail_fails or detail_failed_flag:
+                if not detail_reads:
+                    return {
+                        "ok": False,
+                        "reason": "readonly_detail_failed",
+                        "stage_id": sid,
+                        "ids": ids,
+                        "hint": (
+                            "详情业务失败，不得记成功；检查点保持未完成，"
+                            "请重试首条详情或 report_task_blocked"
+                        ),
+                    }
             if not detail_reads:
                 return {
                     "ok": False,
                     "reason": "readonly_detail_required",
                     "stage_id": sid,
                     "ids": ids,
-                    "hint": "列表已观察 ≠ 详情已核；请抽样 get_testcase_detail",
+                    "hint": "列表已观察 ≠ 详情已核；请读取 first_case_id 详情",
                 }
             return {
                 "ok": True,
