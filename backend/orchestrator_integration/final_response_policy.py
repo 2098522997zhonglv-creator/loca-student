@@ -44,6 +44,52 @@ def requests_user_to_remount_executor(text: str) -> bool:
     )
 
 
+_BLOCKED_REPLY_HINT = re.compile(
+    r"waiting_skill_authorization|fetch_conditions_stall|"
+    r"当前事实是|任务卡为|不会放行|唯一阻塞|等待 Skill 授权|"
+    r"停止条件|【已收敛】|【等待 Skill 授权】|【平台阻塞】",
+    re.I,
+)
+
+
+def deferred_execution_actually_recovered(
+    *,
+    response_text: str = "",
+    task_status: str = "",
+    stage_before: str = "",
+    stage_after: str = "",
+    completed_before: int = 0,
+    completed_after: int = 0,
+    unique_blocker: Optional[Dict[str, Any]] = None,
+    last_blocker_recovery: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """判定「deferred execution recovered」是否成立。
+
+    仅当持久任务真实推进（阶段变化或业务步数增加），且终态非 blocked、
+    无唯一阻塞、答复不是阻塞更正文案时，才算恢复成功。
+    有最终文案 ≠ 已恢复；工具 succeeded ≠ 业务检查点通过。
+    """
+    text = (response_text or "").strip()
+    if not text:
+        return False
+    if requests_user_to_remount_executor(text):
+        return False
+    if _BLOCKED_REPLY_HINT.search(text):
+        return False
+    status = str(task_status or "").strip().lower()
+    if status in {"blocked", "failed", "cancelled", "cancelling", "paused"}:
+        return False
+    unique = dict(unique_blocker or {})
+    if unique.get("blocker_code"):
+        return False
+    last = dict(last_blocker_recovery or {})
+    if last.get("advanced") is True:
+        return True
+    stage_moved = bool(stage_after) and str(stage_after) != str(stage_before or "")
+    biz_moved = int(completed_after or 0) > int(completed_before or 0)
+    return bool(stage_moved or biz_moved)
+
+
 _EARLY_FINAL_CLAIM = re.compile(
     r"(?:任务(?:已)?完成|已全部完成|全部检查点|交付完成|验收通过|"
     r"最终结果|最终回复|到此结束|无需再执行|可以结束了|"

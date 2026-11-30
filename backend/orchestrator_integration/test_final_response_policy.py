@@ -5,6 +5,7 @@ from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
 
 from orchestrator_integration.final_response_policy import (
     correction_for_executor_deferral,
+    deferred_execution_actually_recovered,
     looks_like_early_final_answer,
     requests_user_to_remount_executor,
     should_attempt_checkpoint_continue,
@@ -66,6 +67,56 @@ class FinalResponsePolicyTests(SimpleTestCase):
                 max_tool_actions=80,
                 completed_business_steps=0,
                 expected_business_steps=3,
+            )
+        )
+
+    def test_deferred_recovery_requires_stage_or_biz_progress(self):
+        # 有阻塞更正文案 / 唯一阻塞 → 不算恢复（对应 10:28 recovered 假日志）
+        blocked_text = (
+            "当前事实是：任务卡为 waiting_skill_authorization，"
+            "阶段仍在 fetch_conditions，单发「继续」不会放行。"
+        )
+        self.assertFalse(
+            deferred_execution_actually_recovered(
+                response_text=blocked_text,
+                task_status="running",
+                stage_before="fetch_conditions",
+                stage_after="fetch_conditions",
+                completed_before=0,
+                completed_after=0,
+                unique_blocker={"blocker_code": "waiting_skill_authorization"},
+            )
+        )
+        self.assertFalse(
+            deferred_execution_actually_recovered(
+                response_text="已按工具结果整理如下。",
+                task_status="blocked",
+                stage_before="fetch_conditions",
+                stage_after="fetch_conditions",
+                completed_before=0,
+                completed_after=0,
+            )
+        )
+        # 仅有最终文案、无阶段/业务推进 → 不算恢复
+        self.assertFalse(
+            deferred_execution_actually_recovered(
+                response_text="执行器已可用，继续检查商品。",
+                task_status="running",
+                stage_before="fetch_conditions",
+                stage_after="fetch_conditions",
+                completed_before=0,
+                completed_after=0,
+            )
+        )
+        # 阶段真实推进才算恢复
+        self.assertTrue(
+            deferred_execution_actually_recovered(
+                response_text="入口已具备，进入可执行检查。",
+                task_status="running",
+                stage_before="fetch_conditions",
+                stage_after="check_executable",
+                completed_before=0,
+                completed_after=1,
             )
         )
 

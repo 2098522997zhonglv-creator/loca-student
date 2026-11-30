@@ -4104,6 +4104,7 @@ class AgentLoopStreamAPIView(View):
                 )
                 from orchestrator_integration.final_response_policy import (
                     correction_for_executor_deferral,
+                    deferred_execution_actually_recovered,
                     requests_user_to_remount_executor,
                     should_attempt_checkpoint_continue,
                     should_attempt_executor_recovery,
@@ -4125,7 +4126,7 @@ class AgentLoopStreamAPIView(View):
                 ):
                     try:
                         await sync_to_async(runtime_task.refresh_from_db)(
-                            fields=["budget", "status"]
+                            fields=["budget", "status", "current_stage", "facts"]
                         )
                     except Exception:
                         pass
@@ -4149,6 +4150,10 @@ class AgentLoopStreamAPIView(View):
                     _retry_expected = int(
                         _retry_budget.get("expected_business_steps") or 0
                     )
+                    _stage_before_continue = str(
+                        getattr(runtime_task, "current_stage", "") or ""
+                    )
+                    _biz_before_continue = _retry_completed
                     _do_remount_continue = should_attempt_executor_recovery(
                         response_text=final_ai_text,
                         executor_mounted=executor_mounted,
@@ -4328,10 +4333,56 @@ class AgentLoopStreamAPIView(View):
                                         if _candidate:
                                             final_ai_text = _candidate
                                             break
+                                try:
+                                    await sync_to_async(runtime_task.refresh_from_db)(
+                                        fields=[
+                                            "budget",
+                                            "status",
+                                            "current_stage",
+                                            "facts",
+                                            "public_task_id",
+                                        ]
+                                    )
+                                except Exception:
+                                    pass
+                                _facts_after = dict(
+                                    getattr(runtime_task, "facts", None) or {}
+                                )
+                                _budget_after = dict(
+                                    getattr(runtime_task, "budget", None) or {}
+                                )
+                                _stage_after_continue = str(
+                                    getattr(runtime_task, "current_stage", "") or ""
+                                )
+                                _biz_after_continue = int(
+                                    _budget_after.get("completed_business_steps") or 0
+                                )
+                                _pid = str(
+                                    getattr(runtime_task, "public_task_id", "") or ""
+                                )
+                                _pk = getattr(runtime_task, "pk", None)
                                 deferred_execution_recovered = (
-                                    bool(final_ai_text)
-                                    and not requests_user_to_remount_executor(
-                                        final_ai_text
+                                    deferred_execution_actually_recovered(
+                                        response_text=final_ai_text,
+                                        task_status=str(
+                                            getattr(runtime_task, "status", "") or ""
+                                        ),
+                                        stage_before=_stage_before_continue
+                                        if "_stage_before_continue" in locals()
+                                        else "",
+                                        stage_after=_stage_after_continue,
+                                        completed_before=_biz_before_continue
+                                        if "_biz_before_continue" in locals()
+                                        else 0,
+                                        completed_after=_biz_after_continue,
+                                        unique_blocker=_facts_after.get(
+                                            "unique_blocker"
+                                        )
+                                        or {},
+                                        last_blocker_recovery=_facts_after.get(
+                                            "last_blocker_recovery"
+                                        )
+                                        or {},
                                     )
                                 )
                                 if deferred_execution_recovered:
@@ -4347,9 +4398,46 @@ class AgentLoopStreamAPIView(View):
                                         }
                                     )
                                     logger.info(
-                                        "AgentLoopStreamAPI: recovered deferred execution session=%s task=%s",
+                                        "AgentLoopStreamAPI: recovered deferred execution "
+                                        "public_task_id=%s task_pk=%s session_id=%s "
+                                        "status=%s stage=%s→%s biz=%s→%s",
+                                        _pid,
+                                        _pk,
                                         session_id,
-                                        getattr(runtime_task, "task_id", ""),
+                                        getattr(runtime_task, "status", ""),
+                                        _stage_before_continue
+                                        if "_stage_before_continue" in locals()
+                                        else "",
+                                        _stage_after_continue,
+                                        _biz_before_continue
+                                        if "_biz_before_continue" in locals()
+                                        else 0,
+                                        _biz_after_continue,
+                                    )
+                                else:
+                                    logger.info(
+                                        "AgentLoopStreamAPI: deferred execution NOT recovered "
+                                        "public_task_id=%s task_pk=%s session_id=%s "
+                                        "status=%s stage=%s biz=%s/%s "
+                                        "(text_present=%s unique_blocker=%s)",
+                                        _pid,
+                                        _pk,
+                                        session_id,
+                                        getattr(runtime_task, "status", ""),
+                                        _stage_after_continue,
+                                        _biz_after_continue,
+                                        int(
+                                            _budget_after.get(
+                                                "expected_business_steps"
+                                            )
+                                            or 0
+                                        ),
+                                        bool(final_ai_text),
+                                        (
+                                            (_facts_after.get("unique_blocker") or {})
+                                            .get("blocker_code")
+                                            or ""
+                                        ),
                                     )
                         except Exception as retry_err:
                             logger.warning(
