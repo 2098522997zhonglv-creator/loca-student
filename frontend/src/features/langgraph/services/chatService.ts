@@ -141,6 +141,13 @@ interface StreamState {
     wait_label?: string;
     root_cause?: string;
     stop_condition?: string;
+    evidence_summary?: Record<string, unknown>;
+    tool_call_summary?: Record<string, unknown>;
+    loop_guard?: Record<string, unknown>;
+    runtime_git?: string;
+    runtime_instance_id?: string;
+    no_progress_threshold?: number;
+    retry_state?: string;
   };
   /** RC11：任务语言 */
   responseLocale?: string;
@@ -885,7 +892,11 @@ export async function sendChatMessageStream(
               parsed.type === 'task_completed' ||
               parsed.type === 'task_cancelled' ||
               parsed.type === 'task_blocked' ||
-              parsed.type === 'task_cancelling'
+              parsed.type === 'task_cancelling' ||
+              (parsed.type === 'task_status'
+                && ['blocked', 'completed', 'cancelled', 'failed', 'waiting_approval'].includes(
+                  String(parsed.status || '')
+                ))
             ) {
               applyBusinessTaskStatus(
                 stream,
@@ -938,6 +949,22 @@ export async function sendChatMessageStream(
                 wait_label: String(eff.wait_label || ''),
                 root_cause: String(eff.root_cause || ''),
                 stop_condition: String(eff.stop_condition || ''),
+                evidence_summary:
+                  eff.evidence_summary && typeof eff.evidence_summary === 'object'
+                    ? (eff.evidence_summary as Record<string, unknown>)
+                    : undefined,
+                tool_call_summary:
+                  eff.tool_call_summary && typeof eff.tool_call_summary === 'object'
+                    ? (eff.tool_call_summary as Record<string, unknown>)
+                    : undefined,
+                loop_guard:
+                  eff.loop_guard && typeof eff.loop_guard === 'object'
+                    ? (eff.loop_guard as Record<string, unknown>)
+                    : undefined,
+                runtime_git: String(eff.runtime_git || ''),
+                runtime_instance_id: String(eff.runtime_instance_id || ''),
+                no_progress_threshold: Number(eff.no_progress_threshold ?? 0),
+                retry_state: String(eff.retry_state || ''),
               };
               if (stream.effectiveConfig.response_locale) {
                 stream.responseLocale = stream.effectiveConfig.response_locale;
@@ -1548,6 +1575,22 @@ export function applyTaskSnapshotToStream(
       wait_label: String(eff.wait_label || ''),
       root_cause: String(eff.root_cause || ''),
       stop_condition: String(eff.stop_condition || ''),
+      evidence_summary:
+        eff.evidence_summary && typeof eff.evidence_summary === 'object'
+          ? (eff.evidence_summary as Record<string, unknown>)
+          : undefined,
+      tool_call_summary:
+        eff.tool_call_summary && typeof eff.tool_call_summary === 'object'
+          ? (eff.tool_call_summary as Record<string, unknown>)
+          : undefined,
+      loop_guard:
+        eff.loop_guard && typeof eff.loop_guard === 'object'
+          ? (eff.loop_guard as Record<string, unknown>)
+          : undefined,
+      runtime_git: String(eff.runtime_git || ''),
+      runtime_instance_id: String(eff.runtime_instance_id || ''),
+      no_progress_threshold: Number(eff.no_progress_threshold ?? 0),
+      retry_state: String(eff.retry_state || ''),
     };
     if (stream.effectiveConfig.response_locale) {
       stream.responseLocale = stream.effectiveConfig.response_locale;

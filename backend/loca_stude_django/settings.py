@@ -301,10 +301,25 @@ def _runtime_git_head() -> str:
         return "unknown"
 
 
+import os as _os
+import uuid as _uuid
+import time as _time
+
+# 进程级运行实例 ID：关联启动/退出/MCP 清理与同窗工具调用超时
+RUNTIME_INSTANCE_ID = (
+    _os.environ.get("LOCA_RUNTIME_INSTANCE_ID")
+    or f"rt-{_uuid.uuid4().hex[:12]}"
+)
+RUNTIME_STARTED_AT = _time.time()
+RUNTIME_GIT_HEAD = _runtime_git_head()
+
 _logging.getLogger("loca_stude_django.settings").info(
-    "Runtime logging ready: file=%s level=%s backup_count=%s git=%s",
+    "Runtime logging ready: file=%s level=%s backup_count=%s git=%s "
+    "runtime_instance_id=%s started_at=%.3f",
     APP_LOG_FILE,
     LOG_LEVEL,
     LOG_BACKUP_COUNT,
-    _runtime_git_head(),
+    RUNTIME_GIT_HEAD,
+    RUNTIME_INSTANCE_ID,
+    RUNTIME_STARTED_AT,
 )

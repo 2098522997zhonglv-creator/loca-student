@@ -308,9 +308,19 @@ class PersistentMCPClient:
     def _cleanup_sync(self):
         """同步清理函数（用于atexit）"""
         if not self._closed and self.sessions:
+            rt_id = "-"
+            try:
+                from django.conf import settings as _dj_settings
+
+                rt_id = getattr(_dj_settings, "RUNTIME_INSTANCE_ID", "-") or "-"
+            except Exception:
+                rt_id = "-"
             logger.warning(
-                f"MCP sessions were not properly closed: {list(self.sessions.keys())}. "
-                f"Please call close_sessions() before application shutdown."
+                "MCP sessions were not properly closed: %s. "
+                "Please call close_sessions() before application shutdown. "
+                "runtime_instance_id=%s",
+                list(self.sessions.keys()),
+                rt_id,
             )
             self._closed = True
 
@@ -464,10 +474,18 @@ class GlobalMCPSessionManager:
             return
         try:
             await client.close_sessions()
+            rt_id = "-"
+            try:
+                from django.conf import settings as _dj_settings
+
+                rt_id = getattr(_dj_settings, "RUNTIME_INSTANCE_ID", "-") or "-"
+            except Exception:
+                rt_id = "-"
             logger.info(
-                "Closed MCP session client: %s; remaining=%s",
+                "Closed MCP session client: %s; remaining=%s runtime_instance_id=%s",
                 session_key,
                 len(self.session_clients),
+                rt_id,
             )
         except Exception as exc:
             logger.error(
@@ -574,7 +592,16 @@ class GlobalMCPSessionManager:
 
     async def cleanup_all(self):
         """清理所有客户端"""
-        logger.info("Cleaning up all MCP clients...")
+        rt_id = "-"
+        try:
+            from django.conf import settings as _dj_settings
+
+            rt_id = getattr(_dj_settings, "RUNTIME_INSTANCE_ID", "-") or "-"
+        except Exception:
+            rt_id = "-"
+        logger.info(
+            "Cleaning up all MCP clients... runtime_instance_id=%s", rt_id
+        )
 
         # 清理共享客户端
         for config_hash, client in list(self.clients.items()):
@@ -595,7 +622,11 @@ class GlobalMCPSessionManager:
         self.session_clients.clear()
         self.session_contexts.clear()
         self.tools_cache.clear()
-        logger.info("All MCP clients and session contexts cleaned up")
+        logger.info(
+            "All MCP clients and session contexts cleaned up "
+            "runtime_instance_id=%s",
+            rt_id,
+        )
 
     async def cleanup_user_session(self, user_id: str, project_id: str, session_id: str = None):
         """

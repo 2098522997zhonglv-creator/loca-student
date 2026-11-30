@@ -264,6 +264,10 @@ def progress_event(task_id):
         acceptance["stop_condition"] = view.get("stop_condition")
     if unique.get("skill_name") and not acceptance.get("skill_name"):
         acceptance["skill_name"] = unique.get("skill_name")
+    if view.get("evidence_summary") and not acceptance.get("evidence_summary"):
+        acceptance["evidence_summary"] = view.get("evidence_summary")
+    if view.get("retry_state") and not acceptance.get("retry_state"):
+        acceptance["retry_state"] = view.get("retry_state")
     return {
         "type": "task_status",
         "task_id": task.public_task_id or str(task.pk),
@@ -297,6 +301,13 @@ def progress_event(task_id):
             "wait_label": view.get("wait_label") or "",
             "root_cause": view.get("root_cause") or "",
             "stop_condition": view.get("stop_condition") or "",
+            "evidence_summary": view.get("evidence_summary") or {},
+            "tool_call_summary": view.get("tool_call_summary") or {},
+            "loop_guard": view.get("loop_guard") or {},
+            "runtime_git": view.get("runtime_git") or "",
+            "runtime_instance_id": view.get("runtime_instance_id") or "",
+            "no_progress_threshold": view.get("no_progress_threshold") or 0,
+            "retry_state": view.get("retry_state") or "",
         },
     }
 

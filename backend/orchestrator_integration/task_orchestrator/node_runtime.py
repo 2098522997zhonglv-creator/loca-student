@@ -277,29 +277,146 @@ def _evaluate_assertions_payload(text: str) -> Optional[bool]:
     return True
 
 
-def orch_node_acceptance(
-    stage_id: str, tool_results: Optional[List[str]] = None
+def _accumulate_ids_from_attempts(
+    attempts: List[str],
+    *,
+    facts: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """编排节点专用验收（可推进则 ok）。按最近一次有效尝试的结构化结果判定。"""
+    """跨多次工具输出累积正向标识；后续非空值覆盖先前值。"""
+    acc: Dict[str, Any] = {}
+    for a in attempts:
+        extracted = extract_execution_ids(a)
+        for k, v in extracted.items():
+            if v not in (None, ""):
+                acc[k] = v
+    facts = facts or {}
+    # 已持久化的发现/绑定优先补缺（不得被空最新输出冲掉）
+    for k in (
+        "entry_url",
+        "product_url",
+        "env_base_url",
+        "case_id",
+        "testcase_id",
+        "page_ok",
+    ):
+        if k not in acc and facts.get(k) not in (None, ""):
+            acc[k] = facts[k]
+    case_ref = facts.get("case_ref")
+    if isinstance(case_ref, dict):
+        if "case_id" not in acc and case_ref.get("case_id") not in (None, ""):
+            acc["case_id"] = case_ref.get("case_id")
+        if "testcase_id" not in acc and case_ref.get("testcase_id") not in (None, ""):
+            acc["testcase_id"] = case_ref.get("testcase_id")
+    disc = facts.get("discovery_evidence")
+    if isinstance(disc, dict):
+        cids = disc.get("case_ids") or []
+        if cids and "case_id" not in acc:
+            acc["case_id"] = cids[0]
+        urls = disc.get("urls") or []
+        if urls and "entry_url" not in acc:
+            acc["entry_url"] = urls[0]
+    return acc
+
+
+def orch_node_acceptance(
+    stage_id: str,
+    tool_results: Optional[List[str]] = None,
+    *,
+    facts: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """编排节点专用验收（可推进则 ok）。
+
+    最近一次尝试的失败仍否决本轮（X03）；正向证据可来自本阶段全部工具输出
+    与已持久化 facts（发现结果入账后，后续 get_env/nudge 不得冲掉 case/URL）。
+    """
     attempts = [str(x) for x in (tool_results or []) if x]
     latest = attempts[-1] if attempts else ""
-    # 历史文本仅作诊断；成败与 ID 以最近一次尝试为准（X03）
     joined = latest
     sid = stage_id or ""
-    ids = extract_execution_ids(latest)
+    ids_latest = extract_execution_ids(latest)
+    ids = _accumulate_ids_from_attempts(attempts, facts=facts)
+    # 合并：累积正向 ID，但保留 latest 的 status/inner_status 供失败判定
+    for k in ("status", "inner_status"):
+        if k in ids_latest:
+            ids[k] = ids_latest[k]
+
+    # 详情归属冲突：除 query_cases（可用列表证据推进）外，一律否决
+    conflict = (facts or {}).get("data_conflict") if isinstance(facts, dict) else None
+    if conflict and sid not in {"query_cases", "fetch_conditions"}:
+        return {
+            "ok": False,
+            "reason": "data_conflict",
+            "stage_id": sid,
+            "ids": ids,
+            "conflict": conflict,
+        }
 
     if sid in {"query_cases"}:
-        if _looks_like_tool_failure(latest, ids):
-            return {"ok": False, "reason": "query_failed", "stage_id": sid, "ids": ids}
-        # 必须有真实 case 标识；动作名出现在错误文案中不算（F04）
-        has_case = bool(ids.get("testcase_id") or ids.get("case_id"))
+        if _looks_like_tool_failure(latest, ids_latest):
+            return {
+                "ok": False,
+                "reason": "query_failed",
+                "stage_id": sid,
+                "ids": ids_latest,
+            }
+        # 必须有真实数值 case 标识；占位 browser_fallback / 动作名不算（F04）
+        def _real_case_id(val: Any) -> bool:
+            if val in (None, "", "browser_fallback", "ad_hoc_browser"):
+                return False
+            s = str(val).strip()
+            return s.isdigit() or bool(re.fullmatch(r"[A-Za-z0-9_-]{2,64}", s)) and s not in {
+                "browser_fallback",
+                "temp_browser_script",
+                "ad_hoc_browser",
+            }
+
+        has_case = _real_case_id(ids.get("testcase_id")) or _real_case_id(
+            ids.get("case_id")
+        )
+        blob = "\n".join(attempts)
         if not has_case:
-            # JSON 列表成功形态：[{"case_id": N, "case_name": ...}]
+            # 扫全部尝试 + facts，避免最新 nudge/get_env 冲掉已查到的用例
             has_case = bool(
-                re.search(r'"case_id"\s*:\s*\d+|"testcase_id"\s*:\s*\d+', latest or "")
+                re.search(r'"case_id"\s*:\s*\d+|"testcase_id"\s*:\s*\d+', blob or "")
             )
+        # 已绑定的真实 case_ref（非临时浏览器占位）
+        if not has_case and isinstance((facts or {}).get("case_ref"), dict):
+            cref = facts["case_ref"]
+            src = str(cref.get("source_type") or "")
+            if src not in {
+                "temp_browser_script",
+                "ad_hoc_browser",
+                "browser_fallback",
+            } and _real_case_id(cref.get("case_id") or cref.get("testcase_id")):
+                has_case = True
+                ids = dict(ids)
+                ids.setdefault("case_id", cref.get("case_id"))
         if has_case:
             return {"ok": True, "reason": "case_ref_found", "stage_id": sid, "ids": ids}
+        # 计划允许：无 UiTestCase 时记录可转临时浏览器并进入 run_or_browser
+        try:
+            from orchestrator_integration.execute_flow_guard import (
+                detect_browser_fallback_decision,
+            )
+
+            fb = detect_browser_fallback_decision(blob, facts=facts)
+            if fb.get("ok"):
+                ids = dict(ids)
+                ids.setdefault("source_type", "temp_browser_script")
+                ids.setdefault("query_outcome", "browser_fallback")
+                # 标记一次性只读回退，供推进后预检使用
+                if isinstance(facts, dict):
+                    facts["query_outcome"] = facts.get("query_outcome") or "browser_fallback"
+                return {
+                    "ok": True,
+                    "reason": "browser_fallback",
+                    "stage_id": sid,
+                    "ids": ids,
+                    "next_hint": "run_or_browser",
+                    "browser_oneshot": True,
+                }
+        except Exception:
+            pass
         return {"ok": False, "reason": "missing_case_ref", "stage_id": sid}
 
     if sid in {"prepare_data", "api_prepare_or_run"}:
@@ -464,20 +581,23 @@ def orch_node_acceptance(
         "check_executable",
         "deliver",
     }:
-        if _looks_like_tool_failure(joined, ids):
+        if _looks_like_tool_failure(latest, ids_latest):
             return {
                 "ok": False,
                 "reason": "browser_node_failed",
                 "stage_id": sid,
-                "ids": ids,
+                "ids": ids_latest,
             }
+        all_blob = "\n".join(attempts) if attempts else joined
         if sid == "fetch_conditions":
             # 必须有入口/规则证据才算完成；纯 knowledge 旁白不得长期占住本阶段
+            # 证据可来自本阶段历史工具输出或已入账 facts（非仅最新一条）
             if (
                 ids.get("entry_url")
                 or ids.get("product_url")
-                or "entry_url" in joined
-                or bool(re.search(r"https?://\S+", joined, re.I))
+                or ids.get("env_base_url")
+                or "entry_url" in all_blob
+                or bool(re.search(r"https?://\S+", all_blob, re.I))
             ):
                 return {
                     "ok": True,
@@ -495,8 +615,8 @@ def orch_node_acceptance(
         if sid == "check_executable" and (
             _truthy_flag(ids.get("page_ok"))
             or ids.get("product_url")
-            or "page_ok" in joined
-            or "page_ok" in joined.lower()
+            or "page_ok" in all_blob
+            or "page_ok" in all_blob.lower()
         ):
             return {
                 "ok": True,
@@ -504,7 +624,7 @@ def orch_node_acceptance(
                 "stage_id": sid,
                 "ids": ids,
             }
-        if sid in {"deliver"} and joined.strip():
+        if sid in {"deliver"} and all_blob.strip():
             return {
                 "ok": True,
                 "reason": "browser_node_output",
@@ -688,12 +808,26 @@ def advance_orchestrator_on_task(
             "reason": "no_current_node",
         }
 
-    verdict = orch_node_acceptance(cur.node_id, tool_results)
+    verdict = orch_node_acceptance(cur.node_id, tool_results, facts=facts)
     # 合并本轮提取到的 ids 进 facts（推进前后都登记）
     ids = verdict.get("ids") or extract_execution_ids(
         "\n".join(str(x) for x in (tool_results or []) if x)
     )
     facts, note = merge_ids_into_facts(facts, ids, tool_succeeded=True)
+    # 发现结果入账（即使本轮未推进，也保留模块/用例/URL 证据）
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+        )
+
+        joined_for_absorb = "\n".join(str(x) for x in (tool_results or []) if x)
+        facts = absorb_discovery_into_facts(
+            facts,
+            joined_for_absorb,
+            stage_id=str(cur.node_id or ""),
+        )
+    except Exception:
+        pass
 
     if not force and not failed and not verdict.get("ok"):
         # 仍写回已提取 facts（标识尽早绑定）
@@ -749,9 +883,57 @@ def advance_orchestrator_on_task(
     facts["task_plan"] = plan.to_dict()
     facts["strategy_version"] = STRATEGY_VERSION
     facts["activated_fallbacks"] = sorted(activated | set(mount.activated_fallbacks))
+    # 无 UI 用例 → 浏览器只读回退：推进时激活一次性计划
+    if (
+        (verdict.get("browser_oneshot") or verdict.get("reason") == "browser_fallback")
+        and not failed
+    ):
+        facts["query_outcome"] = facts.get("query_outcome") or "browser_fallback"
+        try:
+            from orchestrator_integration.execution_loop_control import (
+                ensure_browser_oneshot_plan,
+            )
+
+            task.facts = facts
+            ensure_browser_oneshot_plan(task)
+            facts = dict(task.facts or facts)
+        except Exception:
+            facts["browser_oneshot"] = {
+                "active": True,
+                "mode": "readonly_reachability",
+                "attempts": 0,
+                "max_attempts": 4,
+            }
     completed = set(facts.get("completed_stage_ids") or [])
     if from_id and (verdict.get("ok") or force) and not failed:
         completed.add(from_id)
+        try:
+            from orchestrator_integration.execute_flow_guard import (
+                update_checkpoint_evidence,
+            )
+
+            facts = update_checkpoint_evidence(
+                facts,
+                stage_id=from_id,
+                status="passed",
+                evidence={
+                    "reason": verdict.get("reason") or "accepted",
+                    "ids": {
+                        k: ids.get(k)
+                        for k in (
+                            "case_id",
+                            "testcase_id",
+                            "module_id",
+                            "execution_id",
+                            "record_id",
+                        )
+                        if ids.get(k) not in (None, "")
+                    },
+                },
+                reason=str(verdict.get("reason") or "accepted"),
+            )
+        except Exception:
+            pass
     if failed:
         failed_ids = set(facts.get("failed_stage_ids") or [])
         failed_ids.add(from_id)

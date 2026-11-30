@@ -20,21 +20,42 @@ _BROWSER_SKILLS = frozenset(
 
 # 同类失败（同指纹）连续上限
 MAX_IDENTICAL_FAILURES = 2
-# 业务进度仍为 0 时，工具调用超过该阈值 → 无进展阻塞
+# 业务进度仍为 0 时，非准备类工具调用超过该阈值 → 无进展阻塞
+# （截图里的「12」对应此常量，不是总预算上限）
 NO_PROGRESS_TOOL_THRESHOLD = 12
-# 同一持久阶段无迁移时工具调用上限（含工具成功但检查点未验收）
+# 同一持久阶段无迁移时（非准备类）工具调用上限
 SAME_STAGE_NO_PROGRESS_THRESHOLD = 8
 # 长期停在 fetch_conditions 烧预算的上限
 FETCH_CONDITIONS_STALL_TOOLS = 8
+# 准备/读说明/扩权空转上限（不与业务无进展阈值混用）
+PREP_STALL_TOOL_THRESHOLD = 8
+# 工具调用台账保留条数
+TOOL_CALL_LEDGER_LIMIT = 24
+
+_PREP_TOOLS = frozenset(
+    {
+        "read_skill_content",
+        "request_tool_expansion",
+        "request_executor_heal",
+    }
+)
+_PREP_COMMAND_RE = re.compile(
+    r"(?i)SKILL\.md|read_skill_content|request_tool_expansion|"
+    r"list_available_skills|tool_catalog|扩权|授权申请"
+)
 
 # 可操作根因优先于纯停止条件，避免无进展码覆盖授权缺口
 _ROOT_CAUSE_PRIORITY = {
     "waiting_skill_authorization": 100,
     "skill_not_authorized": 100,
+    "action_not_allowed": 95,
+    "action_denied": 95,
+    "data_conflict": 92,
     "missing_capability": 90,
     "missing_environment": 90,
     "executor_bind_mismatch": 90,
     "fetch_conditions_stall": 40,
+    "browser_oneshot_exhausted": 30,
     "no_business_progress_threshold": 10,
 }
 _STOP_CONDITION_CODES = frozenset(
@@ -42,10 +63,160 @@ _STOP_CONDITION_CODES = frozenset(
         "no_business_progress_threshold",
         "fetch_conditions_stall",
         "identical_failure_cap",
+        "browser_oneshot_exhausted",
+        "browser_oneshot_login_blocked",
+        "same_stage_no_progress",
+        "prep_stall",
     }
 )
 
 _TIMEOUT_RE = re.compile(r"timeout|timed out|超时", re.I)
+
+
+def loop_guard_config_snapshot() -> Dict[str, Any]:
+    """任务卡可展示的护栏阈值与来源（便于对齐线上进程版本）。"""
+    git_sha = ""
+    runtime_id = ""
+    try:
+        from django.conf import settings as _dj_settings
+
+        git_sha = str(getattr(_dj_settings, "RUNTIME_GIT_HEAD", "") or "")
+        runtime_id = str(getattr(_dj_settings, "RUNTIME_INSTANCE_ID", "") or "")
+    except Exception:
+        git_sha = ""
+        runtime_id = ""
+    return {
+        "no_progress_tool_threshold": NO_PROGRESS_TOOL_THRESHOLD,
+        "same_stage_no_progress_threshold": SAME_STAGE_NO_PROGRESS_THRESHOLD,
+        "fetch_conditions_stall_tools": FETCH_CONDITIONS_STALL_TOOLS,
+        "prep_stall_tool_threshold": PREP_STALL_TOOL_THRESHOLD,
+        "max_identical_failures": MAX_IDENTICAL_FAILURES,
+        "threshold_source": "execution_loop_control.NO_PROGRESS_TOOL_THRESHOLD",
+        "runtime_git": git_sha,
+        "runtime_instance_id": runtime_id,
+    }
+
+
+def classify_tool_call(
+    *,
+    skill_name: str = "",
+    command: str = "",
+    tool_name: str = "",
+) -> str:
+    """区分准备 / 发现 / 业务执行，避免读说明被当成业务进展。"""
+    name = (tool_name or skill_name or "").strip()
+    cmd = command or ""
+    low = f"{name}\n{cmd}".lower()
+    if name in _PREP_TOOLS or _PREP_COMMAND_RE.search(cmd):
+        return "tool_prep"
+    try:
+        from orchestrator_integration.execute_flow_guard import _DISCOVERY_RE, _RUN_RE
+
+        if _RUN_RE.search(cmd) or any(
+            k in low
+            for k in (
+                "execute_testcase",
+                "page.goto",
+                "run_form_test",
+                "add_to_cart",
+                "click(",
+                "fill(",
+            )
+        ):
+            return "business"
+        if _DISCOVERY_RE.search(cmd) or any(
+            k in low
+            for k in (
+                "get_modules",
+                "get_testcases",
+                "get_env",
+                "knowledge_search",
+            )
+        ):
+            return "discovery"
+    except Exception:
+        pass
+    if name in {"knowledge_search"}:
+        return "discovery"
+    if name in {"execute_skill_script", "playwright-skill", "playwright-cli", "browser-use"}:
+        # 无明确 action 时仍属执行通道，按业务侧计
+        return "business"
+    return "other"
+
+
+def append_tool_call_ledger(
+    facts: Dict[str, Any],
+    *,
+    skill_name: str = "",
+    command: str = "",
+    status: str = "",
+    category: str = "",
+    summary: str = "",
+) -> Dict[str, Any]:
+    """追加可追溯的调用分类台账，供阻塞卡展示重复名与最近有效结果。"""
+    out = dict(facts or {})
+    ledger = list(out.get("tool_call_ledger") or [])
+    entry = {
+        "skill_name": (skill_name or "")[:80],
+        "command": (command or "")[:160],
+        "status": (status or "")[:40],
+        "category": category or "other",
+        "summary": (summary or "")[:160],
+        "at": timezone.now().isoformat(),
+    }
+    ledger.append(entry)
+    out["tool_call_ledger"] = ledger[-TOOL_CALL_LEDGER_LIMIT:]
+    counts = dict(out.get("tool_call_category_counts") or {})
+    counts[category or "other"] = int(counts.get(category or "other") or 0) + 1
+    out["tool_call_category_counts"] = counts
+    # 重复调用名（同 skill+category）
+    repeats: Dict[str, int] = {}
+    for item in out["tool_call_ledger"]:
+        if not isinstance(item, dict):
+            continue
+        key = f"{item.get('category')}:{item.get('skill_name') or '?'}"
+        repeats[key] = int(repeats.get(key) or 0) + 1
+    out["tool_call_repeats"] = {
+        k: v for k, v in sorted(repeats.items(), key=lambda kv: (-kv[1], kv[0])) if v >= 2
+    }
+    return out
+
+
+def summarize_tool_call_ledger(facts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    facts = dict(facts or {})
+    ledger = [x for x in (facts.get("tool_call_ledger") or []) if isinstance(x, dict)]
+    counts = dict(facts.get("tool_call_category_counts") or {})
+    repeats = dict(facts.get("tool_call_repeats") or {})
+    last_valid = None
+    for item in reversed(ledger):
+        if str(item.get("status") or "").lower() in {"succeeded", "success", "ok"}:
+            if str(item.get("category") or "") in {"discovery", "business"}:
+                last_valid = item
+                break
+    top_repeats = [
+        f"{k}×{v}" for k, v in list(repeats.items())[:5]
+    ]
+    parts = []
+    if counts:
+        parts.append(
+            "分类 "
+            + ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+        )
+    if top_repeats:
+        parts.append("重复 " + "；".join(top_repeats))
+    if last_valid:
+        parts.append(
+            "最近有效 "
+            f"{last_valid.get('category')}/{last_valid.get('skill_name')}: "
+            f"{(last_valid.get('summary') or last_valid.get('command') or '')[:80]}"
+        )
+    return {
+        "text": "；".join(parts) if parts else "尚无调用分类台账",
+        "category_counts": counts,
+        "repeats": repeats,
+        "last_valid": last_valid,
+        "ledger_tail": ledger[-8:],
+    }
 
 
 def blocker_priority(code: str) -> int:
@@ -296,34 +467,55 @@ def note_tool_outcome(
     )
 
     stage_now = str(getattr(task, "current_stage", "") or "")
+    category = classify_tool_call(skill_name=skill_name, command=command)
+    facts = append_tool_call_ledger(
+        facts,
+        skill_name=skill_name,
+        command=command,
+        status=st,
+        category=category,
+        summary=summary,
+    )
     # 业务阶段推进则清零无进展与同类失败 streak
     if advanced_stage:
         facts["identical_failure"] = {}
         facts["tools_since_business_progress"] = 0
         facts["tools_since_stage_progress"] = 0
+        facts["prep_tool_calls"] = 0
         facts["stage_at_last_progress"] = stage_now
         facts.pop("pending_timeout_reconcile", None)
         _save_facts(task, facts)
-        return {"ok": True, "cleared": True}
+        return {"ok": True, "cleared": True, "category": category}
 
-    tools_since = int(facts.get("tools_since_business_progress") or 0) + 1
-    facts["tools_since_business_progress"] = tools_since
-    stage_at = str(facts.get("stage_at_last_progress") or stage_now)
-    if stage_at != stage_now:
-        # 阶段字段变了但未走 advanced_stage：重置同阶段计数
-        facts["tools_since_stage_progress"] = 1
-        facts["stage_at_last_progress"] = stage_now
+    # 准备类（读说明/扩权）与发现/业务分计数，避免准备空转冒充业务无进展
+    if category == "tool_prep":
+        prep_tools = int(facts.get("prep_tool_calls") or 0) + 1
+        facts["prep_tool_calls"] = prep_tools
+        tools_since = int(facts.get("tools_since_business_progress") or 0)
+        stage_tools = int(facts.get("tools_since_stage_progress") or 0)
     else:
-        facts["tools_since_stage_progress"] = int(
-            facts.get("tools_since_stage_progress") or 0
-        ) + 1
-    stage_tools = int(facts.get("tools_since_stage_progress") or 0)
+        tools_since = int(facts.get("tools_since_business_progress") or 0) + 1
+        facts["tools_since_business_progress"] = tools_since
+        stage_at = str(facts.get("stage_at_last_progress") or stage_now)
+        if stage_at != stage_now:
+            facts["tools_since_stage_progress"] = 1
+            facts["stage_at_last_progress"] = stage_now
+        else:
+            facts["tools_since_stage_progress"] = int(
+                facts.get("tools_since_stage_progress") or 0
+            ) + 1
+        stage_tools = int(facts.get("tools_since_stage_progress") or 0)
+        prep_tools = int(facts.get("prep_tool_calls") or 0)
 
     budget = dict(getattr(task, "budget", None) or {})
     biz_done = int(budget.get("completed_business_steps") or 0)
-    # 与 budget 对齐，避免仅烧 used_tool_actions 时 facts 滞后
     used_budget = int(budget.get("used_tool_actions") or 0)
-    progress_metric = max(tools_since, used_budget if biz_done <= 0 else tools_since)
+    # 无进展度量：只用非准备类计数；总 used 扣掉已登记的准备次数后作兜底
+    used_non_prep = max(0, used_budget - int(facts.get("prep_tool_calls") or 0))
+    progress_metric = max(
+        tools_since,
+        used_non_prep if biz_done <= 0 else tools_since,
+    )
 
     if is_fail:
         prev = dict(facts.get("identical_failure") or {})
@@ -339,13 +531,22 @@ def note_tool_outcome(
             "summary": (summary or "")[:240],
             "updated_at": timezone.now().isoformat(),
         }
-        # 超时/未知：标记必须先核对
+        # 超时/未知：标记必须先核对（结果未知 ≠ 已确认失败/成功）
         if st == "unknown" or code == "timeout_unknown" or _TIMEOUT_RE.search(
             summary or ""
         ):
+            from orchestrator_integration.resume_execution import (
+                is_side_effect_command,
+            )
+
+            side_effect = is_side_effect_command(skill_name or "", command or "")
             facts["pending_timeout_reconcile"] = {
                 "skill_name": skill_name,
                 "fingerprint": fp,
+                "result_status": "unknown",
+                "side_effect_unknown": bool(side_effect),
+                "command_preview": (command or "")[:240],
+                "updated_at": timezone.now().isoformat(),
                 "hint": browser_timeout_reconcile_hint(skill_name)
                 or "超时结果先核对，禁止盲目重放副作用动作。",
             }
@@ -384,8 +585,64 @@ def note_tool_outcome(
         }
 
     stage = str(getattr(task, "current_stage", "") or "")
-    # 无业务进展烧工具（含工具准备/权限检查空转）
+    ledger_sum = summarize_tool_call_ledger(facts)
+    evidence_bit = ""
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            summarize_discovery_evidence,
+        )
+
+        evidence_bit = str(
+            (summarize_discovery_evidence(facts) or {}).get("text") or ""
+        )
+    except Exception:
+        evidence_bit = ""
+
+    # 准备类空转：读说明/扩权循环，尚未进入 get_modules/get_testcases
+    if (
+        category == "tool_prep"
+        and int(facts.get("prep_tool_calls") or 0) >= PREP_STALL_TOOL_THRESHOLD
+        and int(facts.get("tools_since_business_progress") or 0) <= 0
+        and biz_done <= 0
+    ):
+        reasons = [
+            f"准备/权限/读说明已连续 {facts.get('prep_tool_calls')} 次"
+            f"（阈值 {PREP_STALL_TOOL_THRESHOLD}），仍无 get_modules/get_testcases 等发现动作。",
+            f"调用台账：{ledger_sum.get('text') or '无'}",
+        ]
+        if evidence_bit:
+            reasons.append(f"已入账发现：{evidence_bit}")
+        return promote_block_decision(
+            task,
+            {
+                "ok": False,
+                "block": True,
+                "blocker_code": "no_business_progress_threshold",
+                "wait_kind": "prep_stall",
+                "stop_condition": "prep_stall",
+                "reasons": reasons,
+                "recovery": (
+                    "停止重复 read_skill_content；立刻执行 get_modules / get_testcases；"
+                    "无 UiTestCase 时记录转浏览器实测并进入 run_or_browser。"
+                ),
+                "loop_guard": loop_guard_config_snapshot(),
+                "tool_call_summary": ledger_sum,
+            },
+        )
+
+    # 无业务进展（仅非准备类计数）
     if biz_done <= 0 and progress_metric >= NO_PROGRESS_TOOL_THRESHOLD:
+        reasons = [
+            f"非准备类工具已调用 {progress_metric} 次仍无业务检查点进展"
+            f"（阈值 {NO_PROGRESS_TOOL_THRESHOLD}，来源 "
+            f"execution_loop_control.NO_PROGRESS_TOOL_THRESHOLD）；"
+            "工具成功 ≠ 检查点验收。",
+            f"当前阶段「{stage or '(空)'}」未完成验收；"
+            f"准备类调用 {int(facts.get('prep_tool_calls') or 0)} 次已分列计数。",
+            f"调用台账：{ledger_sum.get('text') or '无'}",
+        ]
+        if evidence_bit:
+            reasons.append(f"已入账发现（未等于检查点通过）：{evidence_bit}")
         return promote_block_decision(
             task,
             {
@@ -393,20 +650,27 @@ def note_tool_outcome(
                 "block": True,
                 "blocker_code": "no_business_progress_threshold",
                 "wait_kind": "no_business_progress_threshold",
-                "reasons": [
-                    f"工具已调用 {progress_metric} 次仍无业务检查点进展"
-                    f"（阈值 {NO_PROGRESS_TOOL_THRESHOLD}）；"
-                    "工具成功 ≠ 检查点验收；反复准备/权限检查不等于业务进度。"
-                ],
+                "reasons": reasons,
                 "recovery": (
                     "取得当前检查点合格证据后再继续；"
-                    "若缺环境/执行器请先修复，勿在准备阶段空转烧预算。"
+                    "query_cases 需有 case_id 或明确「无 UI 用例→浏览器实测」记录；"
+                    "勿在准备阶段空转烧预算。"
                 ),
+                "loop_guard": loop_guard_config_snapshot(),
+                "tool_call_summary": ledger_sum,
             },
         )
 
     # 同阶段工具成功但未迁移：暂停，避免 49 次工具仍 0/3 式空转
     if stage_tools >= SAME_STAGE_NO_PROGRESS_THRESHOLD:
+        reasons = [
+            f"阶段「{stage or '(空)'}」内已连续 {stage_tools} 次非准备类工具调用"
+            f"仍未迁移（阈值 {SAME_STAGE_NO_PROGRESS_THRESHOLD}）；"
+            "页面 inspect / 工具 succeeded 不能替代检查点证据。",
+            f"调用台账：{ledger_sum.get('text') or '无'}",
+        ]
+        if evidence_bit:
+            reasons.append(f"已入账发现（未等于检查点通过）：{evidence_bit}")
         return promote_block_decision(
             task,
             {
@@ -415,15 +679,13 @@ def note_tool_outcome(
                 "blocker_code": "no_business_progress_threshold",
                 "wait_kind": "same_stage_no_progress",
                 "stop_condition": "same_stage_no_progress",
-                "reasons": [
-                    f"阶段「{stage or '(空)'}」内已连续 {stage_tools} 次工具调用"
-                    f"仍未迁移（阈值 {SAME_STAGE_NO_PROGRESS_THRESHOLD}）；"
-                    "页面 inspect / 工具 succeeded 不能替代检查点证据。",
-                ],
+                "reasons": reasons,
                 "recovery": (
                     "保存可追溯的页面状态/截图/检查点证据后再「继续」；"
                     "未变化的只读检查结果应复用，禁止原样重跑烧预算。"
                 ),
+                "loop_guard": loop_guard_config_snapshot(),
+                "tool_call_summary": ledger_sum,
             },
         )
 
@@ -513,17 +775,21 @@ def preflight_side_effect_after_timeout(
     hint = str(pending.get("hint") or "") or browser_timeout_reconcile_hint(
         skill_name
     )
+    side_unknown = bool(pending.get("side_effect_unknown"))
     return {
         "ok": False,
         "block_execute": True,
         "blocker_code": "timeout_must_reconcile_first",
         "message": (
-            "超时结果尚未核对，禁止重复执行可能产生副作用的动作。"
+            "上一轮浏览器/工具调用已超时，结果未知"
+            + ("（可能已产生页面副作用）" if side_unknown else "")
+            + "；核对当前页面/登录态/表单状态前，禁止重复填写、点击登录或提交。"
             + (f" {hint}" if hint else "")
         ),
         "recovery": hint
         or "用持久会话只读检查页面状态；确认失败后再有界重试。",
         "pending": pending,
+        "result_status": "unknown",
     }
 
 
@@ -563,6 +829,206 @@ def mark_business_progress(task) -> None:
     facts.pop("unique_blocker", None)
     facts.pop("halt_agent_loop", None)
     _save_facts(task, facts)
+
+
+# 无 UI 用例时浏览器只读回退：最多 N 次发现/导航尝试
+BROWSER_ONESHOT_MAX_ATTEMPTS = 4
+
+
+def ensure_browser_oneshot_plan(task) -> Dict[str, Any]:
+    """无结构化 UI 用例时写入一次性只读回退计划。"""
+    if task is None:
+        return {}
+    facts = _facts(task)
+    plan = dict(facts.get("browser_oneshot") or {})
+    if plan.get("active"):
+        return plan
+    disc = dict(facts.get("discovery_evidence") or {})
+    entry = (
+        str(facts.get("entry_url") or "")
+        or str(facts.get("env_base_url") or "")
+        or ((disc.get("urls") or [""])[0] if disc.get("urls") else "")
+    )
+    plan = {
+        "active": True,
+        "mode": "readonly_reachability",
+        "max_attempts": BROWSER_ONESHOT_MAX_ATTEMPTS,
+        "attempts": 0,
+        "entry_url": entry,
+        "allowed_actions": ["navigate"],
+        "denied_actions": [
+            "login",
+            "add_to_cart",
+            "submit_order",
+            "pay",
+            "upload",
+            "save",
+            "edit",
+            "publish",
+            "delete",
+        ],
+        "done_checks": [
+            "确定分支入口 URL",
+            "有限只读打开页面",
+            "记录可达性/URL/截图引用",
+        ],
+        "created_at": timezone.now().isoformat(),
+    }
+    facts["browser_oneshot"] = plan
+    if facts.get("query_outcome") in {
+        "browser_fallback",
+        "temp_browser_script",
+        "ad_hoc_browser",
+    }:
+        facts["progress_phase"] = "business_exec"
+    _save_facts(task, facts)
+    return plan
+
+
+def note_browser_oneshot_attempt(
+    task,
+    *,
+    skill_name: str = "",
+    command: str = "",
+    status: str = "",
+    summary: str = "",
+) -> Dict[str, Any]:
+    """回退路径计数；超限或登录墙 → 明确 blocked，禁止继续重复发现。"""
+    if task is None:
+        return {"ok": True}
+    facts = _facts(task)
+    plan = dict(facts.get("browser_oneshot") or {})
+    if not plan.get("active"):
+        return {"ok": True}
+    attempts = int(plan.get("attempts") or 0) + 1
+    plan["attempts"] = attempts
+    plan["last_skill"] = skill_name
+    plan["last_summary"] = (summary or "")[:200]
+    facts["browser_oneshot"] = plan
+    _save_facts(task, facts)
+
+    auth = dict(getattr(task, "auth_scope", None) or {})
+    allow = {str(a) for a in (auth.get("allow_actions") or [])}
+    deny = {str(a) for a in (auth.get("deny_actions") or [])}
+    from orchestrator_integration.action_auth import infer_actions_from_command
+
+    inferred = infer_actions_from_command(command or "")
+    if "login" in inferred and (
+        "login" in deny or (allow and "login" not in allow and "*" not in allow)
+    ):
+        return {
+            "ok": False,
+            "block": True,
+            "blocker_code": "action_not_allowed",
+            "wait_kind": "action_not_allowed",
+            "root_cause": "action_not_allowed",
+            "stop_condition": "browser_oneshot_login_blocked",
+            "reasons": [
+                "只读回退路径需要登录，但 login 不在 allow_actions / 已在 deny 中。",
+                "能力预检未通过：区分只读导航与登录；缺少登录授权时应尽早阻塞。",
+                f"已尝试 {attempts}/{plan.get('max_attempts') or BROWSER_ONESHOT_MAX_ATTEMPTS} 次。",
+            ],
+            "recovery": (
+                "若必须登录才能核验：明确授权 login（仍可 deny 写操作）后「继续」；"
+                "若坚持只读且页面需登录：结束该路径并记录「登录墙不可达」。"
+            ),
+        }
+    if attempts >= int(plan.get("max_attempts") or BROWSER_ONESHOT_MAX_ATTEMPTS):
+        return {
+            "ok": False,
+            "block": True,
+            "blocker_code": "no_business_progress_threshold",
+            "wait_kind": "browser_oneshot_exhausted",
+            "stop_condition": "browser_oneshot_exhausted",
+            "reasons": [
+                f"无 UI 用例浏览器只读回退已尝试 {attempts} 次仍未完成页面可达性核验。",
+                "回退路径应为一次性：确定入口 → 有限只读访问 → 记录证据或明确阻塞。",
+                "禁止继续重复 knowledge_search / 读说明 / 发现空转。",
+            ],
+            "recovery": (
+                "提供可匿名访问的商品详情 URL，或授权必要只读登录后「继续」；"
+                "否则本检查点记为 blocked（页面不可达/缺证据）。"
+            ),
+        }
+    return {"ok": True, "attempts": attempts}
+
+
+def preflight_stage_capabilities(
+    task,
+    *,
+    stage_id: str = "",
+    skill_name: str = "",
+    command: str = "",
+) -> Dict[str, Any]:
+    """阶段入口能力/授权预检：缺能力尽早 blocked，避免烧多轮工具。"""
+    if task is None:
+        return {"ok": True}
+    stage = str(stage_id or getattr(task, "current_stage", "") or "")
+    if stage not in {"run_or_browser", "check_executable", "execute", "execute_testcase"}:
+        return {"ok": True}
+    facts = _facts(task)
+    if facts.get("query_outcome") in {
+        "browser_fallback",
+        "temp_browser_script",
+        "ad_hoc_browser",
+    }:
+        ensure_browser_oneshot_plan(task)
+    auth = dict(getattr(task, "auth_scope", None) or {})
+    allow = {str(a) for a in (auth.get("allow_actions") or []) if a}
+    deny = {str(a) for a in (auth.get("deny_actions") or []) if a}
+    from orchestrator_integration.action_auth import (
+        check_auth_actions,
+        infer_actions_from_command,
+    )
+
+    inferred = infer_actions_from_command(command or "")
+    if inferred:
+        verdict = check_auth_actions(
+            command=command or "",
+            skill_name=skill_name or "",
+            auth_scope=auth,
+            claimed_actions=list(inferred),
+        )
+        if not verdict.get("ok"):
+            return {
+                "ok": False,
+                "block": True,
+                "blocker_code": str(
+                    verdict.get("error_code") or "action_not_allowed"
+                ),
+                "wait_kind": str(verdict.get("error_code") or "action_not_allowed"),
+                "root_cause": str(verdict.get("error_code") or "action_not_allowed"),
+                "reasons": [
+                    str(verdict.get("message") or "动作未授权"),
+                    f"阶段 {stage} 预检失败：所需动作 {sorted(inferred)}；"
+                    f"allow={sorted(allow) or '∅'} deny={sorted(deny) or '∅'}。",
+                    "请在启动浏览器核验前完成能力与授权交集检查。",
+                ],
+                "recovery": (
+                    "扩大 allow_actions 覆盖所需动作，或改写命令为已授权的只读导航；"
+                    "单发「继续」不会放行未授权动作。"
+                ),
+                "auth": verdict,
+            }
+    # 浏览器技能未挂载
+    if (skill_name or "") in {"playwright-skill", "playwright-cli", "browser-use"}:
+        live = authorized_skill_names(task)
+        if skill_name and skill_name not in live and live:
+            # live 非空但缺该 skill → 授权缺口
+            return {
+                "ok": False,
+                "block": True,
+                "blocker_code": "waiting_skill_authorization",
+                "wait_kind": "waiting_skill_authorization",
+                "skill_name": skill_name,
+                "reasons": [
+                    f"阶段 {stage} 需要 Skill「{skill_name}」，当前未授权。",
+                ],
+                "recovery": (
+                    f"先 request_tool_expansion(skill_name={skill_name}) 获批后再续跑。"
+                ),
+            }
+    return {"ok": True}
 
 
 def try_reuse_readonly_inspect(task, browser_plan: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -957,19 +1423,37 @@ def evaluate_stage_exit_fetch_conditions(
             ),
         }
 
-    verdict = orch_node_acceptance("fetch_conditions", tool_results or [])
+    facts_now = _facts(task)
+    verdict = orch_node_acceptance(
+        "fetch_conditions", tool_results or [], facts=facts_now
+    )
     if not verdict.get("ok"):
         tools_since = effective_tools_without_business_progress(task)
+        # 阻塞说明附带已入账证据，区分「没采到」与「采到了但未入账/未达标」
+        evidence_bit = ""
+        try:
+            from orchestrator_integration.execute_flow_guard import (
+                summarize_discovery_evidence,
+            )
+
+            evidence_bit = str(
+                (summarize_discovery_evidence(facts_now) or {}).get("text") or ""
+            )
+        except Exception:
+            evidence_bit = ""
         if tools_since >= FETCH_CONDITIONS_STALL_TOOLS:
+            reasons = [
+                "fetch_conditions 未取得可推进证据且持续消耗工具预算。",
+                str(verdict.get("reason") or "stage_not_accepted"),
+            ]
+            if evidence_bit:
+                reasons.append(f"已入账发现：{evidence_bit}")
             return {
                 "ok": False,
                 "block": True,
                 "blocker_code": "fetch_conditions_stall",
                 "wait_kind": "fetch_conditions_stall",
-                "reasons": [
-                    "fetch_conditions 未取得可推进证据且持续消耗工具预算。",
-                    str(verdict.get("reason") or "stage_not_accepted"),
-                ],
+                "reasons": reasons,
                 "recovery": (
                     "补齐入口 URL/规则后推进；缺执行器或 Skill 时报告环境缺口并 blocked。"
                     "停止重复诊断，勿继续烧预算。"
@@ -1098,6 +1582,14 @@ def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
             }
         )
     acceptance["blockers"] = blockers
+    if decision.get("loop_guard"):
+        acceptance["loop_guard"] = decision.get("loop_guard")
+    else:
+        acceptance["loop_guard"] = loop_guard_config_snapshot()
+    if decision.get("tool_call_summary"):
+        acceptance["tool_call_summary"] = decision.get("tool_call_summary")
+    else:
+        acceptance["tool_call_summary"] = summarize_tool_call_ledger(_facts(task))
     result = _block_task(
         task,
         blocker_code=code,
@@ -1115,11 +1607,16 @@ def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
         "no_business_progress_threshold",
         "fetch_conditions_stall",
         "identical_failure_cap",
+        "action_not_allowed",
+        "action_denied",
     }:
         try:
             facts = _facts(task)
             facts["halt_agent_loop"] = True
             facts["halt_agent_loop_reason"] = code
+            facts["loop_guard"] = acceptance.get("loop_guard") or loop_guard_config_snapshot()
+            if acceptance.get("tool_call_summary"):
+                facts["last_tool_call_summary"] = acceptance.get("tool_call_summary")
             _save_facts(task, facts)
         except Exception:
             pass

@@ -168,14 +168,58 @@ def public_progress_view(task) -> Dict[str, Any]:
     elif wait_kind == "no_business_progress_threshold":
         wait_label = "无业务进展已停工具"
         label = wait_label
+    elif wait_kind == "prep_stall":
+        wait_label = "准备/读说明空转已停"
+        label = wait_label
+    elif wait_kind == "same_stage_no_progress":
+        wait_label = "同阶段无迁移已停工具"
+        label = wait_label
+    elif wait_kind in {"action_not_allowed", "action_denied"}:
+        wait_label = "动作未授权（能力预检未通过）"
+        label = wait_label
+    elif wait_kind in {"browser_oneshot_exhausted", "browser_oneshot_login_blocked"}:
+        wait_label = "浏览器只读回退已结束"
+        label = wait_label
+    elif wait_kind == "data_conflict":
+        wait_label = "数据冲突（列表与详情归属不一致）"
+        label = wait_label
     elif st == "blocked" and unique.get("blocker_code"):
         wait_label = str(unique.get("blocker_code"))
+    evidence_summary: Dict[str, Any] = {}
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            summarize_discovery_evidence,
+        )
+
+        evidence_summary = summarize_discovery_evidence(facts)
+    except Exception:
+        evidence_summary = {"text": "", "has_discovery": False}
+    tool_call_summary: Dict[str, Any] = {}
+    loop_guard: Dict[str, Any] = {}
+    try:
+        from orchestrator_integration.execution_loop_control import (
+            loop_guard_config_snapshot,
+            summarize_tool_call_ledger,
+        )
+
+        tool_call_summary = (
+            dict(facts.get("last_tool_call_summary") or {})
+            or summarize_tool_call_ledger(facts)
+        )
+        loop_guard = dict(facts.get("loop_guard") or {}) or loop_guard_config_snapshot()
+    except Exception:
+        tool_call_summary = {}
+        loop_guard = {}
+    retry_state = ""
+    pending_to = facts.get("pending_timeout_reconcile")
+    if isinstance(pending_to, dict) and pending_to:
+        retry_state = "timeout_reconcile_pending"
+    elif facts.get("halt_agent_loop"):
+        retry_state = "halted"
     return {
         "task_id": getattr(task, "public_task_id", None) or str(getattr(task, "pk", "")),
         "status": st,
         "display_status": display_status,
-        "incomplete": bool(chk["incomplete"]),
-        "success_visible": success_visible,
         "label": label,
         "wait_kind": wait_kind,
         "wait_label": wait_label,
@@ -183,6 +227,9 @@ def public_progress_view(task) -> Dict[str, Any]:
         "stop_condition": stop_condition,
         "phase": phase,
         "phase_label": phase_label,
+        "current_stage": str(getattr(task, "current_stage", "") or ""),
+        "incomplete": bool(chk["incomplete"]),
+        "success_visible": success_visible,
         "business_progress": {
             "completed": snap["completed_business_steps"],
             "expected": snap["expected_business_steps"],
@@ -205,6 +252,23 @@ def public_progress_view(task) -> Dict[str, Any]:
         "remaining_stages": chk.get("remaining_stages") or [],
         "reasons": list(chk.get("reasons") or []),
         "primary_blocker": root_cause or "",
+        "evidence_summary": evidence_summary,
+        "tool_call_summary": tool_call_summary,
+        "loop_guard": loop_guard,
+        "runtime_git": str((loop_guard or {}).get("runtime_git") or ""),
+        "runtime_instance_id": str(
+            (loop_guard or {}).get("runtime_instance_id") or ""
+        ),
+        "no_progress_threshold": int(
+            (loop_guard or {}).get("no_progress_tool_threshold") or 0
+        ),
+        "retry_state": retry_state,
+        "checkpoint_evidence": dict(facts.get("checkpoint_evidence") or {}),
+        "data_conflict": (
+            dict(facts.get("data_conflict") or {})
+            if isinstance(facts.get("data_conflict"), dict)
+            else None
+        ),
         "affected_checkpoints": [
             {
                 "blocker_code": "missing_evidence",
@@ -219,6 +283,7 @@ def public_progress_view(task) -> Dict[str, Any]:
                 "missing_capability",
                 "fetch_conditions_stall",
                 "no_business_progress_threshold",
+                "data_conflict",
             }
         ],
     }

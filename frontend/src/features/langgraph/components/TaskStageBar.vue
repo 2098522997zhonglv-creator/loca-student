@@ -20,6 +20,10 @@
       </li>
     </ol>
     <p v-if="waitLabel" class="task-stage-bar__wait">{{ waitLabel }}</p>
+    <p v-if="evidenceText" class="task-stage-bar__evidence">已采集：{{ evidenceText }}</p>
+    <p v-if="toolCallText" class="task-stage-bar__tools">调用：{{ toolCallText }}</p>
+    <p v-if="runtimeMeta" class="task-stage-bar__runtime">{{ runtimeMeta }}</p>
+    <p v-if="retryState" class="task-stage-bar__retry">重试：{{ retryStateLabel }}</p>
     <p v-if="blockReason" class="task-stage-bar__block">{{ blockReason }}</p>
     <p v-if="recoveryHint" class="task-stage-bar__recovery">恢复：{{ recoveryHint }}</p>
     <ul v-if="blockerTags.length" class="task-stage-bar__codes">
@@ -64,6 +68,23 @@ export interface EffectiveConfig {
   wait_label?: string;
   root_cause?: string;
   stop_condition?: string;
+  evidence_summary?: {
+    text?: string;
+    has_discovery?: boolean;
+    case_ids?: Array<string | number>;
+    urls?: string[];
+  } | null;
+  tool_call_summary?: { text?: string } | null;
+  loop_guard?: {
+    no_progress_tool_threshold?: number;
+    runtime_git?: string;
+    runtime_instance_id?: string;
+    threshold_source?: string;
+  } | null;
+  runtime_git?: string;
+  runtime_instance_id?: string;
+  no_progress_threshold?: number;
+  retry_state?: string;
 }
 
 const props = defineProps<{
@@ -94,7 +115,9 @@ const budgetLabel = computed(() => {
   const exp = Number(cfg.expected_business_steps ?? 0);
   const used = Number(cfg.used_tool_actions ?? 0);
   const maxA = Number(cfg.max_tool_actions ?? 0);
-  if (!exp && !maxA) return '';
+  const modelUsed = Number((cfg as { used_model_calls?: number }).used_model_calls ?? 0);
+  const modelMax = Number((cfg as { max_model_calls?: number }).max_model_calls ?? 0);
+  if (!exp && !maxA && !modelMax) return '';
   const phase =
     cfg.phase_label ||
     (cfg.progress_phase === 'tool_prep'
@@ -102,7 +125,10 @@ const budgetLabel = computed(() => {
       : done <= 0 && used > 0
         ? '工具准备/权限检查'
         : '');
-  const core = `业务 ${done}/${exp || '—'} · 工具 ${used}/${maxA || '—'}`;
+  const bits = [`业务检查点 ${done}/${exp || '—'}`];
+  if (maxA || used) bits.push(`工具调用 ${used}/${maxA || '—'}`);
+  if (modelMax || modelUsed) bits.push(`模型步骤 ${modelUsed}/${modelMax || '—'}`);
+  const core = bits.join(' · ');
   return phase ? `${phase} · ${core}` : core;
 });
 
@@ -119,19 +145,86 @@ const statusLabel = computed(() => {
   const wait = String(
     props.effectiveConfig?.wait_label || props.acceptance?.wait_label || '',
   );
+  const waitKind = String(
+    props.effectiveConfig?.wait_kind || props.acceptance?.wait_kind || '',
+  );
   if (s === 'completed' || s === 'task_completed') return props.acceptance?.test_result === 'failed' ? '已交付 · 用例未通过' : '已完成';
   if ((s === 'blocked' || s === 'task_blocked') && wait) return wait;
   if (s === 'blocked' || s === 'task_blocked') return '未完全完成';
+  // 护栏已停但业务态尚未翻到 blocked：仍展示等待文案，避免假「执行中」
+  if (
+    wait
+    && [
+      'same_stage_no_progress',
+      'no_business_progress_threshold',
+      'prep_stall',
+      'waiting_skill_authorization',
+      'action_not_allowed',
+      'fetch_conditions_stall',
+    ].includes(waitKind)
+  ) {
+    return wait;
+  }
   if (s === 'cancelling') return '取消中';
   if (s === 'cancelled') return '已取消';
   if (s === 'failed') return '失败';
-  if (s === 'awaiting_approval') return '等待确认';
+  if (s === 'awaiting_approval' || s === 'waiting_approval') return '等待确认';
   return '执行中';
 });
 
 const waitLabel = computed(() =>
   String(props.effectiveConfig?.wait_label || props.acceptance?.wait_label || '').trim(),
 );
+
+const evidenceText = computed(() => {
+  const fromCfg = props.effectiveConfig?.evidence_summary;
+  if (fromCfg && typeof fromCfg === 'object' && fromCfg.text) {
+    return String(fromCfg.text).trim();
+  }
+  const fromAcc = props.acceptance?.evidence_summary;
+  if (fromAcc && typeof fromAcc === 'object' && (fromAcc as { text?: string }).text) {
+    return String((fromAcc as { text?: string }).text || '').trim();
+  }
+  return '';
+});
+
+const toolCallText = computed(() => {
+  const fromCfg = props.effectiveConfig?.tool_call_summary;
+  if (fromCfg && typeof fromCfg === 'object' && fromCfg.text) {
+    return String(fromCfg.text).trim();
+  }
+  const fromAcc = props.acceptance?.tool_call_summary;
+  if (fromAcc && typeof fromAcc === 'object' && (fromAcc as { text?: string }).text) {
+    return String((fromAcc as { text?: string }).text || '').trim();
+  }
+  return '';
+});
+
+const runtimeMeta = computed(() => {
+  const cfg = props.effectiveConfig || {};
+  const guard = cfg.loop_guard || {};
+  const git = String(cfg.runtime_git || guard.runtime_git || '').trim();
+  const rid = String(cfg.runtime_instance_id || guard.runtime_instance_id || '').trim();
+  const thr = Number(
+    cfg.no_progress_threshold ?? guard.no_progress_tool_threshold ?? 0,
+  );
+  const bits: string[] = [];
+  if (git) bits.push(`git=${git}`);
+  if (rid) bits.push(`runtime=${rid}`);
+  if (thr) bits.push(`无进度阈值=${thr}`);
+  return bits.length ? bits.join(' · ') : '';
+});
+
+const retryState = computed(() =>
+  String(props.effectiveConfig?.retry_state || props.acceptance?.retry_state || '').trim(),
+);
+
+const retryStateLabel = computed(() => {
+  const s = retryState.value;
+  if (s === 'timeout_reconcile_pending') return '超时结果未知，须先核对页面/登录态';
+  if (s === 'halted') return '循环已暂停';
+  return s;
+});
 
 const blockReason = computed(() => {
   const reasons = props.acceptance?.reasons;
@@ -263,6 +356,25 @@ function isDone(stageId: string): boolean {
   margin: 0 0 4px;
   color: #b45309;
   font-weight: 600;
+}
+.task-stage-bar__evidence {
+  margin: 0 0 4px;
+  color: #334155;
+  line-height: 1.4;
+}
+.task-stage-bar__tools {
+  margin: 0 0 4px;
+  color: #475569;
+  line-height: 1.4;
+}
+.task-stage-bar__runtime {
+  margin: 0 0 4px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+.task-stage-bar__retry {
+  margin: 0 0 4px;
+  color: #9a3412;
 }
 .task-stage-bar__recovery {
   margin: 0 0 4px;

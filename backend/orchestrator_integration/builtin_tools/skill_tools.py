@@ -855,9 +855,11 @@ def _finalize_skill_result(
                                 compact if isinstance(compact, str) else str(compact)
                             )
                             ids = extract_execution_ids(raw_text)
+                            facts = dict(task.facts or {})
+                            note = ""
                             if ids:
                                 facts, note = merge_ids_into_facts(
-                                    dict(task.facts or {}),
+                                    facts,
                                     ids,
                                     skill_name=skill_name or "",
                                     tool_succeeded=tr.status
@@ -877,15 +879,48 @@ def _finalize_skill_result(
                                         setattr(tr, "_cross_tool_error", cross_err)
                                 except Exception:
                                     pass
+                            # 发现结果入账：模块/用例/URL/截图 → facts.discovery_evidence
+                            # （即使 extract 为空也要吸收；工具成功 ≠ 检查点通过）
+                            try:
+                                from orchestrator_integration.execute_flow_guard import (
+                                    absorb_discovery_into_facts,
+                                )
+
+                                facts = absorb_discovery_into_facts(
+                                    facts,
+                                    raw_text,
+                                    skill_name=skill_name or "",
+                                    command=command or "",
+                                    stage_id=ctx.current_stage or "",
+                                )
+                            except Exception:
+                                pass
+                            # 列表/详情归属冲突 → 保留原文并记入 note，后续阻塞核验
+                            conflict = (
+                                facts.get("data_conflict")
+                                if isinstance(facts, dict)
+                                else None
+                            )
+                            if isinstance(conflict, dict) and conflict:
+                                bits = list(conflict.get("conflicts") or [])[:2]
+                                cnote = "data_conflict：" + (
+                                    "；".join(bits)
+                                    if bits
+                                    else "列表与详情归属不一致"
+                                )
+                                note = (note + "；" if note else "") + cnote
+                                setattr(tr, "_cross_tool_error", cnote)
+                            if facts != dict(task.facts or {}) or note:
                                 task.facts = facts
                                 task.save(update_fields=["facts", "updated_at"])
-                                if note:
-                                    tr.data = dict(tr.data or {})
-                                    tr.data["execution_note"] = note
-                                    # 附加到工具文本，避免模型把 succeeded 当 passed
-                                    #（classify 后再拼；见下方 return 路径）
-                                    setattr(tr, "_execution_note", note)
+                            if note:
+                                tr.data = dict(tr.data or {})
+                                tr.data["execution_note"] = note
+                                # 附加到工具文本，避免模型把 succeeded 当 passed
+                                #（classify 后再拼；见下方 return 路径）
+                                setattr(tr, "_execution_note", note)
                             # 编排：工具返回后尝试推进节点并同轮扩权下一节点 Skill
+                            # （先推进已核验子结果，再登记冲突阻塞，避免整批吞掉进度）
                             try:
                                 from orchestrator_integration.task_orchestrator.flag import (
                                     STRATEGY_VERSION as _SV,
@@ -922,6 +957,37 @@ def _finalize_skill_result(
                                 logger.debug(
                                     "orch mid-turn advance skipped: %s", orch_adv_err
                                 )
+                            # 冲突：保留已推进检查点，登记唯一阻塞，禁止据此下结论
+                            if isinstance(conflict, dict) and conflict:
+                                try:
+                                    from orchestrator_integration.execution_loop_control import (
+                                        apply_loop_block,
+                                    )
+
+                                    task.refresh_from_db()
+                                    apply_loop_block(
+                                        task,
+                                        {
+                                            "block": True,
+                                            "blocker_code": "data_conflict",
+                                            "wait_kind": "data_conflict",
+                                            "message": note
+                                            or "列表与详情归属不一致",
+                                            "reasons": list(
+                                                conflict.get("conflicts") or []
+                                            )[:5]
+                                            or [
+                                                "用例详情 module_id/project_id "
+                                                "与查询上下文不一致"
+                                            ],
+                                            "acceptance": {
+                                                "ok": False,
+                                                "root_cause": "data_conflict",
+                                            },
+                                        },
+                                    )
+                                except Exception:
+                                    pass
                     except Exception as step_err:
                         logger.debug("record_step_result 失败: %s", step_err)
                 # 执行循环护栏：同类失败封顶 / 无进展 / fetch_conditions 滞留
@@ -974,6 +1040,34 @@ def _finalize_skill_result(
                             summary=str(tr.summary or "")[:400],
                             advanced_stage=_adv,
                         )
+                        # 无 UI 用例浏览器回退：一次性路径计数
+                        try:
+                            from orchestrator_integration.execution_loop_control import (
+                                note_browser_oneshot_attempt,
+                            )
+
+                            if str(
+                                getattr(_tloop, "current_stage", "") or ""
+                            ) in {
+                                "run_or_browser",
+                                "check_executable",
+                                "execute",
+                            } or (skill_name or "") in {
+                                "playwright-skill",
+                                "playwright-cli",
+                                "browser-use",
+                            }:
+                                _one = note_browser_oneshot_attempt(
+                                    _tloop,
+                                    skill_name=skill_name or "",
+                                    command=command or "",
+                                    status=tr.status or "",
+                                    summary=str(tr.summary or "")[:200],
+                                )
+                                if _one.get("block") and not _outcome.get("block"):
+                                    _outcome = _one
+                        except Exception:
+                            pass
                         if _outcome.get("block"):
                             apply_loop_block(_tloop, _outcome)
                             tr.data = dict(tr.data or {})
@@ -1064,7 +1158,32 @@ def _finalize_skill_result(
                             except Exception:
                                 pass
                         tr.data["reconcile"] = plan
-                        tr.data["runtime_notices"] = [plan.get("hint") or ""]
+                        notices_rt = [plan.get("hint") or ""]
+                        if tr.status == "unknown" or getattr(
+                            tr, "error_code", None
+                        ) == "timeout_unknown":
+                            rt_id = "-"
+                            try:
+                                from django.conf import settings as _dj_settings
+
+                                rt_id = (
+                                    getattr(
+                                        _dj_settings, "RUNTIME_INSTANCE_ID", "-"
+                                    )
+                                    or "-"
+                                )
+                            except Exception:
+                                rt_id = "-"
+                            notices_rt.insert(
+                                0,
+                                "【结果未知】本轮调用超时或状态未确认，"
+                                "页面副作用是否已发生尚不确定；"
+                                "恢复时先核对当前 URL/登录态/表单，禁止盲目重复提交。"
+                                f" runtime_instance_id={rt_id}",
+                            )
+                        tr.data["runtime_notices"] = [
+                            n for n in notices_rt if n
+                        ]
                     except Exception:
                         pass
             except Exception:
@@ -1865,6 +1984,47 @@ def get_skill_tools(
                             },
                             ensure_ascii=False,
                         )
+                    # 阶段能力预检（浏览器核验前尽早暴露 login 等缺口）
+                    try:
+                        from orchestrator_integration.execution_loop_control import (
+                            apply_loop_block as _alb_pref,
+                            preflight_stage_capabilities,
+                        )
+
+                        _pref = preflight_stage_capabilities(
+                            _task,
+                            stage_id=str(
+                                getattr(ctx, "current_stage", "")
+                                or getattr(_task, "current_stage", "")
+                                or ""
+                            ),
+                            skill_name=skill_name or "",
+                            command=command or "",
+                        )
+                        if _pref.get("block"):
+                            _alb_pref(_task, _pref)
+                            return _json.dumps(
+                                {
+                                    "status": "blocked",
+                                    "execution_status": "blocked",
+                                    "reason": _pref.get("blocker_code")
+                                    or "action_not_allowed",
+                                    "root_cause": _pref.get("root_cause")
+                                    or _pref.get("blocker_code")
+                                    or "",
+                                    "retryable": False,
+                                    "summary": "；".join(
+                                        _pref.get("reasons") or []
+                                    )[:400]
+                                    or "阶段能力预检未通过",
+                                    "recovery": _pref.get("recovery") or "",
+                                    "loop_guard": _pref,
+                                    "converge": True,
+                                },
+                                ensure_ascii=False,
+                            )
+                    except Exception as _pref_err:
+                        logger.debug("stage capability preflight skipped: %s", _pref_err)
                     _auth = authorize_tool_call(
                         auth_scope=getattr(_task, "auth_scope", None) or {},
                         skill_name=skill_name or "",
@@ -1878,17 +2038,49 @@ def get_skill_tools(
                             getattr(_task, "pk", None),
                             _auth.get("error_code"),
                         )
+                        try:
+                            from orchestrator_integration.execution_loop_control import (
+                                apply_loop_block as _alb_auth,
+                            )
+
+                            _alb_auth(
+                                _task,
+                                {
+                                    "ok": False,
+                                    "block": True,
+                                    "blocker_code": _auth.get("error_code")
+                                    or "action_not_allowed",
+                                    "wait_kind": _auth.get("error_code")
+                                    or "action_not_allowed",
+                                    "root_cause": _auth.get("error_code")
+                                    or "action_not_allowed",
+                                    "reasons": [
+                                        _auth.get("message") or "动作未授权，禁止执行"
+                                    ],
+                                    "recovery": _auth.get("recovery") or "",
+                                },
+                            )
+                        except Exception:
+                            pass
                         return _json.dumps(
                             {
                                 "status": "blocked",
                                 "execution_status": "blocked",
                                 "reason": _auth.get("error_code") or "auth_denied",
+                                "root_cause": _auth.get("error_code")
+                                or "action_not_allowed",
                                 "retryable": False,
                                 "summary": _auth.get("message")
                                 or "动作未授权，禁止执行",
                                 "recovery": _auth.get("recovery") or "",
                                 "risk": _auth.get("risk") or {},
                                 "auth": _auth.get("auth") or {},
+                                "loop_guard": {
+                                    "block": True,
+                                    "blocker_code": _auth.get("error_code")
+                                    or "action_not_allowed",
+                                },
+                                "converge": True,
                             },
                             ensure_ascii=False,
                         )
@@ -3004,21 +3196,114 @@ def get_skill_tools(
                 f"[execute_skill_script] 批量完成: {success_count} 成功, "
                 f"{error_count} 失败, {skipped_count} 跳过"
             )
-            out = json.dumps(
-                {
-                    "summary": {
-                        "total": len(commands),
-                        "success": success_count,
-                        "error": error_count,
-                        "skipped": skipped_count,
-                        "all_success": batch_summary.get("ok", False),
-                        "message": batch_summary.get("message"),
-                        "parallel": run_parallel,
-                        "user_confirmed": user_confirmed,
-                        "policy_notes": list(batch_plan.notes),
-                    },
-                    "results": [r for r in results if r is not None],
+            batch_payload = {
+                "summary": {
+                    "total": len(commands),
+                    "success": success_count,
+                    "error": error_count,
+                    "skipped": skipped_count,
+                    "all_success": batch_summary.get("ok", False),
+                    "message": batch_summary.get("message"),
+                    "parallel": run_parallel,
+                    "user_confirmed": user_confirmed,
+                    "policy_notes": list(batch_plan.notes),
                 },
+                "results": [r for r in results if r is not None],
+            }
+            # 批量子结果拆分入账：成功项推进检查点，失败/冲突单独保留
+            try:
+                from orchestrator_integration.execute_flow_guard import (
+                    absorb_batch_sub_results_into_facts,
+                )
+                from orchestrator_integration.models import AgentTask as _ATBatch
+                from orchestrator_integration.telemetry_context import (
+                    get_telemetry_context as _gtc_batch,
+                )
+
+                _ctxb = _gtc_batch()
+                _taskb = None
+                if getattr(_ctxb, "runtime_task_id", None):
+                    _taskb = _ATBatch.objects.filter(
+                        pk=_ctxb.runtime_task_id
+                    ).first()
+                if _taskb is not None:
+                    _facts_b = absorb_batch_sub_results_into_facts(
+                        dict(_taskb.facts or {}),
+                        batch_payload,
+                        stage_id=str(
+                            getattr(_ctxb, "current_stage", None) or "query_cases"
+                        ),
+                    )
+                    _taskb.facts = _facts_b
+                    _taskb.save(update_fields=["facts", "updated_at"])
+                    # 成功子项可推进编排（不等整批全成功）
+                    try:
+                        from orchestrator_integration.task_orchestrator.flag import (
+                            STRATEGY_VERSION as _SVB,
+                        )
+                        from orchestrator_integration.task_orchestrator.node_runtime import (
+                            advance_orchestrator_on_task as _adv_batch,
+                        )
+
+                        if (
+                            _facts_b.get("strategy_version") == _SVB
+                            and isinstance(_facts_b.get("task_plan"), dict)
+                        ):
+                            _sub_texts = [
+                                str(r.get("result") or "")
+                                for r in (batch_payload.get("results") or [])
+                                if isinstance(r, dict)
+                                and str(r.get("status") or "").lower()
+                                in {"succeeded", "success", "ok"}
+                                and r.get("result")
+                            ]
+                            if _sub_texts:
+                                _adv_batch(_taskb, tool_results=_sub_texts)
+                    except Exception as _adv_b_err:
+                        logger.debug(
+                            "batch orch advance skipped: %s", _adv_b_err
+                        )
+                    # 冲突单独阻塞，不回滚已推进检查点
+                    if isinstance(_facts_b.get("data_conflict"), dict):
+                        try:
+                            from orchestrator_integration.execution_loop_control import (
+                                apply_loop_block as _alb_batch,
+                            )
+
+                            _taskb.refresh_from_db()
+                            _cfl = _facts_b["data_conflict"]
+                            _alb_batch(
+                                _taskb,
+                                {
+                                    "block": True,
+                                    "blocker_code": "data_conflict",
+                                    "wait_kind": "data_conflict",
+                                    "message": "批量子结果存在列表/详情归属冲突",
+                                    "reasons": list(
+                                        _cfl.get("conflicts") or []
+                                    )[:5]
+                                    or ["data_conflict"],
+                                    "acceptance": {
+                                        "ok": False,
+                                        "root_cause": "data_conflict",
+                                    },
+                                },
+                            )
+                        except Exception:
+                            pass
+                    batch_payload["checkpoint_absorb"] = {
+                        "batch_summary": _facts_b.get("last_batch_summary"),
+                        "data_conflict": bool(_facts_b.get("data_conflict")),
+                        "checkpoint_evidence": _facts_b.get(
+                            "checkpoint_evidence"
+                        ),
+                    }
+            except Exception as _batch_absorb_err:
+                logger.debug(
+                    "batch sub-result absorb skipped: %s", _batch_absorb_err
+                )
+            out = json.dumps(
+                batch_payload,
                 ensure_ascii=False,
                 indent=2,
             )
