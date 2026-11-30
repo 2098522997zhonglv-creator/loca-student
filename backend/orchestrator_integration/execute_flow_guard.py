@@ -551,8 +551,20 @@ def update_checkpoint_evidence(
             status = "pending"
             reason = reason or "screenshot_unconfirmed"
             ev["trace_note"] = "截图引用未落盘，不计本轮验收证据"
-    # 已通过的不被失败静默覆盖（批量部分失败场景）
-    if prev.get("status") == "passed" and status in {"failed", "pending"}:
+    # 硬失败/阻塞可覆盖已通过（列表拒绝、详情失败、归属冲突）
+    hard_override = status in {"failed", "blocked"} and reason in {
+        "list_query_failed",
+        "detail_read_failed",
+        "data_conflict",
+        "detail_read_limit",
+        "readonly_list_detail_conflict",
+    }
+    # 已通过的不被普通失败/pending 静默覆盖（批量部分失败场景）
+    if (
+        prev.get("status") == "passed"
+        and status in {"failed", "pending"}
+        and not hard_override
+    ):
         entry = dict(prev)
         entry["last_failed_attempt"] = {
             "reason": reason,
@@ -627,6 +639,11 @@ def absorb_batch_sub_results_into_facts(
             "status": status,
             "at": _utcnow_iso(),
         }
+        sub_op_id = str(
+            r.get("operation_id") or r.get("step_id") or ""
+        ).strip()
+        if sub_op_id:
+            entry["operation_id"] = sub_op_id
         if status in {"succeeded", "success", "ok"}:
             ok_n += 1
             out = absorb_discovery_into_facts(
@@ -635,6 +652,8 @@ def absorb_batch_sub_results_into_facts(
                 skill_name=skill,
                 command=cmd,
                 stage_id=stage_id,
+                tool_succeeded=True,
+                operation_id=sub_op_id,
             )
             # 冲突检测
             conflict = detect_affiliation_conflict(out, text, command=cmd)
@@ -655,6 +674,16 @@ def absorb_batch_sub_results_into_facts(
         elif status in {"failed", "error", "unknown"}:
             fail_n += 1
             entry["error"] = str(r.get("error") or text)[:240]
+            # 失败子项也要吸收：列表拒绝/详情失败不得被成功兄弟项盖过
+            out = absorb_discovery_into_facts(
+                out,
+                text or entry["error"],
+                skill_name=skill,
+                command=cmd,
+                stage_id=stage_id,
+                tool_succeeded=False,
+                operation_id=sub_op_id,
+            )
         sub_ledger.append(entry)
     out["batch_sub_results"] = sub_ledger[-40:]
     out["last_batch_summary"] = {
@@ -664,14 +693,21 @@ def absorb_batch_sub_results_into_facts(
         "partial": bool(ok_n and fail_n),
         "message": summary.get("message") or "",
     }
-    # 有成功子项：推进证据账本；失败/冲突不回滚已吸收结果
-    if ok_n > 0:
+    # 有成功子项：推进证据账本；列表失败/冲突优先
+    if ok_n > 0 or fail_n > 0:
         disc_b = out.get("discovery_evidence") or {}
+        list_ok = bool(
+            (disc_b or {}).get("list_query_ok")
+            and (disc_b or {}).get("list_case_ids")
+        )
+        list_failed = bool((disc_b or {}).get("list_query_failed"))
         has_case = bool(
-            (disc_b or {}).get("case_ids")
+            list_ok
+            or (disc_b or {}).get("list_case_ids")
             or (
                 isinstance(out.get("case_ref"), dict)
                 and out["case_ref"].get("case_id")
+                and str(out["case_ref"].get("case_id")) != "browser_fallback"
             )
         )
         detail_reads = list((disc_b or {}).get("detail_reads") or [])
@@ -682,10 +718,25 @@ def absorb_batch_sub_results_into_facts(
             or stage_id in {"query_cases", "kb_rules", "verify_ui_coverage"}
         )
         ckpt_status = "pending"
+        reason_s = "batch_partial_success" if fail_n else "batch_success"
         if out.get("data_conflict"):
             ckpt_status = "blocked"
-        elif has_case and (detail_reads or not readonlyish):
+            reason_s = "data_conflict"
+        elif list_failed and not list_ok:
+            ckpt_status = "failed"
+            reason_s = "list_query_failed"
+        elif (disc_b or {}).get("detail_read_failures") and not detail_reads:
+            ckpt_status = "failed"
+            reason_s = "detail_read_failed"
+        elif list_ok and detail_reads and not out.get("detail_read_failed"):
             ckpt_status = "passed"
+            reason_s = "batch_list_and_detail"
+        elif has_case and readonlyish and not detail_reads:
+            ckpt_status = "pending"
+            reason_s = "readonly_detail_required"
+        elif has_case and not readonlyish:
+            ckpt_status = "passed"
+            reason_s = "batch_success" if not fail_n else "batch_partial_success"
         out = update_checkpoint_evidence(
             out,
             stage_id=stage_id or "query_cases",
@@ -694,22 +745,18 @@ def absorb_batch_sub_results_into_facts(
                 "batch_partial_success": bool(fail_n or out.get("data_conflict")),
                 "success": ok_n,
                 "error": fail_n,
-                "case_ids": list((disc_b or {}).get("case_ids") or [])[:10],
+                "case_ids": list((disc_b or {}).get("list_case_ids") or [])[:10]
+                if list_ok
+                else [],
                 "detail_reads": detail_reads[:10],
+                "list_operation_id": (disc_b or {}).get("list_operation_id") or "",
+                "detail_operation_ids": list(
+                    (disc_b or {}).get("detail_operation_ids") or []
+                )[:10],
                 "op_kind": "batch",
                 "summary": f"batch ok={ok_n} fail={fail_n}",
             },
-            reason=(
-                "data_conflict"
-                if out.get("data_conflict")
-                else (
-                    "readonly_detail_required"
-                    if has_case and readonlyish and not detail_reads
-                    else (
-                        "batch_partial_success" if fail_n else "batch_success"
-                    )
-                )
-            ),
+            reason=reason_s,
         )
     return out
 
@@ -733,6 +780,66 @@ def _blob_looks_like_business_failure(blob: str) -> bool:
     return False
 
 
+def assess_kb_rules_satisfaction(text: str = "") -> Dict[str, Any]:
+    """区分知识库「检索命中」与「内容满足检查点」。
+
+    full：含模块/用例列表/详情查询规则或动作参数说明
+    partial：仅入口/手册/环境地址，或缺查询规则
+    miss：无关（商城下单/支付等）或空
+    """
+    blob = text or ""
+    # 正向查询规则：动作名/参数说明；单纯「未包含模块列表」等否定叙述不算满足
+    has_query_rules = bool(
+        re.search(
+            r"(?i)get_modules|get_testcases|get_testcase_detail|list_testcases|"
+            r"--action\s+get_(?:modules|testcases|testcase)",
+            blob,
+        )
+        or re.search(
+            r"(?i)(?:如何|用以|用于|使用|调用|执行|查询|获取|读取)"
+            r".{0,16}(?:模块列表|用例列表|用例详情|查询规则)"
+            r"|(?:模块列表|用例列表|用例详情).{0,24}"
+            r"(?:--action|project_id|module_id|case_id|get_modules|get_testcases|get_testcase)",
+            blob,
+        )
+        or re.search(
+            r"(?i)project_id.{0,48}(?:get_modules|模块)"
+            r"|module_id.{0,48}(?:get_testcases|用例列表|用例)"
+            r"|case_id.{0,48}(?:get_testcase|详情)",
+            blob,
+        )
+    )
+    has_platform_entry = bool(
+        re.search(
+            r"(?i)测试管理|loca-?stude|手册|入口|环境地址|操作要点|知识库",
+            blob,
+        )
+    )
+    unrelated = bool(
+        re.search(
+            r"(?i)加购|下单|支付|购物车|商城商品|sku|结算",
+            blob,
+        )
+    )
+    # 入口命中但缺查询规则 → partial（可混有无关商城/支付文档，仍不算满足）
+    if has_query_rules:
+        grade = "full"
+    elif has_platform_entry:
+        grade = "partial"
+    elif unrelated or not blob.strip():
+        grade = "miss"
+    else:
+        grade = "miss"
+    return {
+        "grade": grade,
+        "has_query_rules": has_query_rules,
+        "has_platform_entry": has_platform_entry,
+        "unrelated_docs": bool(unrelated and not has_query_rules),
+        "hit": bool(blob.strip()),
+        "satisfies_checkpoint": grade == "full",
+    }
+
+
 def sync_structured_results(
     facts: Optional[Dict[str, Any]],
     *,
@@ -742,7 +849,9 @@ def sync_structured_results(
     target = dict(facts or {})
     d = dict(target.get("discovery_evidence") or {})
     case_ids_now = list(d.get("list_case_ids") or d.get("case_ids") or [])
-    module_ids_now = list(d.get("module_ids") or [])
+    # 模块数优先用 get_modules 成功列表，避免详情零星 module_id 污染
+    module_list_ids = list(d.get("module_list_ids") or [])
+    module_ids_now = module_list_ids or list(d.get("module_ids") or [])
     detail_reads_now = list(d.get("detail_reads") or [])
     shots_now = list(d.get("screenshot_paths") or [])
     shots_ok = [
@@ -758,6 +867,7 @@ def sync_structured_results(
         )
     )
     detail_fails = list(d.get("detail_read_failures") or [])
+    kb = dict(target.get("kb_rules_assessment") or d.get("kb_rules_assessment") or {})
     ckpt = dict(target.get("checkpoint_evidence") or {})
     passed_n = sum(
         1
@@ -774,26 +884,44 @@ def sync_structured_results(
         for v in ckpt.values()
         if isinstance(v, dict) and v.get("status") == "failed"
     )
-    # 有阻塞/失败时禁止对外呈现「全通过」
+    list_ok = bool(d.get("list_query_ok") and d.get("list_case_ids"))
+    detail_ok = bool(detail_reads_now) and not (
+        target.get("detail_read_failed") and not detail_reads_now
+    )
+    # 有阻塞/失败/列表失败/KB 未满足时禁止全通过
     evidence_all_passed = (
         bool(ckpt)
         and passed_n == len(ckpt)
         and not blocked_n
         and not failed_n
         and not target.get("data_conflict")
+        and not d.get("list_query_failed")
+        and kb.get("satisfies_checkpoint", True) is not False
     )
     target["structured_results"] = {
         "case_count": len(
             [c for c in case_ids_now if str(c) != "browser_fallback"]
+        )
+        if list_ok
+        else 0,
+        "case_ids": case_ids_now[:50] if list_ok else [],
+        "first_case_id": first_case if list_ok else None,
+        "module_ids": module_ids_now[:50],
+        "module_count": int(
+            d.get("module_list_count") or len(module_ids_now) or 0
         ),
-        "case_ids": case_ids_now[:50],
-        "first_case_id": first_case,
-        "module_ids": module_ids_now[:20],
-        "module_count": len(module_ids_now),
+        "module_list_ids": module_list_ids[:50],
         "detail_reads": detail_reads_now[:20],
         "detail_read_count": len(detail_reads_now),
         "detail_failed": bool(target.get("detail_read_failed") or detail_fails),
         "detail_read_failures": detail_fails[-5:],
+        "list_query_ok": list_ok,
+        "list_query_failed": bool(d.get("list_query_failed")),
+        "list_operation_id": d.get("list_operation_id") or "",
+        "detail_operation_ids": list(d.get("detail_operation_ids") or [])[:10],
+        "modules_operation_id": d.get("modules_operation_id") or "",
+        "kb_grade": kb.get("grade") or "",
+        "kb_satisfies_checkpoint": bool(kb.get("satisfies_checkpoint")),
         "coverage_claim": d.get("coverage_claim") or "",
         "empty_queries": d.get("empty_queries") or {},
         "screenshot_confirmed": len(shots_ok),
@@ -825,6 +953,7 @@ def absorb_discovery_into_facts(
     command: str = "",
     stage_id: str = "",
     tool_succeeded: Optional[bool] = None,
+    operation_id: str = "",
 ) -> Dict[str, Any]:
     """把模块/用例/环境 URL/截图等发现结果写入 facts.discovery_evidence。
 
@@ -841,10 +970,58 @@ def absorb_discovery_into_facts(
     cmd_ctx = _extract_cmd_context(command)
     ctx = dict(out.get("query_context") or {})
     op_kind = classify_readonly_operation(command, skill_name)
+    op_id = str(operation_id or "").strip()
     biz_failed = (
         tool_succeeded is False
         or (tool_succeeded is None and _blob_looks_like_business_failure(blob))
     )
+
+    # 知识库：命中 ≠ 满足检查点
+    if op_kind == "knowledge_search" or "knowledge_search" in (
+        skill_name or ""
+    ).lower():
+        assess = assess_kb_rules_satisfaction(blob)
+        prev = dict(out.get("kb_rules_assessment") or {})
+        # 多次检索取最高满足度：full > partial > miss
+        rank = {"miss": 0, "partial": 1, "full": 2}
+        if rank.get(assess.get("grade"), 0) >= rank.get(prev.get("grade"), -1):
+            out["kb_rules_assessment"] = assess
+            disc["kb_rules_assessment"] = assess
+        hits = list(disc.get("kb_hits") or [])
+        hits.append(
+            {
+                "grade": assess.get("grade"),
+                "satisfies_checkpoint": assess.get("satisfies_checkpoint"),
+                "operation_id": op_id,
+                "at": _utcnow_iso(),
+                "excerpt": blob[:240],
+            }
+        )
+        disc["kb_hits"] = hits[-10:]
+        if op_id:
+            disc["kb_operation_id"] = op_id
+        out = update_checkpoint_evidence(
+            out,
+            stage_id=stage_id or "kb_rules",
+            status="passed" if assess.get("satisfies_checkpoint") else "pending",
+            evidence={
+                "op_kind": "knowledge_search",
+                "grade": assess.get("grade"),
+                "satisfies_checkpoint": assess.get("satisfies_checkpoint"),
+                "operation_id": op_id,
+                "summary": (
+                    "知识库规则满足检查点"
+                    if assess.get("satisfies_checkpoint")
+                    else f"检索命中但内容未满足检查点（{assess.get('grade')}）"
+                ),
+            },
+            reason=(
+                "kb_rules_satisfied"
+                if assess.get("satisfies_checkpoint")
+                else "kb_rules_partial_or_miss"
+            ),
+        )
+        changed = True
 
     # 详情读取计数（跨续跑硬限）；失败不得记入成功详情
     is_detail_cmd = bool(
@@ -869,6 +1046,7 @@ def absorb_discovery_into_facts(
                 {
                     "case_id": cid,
                     "op_kind": "detail_case",
+                    "operation_id": op_id,
                     "summary": "业务失败，不得记为成功",
                     "command": (command or "")[:200],
                     "skill_name": skill_name or "",
@@ -880,6 +1058,7 @@ def absorb_discovery_into_facts(
             out["detail_read_failed"] = {
                 "blocker_code": "detail_read_failed",
                 "case_id": cid,
+                "operation_id": op_id,
                 "summary": "详情读取业务失败，不得记为成功",
             }
             out = update_checkpoint_evidence(
@@ -889,6 +1068,7 @@ def absorb_discovery_into_facts(
                 evidence={
                     "op_kind": "detail_case",
                     "object_id": str(cid) if cid is not None else "",
+                    "operation_id": op_id,
                     "summary": "详情业务失败，不得记为成功",
                     "detail_read_failures": disc["detail_read_failures"][-3:],
                 },
@@ -934,6 +1114,7 @@ def absorb_discovery_into_facts(
                 {
                     "op_kind": "detail_case",
                     "object_id": str(cid),
+                    "operation_id": op_id,
                     "command": (command or "")[:200],
                     "skill_name": skill_name or "",
                     "stage_id": stage_id or "",
@@ -942,6 +1123,11 @@ def absorb_discovery_into_facts(
                 }
             )
             disc["op_traces"] = traces[-40:]
+            if op_id:
+                dop = list(disc.get("detail_operation_ids") or [])
+                if op_id not in dop:
+                    dop.append(op_id)
+                disc["detail_operation_ids"] = dop[-10:]
             out = update_checkpoint_evidence(
                 out,
                 stage_id=stage_id or "query_cases",
@@ -949,6 +1135,7 @@ def absorb_discovery_into_facts(
                 evidence={
                     "op_kind": "detail_case",
                     "object_id": str(cid),
+                    "operation_id": op_id,
                     "summary": f"已核详情 case_id={cid}",
                     "detail_reads": detail_ids[:10],
                 },
@@ -968,12 +1155,74 @@ def absorb_discovery_into_facts(
         if cmd_ctx.get("project_id") is not None:
             ctx["project_id"] = cmd_ctx["project_id"]
             changed = True
+
+        # get_modules 成功：单独记账 module_list_*，供「模块 N 个」展示
+        if is_list_modules and not biz_failed:
+            mod_ids = _uniq_ints(
+                [g for m in _MODULE_ID_RE.finditer(blob) for g in m.groups() if g],
+                limit=200,
+            )
+            # 兼容 {"id": N, "name": ...} 模块树
+            if len(mod_ids) < 2:
+                mod_ids = _uniq_ints(
+                    re.findall(r'(?i)"(?:id|module_id|moduleId)"\s*:\s*(\d+)', blob),
+                    limit=200,
+                )
+            if mod_ids:
+                disc["module_list_ids"] = mod_ids[:200]
+                disc["module_list_count"] = len(mod_ids)
+                disc["module_ids"] = mod_ids[:50]
+                if op_id:
+                    disc["modules_operation_id"] = op_id
+                out = update_checkpoint_evidence(
+                    out,
+                    stage_id=stage_id or "query_modules",
+                    status="passed",
+                    evidence={
+                        "op_kind": "list_modules",
+                        "operation_id": op_id,
+                        "module_count": len(mod_ids),
+                        "module_ids": mod_ids[:20],
+                        "summary": f"模块列表成功，共 {len(mod_ids)} 个",
+                    },
+                    reason="modules_list_ok",
+                )
+                changed = True
+
         list_cases = _uniq_ints(
             [g for m in _CASE_ID_RE.finditer(blob) for g in m.groups() if g]
         )
         pairs = _parse_case_module_pairs(blob)
         mid = ctx.get("module_id")
-        if list_cases:
+
+        # 用例列表业务失败：明确失败，禁止后续用失败正文冒充成功列表
+        if is_list_cases and biz_failed:
+            disc["list_query_failed"] = True
+            disc["list_query_ok"] = False
+            if op_id:
+                disc["list_failed_operation_id"] = op_id
+            fails = list(disc.get("list_query_failures") or [])
+            fails.append(
+                {
+                    "operation_id": op_id,
+                    "summary": "业务失败，不得记为成功",
+                    "at": _utcnow_iso(),
+                }
+            )
+            disc["list_query_failures"] = fails[-10:]
+            out = update_checkpoint_evidence(
+                out,
+                stage_id=stage_id or "query_cases",
+                status="failed",
+                evidence={
+                    "op_kind": "list_cases",
+                    "operation_id": op_id,
+                    "summary": "用例列表业务拒绝，不得标通过",
+                },
+                reason="list_query_failed",
+            )
+            changed = True
+        elif is_list_cases and not biz_failed and list_cases:
             cmap = dict(ctx.get("case_module_map") or {})
             descendant_hits = 0
             for cid in list_cases:
@@ -983,45 +1232,32 @@ def absorb_discovery_into_facts(
                     if mid is not None and int(pairs[key]) != int(mid):
                         descendant_hits += 1
                 elif mid is not None and key not in cmap:
-                    # 列表项未声明 module 时，才回退为查询上下文（并标注可能含子孙）
                     cmap[key] = int(mid)
             ctx["case_module_map"] = cmap
             if descendant_hits:
                 ctx["scope_includes_descendants"] = True
                 disc["scope_includes_descendants"] = True
                 disc["descendant_case_count"] = descendant_hits
-            changed = True
-        # 首条/列表：只在用例列表成功时冻结，详情/失败不得改写
-        if (
-            list_cases
-            and is_list_cases
-            and not biz_failed
-            and not disc.get("list_case_ids")
-        ):
             first = list_cases[0]
             disc["list_case_ids"] = list_cases[:50]
             disc["first_case_id"] = first
             ctx["first_case_id"] = first
             disc["case_ids"] = list_cases[:50]
-            changed = True
-        elif list_cases and is_list_cases and not biz_failed:
-            # 同任务再次列表：刷新冻结列表与首条
-            first = list_cases[0]
-            disc["list_case_ids"] = list_cases[:50]
-            disc["first_case_id"] = first
-            ctx["first_case_id"] = first
-            disc["case_ids"] = list_cases[:50]
+            disc["list_query_ok"] = True
+            disc["list_query_failed"] = False
+            if op_id:
+                disc["list_operation_id"] = op_id
             changed = True
         out["query_context"] = ctx
 
-    # 非列表：允许补充 case_ids，但不得打乱已冻结的 list_case_ids 顺序
+    # 非列表：允许补充 case_ids，但不得在无成功列表时冒充 list_case_ids
     if not is_list_cases:
         frozen = list(disc.get("list_case_ids") or [])
-        extra = _uniq_ints(
-            [g for m in _CASE_ID_RE.finditer(blob) for g in m.groups() if g]
-        )
+        # 失败详情/其它文本里的 case_id 不得新建列表证据
         if frozen:
-            # 保持列表顺序，仅追加未见过的 id
+            extra = _uniq_ints(
+                [g for m in _CASE_ID_RE.finditer(blob) for g in m.groups() if g]
+            )
             merged = list(frozen)
             seen = {str(x) for x in frozen}
             for cid in extra:
@@ -1031,21 +1267,28 @@ def absorb_discovery_into_facts(
             if merged != list(disc.get("case_ids") or []):
                 disc["case_ids"] = merged[:50]
                 changed = True
-        else:
-            case_ids = _uniq_ints(
-                list(disc.get("case_ids") or []) + extra
-            )
-            if case_ids != list(disc.get("case_ids") or []):
-                disc["case_ids"] = case_ids
-                changed = True
 
-    module_ids = _uniq_ints(
-        list(disc.get("module_ids") or [])
-        + [g for m in _MODULE_ID_RE.finditer(blob) for g in m.groups() if g]
-    )
-    if module_ids != list(disc.get("module_ids") or []):
-        disc["module_ids"] = module_ids
+    # 详情成功：记录 operation_id
+    if is_detail_cmd and not biz_failed and op_id:
+        dop = list(disc.get("detail_operation_ids") or [])
+        if op_id not in dop:
+            dop.append(op_id)
+        disc["detail_operation_ids"] = dop[-10:]
         changed = True
+
+    # 模块 id：仅 get_modules 路径写入 module_list；其它路径不覆盖列表计数
+    if not is_list_modules:
+        module_ids = _uniq_ints(
+            list(disc.get("module_ids") or [])
+            + [g for m in _MODULE_ID_RE.finditer(blob) for g in m.groups() if g]
+        )
+        if module_ids != list(disc.get("module_ids") or []):
+            # 保留 module_list_ids 权威
+            if disc.get("module_list_ids"):
+                disc["module_ids"] = list(disc.get("module_list_ids") or [])[:50]
+            else:
+                disc["module_ids"] = module_ids
+            changed = True
 
     # 详情归属冲突：不得入账为合格证据
     conflict = detect_affiliation_conflict(out, blob, command=command)
@@ -1256,15 +1499,26 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
     facts = dict(facts or {})
     disc = dict(facts.get("discovery_evidence") or {})
     struct = dict(facts.get("structured_results") or {})
-    case_ids = list(disc.get("case_ids") or [])
-    if struct.get("case_ids"):
-        case_ids = list(struct.get("case_ids") or case_ids)
-    if not case_ids and isinstance(facts.get("case_ref"), dict):
-        cid = facts["case_ref"].get("case_id")
-        if cid not in (None, ""):
-            case_ids = [cid]
-    elif not case_ids and facts.get("case_id") not in (None, ""):
-        case_ids = [facts.get("case_id")]
+    list_ok_early = bool(
+        struct.get("list_query_ok")
+        if "list_query_ok" in struct
+        else (disc.get("list_query_ok") and disc.get("list_case_ids"))
+    )
+    list_failed_early = bool(
+        struct.get("list_query_failed") or disc.get("list_query_failed")
+    )
+    # 失败列表不得用 case_ref / 散落 id 冒充成功用例数
+    case_ids: List[Any] = []
+    if list_ok_early and not list_failed_early:
+        case_ids = list(struct.get("case_ids") or disc.get("list_case_ids") or [])
+        if not case_ids:
+            case_ids = list(disc.get("case_ids") or [])
+        if not case_ids and isinstance(facts.get("case_ref"), dict):
+            cid = facts["case_ref"].get("case_id")
+            if cid not in (None, "", "browser_fallback"):
+                case_ids = [cid]
+        elif not case_ids and facts.get("case_id") not in (None, "", "browser_fallback"):
+            case_ids = [facts.get("case_id")]
     real_cases = [c for c in case_ids if str(c) != "browser_fallback"]
     urls = list(disc.get("urls") or [])
     if facts.get("entry_url") and facts["entry_url"] not in urls:
@@ -1277,12 +1531,62 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
     )
     observations = list(disc.get("page_observations") or [])
     parts: List[str] = []
-    module_ids = list(struct.get("module_ids") or disc.get("module_ids") or [])
-    if module_ids or disc.get("module_names"):
-        n = len(module_ids or disc.get("module_names") or [])
-        parts.append(f"模块 {n} 个")
-    # 有用例列表时禁止同时展示「未发现记录」（避免卡与报告矛盾）
-    if real_cases:
+    kb = dict(
+        facts.get("kb_rules_assessment")
+        or disc.get("kb_rules_assessment")
+        or {}
+    )
+    if kb.get("grade"):
+        if kb.get("satisfies_checkpoint"):
+            parts.append("知识库规则已满足")
+        else:
+            parts.append(
+                f"知识库检索命中但未满足检查点（{kb.get('grade')}）"
+            )
+    # 模块数：优先 get_modules 成功列表计数，避免详情零星 id 污染
+    module_ids = list(
+        struct.get("module_list_ids")
+        or disc.get("module_list_ids")
+        or struct.get("module_ids")
+        or disc.get("module_ids")
+        or []
+    )
+    module_n = int(
+        struct.get("module_count")
+        or disc.get("module_list_count")
+        or len(module_ids)
+        or len(disc.get("module_names") or [])
+        or 0
+    )
+    if module_n:
+        parts.append(f"模块 {module_n} 个")
+        mop = struct.get("modules_operation_id") or disc.get(
+            "modules_operation_id"
+        )
+        if mop:
+            parts.append(f"模块查询 op={mop}")
+    list_ok = bool(
+        struct.get("list_query_ok")
+        if "list_query_ok" in struct
+        else (disc.get("list_query_ok") and disc.get("list_case_ids"))
+    )
+    list_failed = bool(
+        struct.get("list_query_failed") or disc.get("list_query_failed")
+    )
+    if list_failed and not list_ok:
+        flop = (
+            struct.get("list_operation_id")
+            or disc.get("list_failed_operation_id")
+            or disc.get("list_operation_id")
+            or ""
+        )
+        parts.append(
+            "用例列表查询失败"
+            + (f"（op={flop}）" if flop else "")
+            + "，不得标通过"
+        )
+    # 仅成功列表可展示用例数/首条；禁止与失败记录矛盾
+    if list_ok and real_cases:
         n_cases = int(struct.get("case_count") or len(real_cases))
         id_preview = ", ".join(str(x) for x in real_cases[:5])
         parts.append(
@@ -1290,6 +1594,9 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
             + ("…" if n_cases > 5 else "")
             + "）"
         )
+        lop = struct.get("list_operation_id") or disc.get("list_operation_id")
+        if lop:
+            parts.append(f"列表 op={lop}")
         first_case = struct.get("first_case_id") or disc.get("first_case_id")
         if first_case not in (None, ""):
             parts.append(f"首条用例 ID {first_case}")
@@ -1300,7 +1607,15 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
         if struct.get("detail_failed") or disc.get("detail_read_failures"):
             parts.append("详情读取失败（未完成）")
         elif detail_n:
-            parts.append(f"已核详情 {detail_n} 条")
+            dops = list(
+                struct.get("detail_operation_ids")
+                or disc.get("detail_operation_ids")
+                or []
+            )
+            bit = f"已核详情 {detail_n} 条"
+            if dops:
+                bit += f"（op={dops[-1]}）"
+            parts.append(bit)
         else:
             parts.append("详情尚未抽样核验")
     if disc.get("ui_cases_empty") or facts.get("query_outcome") in {
@@ -1393,14 +1708,19 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
     text_out = "；".join(parts) if parts else "本轮尚无已入账的发现证据"
     return {
         "text": text_out,
-        "case_ids": real_cases[:10] if real_cases else case_ids[:10],
-        "case_count": int(struct.get("case_count") or len(real_cases)),
+        "case_ids": (real_cases[:10] if list_ok and real_cases else []),
+        "case_count": int(struct.get("case_count") or (len(real_cases) if list_ok else 0)),
         "detail_read_count": int(
             struct.get("detail_read_count")
             or len(disc.get("detail_reads") or [])
         ),
         "module_ids": (module_ids or list(disc.get("module_ids") or []))[:10],
+        "module_count": module_n,
         "module_names": list(disc.get("module_names") or [])[:10],
+        "list_query_ok": list_ok,
+        "list_query_failed": list_failed,
+        "kb_grade": kb.get("grade") or "",
+        "kb_satisfies_checkpoint": bool(kb.get("satisfies_checkpoint")),
         "urls": urls[:10],
         "screenshot_paths": shots[:10],
         "screenshot_confirmed": shot_confirmed,
