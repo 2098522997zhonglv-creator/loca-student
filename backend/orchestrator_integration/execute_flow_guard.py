@@ -106,6 +106,38 @@ FORCE_RUN_NUDGE = (
     "在完成上述其一之前：禁止 report_task_blocked / assert_task_postcondition。"
 )
 
+# 只读核验：列表命中 ≠ 详情已核；禁止把「列表已观察」当跳过详情的理由
+READONLY_DETAIL_NUDGE = (
+    "\n\n【只读核验·操作级】列表查询与详情查询是不同操作。"
+    "列表里已出现的 case_id 不能自动跳过 get_testcase_detail；"
+    "请按计划抽样读取详情并校验 project_id/module_id 归属。"
+    "禁止因「列表已观察」而跳过详情；禁止打开浏览器/执行用例。"
+)
+
+
+def classify_readonly_operation(command: str = "", skill_name: str = "") -> str:
+    """只读操作种类：列表/详情/UI/截图/知识检索等互不替代。"""
+    cmd = f"{skill_name or ''}\n{command or ''}".lower()
+    if "knowledge_search" in cmd:
+        return "knowledge_search"
+    if re.search(r"get_testcase_detail|get_case_detail|(?:--action\s+)?get_testcase(?:\s|$)", cmd) and not re.search(
+        r"get_testcases|list_testcases", cmd
+    ):
+        return "detail_case"
+    if re.search(r"get_testcases|list_testcases", cmd):
+        return "list_cases"
+    if re.search(r"get_modules|get_module_tree|list_modules", cmd):
+        return "list_modules"
+    if re.search(r"get_ui_pages|get_page_steps|get_ui_modules", cmd):
+        return "ui_coverage"
+    if re.search(r"screenshot|page\.screenshot|SCREENSHOT_DIR", cmd):
+        return "screenshot"
+    if re.search(r"get_env|list_environments|get_env_configs", cmd):
+        return "list_env"
+    if re.search(r"--action\s+get_|--action\s+list_", cmd):
+        return "readonly_other"
+    return "other"
+
 PREMATURE_BLOCKED_MSG = (
     "拒绝过早 report_task_blocked：本轮已查询到用例/环境线索，但尚未调用 "
     "execute_testcase / run_testcase，也未用 playwright 做页面实测。"
@@ -188,8 +220,17 @@ def analyze_execute_progress(
     }
 
 
-def should_nudge_force_run(progress: Dict[str, Any]) -> bool:
-    """查到用例后仍在 discovery 空转 → 需要强制推进提示。"""
+def should_nudge_force_run(
+    progress: Dict[str, Any],
+    *,
+    readonly_verify: bool = False,
+) -> bool:
+    """查到用例后仍在 discovery 空转 → 需要强制推进提示。
+
+    只读核验不走「禁止详情」的执行强制推进。
+    """
+    if readonly_verify:
+        return False
     if not progress or progress.get("has_run"):
         return False
     if not progress.get("has_cases"):
@@ -198,8 +239,27 @@ def should_nudge_force_run(progress: Dict[str, Any]) -> bool:
     return int(progress.get("discovery_hits") or 0) >= 2
 
 
-def is_premature_blocked(progress: Dict[str, Any]) -> bool:
-    """有用例线索但从未执行就想 degraded → 过早。"""
+def should_nudge_readonly_detail(facts: Optional[Dict[str, Any]] = None) -> bool:
+    """列表已有 case，但尚未做过任何详情读取 → 提醒必须抽样详情。"""
+    facts = dict(facts or {})
+    disc = dict(facts.get("discovery_evidence") or {})
+    case_ids = list(disc.get("case_ids") or [])
+    if not case_ids:
+        return False
+    if len(case_ids) == 1 and str(case_ids[0]) == "browser_fallback":
+        return False
+    detail_reads = list(disc.get("detail_reads") or [])
+    return len(detail_reads) == 0
+
+
+def is_premature_blocked(
+    progress: Dict[str, Any],
+    *,
+    readonly_verify: bool = False,
+) -> bool:
+    """有用例线索但从未执行就想 degraded → 过早。只读核验例外。"""
+    if readonly_verify:
+        return False
     if not progress:
         return False
     return bool(progress.get("has_cases")) and not bool(progress.get("has_run"))
@@ -213,10 +273,22 @@ def has_execute_run_evidence(tool_results: Optional[Sequence[Any]]) -> bool:
     return bool(_TERMINAL_RUN_RE.search(joined))
 
 
-def append_force_run_nudge(text: str, *, enabled: bool) -> str:
+def append_force_run_nudge(
+    text: str,
+    *,
+    enabled: bool,
+    readonly_verify: bool = False,
+    facts: Optional[Dict[str, Any]] = None,
+) -> str:
     if not enabled:
         return text
     base = text if isinstance(text, str) else str(text)
+    if readonly_verify:
+        if "【只读核验·操作级】" in base:
+            return base
+        if should_nudge_readonly_detail(facts):
+            return base + READONLY_DETAIL_NUDGE
+        return base
     if "【编排强制推进】" in base:
         return base
     return base + FORCE_RUN_NUDGE
@@ -412,27 +484,53 @@ def update_checkpoint_evidence(
     evidence: Optional[Dict[str, Any]] = None,
     reason: str = "",
 ) -> Dict[str, Any]:
-    """检查点证据账本：pending / passed / failed / blocked。"""
+    """检查点证据账本：pending / passed / failed / blocked。
+
+    evidence 建议含：tool_call_id / object_id / summary / file_path / op_kind。
+    截图类证据仅当 exists=true（落盘确认）才可把 status 标为 passed。
+    """
     out = dict(facts or {})
     ledger = dict(out.get("checkpoint_evidence") or {})
     sid = str(stage_id or "").strip() or "unknown"
     prev = dict(ledger.get(sid) or {})
+    ev = dict(evidence or {})
+    # 截图：引用 ≠ 落盘；未确认不得记为通过
+    if status == "passed" and ev.get("screenshot_refs") and not ev.get(
+        "screenshot_confirmed"
+    ):
+        if not ev.get("file_path") and not ev.get("exists"):
+            status = "pending"
+            reason = reason or "screenshot_unconfirmed"
+            ev["trace_note"] = "截图引用未落盘，不计本轮验收证据"
     # 已通过的不被失败静默覆盖（批量部分失败场景）
     if prev.get("status") == "passed" and status in {"failed", "pending"}:
         entry = dict(prev)
         entry["last_failed_attempt"] = {
             "reason": reason,
-            "evidence": evidence or {},
+            "evidence": ev,
             "at": _utcnow_iso(),
         }
     else:
+        # 合并可追溯字段
+        merged_ev = {
+            **(dict(prev.get("evidence") or {})),
+            **ev,
+        }
+        for k in (
+            "tool_call_id",
+            "object_id",
+            "summary",
+            "file_path",
+            "op_kind",
+            "case_id",
+            "module_id",
+        ):
+            if k in ev and ev[k] not in (None, ""):
+                merged_ev[k] = ev[k]
         entry = {
             "status": status,
             "reason": reason or prev.get("reason") or "",
-            "evidence": {
-                **(dict(prev.get("evidence") or {})),
-                **(dict(evidence or {})),
-            },
+            "evidence": merged_ev,
             "updated_at": _utcnow_iso(),
         }
     ledger[sid] = entry
@@ -519,29 +617,49 @@ def absorb_batch_sub_results_into_facts(
     }
     # 有成功子项：推进证据账本；失败/冲突不回滚已吸收结果
     if ok_n > 0:
+        disc_b = out.get("discovery_evidence") or {}
         has_case = bool(
-            (out.get("discovery_evidence") or {}).get("case_ids")
+            (disc_b or {}).get("case_ids")
             or (
                 isinstance(out.get("case_ref"), dict)
                 and out["case_ref"].get("case_id")
             )
         )
+        detail_reads = list((disc_b or {}).get("detail_reads") or [])
+        # 只读三段：列表命中但无详情 → 不得标 query_cases 通过
+        readonlyish = bool(
+            (out.get("authorization_scope") or {}).get("readonly_verify")
+            or (out.get("auth_scope") or {}).get("readonly_verify")
+            or stage_id in {"query_cases", "kb_rules", "verify_ui_coverage"}
+        )
+        ckpt_status = "pending"
+        if out.get("data_conflict"):
+            ckpt_status = "blocked"
+        elif has_case and (detail_reads or not readonlyish):
+            ckpt_status = "passed"
         out = update_checkpoint_evidence(
             out,
             stage_id=stage_id or "query_cases",
-            status="passed" if has_case and not out.get("data_conflict") else "pending",
+            status=ckpt_status,
             evidence={
                 "batch_partial_success": bool(fail_n or out.get("data_conflict")),
                 "success": ok_n,
                 "error": fail_n,
-                "case_ids": list(
-                    (out.get("discovery_evidence") or {}).get("case_ids") or []
-                )[:10],
+                "case_ids": list((disc_b or {}).get("case_ids") or [])[:10],
+                "detail_reads": detail_reads[:10],
+                "op_kind": "batch",
+                "summary": f"batch ok={ok_n} fail={fail_n}",
             },
             reason=(
                 "data_conflict"
                 if out.get("data_conflict")
-                else ("batch_partial_success" if fail_n else "batch_success")
+                else (
+                    "readonly_detail_required"
+                    if has_case and readonlyish and not detail_reads
+                    else (
+                        "batch_partial_success" if fail_n else "batch_success"
+                    )
+                )
             ),
         )
     return out
@@ -572,6 +690,7 @@ def absorb_discovery_into_facts(
     changed = False
     cmd_ctx = _extract_cmd_context(command)
     ctx = dict(out.get("query_context") or {})
+    op_kind = classify_readonly_operation(command, skill_name)
 
     # 详情读取计数（跨续跑硬限）
     is_detail_cmd = bool(
@@ -602,7 +721,12 @@ def absorb_discovery_into_facts(
                     out,
                     stage_id=stage_id or "query_cases",
                     status="blocked",
-                    evidence={"detail_read_limit": out["detail_read_limit"]},
+                    evidence={
+                        "detail_read_limit": out["detail_read_limit"],
+                        "op_kind": "detail_case",
+                        "object_id": str(cid),
+                        "summary": "详情读取已达上限",
+                    },
                     reason="detail_read_limit",
                 )
                 # 超限：保留原文但不继续当作新详情入账
@@ -612,6 +736,19 @@ def absorb_discovery_into_facts(
                 return out
             detail_ids.append(cid)
             disc["detail_reads"] = detail_ids
+            # 操作级追溯：详情读取 ≠ 列表观察
+            traces = list(disc.get("op_traces") or [])
+            traces.append(
+                {
+                    "op_kind": "detail_case",
+                    "object_id": str(cid),
+                    "command": (command or "")[:200],
+                    "skill_name": skill_name or "",
+                    "stage_id": stage_id or "",
+                    "at": _utcnow_iso(),
+                }
+            )
+            disc["op_traces"] = traces[-40:]
             changed = True
 
     # 列表查询：冻结查询上下文（project/module）
@@ -667,16 +804,23 @@ def absorb_discovery_into_facts(
         )
         return out
 
-    # 空查询分类（UI/用例）
+    # 空查询分类：按操作种类分桶，避免 UI 空结果覆盖用例列表证据
     empty_kind = classify_empty_query_result(blob, command=command, facts=out)
     if empty_kind.get("kind") in {"query_no_records", "unrelated_scope"}:
-        disc["empty_query"] = empty_kind
+        empty_ops = dict(disc.get("empty_queries") or {})
+        empty_ops[op_kind or "other"] = empty_kind
+        disc["empty_queries"] = empty_ops
+        # 兼容旧字段：仅当本操作是 UI/空列表且尚无用例 ID 时写入
+        if op_kind in {"ui_coverage", "list_cases"} and not disc.get("case_ids"):
+            disc["empty_query"] = empty_kind
         changed = True
-        if empty_kind.get("kind") == "unrelated_scope":
-            # 无关范围不能写成目标模块零覆盖
+        if op_kind == "ui_coverage":
+            if empty_kind.get("kind") == "unrelated_scope":
+                disc["coverage_claim"] = "unverified"
+            elif empty_kind.get("kind") == "query_no_records":
+                disc["coverage_claim"] = "query_no_records"
+        elif empty_kind.get("kind") == "unrelated_scope" and op_kind == "list_cases":
             disc["coverage_claim"] = "unverified"
-        elif empty_kind.get("kind") == "query_no_records":
-            disc["coverage_claim"] = "query_no_records"
 
     module_names = _uniq_strs(
         list(disc.get("module_names") or [])
@@ -830,6 +974,43 @@ def absorb_discovery_into_facts(
             disc["has_discovery"] = True
         out["discovery_evidence"] = disc
 
+    # 统一结构化结果：任务卡与最终报告共用
+    case_ids_now = list((out.get("discovery_evidence") or {}).get("case_ids") or [])
+    module_ids_now = list(
+        (out.get("discovery_evidence") or {}).get("module_ids") or []
+    )
+    detail_reads_now = list(
+        (out.get("discovery_evidence") or {}).get("detail_reads") or []
+    )
+    shots_now = list(
+        (out.get("discovery_evidence") or {}).get("screenshot_paths") or []
+    )
+    shots_ok = [
+        s for s in shots_now if isinstance(s, dict) and s.get("exists")
+    ]
+    out["structured_results"] = {
+        "case_count": len(
+            [c for c in case_ids_now if str(c) != "browser_fallback"]
+        ),
+        "case_ids": case_ids_now[:50],
+        "module_ids": module_ids_now[:20],
+        "detail_reads": detail_reads_now[:20],
+        "detail_read_count": len(detail_reads_now),
+        "coverage_claim": (out.get("discovery_evidence") or {}).get(
+            "coverage_claim"
+        )
+        or "",
+        "empty_queries": (out.get("discovery_evidence") or {}).get(
+            "empty_queries"
+        )
+        or {},
+        "screenshot_confirmed": len(shots_ok),
+        "screenshot_unconfirmed_refs": max(0, len(shots_now) - len(shots_ok)),
+        "query_context": dict(out.get("query_context") or {}),
+        "op_kind_last": op_kind or "",
+        "updated_at": _utcnow_iso(),
+    }
+
     return out
 
 
@@ -837,13 +1018,17 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
     """任务卡/阻塞说明用的已采集证据摘要（采到≠检查点通过）。"""
     facts = dict(facts or {})
     disc = dict(facts.get("discovery_evidence") or {})
+    struct = dict(facts.get("structured_results") or {})
     case_ids = list(disc.get("case_ids") or [])
+    if struct.get("case_ids"):
+        case_ids = list(struct.get("case_ids") or case_ids)
     if not case_ids and isinstance(facts.get("case_ref"), dict):
         cid = facts["case_ref"].get("case_id")
         if cid not in (None, ""):
             case_ids = [cid]
     elif not case_ids and facts.get("case_id") not in (None, ""):
         case_ids = [facts.get("case_id")]
+    real_cases = [c for c in case_ids if str(c) != "browser_fallback"]
     urls = list(disc.get("urls") or [])
     if facts.get("entry_url") and facts["entry_url"] not in urls:
         urls = [facts["entry_url"]] + urls
@@ -855,13 +1040,27 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
     )
     observations = list(disc.get("page_observations") or [])
     parts: List[str] = []
-    if disc.get("module_ids") or disc.get("module_names"):
-        n = len(disc.get("module_ids") or disc.get("module_names") or [])
+    module_ids = list(struct.get("module_ids") or disc.get("module_ids") or [])
+    if module_ids or disc.get("module_names"):
+        n = len(module_ids or disc.get("module_names") or [])
         parts.append(f"模块 {n} 个")
-    if case_ids and not (
-        len(case_ids) == 1 and str(case_ids[0]) == "browser_fallback"
-    ):
-        parts.append(f"用例 ID {', '.join(str(x) for x in case_ids[:5])}")
+    # 有用例列表时禁止同时展示「未发现记录」（避免卡与报告矛盾）
+    if real_cases:
+        n_cases = int(struct.get("case_count") or len(real_cases))
+        id_preview = ", ".join(str(x) for x in real_cases[:5])
+        parts.append(
+            f"用例 {n_cases} 条（ID {id_preview}"
+            + ("…" if n_cases > 5 else "")
+            + "）"
+        )
+        detail_n = int(
+            struct.get("detail_read_count")
+            or len(disc.get("detail_reads") or [])
+        )
+        if detail_n:
+            parts.append(f"已核详情 {detail_n} 条")
+        else:
+            parts.append("详情尚未抽样核验")
     if disc.get("ui_cases_empty") or facts.get("query_outcome") in {
         "browser_fallback",
         "temp_browser_script",
@@ -870,8 +1069,16 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
         parts.append("已确认无结构化 UI 用例→可转浏览器实测")
     if urls:
         parts.append(f"入口/环境 URL {len(urls)} 个")
-    if shots:
-        parts.append(f"截图引用 {len(shots)}（落盘确认 {shots_exist}）")
+    # 仅落盘确认的截图计入验收证据；未落盘引用单独标注
+    shot_confirmed = int(struct.get("screenshot_confirmed") or shots_exist or 0)
+    shot_unref = int(
+        struct.get("screenshot_unconfirmed_refs")
+        or max(0, len(shots) - shots_exist)
+    )
+    if shot_confirmed:
+        parts.append(f"截图落盘确认 {shot_confirmed}")
+    elif shot_unref:
+        parts.append(f"截图引用 {shot_unref}（均未落盘，不计本轮证据）")
     if observations:
         last = observations[-1] if isinstance(observations[-1], dict) else {}
         bit = str(last.get("url") or last.get("title") or "已观测")
@@ -885,27 +1092,64 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
         parts.append(
             "数据冲突：" + ("；".join(bits) if bits else "列表与详情归属不一致")
         )
-    empty_q = disc.get("empty_query") if isinstance(disc.get("empty_query"), dict) else None
-    if empty_q and empty_q.get("label"):
+    empty_ops = (
+        disc.get("empty_queries")
+        if isinstance(disc.get("empty_queries"), dict)
+        else {}
+    )
+    empty_q = None
+    if not real_cases:
+        empty_q = (
+            disc.get("empty_query")
+            if isinstance(disc.get("empty_query"), dict)
+            else None
+        )
+    ui_empty = empty_ops.get("ui_coverage") if isinstance(empty_ops, dict) else None
+    if isinstance(ui_empty, dict) and ui_empty.get("label"):
+        parts.append("UI：" + str(ui_empty.get("label")))
+    elif empty_q and empty_q.get("label") and not real_cases:
         parts.append(str(empty_q.get("label")))
     ckpt = dict(facts.get("checkpoint_evidence") or {})
     if ckpt:
-        passed = sum(1 for v in ckpt.values() if isinstance(v, dict) and v.get("status") == "passed")
-        blocked = sum(1 for v in ckpt.values() if isinstance(v, dict) and v.get("status") == "blocked")
-        parts.append(f"检查点证据 通过{passed}/阻塞{blocked}/共{len(ckpt)}")
+        passed = sum(
+            1
+            for v in ckpt.values()
+            if isinstance(v, dict) and v.get("status") == "passed"
+        )
+        blocked = sum(
+            1
+            for v in ckpt.values()
+            if isinstance(v, dict) and v.get("status") == "blocked"
+        )
+        pending_n = sum(
+            1
+            for v in ckpt.values()
+            if isinstance(v, dict)
+            and v.get("status") in {"pending", "failed", ""}
+        )
+        parts.append(
+            f"检查点证据 通过{passed}/阻塞{blocked}/未完成{pending_n}/共{len(ckpt)}"
+        )
     batch = facts.get("last_batch_summary")
     if isinstance(batch, dict) and batch.get("partial"):
         parts.append(
             f"批量子结果 {batch.get('success')}/{batch.get('total')} 成功"
         )
-    text = "；".join(parts) if parts else "本轮尚无已入账的发现证据"
+    text_out = "；".join(parts) if parts else "本轮尚无已入账的发现证据"
     return {
-        "text": text,
-        "case_ids": case_ids[:10],
-        "module_ids": list(disc.get("module_ids") or [])[:10],
+        "text": text_out,
+        "case_ids": real_cases[:10] if real_cases else case_ids[:10],
+        "case_count": int(struct.get("case_count") or len(real_cases)),
+        "detail_read_count": int(
+            struct.get("detail_read_count")
+            or len(disc.get("detail_reads") or [])
+        ),
+        "module_ids": (module_ids or list(disc.get("module_ids") or []))[:10],
         "module_names": list(disc.get("module_names") or [])[:10],
         "urls": urls[:10],
         "screenshot_paths": shots[:10],
+        "screenshot_confirmed": shot_confirmed,
+        "screenshot_unconfirmed_refs": shot_unref,
         "page_observations": observations[-5:],
         "has_discovery": bool(disc.get("has_discovery") or parts),
         "ui_cases_empty": bool(disc.get("ui_cases_empty")),
@@ -914,9 +1158,13 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
             isinstance(pending, dict) and pending
         ),
         "data_conflict": conflict if isinstance(conflict, dict) else None,
-        "empty_query": empty_q,
-        "coverage_claim": disc.get("coverage_claim") or "",
+        "empty_query": empty_q if not real_cases else None,
+        "empty_queries": empty_ops or {},
+        "coverage_claim": str(
+            struct.get("coverage_claim") or disc.get("coverage_claim") or ""
+        ),
         "checkpoint_evidence": ckpt,
+        "structured_results": struct,
         "last_batch_summary": batch if isinstance(batch, dict) else None,
-        "updated_at": disc.get("updated_at") or "",
+        "updated_at": disc.get("updated_at") or struct.get("updated_at") or "",
     }

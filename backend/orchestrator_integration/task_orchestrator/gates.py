@@ -154,7 +154,7 @@ def check_input_refs(
             continue
         if r in {"discovery_evidence", "query_context"}:
             # 只读核验：有入账发现即可，不因键缺失硬拦（可能仍在累积）
-            if node.node_id in {"verify_readonly"}:
+            if node.node_id in {"verify_readonly", "verify_ui_coverage"}:
                 disc = _fact_value(facts, "discovery_evidence")
                 if disc in (None, "", [], {}):
                     # 允许空，由验收阶段判定 incomplete

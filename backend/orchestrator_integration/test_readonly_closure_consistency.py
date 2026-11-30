@@ -27,10 +27,12 @@ class ReadonlyPlanTests(SimpleTestCase):
             auth_scope=scope,
         )
         ids = [n.node_id for n in plan.nodes]
+        self.assertIn("kb_rules", ids)
         self.assertIn("query_cases", ids)
-        self.assertIn("verify_readonly", ids)
+        self.assertIn("verify_ui_coverage", ids)
         self.assertNotIn("run_or_browser", ids)
         self.assertNotIn("assert_and_deliver", ids)
+        self.assertEqual(plan.estimated_nodes, 3)
 
 
 class DetailReadLimitTests(SimpleTestCase):
@@ -114,21 +116,26 @@ class KeepBlockedRootCauseTests(SimpleTestCase):
 
 
 class VerifyReadonlyAcceptanceTests(SimpleTestCase):
-    def test_verify_readonly_accepts_discovery_without_execution_id(self):
+    def test_verify_ui_coverage_accepts_classified_empty_without_execution_id(self):
         from orchestrator_integration.task_orchestrator.node_runtime import (
             orch_node_acceptance,
         )
 
         facts = {
             "discovery_evidence": {
-                "case_ids": [584],
-                "has_discovery": True,
+                "coverage_claim": "query_no_records",
+                "empty_queries": {
+                    "ui_coverage": {
+                        "kind": "query_no_records",
+                        "label": "本次查询未发现记录",
+                    }
+                },
             }
         }
         v = orch_node_acceptance(
-            "verify_readonly",
+            "verify_ui_coverage",
             ['{"status":"success"}'],
             facts=facts,
         )
         self.assertTrue(v.get("ok"), msg=v)
-        self.assertEqual(v.get("reason"), "readonly_verify_evidence")
+        self.assertEqual(v.get("reason"), "ui_coverage_classified")

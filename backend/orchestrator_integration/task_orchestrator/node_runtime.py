@@ -340,15 +340,70 @@ def orch_node_acceptance(
         if k in ids_latest:
             ids[k] = ids_latest[k]
 
-    # 详情归属冲突：除 query_cases（可用列表证据推进）外，一律否决
+    def _is_readonly_plan(fx: Optional[Dict[str, Any]]) -> bool:
+        if not isinstance(fx, dict):
+            return False
+        auth = fx.get("authorization_scope") or fx.get("auth_scope") or {}
+        if isinstance(auth, dict) and (
+            auth.get("readonly_verify")
+            or auth.get("forbid_case_execution")
+            or "execute_testcase" in (auth.get("deny_actions") or [])
+        ):
+            return True
+        # 任务计划含 kb_rules / verify_ui_coverage 也视为只读三段
+        plan = fx.get("task_plan") if isinstance(fx.get("task_plan"), dict) else {}
+        nodes = plan.get("nodes") if isinstance(plan.get("nodes"), list) else []
+        nids = {
+            str(n.get("node_id") or "")
+            for n in nodes
+            if isinstance(n, dict)
+        }
+        return "kb_rules" in nids or "verify_ui_coverage" in nids
+
+    readonly_plan = _is_readonly_plan(facts if isinstance(facts, dict) else None)
+
+    # 详情归属冲突：除列表采集阶段外否决推进
     conflict = (facts or {}).get("data_conflict") if isinstance(facts, dict) else None
-    if conflict and sid not in {"query_cases", "fetch_conditions"}:
+    if conflict and sid not in {"query_cases", "fetch_conditions", "kb_rules"}:
         return {
             "ok": False,
             "reason": "data_conflict",
             "stage_id": sid,
             "ids": ids,
             "conflict": conflict,
+        }
+
+    if sid in {"kb_rules"}:
+        disc = (
+            (facts or {}).get("discovery_evidence")
+            if isinstance(facts, dict)
+            else None
+        )
+        cache = (
+            (facts or {}).get("knowledge_search_cache")
+            if isinstance(facts, dict)
+            else None
+        )
+        has_kb = bool(
+            (isinstance(cache, dict) and cache)
+            or (isinstance(disc, dict) and disc.get("urls"))
+            or re.search(
+                r"(?i)knowledge_search|相似度|来源:|命中|操作要点|规则",
+                joined or "",
+            )
+        )
+        if has_kb:
+            return {
+                "ok": True,
+                "reason": "kb_rules_evidence",
+                "stage_id": sid,
+                "ids": ids,
+            }
+        return {
+            "ok": False,
+            "reason": "kb_rules_incomplete",
+            "stage_id": sid,
+            "ids": ids,
         }
 
     if sid in {"query_cases"}:
@@ -391,6 +446,38 @@ def orch_node_acceptance(
                 has_case = True
                 ids = dict(ids)
                 ids.setdefault("case_id", cref.get("case_id"))
+        # 只读：列表命中后必须有详情读取（或显式冲突）才能通过本检查点
+        if readonly_plan and has_case:
+            disc = (
+                (facts or {}).get("discovery_evidence")
+                if isinstance(facts, dict)
+                else {}
+            )
+            detail_reads = list(
+                (disc or {}).get("detail_reads") or []
+            ) if isinstance(disc, dict) else []
+            if conflict:
+                return {
+                    "ok": True,
+                    "reason": "readonly_list_detail_conflict",
+                    "stage_id": sid,
+                    "ids": ids,
+                    "conflict": conflict,
+                }
+            if not detail_reads:
+                return {
+                    "ok": False,
+                    "reason": "readonly_detail_required",
+                    "stage_id": sid,
+                    "ids": ids,
+                    "hint": "列表已观察 ≠ 详情已核；请抽样 get_testcase_detail",
+                }
+            return {
+                "ok": True,
+                "reason": "readonly_list_and_detail",
+                "stage_id": sid,
+                "ids": ids,
+            }
         if has_case:
             return {"ok": True, "reason": "case_ref_found", "stage_id": sid, "ids": ids}
         # 计划允许：无 UiTestCase 时记录可转临时浏览器并进入 run_or_browser
@@ -463,22 +550,29 @@ def orch_node_acceptance(
             }
         return {"ok": False, "reason": "missing_execution_ref", "stage_id": sid}
 
-    if sid in {"verify_readonly"}:
-        # 只读核验：有发现证据或明确冲突/未确证结论即可推进；禁止要求 execution_id
-        conflict = (facts or {}).get("data_conflict") if isinstance(facts, dict) else None
+    if sid in {"verify_readonly", "verify_ui_coverage"}:
+        # UI/只读覆盖核验：必须有操作级空查询或覆盖声明；列表用例 ≠ UI 已核
         disc = (
             (facts or {}).get("discovery_evidence")
             if isinstance(facts, dict)
             else None
         )
-        has_disc = isinstance(disc, dict) and (
-            disc.get("case_ids")
-            or disc.get("module_ids")
-            or disc.get("has_discovery")
-            or disc.get("empty_query")
+        empty_ops = {}
+        if isinstance(disc, dict):
+            empty_ops = dict(disc.get("empty_queries") or {})
+            if disc.get("empty_query") and not empty_ops:
+                empty_ops = {"legacy": disc.get("empty_query")}
+        coverage = ""
+        if isinstance(disc, dict):
+            coverage = str(disc.get("coverage_claim") or "")
+        struct = (
+            (facts or {}).get("structured_results")
+            if isinstance(facts, dict)
+            else None
         )
+        if isinstance(struct, dict) and struct.get("coverage_claim"):
+            coverage = str(struct.get("coverage_claim") or coverage)
         if conflict:
-            # 冲突已登记：允许阶段收口为「已核验出冲突」，由任务 blocked 承载终态
             return {
                 "ok": True,
                 "reason": "readonly_conflict_reported",
@@ -486,19 +580,35 @@ def orch_node_acceptance(
                 "ids": ids,
                 "conflict": conflict,
             }
-        if has_disc or re.search(
-            r"(?i)data_conflict|未确证|未发现记录|验收(?:未)?通过|只读",
+        # 必须显式覆盖结论，禁止仅凭列表 case_ids 通过
+        if coverage in {
+            "query_no_records",
+            "unrelated_scope",
+            "unverified",
+            "verified_zero",
+            "unsupported",
+            "has_records",
+        } or empty_ops.get("ui_coverage") or empty_ops.get("ui"):
+            return {
+                "ok": True,
+                "reason": "ui_coverage_classified",
+                "stage_id": sid,
+                "ids": ids,
+            }
+        if re.search(
+            r"(?i)未确证|未发现记录|无关范围|不支持|coverage_claim|"
+            r"get_ui_pages|get_ui_modules",
             joined or "",
         ):
             return {
                 "ok": True,
-                "reason": "readonly_verify_evidence",
+                "reason": "ui_coverage_evidence",
                 "stage_id": sid,
                 "ids": ids,
             }
         return {
             "ok": False,
-            "reason": "readonly_verify_incomplete",
+            "reason": "ui_coverage_incomplete",
             "stage_id": sid,
             "ids": ids,
         }
@@ -971,12 +1081,31 @@ def advance_orchestrator_on_task(
                 update_checkpoint_evidence,
             )
 
+            disc_ev = dict(facts.get("discovery_evidence") or {})
+            struct_ev = dict(facts.get("structured_results") or {})
             facts = update_checkpoint_evidence(
                 facts,
                 stage_id=from_id,
                 status="passed",
                 evidence={
                     "reason": verdict.get("reason") or "accepted",
+                    "summary": str(verdict.get("reason") or "accepted")[:200],
+                    "op_kind": from_id,
+                    "object_id": str(
+                        ids.get("case_id")
+                        or ids.get("testcase_id")
+                        or ids.get("module_id")
+                        or ""
+                    ),
+                    "detail_reads": list(disc_ev.get("detail_reads") or [])[:10],
+                    "case_ids": list(
+                        struct_ev.get("case_ids")
+                        or disc_ev.get("case_ids")
+                        or []
+                    )[:10],
+                    "screenshot_confirmed": int(
+                        struct_ev.get("screenshot_confirmed") or 0
+                    ),
                     "ids": {
                         k: ids.get(k)
                         for k in (

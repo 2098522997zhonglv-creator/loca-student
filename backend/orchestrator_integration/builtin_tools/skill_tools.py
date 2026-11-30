@@ -1829,13 +1829,48 @@ def get_skill_tools(
             if ctx.commission is not None:
                 prior = list(getattr(ctx.commission, "last_tool_results", None) or [])
             progress = analyze_execute_progress(prior + [text], extra_commands=extras)
-            if should_nudge_force_run(progress):
+            readonly_verify = False
+            facts: dict = {}
+            try:
+                from orchestrator_integration.models import AgentTask as _ATNudge
+
+                _tn = None
+                if getattr(ctx, "runtime_task_id", None):
+                    _tn = _ATNudge.objects.filter(pk=ctx.runtime_task_id).first()
+                if _tn is not None:
+                    _auth = dict(_tn.auth_scope or {})
+                    facts = dict(_tn.facts or {})
+                    readonly_verify = bool(
+                        _auth.get("readonly_verify")
+                        or _auth.get("forbid_case_execution")
+                        or "execute_testcase"
+                        in (_auth.get("deny_actions") or [])
+                    )
+            except Exception:
+                pass
+            need_nudge = should_nudge_force_run(
+                progress, readonly_verify=readonly_verify
+            )
+            if readonly_verify:
+                from orchestrator_integration.execute_flow_guard import (
+                    should_nudge_readonly_detail as _need_detail,
+                )
+
+                need_nudge = _need_detail(facts)
+            if need_nudge:
                 logger.info(
-                    "[execute_skill_script] force_run_nudge discovery=%s has_cases=%s",
+                    "[execute_skill_script] force_run_nudge discovery=%s "
+                    "has_cases=%s readonly=%s",
                     progress.get("discovery_hits"),
                     progress.get("has_cases"),
+                    readonly_verify,
                 )
-                return append_force_run_nudge(text, enabled=True)
+                return append_force_run_nudge(
+                    text,
+                    enabled=True,
+                    readonly_verify=readonly_verify,
+                    facts=facts,
+                )
         except Exception as nudge_err:
             logger.debug("force_run_nudge skipped: %s", nudge_err)
         return text

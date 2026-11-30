@@ -276,6 +276,7 @@ def public_progress_view(task) -> Dict[str, Any]:
         ),
         "retry_state": retry_state,
         "checkpoint_evidence": dict(facts.get("checkpoint_evidence") or {}),
+        "structured_results": dict(facts.get("structured_results") or {}),
         "data_conflict": (
             dict(facts.get("data_conflict") or {})
             if isinstance(facts.get("data_conflict"), dict)

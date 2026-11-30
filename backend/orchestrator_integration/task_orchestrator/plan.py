@@ -434,51 +434,71 @@ def _build_nodes(
         )
     )
     if readonly_verify:
+        # 三段可验证检查点：知识规则 → 列表+详情核对 → UI 覆盖核验
         return [
+            PlanNode(
+                node_id="kb_rules",
+                goal=(
+                    "检索并固化知识库操作规则/来源（如商品中心操作要点）；"
+                    "命中后复用，禁止同条件重复检索"
+                ),
+                primary_candidates=["knowledge_search", "read_skill_content"],
+                fallback_candidates=["report_task_blocked"],
+                output_keys=["knowledge_hits", "rule_sources"],
+                completion_checks=[
+                    "已写入规则摘要与来源；无命中则明确缺资料，不得空转重复查"
+                ],
+            ),
             PlanNode(
                 node_id="query_cases",
                 goal=(
-                    "只读查询模块/用例/环境标识并校验列表与详情归属一致性；"
-                    "禁止 execute_testcase / run_testcase / 打开浏览器登录执行"
+                    "只读：先列表查询模块/用例，再抽样 get_testcase_detail 校验归属；"
+                    "列表命中 ≠ 详情已核，禁止因「列表已观察」跳过详情；"
+                    "禁止 execute_testcase / 打开浏览器登录"
                 ),
+                depends_on=["kb_rules"],
                 primary_candidates=[
                     "loca-stude",
                     "ui-automation",
                     "execute_skill_script",
-                    "knowledge_search",
+                    "read_skill_content",
                 ],
-                fallback_candidates=["read_skill_content", "report_task_blocked"],
+                fallback_candidates=["report_task_blocked"],
                 output_keys=[
                     "case_ref",
                     "testcase_id",
                     "module_ids",
                     "discovery_evidence",
                     "query_context",
+                    "detail_reads",
                 ],
                 completion_checks=[
-                    "已核对列表与抽样详情归属；冲突记 data_conflict；"
-                    "空查询标明未发现记录，不得冒充零覆盖"
+                    "列表与至少 1 条详情归属已核对（或显式 data_conflict）；"
+                    "空列表标明未发现记录，不得冒充零覆盖"
                 ],
             ),
             PlanNode(
-                node_id="verify_readonly",
+                node_id="verify_ui_coverage",
                 goal=(
-                    "按只读授权汇总知识规则、数据核对与 UI 覆盖证据；"
-                    "允许报告冲突/未确证/未通过，禁止要求运行用例才能终态"
+                    "核验目标模块 UI 自动化覆盖证据范围与关联依据；"
+                    "空结果写「本次查询未发现记录」，关联缺失写未确证，"
+                    "禁止写成已核验的零覆盖；禁止执行用例"
                 ),
                 depends_on=["query_cases"],
                 primary_candidates=[
-                    "assert_task_postcondition",
+                    "ui-automation",
                     "loca-stude",
-                    "knowledge_search",
+                    "execute_skill_script",
+                    "assert_task_postcondition",
                     "report_task_blocked",
                 ],
                 fallback_candidates=["read_skill_content"],
                 input_refs=["discovery_evidence", "query_context"],
-                output_keys=["assertions", "summary", "coverage_claim"],
+                output_keys=["coverage_claim", "assertions", "summary"],
                 completion_checks=[
-                    "检查点结论与授权范围一致；通过项有合格证据；"
-                    "失败/冲突/未确证分项写清，不强制 execution_id/record_id"
+                    "coverage_claim 为 verified_zero / query_no_records / "
+                    "unrelated_scope / unsupported 之一；"
+                    "与 structured_results 口径一致"
                 ],
             ),
         ]

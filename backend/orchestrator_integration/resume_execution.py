@@ -199,11 +199,11 @@ def build_resume_plan(task) -> Dict[str, Any]:
 
 
 def format_resume_plan_hint(plan: Dict[str, Any]) -> str:
-    lines = ["【续跑计划·幂等】"]
+    lines = ["【续跑计划·操作级幂等】"]
     completed = plan.get("completed_steps") or []
     if completed:
         lines.append(
-            f"- 已完成 {len(completed)} 步：跳过，勿重复有副作用动作"
+            f"- 已完成 {len(completed)} 步中的副作用动作可跳过"
             f"（operation_id="
             + ",".join(
                 str(s.get("operation_id") or s.get("step_id") or "")
@@ -211,6 +211,10 @@ def format_resume_plan_hint(plan: Dict[str, Any]) -> str:
             )
             + "）。"
         )
+    lines.append(
+        "- 只读操作按种类幂等：列表查询 ≠ 详情查询 ≠ 截图读取；"
+        "同一 case_id 出现在列表中，不能当作已完成详情/截图而跳过。"
+    )
     uncertain = plan.get("uncertain_steps") or []
     if uncertain:
         lines.append(
@@ -225,7 +229,10 @@ def format_resume_plan_hint(plan: Dict[str, Any]) -> str:
             )
     remaining = plan.get("remaining_stages") or []
     if remaining:
-        lines.append("- 未完成阶段：" + " → ".join(remaining[:8]))
+        lines.append(
+            "- 未完成阶段（计划未完成前禁止结束执行器）："
+            + " → ".join(remaining[:8])
+        )
     keys = plan.get("side_effect_idempotency_keys") or []
     if keys:
         lines.append(
