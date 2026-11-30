@@ -323,13 +323,32 @@ export function projectRuntimeProgress(stream: Record<string, any>, event: Recor
   const payload = event.payload || {};
   const current = String(stream.taskStatus || '');
   const status = String(event.status || '');
-  const terminal = ['completed', 'cancelled', 'failed'];
-  if (terminal.includes(current) && status && current !== status) return;
+  const terminal = ['completed', 'cancelled', 'failed', 'blocked'];
+  // 已 blocked/终态后，禁止被后续 running 进度事件冲回「执行中」
+  // （仅显式 task_started 允许开新一轮）
+  if (
+    terminal.includes(current)
+    && status
+    && current !== status
+    && event.type !== 'task_started'
+  ) {
+    // 仍可刷新 effective_config / acceptance，但不改业务态
+    const configKeep = event.effective_config || payload.effective_config;
+    if (configKeep) stream.effectiveConfig = { ...(stream.effectiveConfig || {}), ...configKeep };
+    if (event.acceptance || payload.acceptance) {
+      stream.acceptance = event.acceptance || payload.acceptance;
+    }
+    if (payload.stage || payload.current_stage) {
+      stream.currentStage = payload.stage || payload.current_stage;
+    }
+    stream.liveGeneration = false;
+    return;
+  }
   // A resumed task starts a new execution attempt. Do not keep the previous
   // attempt's blocker/reason on the live progress card while fresh work runs.
   if (
     !event.acceptance
-    && (event.type === 'task_started' || (status === 'running' && current === 'blocked'))
+    && event.type === 'task_started'
   ) {
     stream.acceptance = undefined;
   }
@@ -344,6 +363,11 @@ export function projectRuntimeProgress(stream: Record<string, any>, event: Recor
   }
   if (event.acceptance || payload.acceptance) stream.acceptance = event.acceptance || payload.acceptance;
   // blocked/终态：立刻停生成态，避免任务卡已阻塞仍显示「停止」
+  const waitKind = String(
+    (stream.effectiveConfig || {}).wait_kind
+    || (stream.acceptance || {}).wait_kind
+    || ''
+  );
   const settled =
     event.type === 'task_blocked' ||
     event.type === 'task_completed' ||
@@ -352,9 +376,32 @@ export function projectRuntimeProgress(stream: Record<string, any>, event: Recor
     status === 'completed' ||
     status === 'cancelled' ||
     status === 'failed' ||
-    status === 'ambiguous';
+    status === 'ambiguous' ||
+    [
+      'same_stage_no_progress',
+      'no_business_progress_threshold',
+      'prep_stall',
+      'waiting_skill_authorization',
+      'action_not_allowed',
+    ].includes(waitKind);
   if (settled) {
     stream.liveGeneration = false;
+    // task_status 已是 blocked，或 wait_kind 表明护栏已停：统一业务态
+    if (
+      status === 'blocked'
+      || event.type === 'task_blocked'
+      || [
+        'same_stage_no_progress',
+        'no_business_progress_threshold',
+        'prep_stall',
+        'waiting_skill_authorization',
+        'action_not_allowed',
+      ].includes(waitKind)
+    ) {
+      if (stream.taskStatus !== 'completed' && stream.taskStatus !== 'cancelled') {
+        stream.taskStatus = 'blocked';
+      }
+    }
   }
 }
 

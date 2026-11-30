@@ -892,7 +892,11 @@ export async function sendChatMessageStream(
               parsed.type === 'task_completed' ||
               parsed.type === 'task_cancelled' ||
               parsed.type === 'task_blocked' ||
-              parsed.type === 'task_cancelling'
+              parsed.type === 'task_cancelling' ||
+              (parsed.type === 'task_status'
+                && ['blocked', 'completed', 'cancelled', 'failed', 'waiting_approval'].includes(
+                  String(parsed.status || '')
+                ))
             ) {
               applyBusinessTaskStatus(
                 stream,

@@ -174,6 +174,12 @@ def public_progress_view(task) -> Dict[str, Any]:
     elif wait_kind == "same_stage_no_progress":
         wait_label = "同阶段无迁移已停工具"
         label = wait_label
+    elif wait_kind in {"action_not_allowed", "action_denied"}:
+        wait_label = "动作未授权（能力预检未通过）"
+        label = wait_label
+    elif wait_kind in {"browser_oneshot_exhausted", "browser_oneshot_login_blocked"}:
+        wait_label = "浏览器只读回退已结束"
+        label = wait_label
     elif st == "blocked" and unique.get("blocker_code"):
         wait_label = str(unique.get("blocker_code"))
     evidence_summary: Dict[str, Any] = {}

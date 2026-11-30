@@ -115,7 +115,9 @@ const budgetLabel = computed(() => {
   const exp = Number(cfg.expected_business_steps ?? 0);
   const used = Number(cfg.used_tool_actions ?? 0);
   const maxA = Number(cfg.max_tool_actions ?? 0);
-  if (!exp && !maxA) return '';
+  const modelUsed = Number((cfg as { used_model_calls?: number }).used_model_calls ?? 0);
+  const modelMax = Number((cfg as { max_model_calls?: number }).max_model_calls ?? 0);
+  if (!exp && !maxA && !modelMax) return '';
   const phase =
     cfg.phase_label ||
     (cfg.progress_phase === 'tool_prep'
@@ -123,7 +125,10 @@ const budgetLabel = computed(() => {
       : done <= 0 && used > 0
         ? '工具准备/权限检查'
         : '');
-  const core = `业务 ${done}/${exp || '—'} · 工具 ${used}/${maxA || '—'}`;
+  const bits = [`业务检查点 ${done}/${exp || '—'}`];
+  if (maxA || used) bits.push(`工具调用 ${used}/${maxA || '—'}`);
+  if (modelMax || modelUsed) bits.push(`模型步骤 ${modelUsed}/${modelMax || '—'}`);
+  const core = bits.join(' · ');
   return phase ? `${phase} · ${core}` : core;
 });
 
@@ -140,13 +145,30 @@ const statusLabel = computed(() => {
   const wait = String(
     props.effectiveConfig?.wait_label || props.acceptance?.wait_label || '',
   );
+  const waitKind = String(
+    props.effectiveConfig?.wait_kind || props.acceptance?.wait_kind || '',
+  );
   if (s === 'completed' || s === 'task_completed') return props.acceptance?.test_result === 'failed' ? '已交付 · 用例未通过' : '已完成';
   if ((s === 'blocked' || s === 'task_blocked') && wait) return wait;
   if (s === 'blocked' || s === 'task_blocked') return '未完全完成';
+  // 护栏已停但业务态尚未翻到 blocked：仍展示等待文案，避免假「执行中」
+  if (
+    wait
+    && [
+      'same_stage_no_progress',
+      'no_business_progress_threshold',
+      'prep_stall',
+      'waiting_skill_authorization',
+      'action_not_allowed',
+      'fetch_conditions_stall',
+    ].includes(waitKind)
+  ) {
+    return wait;
+  }
   if (s === 'cancelling') return '取消中';
   if (s === 'cancelled') return '已取消';
   if (s === 'failed') return '失败';
-  if (s === 'awaiting_approval') return '等待确认';
+  if (s === 'awaiting_approval' || s === 'waiting_approval') return '等待确认';
   return '执行中';
 });
 

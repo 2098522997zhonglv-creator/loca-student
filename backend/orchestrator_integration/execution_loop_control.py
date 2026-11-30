@@ -48,10 +48,13 @@ _PREP_COMMAND_RE = re.compile(
 _ROOT_CAUSE_PRIORITY = {
     "waiting_skill_authorization": 100,
     "skill_not_authorized": 100,
+    "action_not_allowed": 95,
+    "action_denied": 95,
     "missing_capability": 90,
     "missing_environment": 90,
     "executor_bind_mismatch": 90,
     "fetch_conditions_stall": 40,
+    "browser_oneshot_exhausted": 30,
     "no_business_progress_threshold": 10,
 }
 _STOP_CONDITION_CODES = frozenset(
@@ -59,6 +62,10 @@ _STOP_CONDITION_CODES = frozenset(
         "no_business_progress_threshold",
         "fetch_conditions_stall",
         "identical_failure_cap",
+        "browser_oneshot_exhausted",
+        "browser_oneshot_login_blocked",
+        "same_stage_no_progress",
+        "prep_stall",
     }
 )
 
@@ -823,6 +830,206 @@ def mark_business_progress(task) -> None:
     _save_facts(task, facts)
 
 
+# 无 UI 用例时浏览器只读回退：最多 N 次发现/导航尝试
+BROWSER_ONESHOT_MAX_ATTEMPTS = 4
+
+
+def ensure_browser_oneshot_plan(task) -> Dict[str, Any]:
+    """无结构化 UI 用例时写入一次性只读回退计划。"""
+    if task is None:
+        return {}
+    facts = _facts(task)
+    plan = dict(facts.get("browser_oneshot") or {})
+    if plan.get("active"):
+        return plan
+    disc = dict(facts.get("discovery_evidence") or {})
+    entry = (
+        str(facts.get("entry_url") or "")
+        or str(facts.get("env_base_url") or "")
+        or ((disc.get("urls") or [""])[0] if disc.get("urls") else "")
+    )
+    plan = {
+        "active": True,
+        "mode": "readonly_reachability",
+        "max_attempts": BROWSER_ONESHOT_MAX_ATTEMPTS,
+        "attempts": 0,
+        "entry_url": entry,
+        "allowed_actions": ["navigate"],
+        "denied_actions": [
+            "login",
+            "add_to_cart",
+            "submit_order",
+            "pay",
+            "upload",
+            "save",
+            "edit",
+            "publish",
+            "delete",
+        ],
+        "done_checks": [
+            "确定分支入口 URL",
+            "有限只读打开页面",
+            "记录可达性/URL/截图引用",
+        ],
+        "created_at": timezone.now().isoformat(),
+    }
+    facts["browser_oneshot"] = plan
+    if facts.get("query_outcome") in {
+        "browser_fallback",
+        "temp_browser_script",
+        "ad_hoc_browser",
+    }:
+        facts["progress_phase"] = "business_exec"
+    _save_facts(task, facts)
+    return plan
+
+
+def note_browser_oneshot_attempt(
+    task,
+    *,
+    skill_name: str = "",
+    command: str = "",
+    status: str = "",
+    summary: str = "",
+) -> Dict[str, Any]:
+    """回退路径计数；超限或登录墙 → 明确 blocked，禁止继续重复发现。"""
+    if task is None:
+        return {"ok": True}
+    facts = _facts(task)
+    plan = dict(facts.get("browser_oneshot") or {})
+    if not plan.get("active"):
+        return {"ok": True}
+    attempts = int(plan.get("attempts") or 0) + 1
+    plan["attempts"] = attempts
+    plan["last_skill"] = skill_name
+    plan["last_summary"] = (summary or "")[:200]
+    facts["browser_oneshot"] = plan
+    _save_facts(task, facts)
+
+    auth = dict(getattr(task, "auth_scope", None) or {})
+    allow = {str(a) for a in (auth.get("allow_actions") or [])}
+    deny = {str(a) for a in (auth.get("deny_actions") or [])}
+    from orchestrator_integration.action_auth import infer_actions_from_command
+
+    inferred = infer_actions_from_command(command or "")
+    if "login" in inferred and (
+        "login" in deny or (allow and "login" not in allow and "*" not in allow)
+    ):
+        return {
+            "ok": False,
+            "block": True,
+            "blocker_code": "action_not_allowed",
+            "wait_kind": "action_not_allowed",
+            "root_cause": "action_not_allowed",
+            "stop_condition": "browser_oneshot_login_blocked",
+            "reasons": [
+                "只读回退路径需要登录，但 login 不在 allow_actions / 已在 deny 中。",
+                "能力预检未通过：区分只读导航与登录；缺少登录授权时应尽早阻塞。",
+                f"已尝试 {attempts}/{plan.get('max_attempts') or BROWSER_ONESHOT_MAX_ATTEMPTS} 次。",
+            ],
+            "recovery": (
+                "若必须登录才能核验：明确授权 login（仍可 deny 写操作）后「继续」；"
+                "若坚持只读且页面需登录：结束该路径并记录「登录墙不可达」。"
+            ),
+        }
+    if attempts >= int(plan.get("max_attempts") or BROWSER_ONESHOT_MAX_ATTEMPTS):
+        return {
+            "ok": False,
+            "block": True,
+            "blocker_code": "no_business_progress_threshold",
+            "wait_kind": "browser_oneshot_exhausted",
+            "stop_condition": "browser_oneshot_exhausted",
+            "reasons": [
+                f"无 UI 用例浏览器只读回退已尝试 {attempts} 次仍未完成页面可达性核验。",
+                "回退路径应为一次性：确定入口 → 有限只读访问 → 记录证据或明确阻塞。",
+                "禁止继续重复 knowledge_search / 读说明 / 发现空转。",
+            ],
+            "recovery": (
+                "提供可匿名访问的商品详情 URL，或授权必要只读登录后「继续」；"
+                "否则本检查点记为 blocked（页面不可达/缺证据）。"
+            ),
+        }
+    return {"ok": True, "attempts": attempts}
+
+
+def preflight_stage_capabilities(
+    task,
+    *,
+    stage_id: str = "",
+    skill_name: str = "",
+    command: str = "",
+) -> Dict[str, Any]:
+    """阶段入口能力/授权预检：缺能力尽早 blocked，避免烧多轮工具。"""
+    if task is None:
+        return {"ok": True}
+    stage = str(stage_id or getattr(task, "current_stage", "") or "")
+    if stage not in {"run_or_browser", "check_executable", "execute", "execute_testcase"}:
+        return {"ok": True}
+    facts = _facts(task)
+    if facts.get("query_outcome") in {
+        "browser_fallback",
+        "temp_browser_script",
+        "ad_hoc_browser",
+    }:
+        ensure_browser_oneshot_plan(task)
+    auth = dict(getattr(task, "auth_scope", None) or {})
+    allow = {str(a) for a in (auth.get("allow_actions") or []) if a}
+    deny = {str(a) for a in (auth.get("deny_actions") or []) if a}
+    from orchestrator_integration.action_auth import (
+        check_auth_actions,
+        infer_actions_from_command,
+    )
+
+    inferred = infer_actions_from_command(command or "")
+    if inferred:
+        verdict = check_auth_actions(
+            command=command or "",
+            skill_name=skill_name or "",
+            auth_scope=auth,
+            claimed_actions=list(inferred),
+        )
+        if not verdict.get("ok"):
+            return {
+                "ok": False,
+                "block": True,
+                "blocker_code": str(
+                    verdict.get("error_code") or "action_not_allowed"
+                ),
+                "wait_kind": str(verdict.get("error_code") or "action_not_allowed"),
+                "root_cause": str(verdict.get("error_code") or "action_not_allowed"),
+                "reasons": [
+                    str(verdict.get("message") or "动作未授权"),
+                    f"阶段 {stage} 预检失败：所需动作 {sorted(inferred)}；"
+                    f"allow={sorted(allow) or '∅'} deny={sorted(deny) or '∅'}。",
+                    "请在启动浏览器核验前完成能力与授权交集检查。",
+                ],
+                "recovery": (
+                    "扩大 allow_actions 覆盖所需动作，或改写命令为已授权的只读导航；"
+                    "单发「继续」不会放行未授权动作。"
+                ),
+                "auth": verdict,
+            }
+    # 浏览器技能未挂载
+    if (skill_name or "") in {"playwright-skill", "playwright-cli", "browser-use"}:
+        live = authorized_skill_names(task)
+        if skill_name and skill_name not in live and live:
+            # live 非空但缺该 skill → 授权缺口
+            return {
+                "ok": False,
+                "block": True,
+                "blocker_code": "waiting_skill_authorization",
+                "wait_kind": "waiting_skill_authorization",
+                "skill_name": skill_name,
+                "reasons": [
+                    f"阶段 {stage} 需要 Skill「{skill_name}」，当前未授权。",
+                ],
+                "recovery": (
+                    f"先 request_tool_expansion(skill_name={skill_name}) 获批后再续跑。"
+                ),
+            }
+    return {"ok": True}
+
+
 def try_reuse_readonly_inspect(task, browser_plan: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """同一 URL 的 inspect_form 结果未变时复用，避免续跑重复烧预算。"""
     if task is None or not isinstance(browser_plan, dict):
@@ -1399,6 +1606,8 @@ def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
         "no_business_progress_threshold",
         "fetch_conditions_stall",
         "identical_failure_cap",
+        "action_not_allowed",
+        "action_denied",
     }:
         try:
             facts = _facts(task)

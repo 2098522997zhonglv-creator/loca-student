@@ -528,6 +528,42 @@ def create_knowledge_tool(
                 (query or "")[:50],
             )
 
+            # 同任务复用已确认检索：无新信息时不重复查
+            try:
+                import hashlib
+
+                from orchestrator_integration.telemetry_context import (
+                    get_telemetry_context,
+                )
+
+                ctx = get_telemetry_context()
+                tid = getattr(ctx, "runtime_task_id", None)
+                if tid:
+                    from orchestrator_integration.models import AgentTask
+
+                    task = AgentTask.objects.filter(pk=tid).first()
+                    if task is not None:
+                        qkey = hashlib.sha1(
+                            f"{knowledge_base_id}|{(query or '').strip().lower()}".encode(
+                                "utf-8"
+                            )
+                        ).hexdigest()[:16]
+                        facts = dict(task.facts or {})
+                        cache = dict(facts.get("knowledge_search_cache") or {})
+                        hit = cache.get(qkey)
+                        if isinstance(hit, dict) and hit.get("text"):
+                            logger.info(
+                                "知识库缓存命中 kb=%s qkey=%s",
+                                knowledge_base_id,
+                                qkey,
+                            )
+                            return (
+                                "【复用本任务已确认检索，未重复查询】\n"
+                                + str(hit.get("text") or "")
+                            )
+            except Exception as cache_err:
+                logger.debug("knowledge_search cache lookup skipped: %s", cache_err)
+
             # 获取知识库
             knowledge_base = KnowledgeBase.objects.get(id=knowledge_base_id)
             service = KnowledgeBaseService(knowledge_base)
@@ -604,6 +640,61 @@ def create_knowledge_tool(
 
             result_text = "\n\n".join(formatted_results)
             logger.info(f"知识库工具返回 {len(search_results)} 个结果")
+
+            try:
+                import hashlib
+                from django.utils import timezone as _tz
+
+                from orchestrator_integration.telemetry_context import (
+                    get_telemetry_context,
+                )
+
+                ctx = get_telemetry_context()
+                tid = getattr(ctx, "runtime_task_id", None)
+                if tid and result_text:
+                    from orchestrator_integration.models import AgentTask
+
+                    task = AgentTask.objects.filter(pk=tid).first()
+                    if task is not None:
+                        qkey = hashlib.sha1(
+                            f"{knowledge_base_id}|{(query or '').strip().lower()}".encode(
+                                "utf-8"
+                            )
+                        ).hexdigest()[:16]
+                        facts = dict(task.facts or {})
+                        cache = dict(facts.get("knowledge_search_cache") or {})
+                        cache[qkey] = {
+                            "query": (query or "")[:200],
+                            "text": result_text[:8000],
+                            "updated_at": _tz.now().isoformat(),
+                        }
+                        # 控制缓存体积
+                        if len(cache) > 20:
+                            for k in list(cache.keys())[: len(cache) - 20]:
+                                cache.pop(k, None)
+                        facts["knowledge_search_cache"] = cache
+                        # 入口 URL 入账（供检查点证据）
+                        try:
+                            from orchestrator_integration.execute_flow_guard import (
+                                absorb_discovery_into_facts,
+                            )
+
+                            facts = absorb_discovery_into_facts(
+                                facts,
+                                result_text,
+                                skill_name="knowledge_search",
+                                command=f"knowledge_search:{query}",
+                                stage_id=str(
+                                    getattr(task, "current_stage", "") or ""
+                                ),
+                            )
+                        except Exception:
+                            pass
+                        AgentTask.objects.filter(pk=task.pk).update(facts=facts)
+            except Exception as cache_write_err:
+                logger.debug(
+                    "knowledge_search cache write skipped: %s", cache_write_err
+                )
 
             return result_text
 

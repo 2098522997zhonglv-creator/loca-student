@@ -824,6 +824,50 @@ def _tool_result_sse_events(
             "step": step_count,
         }
     ]
+    # 执行循环护栏已落 blocked：同轮立刻推 task_blocked，避免 UI 仍显示「执行中」
+    try:
+        blob = content if isinstance(content, str) else str(content or "")
+        if "loop_guard" in blob or "【执行循环护栏】" in blob:
+            import json as _json_lg
+
+            lg = None
+            try:
+                parsed_lg = _json_lg.loads(blob) if blob.lstrip().startswith("{") else None
+                if isinstance(parsed_lg, dict):
+                    lg = parsed_lg.get("loop_guard") or (
+                        (parsed_lg.get("data") or {}).get("loop_guard")
+                        if isinstance(parsed_lg.get("data"), dict)
+                        else None
+                    )
+            except Exception:
+                lg = None
+            if isinstance(lg, dict) and (
+                lg.get("block") or lg.get("blocker_code")
+            ):
+                events.append(
+                    {
+                        "type": "task_blocked",
+                        "status": "blocked",
+                        "acceptance": {
+                            "unique_blocker_code": lg.get("blocker_code") or "",
+                            "wait_kind": lg.get("wait_kind") or "",
+                            "stop_condition": lg.get("stop_condition") or "",
+                            "reasons": list(lg.get("reasons") or [])[:6],
+                            "recovery": lg.get("recovery") or "",
+                            "root_cause": lg.get("root_cause")
+                            or lg.get("blocker_code")
+                            or "",
+                            "tool_call_summary": lg.get("tool_call_summary") or {},
+                            "loop_guard": lg.get("loop_guard") or {},
+                        },
+                        "message_kind": "progress",
+                        "payload": {
+                            "hint": "执行循环护栏已停止本轮；请按恢复条件处理后「继续」。",
+                        },
+                    }
+                )
+    except Exception:
+        pass
     confirmation = parse_needs_confirmation(content)
     if not confirmation:
         return events, False
@@ -4044,6 +4088,8 @@ class AgentLoopStreamAPIView(View):
                                                         "status",
                                                         "facts",
                                                         "public_task_id",
+                                                        "acceptance",
+                                                        "current_stage",
                                                     ]
                                                 )
                                                 _hf = dict(
@@ -4095,6 +4141,47 @@ class AgentLoopStreamAPIView(View):
                                                         ),
                                                     )
                                                     interrupt_detected = True
+                                                    # 同轮立刻推 blocked，避免页面卡在「执行中」
+                                                    try:
+                                                        from orchestrator_integration.runtime_progress import (
+                                                            progress_event as _pe_halt,
+                                                        )
+
+                                                        yield create_sse_data(
+                                                            await sync_to_async(
+                                                                _pe_halt
+                                                            )(_halt_task.pk)
+                                                        )
+                                                        _acc_halt = dict(
+                                                            getattr(
+                                                                _halt_task,
+                                                                "acceptance",
+                                                                None,
+                                                            )
+                                                            or {}
+                                                        )
+                                                        yield create_sse_data(
+                                                            {
+                                                                "type": "task_blocked",
+                                                                "task_id": getattr(
+                                                                    _halt_task,
+                                                                    "public_task_id",
+                                                                    "",
+                                                                )
+                                                                or str(
+                                                                    getattr(
+                                                                        _halt_task,
+                                                                        "pk",
+                                                                        "",
+                                                                    )
+                                                                ),
+                                                                "status": "blocked",
+                                                                "acceptance": _acc_halt,
+                                                                "message_kind": "progress",
+                                                            }
+                                                        )
+                                                    except Exception:
+                                                        pass
                                         except Exception as _halt_err:
                                             logger.debug(
                                                 "auth/progress halt check skipped: %s",

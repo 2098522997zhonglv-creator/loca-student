@@ -278,5 +278,47 @@ class QueryCasesBrowserFallback(SimpleTestCase):
         )
 
 
+class ReadonlyAuthAndOneshot(SimpleTestCase):
+    def test_infer_auth_scope_readonly_denies_login_and_writes(self):
+        from orchestrator_integration.stage_plan import infer_auth_scope
+
+        scope = infer_auth_scope(
+            "针对 test-product-produce-1112 抽样验收一个真实常规品，"
+            "只读核验；禁止保存、编辑提交、发布、删除、加购、下单和支付。"
+        )
+        self.assertIn("navigate", scope.get("allow_actions") or [])
+        deny = set(scope.get("deny_actions") or [])
+        for a in ("login", "add_to_cart", "submit_order", "pay", "save", "edit"):
+            self.assertIn(a, deny, msg=f"missing deny {a}: {deny}")
+
+    def test_browser_oneshot_blocks_login_when_denied(self):
+        from orchestrator_integration.execution_loop_control import (
+            ensure_browser_oneshot_plan,
+            note_browser_oneshot_attempt,
+        )
+
+        task = MagicMock()
+        task.pk = 42
+        task.current_stage = "run_or_browser"
+        task.auth_scope = {
+            "allow_actions": ["navigate"],
+            "deny_actions": ["login", "add_to_cart", "submit_order", "pay"],
+        }
+        task.facts = {
+            "query_outcome": "browser_fallback",
+            "entry_url": "https://ps-local-test.example/shop",
+        }
+        ensure_browser_oneshot_plan(task)
+        out = note_browser_oneshot_attempt(
+            task,
+            skill_name="playwright-skill",
+            command="page.fill('#user'); page.click('登录')",
+            status="failed",
+            summary="action_not_allowed login",
+        )
+        self.assertTrue(out.get("block"), msg=out)
+        self.assertEqual(out.get("blocker_code"), "action_not_allowed")
+
+
 if __name__ == "__main__":
     unittest.main()

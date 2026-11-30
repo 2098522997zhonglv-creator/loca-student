@@ -393,12 +393,16 @@ def orch_node_acceptance(
                 ids = dict(ids)
                 ids.setdefault("source_type", "temp_browser_script")
                 ids.setdefault("query_outcome", "browser_fallback")
+                # 标记一次性只读回退，供推进后预检使用
+                if isinstance(facts, dict):
+                    facts["query_outcome"] = facts.get("query_outcome") or "browser_fallback"
                 return {
                     "ok": True,
                     "reason": "browser_fallback",
                     "stage_id": sid,
                     "ids": ids,
                     "next_hint": "run_or_browser",
+                    "browser_oneshot": True,
                 }
         except Exception:
             pass
@@ -868,6 +872,27 @@ def advance_orchestrator_on_task(
     facts["task_plan"] = plan.to_dict()
     facts["strategy_version"] = STRATEGY_VERSION
     facts["activated_fallbacks"] = sorted(activated | set(mount.activated_fallbacks))
+    # 无 UI 用例 → 浏览器只读回退：推进时激活一次性计划
+    if (
+        (verdict.get("browser_oneshot") or verdict.get("reason") == "browser_fallback")
+        and not failed
+    ):
+        facts["query_outcome"] = facts.get("query_outcome") or "browser_fallback"
+        try:
+            from orchestrator_integration.execution_loop_control import (
+                ensure_browser_oneshot_plan,
+            )
+
+            task.facts = facts
+            ensure_browser_oneshot_plan(task)
+            facts = dict(task.facts or facts)
+        except Exception:
+            facts["browser_oneshot"] = {
+                "active": True,
+                "mode": "readonly_reachability",
+                "attempts": 0,
+                "max_attempts": 4,
+            }
     completed = set(facts.get("completed_stage_ids") or [])
     if from_id and (verdict.get("ok") or force) and not failed:
         completed.add(from_id)

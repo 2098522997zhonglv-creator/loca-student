@@ -337,6 +337,41 @@ def infer_auth_scope(message: str) -> Dict[str, Any]:
     text = message or ""
     allow = []
     deny = []
+    # 只读验收 / 禁止写入：明确 allow navigate，deny 登录与写操作
+    readonly_goal = any(
+        k in text
+        for k in (
+            "只读",
+            "禁止保存",
+            "禁止编辑",
+            "禁止发布",
+            "禁止删除",
+            "禁止加购",
+            "禁止下单",
+            "禁止支付",
+            "不要登录",
+            "禁止登录",
+            "不登录",
+            "勿登录",
+            "抽样验收",
+            "页面核验",
+            "只读浏览器",
+        )
+    )
+    if readonly_goal:
+        allow.append("navigate")
+        for d in (
+            "login",
+            "add_to_cart",
+            "submit_order",
+            "pay",
+            "upload",
+            "save",
+            "edit",
+            "publish",
+            "delete",
+        ):
+            deny.append(d)
     if any(
         k in text
         for k in (
@@ -348,9 +383,11 @@ def infer_auth_scope(message: str) -> Dict[str, Any]:
             "add to cart",
             "add_to_cart",
         )
-    ):
+    ) and "禁止加购" not in text and "不要加购" not in text:
         allow.append("add_to_cart")
-    if any(k in text for k in ("上传", "传图", "Upload Photo", "upload")):
+    if any(k in text for k in ("上传", "传图", "Upload Photo", "upload")) and not any(
+        k in text for k in ("禁止上传", "不要上传", "勿上传")
+    ):
         allow.append("upload")
     requires_wysiwyg = any(
         k in text
@@ -390,10 +427,24 @@ def infer_auth_scope(message: str) -> Dict[str, Any]:
         k in text for k in ("不要支付", "不需要支付", "不支付", "禁止支付", "勿支付",
                             "不付款", "不要付款", "禁止付款", "勿付款")
     )
+    deny_login = any(
+        k in text
+        for k in ("不要登录", "禁止登录", "不登录", "勿登录", "无需登录", "只读")
+    )
     if deny_order:
         deny.append("submit_order")
     if deny_pay:
         deny.append("pay")
+    if deny_login:
+        deny.append("login")
+    if any(k in text for k in ("禁止保存", "不要保存", "勿保存")):
+        deny.append("save")
+    if any(k in text for k in ("禁止发布", "不要发布", "勿发布")):
+        deny.append("publish")
+    if any(k in text for k in ("禁止删除", "不要删除", "勿删除")):
+        deny.append("delete")
+    if any(k in text for k in ("禁止编辑", "不要编辑", "勿编辑", "禁止编辑提交")):
+        deny.append("edit")
     # R06：按动作局部语义；「不要支付」不得吞掉明确「提交订单」授权
     def _action_locally_denied(action_terms: tuple[str, ...]) -> bool:
         for term in action_terms:

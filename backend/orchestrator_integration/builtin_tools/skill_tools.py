@@ -993,6 +993,34 @@ def _finalize_skill_result(
                             summary=str(tr.summary or "")[:400],
                             advanced_stage=_adv,
                         )
+                        # 无 UI 用例浏览器回退：一次性路径计数
+                        try:
+                            from orchestrator_integration.execution_loop_control import (
+                                note_browser_oneshot_attempt,
+                            )
+
+                            if str(
+                                getattr(_tloop, "current_stage", "") or ""
+                            ) in {
+                                "run_or_browser",
+                                "check_executable",
+                                "execute",
+                            } or (skill_name or "") in {
+                                "playwright-skill",
+                                "playwright-cli",
+                                "browser-use",
+                            }:
+                                _one = note_browser_oneshot_attempt(
+                                    _tloop,
+                                    skill_name=skill_name or "",
+                                    command=command or "",
+                                    status=tr.status or "",
+                                    summary=str(tr.summary or "")[:200],
+                                )
+                                if _one.get("block") and not _outcome.get("block"):
+                                    _outcome = _one
+                        except Exception:
+                            pass
                         if _outcome.get("block"):
                             apply_loop_block(_tloop, _outcome)
                             tr.data = dict(tr.data or {})
@@ -1909,6 +1937,47 @@ def get_skill_tools(
                             },
                             ensure_ascii=False,
                         )
+                    # 阶段能力预检（浏览器核验前尽早暴露 login 等缺口）
+                    try:
+                        from orchestrator_integration.execution_loop_control import (
+                            apply_loop_block as _alb_pref,
+                            preflight_stage_capabilities,
+                        )
+
+                        _pref = preflight_stage_capabilities(
+                            _task,
+                            stage_id=str(
+                                getattr(ctx, "current_stage", "")
+                                or getattr(_task, "current_stage", "")
+                                or ""
+                            ),
+                            skill_name=skill_name or "",
+                            command=command or "",
+                        )
+                        if _pref.get("block"):
+                            _alb_pref(_task, _pref)
+                            return _json.dumps(
+                                {
+                                    "status": "blocked",
+                                    "execution_status": "blocked",
+                                    "reason": _pref.get("blocker_code")
+                                    or "action_not_allowed",
+                                    "root_cause": _pref.get("root_cause")
+                                    or _pref.get("blocker_code")
+                                    or "",
+                                    "retryable": False,
+                                    "summary": "；".join(
+                                        _pref.get("reasons") or []
+                                    )[:400]
+                                    or "阶段能力预检未通过",
+                                    "recovery": _pref.get("recovery") or "",
+                                    "loop_guard": _pref,
+                                    "converge": True,
+                                },
+                                ensure_ascii=False,
+                            )
+                    except Exception as _pref_err:
+                        logger.debug("stage capability preflight skipped: %s", _pref_err)
                     _auth = authorize_tool_call(
                         auth_scope=getattr(_task, "auth_scope", None) or {},
                         skill_name=skill_name or "",
@@ -1922,17 +1991,49 @@ def get_skill_tools(
                             getattr(_task, "pk", None),
                             _auth.get("error_code"),
                         )
+                        try:
+                            from orchestrator_integration.execution_loop_control import (
+                                apply_loop_block as _alb_auth,
+                            )
+
+                            _alb_auth(
+                                _task,
+                                {
+                                    "ok": False,
+                                    "block": True,
+                                    "blocker_code": _auth.get("error_code")
+                                    or "action_not_allowed",
+                                    "wait_kind": _auth.get("error_code")
+                                    or "action_not_allowed",
+                                    "root_cause": _auth.get("error_code")
+                                    or "action_not_allowed",
+                                    "reasons": [
+                                        _auth.get("message") or "动作未授权，禁止执行"
+                                    ],
+                                    "recovery": _auth.get("recovery") or "",
+                                },
+                            )
+                        except Exception:
+                            pass
                         return _json.dumps(
                             {
                                 "status": "blocked",
                                 "execution_status": "blocked",
                                 "reason": _auth.get("error_code") or "auth_denied",
+                                "root_cause": _auth.get("error_code")
+                                or "action_not_allowed",
                                 "retryable": False,
                                 "summary": _auth.get("message")
                                 or "动作未授权，禁止执行",
                                 "recovery": _auth.get("recovery") or "",
                                 "risk": _auth.get("risk") or {},
                                 "auth": _auth.get("auth") or {},
+                                "loop_guard": {
+                                    "block": True,
+                                    "blocker_code": _auth.get("error_code")
+                                    or "action_not_allowed",
+                                },
+                                "converge": True,
                             },
                             ensure_ascii=False,
                         )
