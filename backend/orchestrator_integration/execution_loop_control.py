@@ -634,3 +634,158 @@ def block_skill_not_authorized(
         },
     }
     return apply_loop_block(task, decision)
+
+
+def attempt_blocker_recovery(
+    task,
+    *,
+    tool_results: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """用户「继续」时按唯一阻塞码尝试真实恢复。
+
+    - 不得仅凭「继续」把 blocked 改成 running 却不改阶段
+    - fetch_conditions_stall：有证据且授权齐全 → 真正推进到 check_executable
+    - waiting_skill_authorization：保持 blocked，说明缺哪个 Skill
+    - 恢复成功才清 unique_blocker，并返回 advanced/stage 事实
+    """
+    if task is None:
+        return {"ok": False, "action": "none"}
+    facts = _facts(task)
+    unique = dict(facts.get("unique_blocker") or {})
+    code = str(unique.get("blocker_code") or "")
+    stage = str(getattr(task, "current_stage", "") or "")
+
+    if code == "waiting_skill_authorization":
+        skill = str(unique.get("skill_name") or "").strip()
+        missing = missing_skills_for_stage(task, "check_executable") or (
+            [skill] if skill else []
+        )
+        live = authorized_skill_names(task)
+        still = [s for s in missing if s not in live]
+        if still:
+            return {
+                "ok": False,
+                "action": "keep_blocked",
+                "blocker_code": "waiting_skill_authorization",
+                "stage": stage,
+                "advanced": False,
+                "message": (
+                    f"仍缺 Skill 授权：{', '.join(still)}。"
+                    "阶段未变化；发送「继续」不会自动放行。"
+                    f"请先 request_tool_expansion(skill_name={still[0]})。"
+                ),
+                "recovery": (
+                    f"request_tool_expansion(skill_name={still[0]}) 获批后再继续；"
+                    "服务端不会在未授权时把阶段切到 check_executable。"
+                ),
+            }
+        # 授权已补齐：允许尝试阶段推进
+        code = "fetch_conditions_stall"
+
+    if stage == "fetch_conditions" or code in {
+        "fetch_conditions_stall",
+        "no_business_progress_threshold",
+    }:
+        exit_decision = evaluate_stage_exit_fetch_conditions(
+            task, tool_results=tool_results
+        )
+        if exit_decision.get("advance"):
+            try:
+                from orchestrator_integration.task_orchestrator.node_runtime import (
+                    advance_orchestrator_on_task,
+                )
+
+                advanced = advance_orchestrator_on_task(
+                    task,
+                    tool_results=list(tool_results or [])
+                    + ["entry_url recovery continue"],
+                )
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "action": "keep_blocked",
+                    "blocker_code": code or "fetch_conditions_stall",
+                    "stage": stage,
+                    "advanced": False,
+                    "message": f"尝试转入 check_executable 失败：{exc}",
+                }
+            if advanced.get("advanced"):
+                facts = _facts(task)
+                facts.pop("unique_blocker", None)
+                facts["tools_since_business_progress"] = 0
+                _save_facts(task, facts)
+                try:
+                    type(task).objects.filter(pk=task.pk).update(status="running")
+                    task.status = "running"
+                except Exception:
+                    pass
+                new_stage = str(
+                    advanced.get("current_stage")
+                    or getattr(task, "current_stage", "")
+                    or ""
+                )
+                return {
+                    "ok": True,
+                    "action": "advanced",
+                    "advanced": True,
+                    "from_stage": stage,
+                    "stage": new_stage,
+                    "blocker_code": "",
+                    "message": (
+                        f"已从 {stage} 真实推进到 {new_stage}；"
+                        "业务进度仅在检查点有证据后递增。"
+                    ),
+                }
+            return {
+                "ok": False,
+                "action": "keep_blocked",
+                "blocker_code": code or "fetch_conditions_stall",
+                "stage": stage,
+                "advanced": False,
+                "message": (
+                    "未能切换阶段：编排未接受推进。"
+                    f"当前仍为 {stage}，业务进度未变。"
+                ),
+            }
+        if exit_decision.get("block"):
+            apply_loop_block(task, exit_decision)
+            return {
+                "ok": False,
+                "action": "keep_blocked",
+                "blocker_code": exit_decision.get("blocker_code") or code,
+                "stage": stage,
+                "advanced": False,
+                "message": "；".join(exit_decision.get("reasons") or [])
+                or "阻塞条件未解除，阶段未变化。",
+                "recovery": exit_decision.get("recovery") or "",
+            }
+        return {
+            "ok": False,
+            "action": "keep_blocked",
+            "blocker_code": code or "fetch_conditions_stall",
+            "stage": stage,
+            "advanced": False,
+            "message": (
+                f"仍停在 {stage}：尚未取得可转入下一阶段的入口证据，"
+                "也未发生阶段切换。仅发送「继续」不会放行。"
+            ),
+            "recovery": (
+                "补齐入口 URL/规则证据，或修复环境/Skill 授权缺口后再继续；"
+                "服务端只会在证据+授权齐全时把阶段切到 check_executable。"
+            ),
+        }
+
+    if code:
+        return {
+            "ok": False,
+            "action": "keep_blocked",
+            "blocker_code": code,
+            "stage": stage,
+            "advanced": False,
+            "message": (
+                f"阻塞码 {code} 未自动解除；当前阶段 {stage or '(无)'}。"
+                "发送「继续」不会假装已恢复。"
+            ),
+            "recovery": str(unique.get("recovery") or ""),
+        }
+    return {"ok": True, "action": "no_blocker", "advanced": False, "stage": stage}

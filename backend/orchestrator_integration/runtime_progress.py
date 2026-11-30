@@ -250,6 +250,14 @@ def progress_event(task_id):
     task = AgentTask.objects.get(pk=task_id)
     budget = task.budget or {}
     view = public_progress_view(task)
+    acceptance = dict(task.acceptance or {})
+    if view.get("wait_label") and not acceptance.get("wait_label"):
+        acceptance["wait_label"] = view.get("wait_label")
+    if view.get("wait_kind") and not acceptance.get("wait_kind"):
+        acceptance["wait_kind"] = view.get("wait_kind")
+    unique = dict((task.facts or {}).get("unique_blocker") or {})
+    if unique.get("recovery") and not acceptance.get("recovery"):
+        acceptance["recovery"] = unique.get("recovery")
     return {
         "type": "task_status",
         "task_id": task.public_task_id or str(task.pk),
@@ -257,20 +265,28 @@ def progress_event(task_id):
         "payload": {
             "stage": task.current_stage,
             "stage_plan": task.stage_plan,
-            "acceptance": task.acceptance,
+            "acceptance": acceptance,
             "progress_view": view,
             "incomplete": view.get("incomplete"),
             "label": view.get("label"),
+            "wait_kind": view.get("wait_kind"),
+            "wait_label": view.get("wait_label"),
         },
         "effective_config": {
-            k: budget.get(k, 0)
-            for k in (
-                "expected_business_steps",
-                "completed_business_steps",
-                "max_tool_actions",
-                "used_tool_actions",
-                "config_version",
-            )
+            **{
+                k: budget.get(k, 0)
+                for k in (
+                    "expected_business_steps",
+                    "completed_business_steps",
+                    "max_tool_actions",
+                    "used_tool_actions",
+                    "config_version",
+                )
+            },
+            "progress_phase": view.get("phase") or "",
+            "phase_label": view.get("phase_label") or "",
+            "wait_kind": view.get("wait_kind") or "",
+            "wait_label": view.get("wait_label") or "",
         },
     }
 

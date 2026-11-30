@@ -137,6 +137,8 @@ interface StreamState {
     response_locale?: string;
     progress_phase?: string;
     phase_label?: string;
+    wait_kind?: string;
+    wait_label?: string;
   };
   /** RC11：任务语言 */
   responseLocale?: string;
@@ -928,6 +930,8 @@ export async function sendChatMessageStream(
                 response_locale: String(eff.response_locale || ''),
                 progress_phase: String(eff.progress_phase || ''),
                 phase_label: String(eff.phase_label || ''),
+                wait_kind: String(eff.wait_kind || ''),
+                wait_label: String(eff.wait_label || ''),
               };
               if (stream.effectiveConfig.response_locale) {
                 stream.responseLocale = stream.effectiveConfig.response_locale;
@@ -1531,6 +1535,8 @@ export function applyTaskSnapshotToStream(
       response_locale: String(eff.response_locale || ''),
       progress_phase: String(eff.progress_phase || ''),
       phase_label: String(eff.phase_label || ''),
+      wait_kind: String(eff.wait_kind || ''),
+      wait_label: String(eff.wait_label || ''),
     };
     if (stream.effectiveConfig.response_locale) {
       stream.responseLocale = stream.effectiveConfig.response_locale;

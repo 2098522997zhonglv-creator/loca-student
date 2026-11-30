@@ -268,3 +268,131 @@ def correction_for_executor_deferral(*, executor_mounted: bool) -> str:
         "更正：本轮没有可用的执行工具，也没有完成业务执行。任务保持未完成；"
         "我不应要求你重新挂载工具或重发任务，需由服务端恢复执行能力后继续。"
     )
+
+
+_INVENTED_BUDGET_GATE = re.compile(
+    r"运行时预算门控|预算门控|budget\s*gate|一律返回|任务已阻塞后.{0,20}返回",
+    re.I,
+)
+_FALSE_CONTINUE_PROMISE = re.compile(
+    r"(?:再发|发送|回复).{0,12}「?继续」?.{0,24}(?:就会|即可|可以|将).{0,24}"
+    r"(?:放行|恢复|推进|继续执行|从第\s*1\s*步)"
+    r"|从第\s*1\s*步(?:接着|继续)跑"
+    r"|不再重复条件检索",
+    re.I,
+)
+
+
+def should_correct_mismatched_block_reply(
+    *,
+    response_text: str,
+    acceptance: Optional[Dict[str, Any]] = None,
+    current_stage: str = "",
+    completed_business_steps: int = 0,
+    expected_business_steps: int = 0,
+) -> bool:
+    """终答与任务卡阻塞事实不一致时需要纠偏。"""
+    text = (response_text or "").strip()
+    if not text:
+        return False
+    acc = acceptance or {}
+    blockers = acc.get("blockers") or []
+    codes = {
+        str((b or {}).get("blocker_code") or "")
+        for b in blockers
+        if isinstance(b, dict)
+    }
+    unique = str(acc.get("unique_blocker_code") or "")
+    if unique:
+        codes.add(unique)
+    if not codes and acc.get("ok") is not False:
+        return False
+    # 编造预算门控，或与卡片阻塞码无关的放行承诺
+    if _INVENTED_BUDGET_GATE.search(text):
+        return True
+    if _FALSE_CONTINUE_PROMISE.search(text):
+        # 若阶段仍停在 fetch_conditions 且业务未推进，承诺无效
+        if (current_stage or "") in {"fetch_conditions", "kb_research", ""}:
+            return True
+        if expected_business_steps > 0 and completed_business_steps <= 0:
+            return True
+    # 卡片是 fetch_conditions_stall，答复却完全不提该码/条件检索停滞
+    if "fetch_conditions_stall" in codes:
+        if "fetch_conditions_stall" not in text and "条件检索" not in text:
+            if _INVENTED_BUDGET_GATE.search(text) or "继续" in text:
+                return True
+    if "waiting_skill_authorization" in codes:
+        if "授权" not in text and "Skill" not in text and "skill" not in text.lower():
+            return True
+    return False
+
+
+def factual_blocked_reply(
+    *,
+    acceptance: Optional[Dict[str, Any]] = None,
+    current_stage: str = "",
+    completed_business_steps: int = 0,
+    expected_business_steps: int = 0,
+    used_tool_actions: int = 0,
+    max_tool_actions: int = 0,
+    unique_blocker: Optional[Dict[str, Any]] = None,
+) -> str:
+    """仅用任务卡事实生成阻塞说明，禁止编造预算门控或未发生的调用。"""
+    acc = acceptance or {}
+    unique = dict(unique_blocker or {})
+    blockers = [
+        b for b in (acc.get("blockers") or []) if isinstance(b, dict)
+    ]
+    code = str(
+        unique.get("blocker_code")
+        or acc.get("unique_blocker_code")
+        or ((blockers[0] or {}).get("blocker_code") if blockers else "")
+        or "blocked"
+    )
+    reasons = [str(r) for r in (acc.get("reasons") or []) if r]
+    if not reasons:
+        reasons = [str(r) for r in (unique.get("reasons") or []) if r]
+    recovery = str(
+        acc.get("recovery") or unique.get("recovery") or ""
+    ).strip()
+    stage = current_stage or "(未知)"
+    biz = (
+        f"{completed_business_steps}/{expected_business_steps}"
+        if expected_business_steps
+        else f"{completed_business_steps}/—"
+    )
+    tools = (
+        f"{used_tool_actions}/{max_tool_actions}"
+        if max_tool_actions
+        else f"{used_tool_actions}/—"
+    )
+    reason_line = "；".join(reasons[:3]) if reasons else "见任务卡阻塞码"
+    lines = [
+        f"任务未推进。阻塞码：{code}。",
+        f"当前阶段仍为 {stage}；业务进度 {biz}；工具 {tools}。",
+        f"原因：{reason_line}。",
+    ]
+    if code == "fetch_conditions_stall":
+        lines.append(
+            "这不是「运行时预算门控」另案；任务卡阻塞码即 fetch_conditions_stall。"
+            "阶段尚未切到 check_executable，也没有业务检查点证据。"
+        )
+        lines.append(
+            "仅发送「继续」不会自动放行。"
+            "服务端只会在入口证据齐全且执行 Skill 已授权时，"
+            "把持久化阶段切到 check_executable；届时业务进度才会变化。"
+        )
+    elif code == "waiting_skill_authorization":
+        skill = str(unique.get("skill_name") or "").strip()
+        skill_bit = f"「{skill}」" if skill else "所需 Skill"
+        lines.append(
+            f"等待 Skill 授权{skill_bit}；检索到资料不能代替授权。"
+            "在扩权完成前阶段不会切换。"
+        )
+    if recovery:
+        lines.append(f"恢复条件：{recovery}")
+    lines.append(
+        "未列出的后续工具调用不得断言为「已一律返回任务已阻塞」；"
+        "以任务卡阶段、阻塞码与业务进度为准。"
+    )
+    return "".join(lines)

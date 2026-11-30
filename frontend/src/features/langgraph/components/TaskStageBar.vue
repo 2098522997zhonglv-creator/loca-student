@@ -19,7 +19,9 @@
         <span class="name">{{ s.stage_id }}</span>
       </li>
     </ol>
+    <p v-if="waitLabel" class="task-stage-bar__wait">{{ waitLabel }}</p>
     <p v-if="blockReason" class="task-stage-bar__block">{{ blockReason }}</p>
+    <p v-if="recoveryHint" class="task-stage-bar__recovery">恢复：{{ recoveryHint }}</p>
     <ul v-if="blockerCodes.length" class="task-stage-bar__codes">
       <li v-for="code in blockerCodes" :key="code">{{ code }}</li>
     </ul>
@@ -45,6 +47,8 @@ export interface EffectiveConfig {
   /** tool_prep = 工具准备/权限检查；business_exec = 业务执行 */
   progress_phase?: string;
   phase_label?: string;
+  wait_kind?: string;
+  wait_label?: string;
 }
 
 const props = defineProps<{
@@ -97,7 +101,11 @@ const statusClass = computed(() => {
 
 const statusLabel = computed(() => {
   const s = props.taskStatus || '';
+  const wait = String(
+    props.effectiveConfig?.wait_label || props.acceptance?.wait_label || '',
+  );
   if (s === 'completed' || s === 'task_completed') return props.acceptance?.test_result === 'failed' ? '已交付 · 用例未通过' : '已完成';
+  if ((s === 'blocked' || s === 'task_blocked') && wait) return wait;
   if (s === 'blocked' || s === 'task_blocked') return '未完全完成';
   if (s === 'cancelling') return '取消中';
   if (s === 'cancelled') return '已取消';
@@ -105,6 +113,10 @@ const statusLabel = computed(() => {
   if (s === 'awaiting_approval') return '等待确认';
   return '执行中';
 });
+
+const waitLabel = computed(() =>
+  String(props.effectiveConfig?.wait_label || props.acceptance?.wait_label || '').trim(),
+);
 
 const blockReason = computed(() => {
   const reasons = props.acceptance?.reasons;
@@ -114,16 +126,23 @@ const blockReason = computed(() => {
   return '';
 });
 
+const recoveryHint = computed(() => {
+  const r = props.acceptance?.recovery;
+  return typeof r === 'string' ? r.trim() : '';
+});
+
 const blockerCodes = computed(() => {
   const blockers = props.acceptance?.blockers;
   if (!Array.isArray(blockers)) return [] as string[];
-  return blockers
+  const codes = blockers
     .map((b) =>
       b && typeof b === 'object' && 'blocker_code' in b
         ? String((b as { blocker_code: string }).blocker_code)
         : ''
     )
     .filter(Boolean);
+  // 同码去重，避免卡片重复列出 fetch_conditions_stall
+  return [...new Set(codes)];
 });
 
 function isDone(stageId: string): boolean {
@@ -177,6 +196,15 @@ function isDone(stageId: string): boolean {
   margin-left: auto;
   color: #64748b;
   font-variant-numeric: tabular-nums;
+}
+.task-stage-bar__wait {
+  margin: 0 0 4px;
+  color: #b45309;
+  font-weight: 600;
+}
+.task-stage-bar__recovery {
+  margin: 0 0 4px;
+  color: #92400e;
 }
 .task-stage-bar__list {
   display: flex;

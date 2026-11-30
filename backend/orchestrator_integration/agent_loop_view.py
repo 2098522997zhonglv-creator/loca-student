@@ -4476,7 +4476,7 @@ class AgentLoopStreamAPIView(View):
                             exc_info=True,
                         )
 
-                # 证据门禁失败：剥离未关联本轮证据的验证性终态表述
+                # 证据门禁失败 / 阻塞答复与任务卡不一致：纠偏终答
                 if (
                     not user_stopped
                     and not interrupt_detected
@@ -4486,6 +4486,8 @@ class AgentLoopStreamAPIView(View):
                     try:
                         from orchestrator_integration.final_response_policy import (
                             correction_for_unverified_delivery,
+                            factual_blocked_reply,
+                            should_correct_mismatched_block_reply,
                             should_correct_unverified_delivery,
                         )
                         from orchestrator_integration.task_state_closure import (
@@ -4502,11 +4504,84 @@ class AgentLoopStreamAPIView(View):
                         _corr_budget_left = (
                             _corr_max <= 0 or _corr_used < _corr_max
                         )
-                        if should_correct_unverified_delivery(
+                        _stage_now = ""
+                        _unique_blk = {}
+                        if _closure_task is not None:
+                            _stage_now = str(
+                                getattr(_closure_task, "current_stage", "") or ""
+                            )
+                            _unique_blk = dict(
+                                (getattr(_closure_task, "facts", None) or {}).get(
+                                    "unique_blocker"
+                                )
+                                or {}
+                            )
+                        _acc_dict = (
+                            acceptance if isinstance(acceptance, dict) else {}
+                        )
+                        _closure_blocked = str(
+                            (closure_result or {}).get("status") or ""
+                        ) == "blocked" or str(
+                            getattr(_closure_task, "status", "") or ""
+                        ) == "blocked"
+                        # 已 blocked：终答必须与任务卡阻塞码/阶段一致（默认纠偏）
+                        if _closure_blocked and (
+                            _unique_blk
+                            or _acc_dict.get("unique_blocker_code")
+                            or should_correct_mismatched_block_reply(
+                                response_text=final_ai_text,
+                                acceptance=_acc_dict,
+                                current_stage=_stage_now,
+                                completed_business_steps=int(
+                                    _biz_snap.get("completed_business_steps") or 0
+                                ),
+                                expected_business_steps=int(
+                                    _biz_snap.get("expected_business_steps") or 0
+                                ),
+                            )
+                        ):
+                            final_response_corrected = True
+                            final_ai_text = factual_blocked_reply(
+                                acceptance=_acc_dict,
+                                current_stage=_stage_now,
+                                completed_business_steps=int(
+                                    _biz_snap.get("completed_business_steps") or 0
+                                ),
+                                expected_business_steps=int(
+                                    _biz_snap.get("expected_business_steps") or 0
+                                ),
+                                used_tool_actions=_corr_used,
+                                max_tool_actions=_corr_max,
+                                unique_blocker=_unique_blk,
+                            )
+                            await _persist_corrected_final_message(
+                                agent,
+                                invoke_config,
+                                original_final_ai_text,
+                                final_ai_text,
+                                "AgentLoopStreamAPI",
+                            )
+                            yield create_sse_data(
+                                {
+                                    "type": "final_answer",
+                                    "content": final_ai_text,
+                                    "response_locale": (
+                                        _response_locale
+                                        if "_response_locale" in locals()
+                                        else "zh-CN"
+                                    ),
+                                }
+                            )
+                            logger.warning(
+                                "AgentLoopStreamAPI: corrected mismatched block reply "
+                                "session=%s code=%s",
+                                session_id,
+                                _unique_blk.get("blocker_code")
+                                or _acc_dict.get("unique_blocker_code"),
+                            )
+                        elif should_correct_unverified_delivery(
                             response_text=final_ai_text,
-                            acceptance=acceptance
-                            if isinstance(acceptance, dict)
-                            else {},
+                            acceptance=_acc_dict,
                             completed_business_steps=int(
                                 _biz_snap.get("completed_business_steps") or 0
                             ),
@@ -4516,9 +4591,7 @@ class AgentLoopStreamAPIView(View):
                         ):
                             final_response_corrected = True
                             final_ai_text = correction_for_unverified_delivery(
-                                acceptance=acceptance
-                                if isinstance(acceptance, dict)
-                                else {},
+                                acceptance=_acc_dict,
                                 completed_business_steps=int(
                                     _biz_snap.get("completed_business_steps") or 0
                                 ),

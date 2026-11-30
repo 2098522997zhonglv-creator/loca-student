@@ -1,0 +1,171 @@
+"""阻塞答复与任务卡对齐；继续时须真实推进或明确不可恢复。"""
+
+from __future__ import annotations
+
+import json
+
+from django.contrib.auth import get_user_model
+from django.test import TestCase
+
+
+class BlockerReplyAlignAcceptance(TestCase):
+    RESULTS = []
+
+    @classmethod
+    def tearDownClass(cls):
+        print("\n===== 阻塞答复对齐验收 =====")
+        for row in cls.RESULTS:
+            print(json.dumps(row, ensure_ascii=False))
+        print("===== END =====\n")
+        super().tearDownClass()
+
+    def _record(self, case_id: str, ok: bool, detail: str):
+        self.RESULTS.append({"case": case_id, "ok": ok, "detail": detail})
+        self.assertTrue(ok, msg=f"{case_id}: {detail}")
+
+    def _task(self, **kwargs):
+        from langgraph_integration.models import ChatSession
+        from orchestrator_integration.models import AgentTask
+
+        User = get_user_model()
+        n = AgentTask.objects.count()
+        user = User.objects.create_user(username=f"bra_{n}", password="x")
+        chat = ChatSession.objects.create(
+            user=user, session_id=f"bra-sess-{n}", title="bra"
+        )
+        defaults = dict(
+            session=chat,
+            user=user,
+            public_task_id=f"bra{n:08d}",
+            goal="常规品功能回归",
+            status="blocked",
+            current_stage="fetch_conditions",
+            stage_plan=[
+                {"stage_id": "fetch_conditions", "tool_capabilities": ["knowledge_search"]},
+                {
+                    "stage_id": "check_executable",
+                    "tool_capabilities": ["playwright-skill"],
+                },
+            ],
+            auth_scope={"granted_skills": []},
+            facts={
+                "unique_blocker": {
+                    "blocker_code": "fetch_conditions_stall",
+                    "wait_kind": "fetch_conditions_stall",
+                    "recovery": "补齐入口证据或授权后再继续",
+                    "reasons": ["条件检索停滞"],
+                },
+                "stage_skill_requirements": {
+                    "check_executable": ["playwright-skill"],
+                },
+            },
+            acceptance={
+                "ok": False,
+                "unique_blocker_code": "fetch_conditions_stall",
+                "reasons": ["条件检索停滞"],
+                "recovery": "补齐入口证据或授权后再继续",
+                "blockers": [
+                    {"blocker_code": "fetch_conditions_stall", "step": "fetch_conditions"}
+                ],
+            },
+            budget={
+                "max_tool_actions": 76,
+                "used_tool_actions": 8,
+                "expected_business_steps": 3,
+                "completed_business_steps": 0,
+            },
+        )
+        defaults.update(kwargs)
+        return AgentTask.objects.create(**defaults)
+
+    def test_v1_factual_reply_matches_card(self):
+        from orchestrator_integration.final_response_policy import (
+            factual_blocked_reply,
+            should_correct_mismatched_block_reply,
+        )
+
+        invented = (
+            "原因是运行时预算门控。后续所有执行调用一律返回任务已阻塞。"
+            "请再发「继续」就会放行，从第 1 步接着跑，不再重复条件检索。"
+        )
+        need = should_correct_mismatched_block_reply(
+            response_text=invented,
+            acceptance={
+                "ok": False,
+                "unique_blocker_code": "fetch_conditions_stall",
+                "blockers": [{"blocker_code": "fetch_conditions_stall"}],
+            },
+            current_stage="fetch_conditions",
+            completed_business_steps=0,
+            expected_business_steps=3,
+        )
+        fixed = factual_blocked_reply(
+            acceptance={
+                "ok": False,
+                "unique_blocker_code": "fetch_conditions_stall",
+                "reasons": ["条件检索停滞"],
+                "recovery": "服务端仅在证据+授权齐全时切到 check_executable",
+                "blockers": [{"blocker_code": "fetch_conditions_stall"}],
+            },
+            current_stage="fetch_conditions",
+            completed_business_steps=0,
+            expected_business_steps=3,
+            used_tool_actions=8,
+            max_tool_actions=76,
+            unique_blocker={"blocker_code": "fetch_conditions_stall"},
+        )
+        self._record(
+            "BRA-V1-factual-align",
+            need is True
+            and "fetch_conditions_stall" in fixed
+            and "不是「运行时预算门控」" in fixed
+            and "业务进度 0/3" in fixed
+            and "不会自动放行" in fixed
+            and "一律返回" not in fixed,
+            f"need={need} fixed={fixed[:180]}",
+        )
+
+    def test_v2_continue_without_evidence_keeps_blocked(self):
+        from orchestrator_integration.execution_loop_control import (
+            attempt_blocker_recovery,
+        )
+
+        task = self._task()
+        result = attempt_blocker_recovery(task)
+        task.refresh_from_db()
+        self._record(
+            "BRA-V2-continue-no-fake-release",
+            result.get("advanced") is not True
+            and result.get("action") == "keep_blocked"
+            and task.current_stage == "fetch_conditions"
+            and task.status == "blocked"
+            and int((task.budget or {}).get("completed_business_steps") or 0) == 0
+            and "不会" in (result.get("message") or result.get("recovery") or "不会"),
+            f"result={result.get('action')} stage={task.current_stage} "
+            f"status={task.status} msg={(result.get('message') or '')[:120]}",
+        )
+
+    def test_v3_resume_scope_does_not_blank_running(self):
+        from orchestrator_integration.runtime.task_store import TaskStore
+
+        task = self._task()
+        store = TaskStore()
+        out = store.apply_resume_scope(
+            task,
+            goal="继续",
+            relation="continue",
+            continue_like=True,
+            auth_scope={},
+            commission=None,
+        )
+        out.refresh_from_db()
+        facts = out.facts or {}
+        recovery = facts.get("last_blocker_recovery") or {}
+        self._record(
+            "BRA-V3-resume-keeps-block",
+            out.status == "blocked"
+            and recovery.get("advanced") is not True
+            and out.current_stage == "fetch_conditions"
+            and int((out.budget or {}).get("completed_business_steps") or 0) == 0,
+            f"status={out.status} stage={out.current_stage} recovery={recovery}",
+        )

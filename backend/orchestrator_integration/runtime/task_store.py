@@ -203,14 +203,62 @@ class TaskStore:
                 "side_effect_keys": plan.get("side_effect_idempotency_keys") or [],
                 "hint": plan.get("hint") or "",
             }
+            # blocked 续跑：先按唯一阻塞码尝试真实恢复；不得空改 running 却不改阶段
+            recovery = {"ok": True, "action": "no_blocker", "advanced": False}
+            if task.status in {"blocked", "paused"} and facts.get("unique_blocker"):
+                try:
+                    from orchestrator_integration.execution_loop_control import (
+                        attempt_blocker_recovery,
+                    )
+
+                    recovery = attempt_blocker_recovery(task)
+                    facts = dict(task.facts or {})
+                    facts["last_blocker_recovery"] = {
+                        "action": recovery.get("action"),
+                        "advanced": bool(recovery.get("advanced")),
+                        "blocker_code": recovery.get("blocker_code") or "",
+                        "stage": recovery.get("stage")
+                        or getattr(task, "current_stage", ""),
+                        "message": (recovery.get("message") or "")[:400],
+                    }
+                    if recovery.get("advanced"):
+                        facts["resume_plan"]["hint"] = (
+                            recovery.get("message")
+                            or "阶段已真实推进；勿再重复条件检索。"
+                        )
+                        facts["resume_plan"]["stage_advanced"] = True
+                        facts["resume_plan"]["to_stage"] = recovery.get("stage")
+                    else:
+                        facts["resume_plan"]["hint"] = (
+                            recovery.get("message")
+                            or recovery.get("recovery")
+                            or facts["resume_plan"].get("hint")
+                            or ""
+                        )
+                        facts["resume_plan"]["stage_advanced"] = False
+                except Exception:
+                    recovery = {
+                        "ok": False,
+                        "action": "keep_blocked",
+                        "advanced": False,
+                    }
             task.facts = facts
             if task.status in {"blocked", "paused"}:
-                task.status = "running"
+                if recovery.get("advanced") or recovery.get("action") in {
+                    "no_blocker",
+                    "advanced",
+                }:
+                    if recovery.get("action") != "keep_blocked":
+                        task.status = "running"
+                # keep_blocked：维持 blocked，避免「继续即放行」假象
             append_event(
                 task,
                 "resume_plan",
                 status=task.status,
-                payload=facts["resume_plan"],
+                payload={
+                    **(facts.get("resume_plan") or {}),
+                    "blocker_recovery": facts.get("last_blocker_recovery") or {},
+                },
             )
         except Exception:
             pass
