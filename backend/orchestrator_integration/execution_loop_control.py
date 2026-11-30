@@ -48,6 +48,21 @@ def _facts(task) -> Dict[str, Any]:
     return dict(getattr(task, "facts", None) or {})
 
 
+def effective_tools_without_business_progress(task) -> int:
+    """无业务进展时的工具消耗：facts 计数与 budget.used 取较大值。
+
+    旧会话可能没有 tools_since 埋点，仍可用 used_tool_actions 触发阻塞。
+    """
+    facts = _facts(task)
+    tools_since = int(facts.get("tools_since_business_progress") or 0)
+    budget = dict(getattr(task, "budget", None) or {})
+    biz_done = int(budget.get("completed_business_steps") or 0)
+    used = int(budget.get("used_tool_actions") or 0)
+    if biz_done <= 0:
+        return max(tools_since, used)
+    return tools_since
+
+
 def _save_facts(task, facts: Dict[str, Any]) -> None:
     task.facts = facts
     try:
@@ -125,6 +140,9 @@ def note_tool_outcome(
 
     budget = dict(getattr(task, "budget", None) or {})
     biz_done = int(budget.get("completed_business_steps") or 0)
+    # 与 budget 对齐，避免仅烧 used_tool_actions 时 facts 滞后
+    used_budget = int(budget.get("used_tool_actions") or 0)
+    progress_metric = max(tools_since, used_budget if biz_done <= 0 else tools_since)
 
     if is_fail:
         prev = dict(facts.get("identical_failure") or {})
@@ -174,15 +192,16 @@ def note_tool_outcome(
             facts.pop("pending_timeout_reconcile", None)
         _save_facts(task, facts)
 
-    # 无业务进展烧工具
-    if biz_done <= 0 and tools_since >= NO_PROGRESS_TOOL_THRESHOLD:
+    # 无业务进展烧工具（含工具准备/权限检查空转）
+    if biz_done <= 0 and progress_metric >= NO_PROGRESS_TOOL_THRESHOLD:
         return {
             "ok": False,
             "block": True,
             "blocker_code": "no_business_progress_threshold",
             "reasons": [
-                f"工具已调用 {tools_since} 次仍无业务检查点进展"
-                f"（阈值 {NO_PROGRESS_TOOL_THRESHOLD}）；工具调用不等于业务进度。"
+                f"工具已调用 {progress_metric} 次仍无业务检查点进展"
+                f"（阈值 {NO_PROGRESS_TOOL_THRESHOLD}）；"
+                "反复准备/权限检查不等于业务进度。"
             ],
             "recovery": (
                 "取得当前检查点合格证据后再继续；"
@@ -191,7 +210,7 @@ def note_tool_outcome(
         }
 
     stage = str(getattr(task, "current_stage", "") or "")
-    if stage == "fetch_conditions" and tools_since >= FETCH_CONDITIONS_STALL_TOOLS:
+    if stage == "fetch_conditions" and progress_metric >= FETCH_CONDITIONS_STALL_TOOLS:
         return {
             "ok": False,
             "block": True,

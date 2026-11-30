@@ -1042,9 +1042,27 @@ const enrichMessagesWithSeparators = (rawHistory: ChatHistoryMessage[], formatHi
   const result: ChatMessage[] = [];
   let lastAgentLoopStep: number | null = null;  // ✅ 追踪上一条agent_loop消息的步骤号
 
+  const isLeakedContextSummary = (text: string): boolean => {
+    const blob = (text || '').trim();
+    if (!blob) return false;
+    if (blob.includes('Here is a summary of the conversation to date')) return true;
+    if (/summary of the conversation to date/i.test(blob)) return true;
+    if (blob.includes('Previous conversation was too long to summarize')) return true;
+    if (blob.startsWith('[内部上下文摘要]') || blob.startsWith('[任务状态快照]')) return true;
+    return false;
+  };
+
   rawHistory.forEach(historyItem => {
     // 跳过系统消息
     if (historyItem.type === 'system') {
+      return;
+    }
+
+    // 跳过上下文摘要泄漏（不应显示为用户气泡）
+    if (
+      historyItem.type === 'human' &&
+      isLeakedContextSummary(normalizeHistoryContent(historyItem))
+    ) {
       return;
     }
 

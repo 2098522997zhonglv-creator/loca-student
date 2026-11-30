@@ -481,10 +481,11 @@ def close_task_after_stream(
         from orchestrator_integration.execution_loop_control import (
             FETCH_CONDITIONS_STALL_TOOLS,
             NO_PROGRESS_TOOL_THRESHOLD,
+            effective_tools_without_business_progress,
         )
 
         facts = dict(getattr(task, "facts", None) or {})
-        tools_since = int(facts.get("tools_since_business_progress") or 0)
+        tools_since = effective_tools_without_business_progress(task)
         identical = dict(facts.get("identical_failure") or {})
         if (
             no_business_progress(task)
@@ -497,7 +498,8 @@ def close_task_after_stream(
                 reasons=chk["reasons"]
                 + [
                     f"工具调用 {tools_since} 次仍无业务进展"
-                    f"（阈值 {NO_PROGRESS_TOOL_THRESHOLD}）；工具调用不等于业务进度。"
+                    f"（阈值 {NO_PROGRESS_TOOL_THRESHOLD}）；"
+                    "工具准备/权限检查空转不能继续显示为正常执行。"
                 ],
                 recovery=(
                     "取得检查点合格证据后再继续；禁止把工具空转告成正常执行中。"

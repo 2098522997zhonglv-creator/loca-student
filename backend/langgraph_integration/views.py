@@ -1944,6 +1944,26 @@ def sync_chat_messages_from_checkpointer(chat_session, user, thread_id):
                 if isinstance(msg, SystemMessage):
                     role = "system"
                     content = msg.content if hasattr(msg, "content") else str(msg)
+                    # 内部上下文摘要不进入聊天列表
+                    try:
+                        from orchestrator_integration.context_summarization import (
+                            is_internal_summary_message,
+                        )
+
+                        kwargs = getattr(msg, "additional_kwargs", None) or {}
+                        meta = (
+                            kwargs.get("metadata")
+                            if isinstance(kwargs.get("metadata"), dict)
+                            else {}
+                        )
+                        if (
+                            is_internal_summary_message(msg)
+                            or meta.get("hide_from_chat")
+                            or kwargs.get("internal_context_summary")
+                        ):
+                            continue
+                    except Exception:
+                        pass
                 elif isinstance(msg, HumanMessage):
                     role = "human"
                     raw_content = msg.content if hasattr(msg, "content") else str(msg)
@@ -1971,6 +1991,24 @@ def sync_chat_messages_from_checkpointer(chat_session, user, thread_id):
                                 image = image_urls[0]
                     else:
                         content = raw_content
+                    # 上下文摘要泄漏：不写进用户气泡，也不当作用户指令
+                    try:
+                        from orchestrator_integration.context_summarization import (
+                            is_context_summary_text,
+                            is_internal_summary_message,
+                        )
+
+                        if is_internal_summary_message(msg) or is_context_summary_text(
+                            content if isinstance(content, str) else ""
+                        ):
+                            logger.info(
+                                "sync_chat_messages_from_checkpointer: skip leaked "
+                                "context summary HumanMessage id=%s",
+                                msg_id,
+                            )
+                            continue
+                    except Exception:
+                        pass
                 elif isinstance(msg, AIMessage):
                     role = "ai"
                     raw_content = msg.content if hasattr(msg, "content") else str(msg)

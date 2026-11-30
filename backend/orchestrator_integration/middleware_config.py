@@ -22,6 +22,10 @@ from langchain.agents.middleware import (
     HumanInTheLoopMiddleware,
 )
 
+from orchestrator_integration.context_summarization import (
+    TaskAwareSummarizationMiddleware,
+)
+
 from requirements.context_limits import (
     MODEL_CONTEXT_LIMITS,
     context_checker,
@@ -812,7 +816,8 @@ def get_summarization_middleware(
         effective_trigger, trigger_tokens, overhead, trim_limit,
     )
 
-    return SummarizationMiddleware(
+    # 使用任务感知摘要：失败占位不替换历史；摘要进 SystemMessage 而非用户气泡
+    return TaskAwareSummarizationMiddleware(
         model=model,
         trigger=("tokens", effective_trigger),
         keep=("messages", keep_messages),

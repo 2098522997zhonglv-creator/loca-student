@@ -1749,6 +1749,10 @@ def get_skill_tools(
                     # 超时未核对前禁止副作用重做
                     try:
                         from orchestrator_integration.execution_loop_control import (
+                            FETCH_CONDITIONS_STALL_TOOLS,
+                            NO_PROGRESS_TOOL_THRESHOLD,
+                            apply_loop_block,
+                            effective_tools_without_business_progress,
                             preflight_side_effect_after_timeout,
                         )
 
@@ -1768,6 +1772,54 @@ def get_skill_tools(
                                     "summary": _to.get("message")
                                     or "超时结果未核对，禁止副作用重试",
                                     "recovery": _to.get("recovery") or "",
+                                },
+                                ensure_ascii=False,
+                            )
+                        # 无业务进展 / 准备阶段空转：执行前阻断，避免继续烧预算
+                        _np = effective_tools_without_business_progress(_task)
+                        _budget = dict(getattr(_task, "budget", None) or {})
+                        _biz = int(_budget.get("completed_business_steps") or 0)
+                        _stage = str(getattr(_task, "current_stage", "") or "")
+                        _np_decision = None
+                        if _biz <= 0 and _np >= NO_PROGRESS_TOOL_THRESHOLD:
+                            _np_decision = {
+                                "block": True,
+                                "blocker_code": "no_business_progress_threshold",
+                                "reasons": [
+                                    f"工具已调用 {_np} 次仍停在工具准备/权限检查，"
+                                    f"业务进度 0；阈值 {NO_PROGRESS_TOOL_THRESHOLD}。"
+                                ],
+                                "recovery": (
+                                    "取得检查点合格证据或修复环境/授权后再发送「继续」。"
+                                ),
+                            }
+                        elif (
+                            _stage == "fetch_conditions"
+                            and _np >= FETCH_CONDITIONS_STALL_TOOLS
+                        ):
+                            _np_decision = {
+                                "block": True,
+                                "blocker_code": "fetch_conditions_stall",
+                                "reasons": [
+                                    "条件检索阶段滞留过久，禁止继续消耗预算；"
+                                    "应转入 check_executable 或明确环境缺口。"
+                                ],
+                                "recovery": (
+                                    "推进到可执行性检查，或报告缺失 Skill/执行器。"
+                                ),
+                            }
+                        if _np_decision:
+                            apply_loop_block(_task, _np_decision)
+                            return _json.dumps(
+                                {
+                                    "status": "blocked",
+                                    "execution_status": "blocked",
+                                    "reason": _np_decision.get("blocker_code"),
+                                    "retryable": False,
+                                    "summary": "；".join(
+                                        _np_decision.get("reasons") or []
+                                    ),
+                                    "recovery": _np_decision.get("recovery") or "",
                                 },
                                 ensure_ascii=False,
                             )

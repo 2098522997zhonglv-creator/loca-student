@@ -3348,7 +3348,12 @@ class AgentLoopStreamAPIView(View):
 
                 if agent_runtime and agent_runtime.task is not None:
                     from orchestrator_integration.runtime_progress import RuntimeProgressMiddleware
+                    from orchestrator_integration.context_summarization import (
+                        bind_summarization_task,
+                    )
+
                     middleware.append(RuntimeProgressMiddleware(agent_runtime.task.pk))
+                    bind_summarization_task(middleware, agent_runtime.task.pk)
 
                 agent = create_agent(
                     llm,
@@ -4707,8 +4712,17 @@ class AgentLoopStreamAPIView(View):
             return api_error_response(f"Invalid JSON: {e}", 400)
 
         from orchestrator_integration.chat_activity import normalize_user_message
+        from orchestrator_integration.context_summarization import (
+            is_context_summary_text,
+        )
 
         user_message = normalize_user_message(body_data.get("message"))
+        # 压缩失败占位/内部摘要不得当作用户指令或任务目标
+        if is_context_summary_text(user_message or ""):
+            return api_error_response(
+                "内部上下文摘要不能作为用户指令；请重新描述任务目标或发送「继续」。",
+                400,
+            )
         session_id = body_data.get("session_id")
         project_id = body_data.get("project_id")
         knowledge_base_id = body_data.get("knowledge_base_id")
@@ -6187,7 +6201,12 @@ class AgentLoopResumeAPIView(View):
                 # 6. 创建 agent
                 if agent_runtime and agent_runtime.task is not None:
                     from orchestrator_integration.runtime_progress import RuntimeProgressMiddleware
+                    from orchestrator_integration.context_summarization import (
+                        bind_summarization_task,
+                    )
+
                     middleware.append(RuntimeProgressMiddleware(agent_runtime.task.pk))
+                    bind_summarization_task(middleware, agent_runtime.task.pk)
 
                 agent = create_agent(
                     llm,
