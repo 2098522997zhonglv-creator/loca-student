@@ -25,7 +25,173 @@ NO_PROGRESS_TOOL_THRESHOLD = 12
 # 长期停在 fetch_conditions 烧预算的上限
 FETCH_CONDITIONS_STALL_TOOLS = 8
 
+# 可操作根因优先于纯停止条件，避免无进展码覆盖授权缺口
+_ROOT_CAUSE_PRIORITY = {
+    "waiting_skill_authorization": 100,
+    "skill_not_authorized": 100,
+    "missing_capability": 90,
+    "missing_environment": 90,
+    "executor_bind_mismatch": 90,
+    "fetch_conditions_stall": 40,
+    "no_business_progress_threshold": 10,
+}
+_STOP_CONDITION_CODES = frozenset(
+    {
+        "no_business_progress_threshold",
+        "fetch_conditions_stall",
+        "identical_failure_cap",
+    }
+)
+
 _TIMEOUT_RE = re.compile(r"timeout|timed out|超时", re.I)
+
+
+def blocker_priority(code: str) -> int:
+    return int(_ROOT_CAUSE_PRIORITY.get(str(code or ""), 50))
+
+
+def promote_block_decision(task, decision: Dict[str, Any]) -> Dict[str, Any]:
+    """无进展/停滞若其实缺下一阶段 Skill，提升为可操作的授权根因，并保留停止条件。"""
+    if not decision:
+        return decision
+    code = str(decision.get("blocker_code") or "")
+    if code not in {
+        "no_business_progress_threshold",
+        "fetch_conditions_stall",
+    }:
+        return decision
+    stage = str(getattr(task, "current_stage", "") or "")
+    target = "check_executable" if stage in {"fetch_conditions", ""} else stage
+    missing = missing_skills_for_stage(task, target) or missing_skills_for_stage(
+        task, "check_executable"
+    )
+    if not missing:
+        return decision
+    skill = str(missing[0] or "").strip()
+    if not skill:
+        return decision
+    out = dict(decision)
+    out["blocker_code"] = "waiting_skill_authorization"
+    out["wait_kind"] = "waiting_skill_authorization"
+    out["skill_name"] = skill
+    out["stop_condition"] = code
+    out["root_cause"] = "waiting_skill_authorization"
+    out["reasons"] = [
+        f"停止条件：{code}（工具调用持续无业务进展，已停止继续烧预算）。",
+        f"根因：Skill「{skill}」未授权，无法转入 {target or '下一阶段'}。",
+    ] + [str(r) for r in (decision.get("reasons") or [])[:2] if r]
+    out["recovery"] = (
+        f"先 request_tool_expansion(skill_name={skill}) 获批后再续跑；"
+        "单发「继续」不会放行。未切到下一阶段、未产生业务证据前不算恢复。"
+    )
+    acceptance = dict(out.get("acceptance") or {})
+    acceptance["root_cause"] = "waiting_skill_authorization"
+    acceptance["stop_condition"] = code
+    acceptance["unique_blocker_code"] = "waiting_skill_authorization"
+    acceptance["blockers"] = [
+        {
+            "blocker_code": "waiting_skill_authorization",
+            "wait_kind": "waiting_skill_authorization",
+            "role": "root_cause",
+            "skill_name": skill,
+            "step": stage or "tool_prep",
+            "missing_skills": list(missing),
+        },
+        {
+            "blocker_code": code,
+            "wait_kind": code,
+            "role": "stop_condition",
+            "step": stage or "tool_prep",
+        },
+    ]
+    out["acceptance"] = acceptance
+    return out
+
+
+def attach_related_stop_condition(
+    task, stop_code: str, decision: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """已有更高优先级根因时，只挂接停止条件，不覆盖 unique_blocker。"""
+    if task is None:
+        return {"action": "none"}
+    code = str(stop_code or "").strip()
+    if not code:
+        return {"action": "none"}
+    facts = _facts(task)
+    unique = dict(facts.get("unique_blocker") or {})
+    root = str(unique.get("blocker_code") or "")
+    related = [
+        str(x)
+        for x in (unique.get("related_stop_conditions") or [])
+        if x
+    ]
+    if code not in related:
+        related.append(code)
+    unique["stop_condition"] = code
+    unique["related_stop_conditions"] = related[:6]
+    if decision:
+        for r in decision.get("reasons") or []:
+            reasons = list(unique.get("reasons") or [])
+            text = str(r or "")
+            if text and text not in reasons:
+                reasons.append(text)
+            unique["reasons"] = reasons[:8]
+    facts["unique_blocker"] = unique
+    _save_facts(task, facts)
+
+    acc = dict(getattr(task, "acceptance", None) or {})
+    acc["root_cause"] = root or acc.get("root_cause") or acc.get(
+        "unique_blocker_code"
+    )
+    acc["stop_condition"] = code
+    blockers = [
+        b for b in (acc.get("blockers") or []) if isinstance(b, dict)
+    ]
+    if root and not any(
+        str(b.get("blocker_code") or "") == root for b in blockers
+    ):
+        blockers.insert(
+            0,
+            {
+                "blocker_code": root,
+                "role": "root_cause",
+                "wait_kind": unique.get("wait_kind") or root,
+                "skill_name": unique.get("skill_name") or "",
+                "step": str(getattr(task, "current_stage", "") or ""),
+            },
+        )
+    if not any(str(b.get("blocker_code") or "") == code for b in blockers):
+        blockers.append(
+            {
+                "blocker_code": code,
+                "role": "stop_condition",
+                "wait_kind": code,
+                "step": str(getattr(task, "current_stage", "") or ""),
+            }
+        )
+    else:
+        for b in blockers:
+            if str(b.get("blocker_code") or "") == code:
+                b["role"] = b.get("role") or "stop_condition"
+            if str(b.get("blocker_code") or "") == root:
+                b["role"] = "root_cause"
+    acc["blockers"] = blockers
+    try:
+        type(task).objects.filter(pk=task.pk).update(
+            acceptance=acc, updated_at=timezone.now()
+        )
+        task.acceptance = acc
+    except Exception:
+        task.acceptance = acc
+    return {
+        "action": "attached_stop_condition",
+        "status": "blocked",
+        "blocker_code": root or code,
+        "root_cause": root,
+        "stop_condition": code,
+        "acceptance": acc,
+        "deduped": True,
+    }
 
 
 def failure_fingerprint(
@@ -202,25 +368,28 @@ def note_tool_outcome(
             "fingerprint": fp,
         }
 
+    stage = str(getattr(task, "current_stage", "") or "")
     # 无业务进展烧工具（含工具准备/权限检查空转）
     if biz_done <= 0 and progress_metric >= NO_PROGRESS_TOOL_THRESHOLD:
-        return {
-            "ok": False,
-            "block": True,
-            "blocker_code": "no_business_progress_threshold",
-            "wait_kind": "no_business_progress_threshold",
-            "reasons": [
-                f"工具已调用 {progress_metric} 次仍无业务检查点进展"
-                f"（阈值 {NO_PROGRESS_TOOL_THRESHOLD}）；"
-                "反复准备/权限检查不等于业务进度。"
-            ],
-            "recovery": (
-                "取得当前检查点合格证据后再继续；"
-                "若缺环境/执行器请先修复，勿在准备阶段空转烧预算。"
-            ),
-        }
+        return promote_block_decision(
+            task,
+            {
+                "ok": False,
+                "block": True,
+                "blocker_code": "no_business_progress_threshold",
+                "wait_kind": "no_business_progress_threshold",
+                "reasons": [
+                    f"工具已调用 {progress_metric} 次仍无业务检查点进展"
+                    f"（阈值 {NO_PROGRESS_TOOL_THRESHOLD}）；"
+                    "反复准备/权限检查不等于业务进度。"
+                ],
+                "recovery": (
+                    "取得当前检查点合格证据后再继续；"
+                    "若缺环境/执行器请先修复，勿在准备阶段空转烧预算。"
+                ),
+            },
+        )
 
-    stage = str(getattr(task, "current_stage", "") or "")
     if stage == "fetch_conditions" and progress_metric >= FETCH_CONDITIONS_STALL_TOOLS:
         # 有入口证据但缺下一阶段授权 → 转唯一授权阻塞，而非重复 stall
         missing = missing_skills_for_stage(task, "check_executable")
@@ -231,13 +400,35 @@ def note_tool_outcome(
                 "blocker_code": "waiting_skill_authorization",
                 "wait_kind": "waiting_skill_authorization",
                 "skill_name": missing[0],
+                "stop_condition": "fetch_conditions_stall",
+                "root_cause": "waiting_skill_authorization",
                 "reasons": [
-                    f"条件检索停滞且无法转入 check_executable："
-                    f"Skill「{missing[0]}」未授权。",
+                    "停止条件：fetch_conditions_stall（条件检索阶段滞留过久）。",
+                    f"根因：Skill「{missing[0]}」未授权，无法转入 check_executable。",
                 ],
                 "recovery": (
-                    f"request_tool_expansion(skill_name={missing[0]}) 后发送「继续」。"
+                    f"先 request_tool_expansion(skill_name={missing[0]}) 获批后再续跑；"
+                    "单发「继续」不会放行。"
                 ),
+                "acceptance": {
+                    "root_cause": "waiting_skill_authorization",
+                    "stop_condition": "fetch_conditions_stall",
+                    "blockers": [
+                        {
+                            "blocker_code": "waiting_skill_authorization",
+                            "role": "root_cause",
+                            "skill_name": missing[0],
+                            "wait_kind": "waiting_skill_authorization",
+                            "step": "fetch_conditions",
+                        },
+                        {
+                            "blocker_code": "fetch_conditions_stall",
+                            "role": "stop_condition",
+                            "wait_kind": "fetch_conditions_stall",
+                            "step": "fetch_conditions",
+                        },
+                    ],
+                },
             }
         return {
             "ok": False,
@@ -558,35 +749,77 @@ def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
     """将护栏决策落为任务 blocked（同码去重）。"""
     if not decision or not (decision.get("block") or decision.get("block_execute")):
         return {"action": "none"}
+    decision = promote_block_decision(task, decision)
     code = str(decision.get("blocker_code") or "execution_loop_guard")
     if has_unique_blocker(task, code):
+        # 同根因再来停止条件时挂接，而不是只返回 dedupe
+        stop = str(
+            decision.get("stop_condition")
+            or (
+                code
+                if code in _STOP_CONDITION_CODES
+                else ""
+            )
+            or ""
+        )
+        if stop and stop != code:
+            return attach_related_stop_condition(task, stop, decision)
+        if code in _STOP_CONDITION_CODES:
+            return attach_related_stop_condition(task, code, decision)
         return {
             "action": "already_blocked_same_code",
             "status": "blocked",
             "blocker_code": code,
             "deduped": True,
         }
+
+    # 已有更高优先级根因：新码只作停止条件，禁止覆盖授权缺口
+    prev_unique = dict((_facts(task).get("unique_blocker") or {}))
+    prev_code = str(prev_unique.get("blocker_code") or "")
+    if prev_code and blocker_priority(prev_code) > blocker_priority(code):
+        return attach_related_stop_condition(task, code, decision)
+
     from orchestrator_integration.task_state_closure import _block_task
 
     reasons = list(decision.get("reasons") or [])
     if not reasons:
         reasons = [str(decision.get("message") or "执行循环护栏触发")]
     acceptance = dict(decision.get("acceptance") or {})
-    blockers = list(acceptance.get("blockers") or [])
-    if not any(
-        isinstance(b, dict) and str(b.get("blocker_code") or "") == code
-        for b in blockers
-    ):
+    if decision.get("root_cause"):
+        acceptance["root_cause"] = decision.get("root_cause")
+    if decision.get("stop_condition"):
+        acceptance["stop_condition"] = decision.get("stop_condition")
+    blockers = [
+        b for b in (acceptance.get("blockers") or []) if isinstance(b, dict)
+    ]
+    if not any(str(b.get("blocker_code") or "") == code for b in blockers):
         blockers.append(
             {
                 "blocker_code": code,
                 "wait_kind": decision.get("wait_kind") or code,
                 "skill_name": decision.get("skill_name") or "",
+                "role": (
+                    "root_cause"
+                    if code not in _STOP_CONDITION_CODES
+                    else "stop_condition"
+                ),
+                "step": str(getattr(task, "current_stage", "") or "execution"),
+            }
+        )
+    stop = str(decision.get("stop_condition") or "")
+    if stop and stop != code and not any(
+        str(b.get("blocker_code") or "") == stop for b in blockers
+    ):
+        blockers.append(
+            {
+                "blocker_code": stop,
+                "wait_kind": stop,
+                "role": "stop_condition",
                 "step": str(getattr(task, "current_stage", "") or "execution"),
             }
         )
     acceptance["blockers"] = blockers
-    return _block_task(
+    result = _block_task(
         task,
         blocker_code=code,
         reasons=reasons,
@@ -596,6 +829,27 @@ def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
         ),
         acceptance=acceptance,
     )
+    # 把停止条件写入 unique_blocker，供任务卡/终答关联展示
+    if stop and result.get("status") == "blocked":
+        try:
+            facts = _facts(task)
+            unique = dict(facts.get("unique_blocker") or {})
+            unique["stop_condition"] = stop
+            related = [
+                str(x)
+                for x in (unique.get("related_stop_conditions") or [])
+                if x
+            ]
+            if stop not in related:
+                related.append(stop)
+            unique["related_stop_conditions"] = related[:6]
+            if decision.get("skill_name"):
+                unique["skill_name"] = decision.get("skill_name")
+            facts["unique_blocker"] = unique
+            _save_facts(task, facts)
+        except Exception:
+            pass
+    return result
 
 
 def block_skill_not_authorized(

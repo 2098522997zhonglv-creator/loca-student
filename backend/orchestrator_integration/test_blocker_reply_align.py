@@ -81,6 +81,7 @@ class BlockerReplyAlignAcceptance(TestCase):
     def test_v1_factual_reply_matches_card(self):
         from orchestrator_integration.final_response_policy import (
             factual_blocked_reply,
+            factual_blocked_reply_from_task,
             should_correct_mismatched_block_reply,
         )
 
@@ -114,16 +115,160 @@ class BlockerReplyAlignAcceptance(TestCase):
             max_tool_actions=76,
             unique_blocker={"blocker_code": "fetch_conditions_stall"},
         )
+        task = self._task()
+        from_task = factual_blocked_reply_from_task(task)
         self._record(
             "BRA-V1-factual-align",
             need is True
-            and "fetch_conditions_stall" in fixed
-            and "不是「运行时预算门控」" in fixed
-            and "业务进度 0/3" in fixed
-            and "不会自动放行" in fixed
-            and "不得断言" in fixed
-            and "从第 1 步" not in fixed,
-            f"need={need} fixed={fixed[:180]}",
+            and "任务卡为 fetch_conditions_stall" in fixed
+            and "阶段仍在 fetch_conditions" in fixed
+            and "进度 0/3" in fixed
+            and "三个检查点都缺证据" in fixed
+            and "单发「继续」不会放行" in fixed
+            and "没有证据证明未列出的工具调用都被阻塞" in fixed
+            and "入口证据齐全且执行 Skill 已授权" in fixed
+            and "check_executable" in fixed
+            and "仍未推进" in fixed
+            and "运行时预算门控" not in fixed
+            and "从第 1 步" not in fixed
+            and "任务卡为 fetch_conditions_stall" in from_task
+            and "单发「继续」不会放行" in from_task
+            and "运行时预算门控" not in from_task,
+            f"need={need} fixed={fixed[:160]} from_task={from_task[:160]}",
+        )
+
+    def test_v1b_keep_blocked_resume_stays_factual(self):
+        from orchestrator_integration.final_response_policy import (
+            factual_blocked_reply_from_task,
+        )
+        from orchestrator_integration.runtime.task_store import TaskStore
+
+        task = self._task()
+        store = TaskStore()
+        out = store.apply_resume_scope(
+            task,
+            goal="继续",
+            relation="continue",
+            continue_like=True,
+            auth_scope={},
+            commission=None,
+        )
+        out.refresh_from_db()
+        reply = factual_blocked_reply_from_task(out)
+        recovery = (out.facts or {}).get("last_blocker_recovery") or {}
+        self._record(
+            "BRA-V1b-keep-blocked-factual",
+            out.status == "blocked"
+            and recovery.get("advanced") is not True
+            and "任务卡为 fetch_conditions_stall" in reply
+            and "单发「继续」不会放行" in reply
+            and "没有证据证明未列出的工具调用都被阻塞" in reply
+            and "check_executable" in reply
+            and "仍未推进" in reply
+            and "就会放行" not in reply
+            and "运行时预算门控" not in reply
+            and "后续所有执行调用一律返回" not in reply,
+            f"status={out.status} recovery={recovery.get('action')} reply={reply[:180]}",
+        )
+
+    def test_v1c_stop_condition_correlates_with_auth_root(self):
+        """无进展停因不得覆盖授权根因；任务卡/终答应关联展示。"""
+        from orchestrator_integration.execution_loop_control import (
+            apply_loop_block,
+            block_skill_not_authorized,
+        )
+        from orchestrator_integration.final_response_policy import (
+            factual_blocked_reply_from_task,
+        )
+        from orchestrator_integration.task_state_closure import public_progress_view
+
+        task = self._task(
+            facts={
+                "unique_blocker": {},
+                "stage_skill_requirements": {
+                    "check_executable": ["loca-stude"],
+                },
+            },
+            auth_scope={"granted_skills": []},
+            acceptance={},
+        )
+        block_skill_not_authorized(
+            task,
+            skill_name="loca-stude",
+            message="Skill「loca-stude」不在本任务授权内。",
+        )
+        applied = apply_loop_block(
+            task,
+            {
+                "block": True,
+                "blocker_code": "no_business_progress_threshold",
+                "wait_kind": "no_business_progress_threshold",
+                "reasons": ["工具已调用 15 次仍无业务进展"],
+                "recovery": "取得检查点合格证据后再继续",
+            },
+        )
+        task.refresh_from_db()
+        unique = (task.facts or {}).get("unique_blocker") or {}
+        acc = dict(task.acceptance or {})
+        view = public_progress_view(task)
+        reply = factual_blocked_reply_from_task(task)
+        self._record(
+            "BRA-V1c-correlate-stop-and-root",
+            unique.get("blocker_code") == "waiting_skill_authorization"
+            and (
+                unique.get("stop_condition") == "no_business_progress_threshold"
+                or acc.get("stop_condition") == "no_business_progress_threshold"
+            )
+            and applied.get("stop_condition") == "no_business_progress_threshold"
+            and "loca-stude" in (view.get("wait_label") or "")
+            and "no_business_progress_threshold" in (view.get("wait_label") or "")
+            and "waiting_skill_authorization" in reply
+            and "no_business_progress_threshold" in reply
+            and "loca-stude" in reply
+            and "不算任务恢复" in reply
+            and task.current_stage == "fetch_conditions"
+            and int((task.budget or {}).get("completed_business_steps") or 0) == 0,
+            f"unique={unique.get('blocker_code')} stop={unique.get('stop_condition')} "
+            f"applied={applied.get('action')} label={view.get('wait_label')} "
+            f"reply={reply[:180]}",
+        )
+
+    def test_v1d_no_progress_promotes_to_auth_when_skill_missing(self):
+        from orchestrator_integration.execution_loop_control import (
+            apply_loop_block,
+            promote_block_decision,
+        )
+
+        task = self._task(
+            facts={
+                "stage_skill_requirements": {
+                    "check_executable": ["loca-stude"],
+                },
+            },
+            auth_scope={"granted_skills": []},
+            acceptance={},
+        )
+        promoted = promote_block_decision(
+            task,
+            {
+                "block": True,
+                "blocker_code": "no_business_progress_threshold",
+                "reasons": ["工具空转"],
+            },
+        )
+        applied = apply_loop_block(task, promoted)
+        task.refresh_from_db()
+        unique = (task.facts or {}).get("unique_blocker") or {}
+        self._record(
+            "BRA-V1d-promote-no-progress-to-auth",
+            promoted.get("blocker_code") == "waiting_skill_authorization"
+            and promoted.get("stop_condition") == "no_business_progress_threshold"
+            and promoted.get("skill_name") == "loca-stude"
+            and unique.get("blocker_code") == "waiting_skill_authorization"
+            and unique.get("stop_condition") == "no_business_progress_threshold"
+            and applied.get("blocker_code") == "waiting_skill_authorization",
+            f"promoted={promoted.get('blocker_code')} stop={promoted.get('stop_condition')} "
+            f"unique={unique}",
         )
 
     def test_v2_continue_without_evidence_keeps_blocked(self):

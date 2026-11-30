@@ -22,8 +22,16 @@
     <p v-if="waitLabel" class="task-stage-bar__wait">{{ waitLabel }}</p>
     <p v-if="blockReason" class="task-stage-bar__block">{{ blockReason }}</p>
     <p v-if="recoveryHint" class="task-stage-bar__recovery">恢复：{{ recoveryHint }}</p>
-    <ul v-if="blockerCodes.length" class="task-stage-bar__codes">
-      <li v-for="code in blockerCodes" :key="code">{{ code }}</li>
+    <ul v-if="blockerTags.length" class="task-stage-bar__codes">
+      <li
+        v-for="tag in blockerTags"
+        :key="`${tag.role}-${tag.code}`"
+        :class="tag.role === 'root_cause' ? 'is-root' : tag.role === 'stop_condition' ? 'is-stop' : ''"
+      >
+        <span v-if="tag.role === 'root_cause'" class="role">根因</span>
+        <span v-else-if="tag.role === 'stop_condition'" class="role">停止条件</span>
+        {{ tag.code }}
+      </li>
     </ul>
   </div>
 </template>
@@ -49,6 +57,8 @@ export interface EffectiveConfig {
   phase_label?: string;
   wait_kind?: string;
   wait_label?: string;
+  root_cause?: string;
+  stop_condition?: string;
 }
 
 const props = defineProps<{
@@ -131,18 +141,45 @@ const recoveryHint = computed(() => {
   return typeof r === 'string' ? r.trim() : '';
 });
 
-const blockerCodes = computed(() => {
+const blockerTags = computed(() => {
+  const tags: Array<{ code: string; role: string }> = [];
+  const seen = new Set<string>();
+  const push = (code: string, role: string) => {
+    const c = String(code || '').trim();
+    if (!c || seen.has(c)) return;
+    seen.add(c);
+    tags.push({ code: c, role });
+  };
+
+  const root = String(
+    props.acceptance?.root_cause
+      || props.acceptance?.unique_blocker_code
+      || props.effectiveConfig?.root_cause
+      || '',
+  );
+  const stop = String(
+    props.acceptance?.stop_condition
+      || props.effectiveConfig?.stop_condition
+      || '',
+  );
+  if (root) push(root, 'root_cause');
+  if (stop && stop !== root) push(stop, 'stop_condition');
+
   const blockers = props.acceptance?.blockers;
-  if (!Array.isArray(blockers)) return [] as string[];
-  const codes = blockers
-    .map((b) =>
-      b && typeof b === 'object' && 'blocker_code' in b
-        ? String((b as { blocker_code: string }).blocker_code)
-        : ''
-    )
-    .filter(Boolean);
-  // 同码去重，避免卡片重复列出 fetch_conditions_stall
-  return [...new Set(codes)];
+  if (Array.isArray(blockers)) {
+    for (const b of blockers) {
+      if (!b || typeof b !== 'object') continue;
+      const code = String((b as { blocker_code?: string }).blocker_code || '');
+      const role = String((b as { role?: string }).role || '');
+      if (!code) continue;
+      if (role === 'root_cause' || role === 'stop_condition') {
+        push(code, role);
+      } else if (!seen.has(code)) {
+        push(code, role || 'other');
+      }
+    }
+  }
+  return tags;
 });
 
 function isDone(stageId: string): boolean {
@@ -259,5 +296,17 @@ function isDone(stageId: string): boolean {
   border-radius: 4px;
   background: rgba(245, 158, 11, 0.15);
   color: #92400e;
+}
+.task-stage-bar__codes li.is-root {
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+}
+.task-stage-bar__codes li.is-stop {
+  background: rgba(245, 158, 11, 0.18);
+  color: #b45309;
+}
+.task-stage-bar__codes .role {
+  margin-right: 4px;
+  font-weight: 600;
 }
 </style>

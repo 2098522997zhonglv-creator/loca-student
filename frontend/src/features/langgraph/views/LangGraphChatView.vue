@@ -2545,7 +2545,30 @@ const handlePromptsUpdated = async () => {
 watch(
   () => (sessionId.value ? activeStreams.value[sessionId.value] : null),
   async (stream) => {
-    if (stream && stream.isComplete) {
+    if (!stream) return;
+
+    // 任务已 blocked/终态：立刻隐藏「停止」，不必等 SSE complete
+    const settledStatus = new Set([
+      'blocked',
+      'task_blocked',
+      'completed',
+      'task_completed',
+      'cancelled',
+      'failed',
+      'ambiguous',
+    ]);
+    if (
+      isLoading.value &&
+      (stream.liveGeneration === false ||
+        settledStatus.has(String(stream.taskStatus || '')))
+    ) {
+      // 仍在传输但业务已收口：只关停止按钮，等 isComplete 再固化
+      if (!stream.isComplete) {
+        isLoading.value = false;
+      }
+    }
+
+    if (stream.isComplete) {
       // ⭐ HITL：如果正在等待审批，不触发流完成逻辑
       if (stream.isWaitingForApproval) {
         console.log(`⏸️ 会话 ${sessionId.value} 等待 HITL 审批，暂不处理流完成`);

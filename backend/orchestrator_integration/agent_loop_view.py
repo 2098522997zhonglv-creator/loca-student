@@ -155,6 +155,8 @@ _TASK_LANGUAGE_HINT = """
 - 禁止用「下一步（可直接续跑，无需你重写指令）」代替继续调用工具；那种段落等于把自主抉择推回给用户，一律视为未完成。
 - 无本轮业务动作时，进度宜写「已整理的输入」并标明完成数为 0；有真实工具动作再用「已完成事项」。不要为了改标题而停住执行。
 - 审批恢复后同样遵守：进度中文、最终答复中文；禁止把工具前英文说明固化成普通回复。
+- 具体阻塞只能引用任务卡上的 blocker_code / wait_kind / reasons；禁止编造「运行时预算门控」「budget gate」或「后续调用一律返回已阻塞」等与卡片不符的说法。
+- 任务已 blocked 时不要承诺「再发继续就会放行」；未发生的阶段切换与业务进度不得写成已完成。
 """.strip()
 
 
@@ -2904,6 +2906,88 @@ class AgentLoopStreamAPIView(View):
                     yield create_sse_data({"type": "complete", "status": "lease_held"})
                     yield "data: [DONE]\n\n"
                     return
+                # 续跑仍 blocked 且未真实推进：直接吐出任务卡事实，禁止再进模型编造「预算门控」
+                if (
+                    runtime_task is not None
+                    and str(getattr(runtime_task, "status", "") or "") == "blocked"
+                ):
+                    _facts_keep = dict(getattr(runtime_task, "facts", None) or {})
+                    _rec_keep = dict(_facts_keep.get("last_blocker_recovery") or {})
+                    if _rec_keep.get("advanced") is not True:
+                        from orchestrator_integration.final_response_policy import (
+                            factual_blocked_reply_from_task,
+                        )
+                        from orchestrator_integration.runtime_progress import (
+                            progress_event as _progress_event_keep,
+                        )
+
+                        _keep_text = factual_blocked_reply_from_task(runtime_task)
+                        _keep_acc = dict(
+                            getattr(runtime_task, "acceptance", None) or {}
+                        )
+                        _keep_tid = getattr(
+                            runtime_task, "public_task_id", ""
+                        ) or str(getattr(runtime_task, "id", ""))
+                        logger.warning(
+                            "AgentLoopStreamAPI: keep_blocked short-circuit "
+                            "session=%s task=%s code=%s",
+                            session_id,
+                            _keep_tid,
+                            (
+                                (_facts_keep.get("unique_blocker") or {}).get(
+                                    "blocker_code"
+                                )
+                                or _keep_acc.get("unique_blocker_code")
+                                or ""
+                            ),
+                        )
+                        try:
+                            yield create_sse_data(
+                                await sync_to_async(_progress_event_keep)(
+                                    runtime_task.pk
+                                )
+                            )
+                        except Exception:
+                            pass
+                        yield create_sse_data(
+                            {
+                                "type": "final_answer",
+                                "content": _keep_text,
+                                "response_locale": "zh-CN",
+                                "message_kind": "final",
+                            }
+                        )
+                        yield create_sse_data(
+                            {
+                                "type": "task_blocked",
+                                "task_id": _keep_tid,
+                                "status": "blocked",
+                                "acceptance": _keep_acc,
+                                "message_kind": "final",
+                                "closure": {
+                                    "action": "keep_blocked",
+                                    "status": "blocked",
+                                    "blocker_code": (
+                                        (_facts_keep.get("unique_blocker") or {}).get(
+                                            "blocker_code"
+                                        )
+                                        or _keep_acc.get("unique_blocker_code")
+                                        or ""
+                                    ),
+                                },
+                            }
+                        )
+                        yield create_sse_data(
+                            {
+                                "type": "complete",
+                                "status": "blocked",
+                                "task_status": "blocked",
+                                "message_kind": "final",
+                                "acceptance": _keep_acc,
+                            }
+                        )
+                        yield "data: [DONE]\n\n"
+                        return
                 runtime_session = RuntimeSession(
                     runtime=agent_runtime,
                     commission=task_commission,
@@ -4430,6 +4514,18 @@ class AgentLoopStreamAPIView(View):
                             await sync_to_async(_closure_task.refresh_from_db)()
                         except Exception:
                             pass
+                        # 已 blocked 但 closure 未带回 acceptance：回填任务卡，避免跳过纠偏
+                        if (
+                            str((closure_result or {}).get("status") or "")
+                            == "blocked"
+                            or str(getattr(_closure_task, "status", "") or "")
+                            == "blocked"
+                        ) and not (
+                            isinstance(acceptance, dict) and acceptance
+                        ):
+                            acceptance = dict(
+                                getattr(_closure_task, "acceptance", None) or {}
+                            )
                         try:
                             yield create_sse_data(
                                 await sync_to_async(progress_event)(_closure_task.pk)
@@ -4440,6 +4536,61 @@ class AgentLoopStreamAPIView(View):
                         _c_tid = getattr(_closure_task, "public_task_id", "") or str(
                             getattr(_closure_task, "id", "")
                         )
+                        # 先纠偏终答再推 task_blocked，避免 UI 先固化错误「预算门控」文案
+                        if (
+                            _c_status == "blocked"
+                            and not user_stopped
+                            and not interrupt_detected
+                        ):
+                            try:
+                                from orchestrator_integration.final_response_policy import (
+                                    factual_blocked_reply_from_task,
+                                )
+
+                                final_response_corrected = True
+                                final_ai_text = factual_blocked_reply_from_task(
+                                    _closure_task
+                                )
+                                await _persist_corrected_final_message(
+                                    agent,
+                                    invoke_config,
+                                    original_final_ai_text,
+                                    final_ai_text,
+                                    "AgentLoopStreamAPI",
+                                )
+                                yield create_sse_data(
+                                    {
+                                        "type": "final_answer",
+                                        "content": final_ai_text,
+                                        "response_locale": (
+                                            _response_locale
+                                            if "_response_locale" in locals()
+                                            else "zh-CN"
+                                        ),
+                                        "message_kind": "final",
+                                    }
+                                )
+                                logger.warning(
+                                    "AgentLoopStreamAPI: forced factual block reply "
+                                    "session=%s code=%s",
+                                    session_id,
+                                    (
+                                        (
+                                            getattr(_closure_task, "facts", None) or {}
+                                        ).get("unique_blocker")
+                                        or {}
+                                    ).get("blocker_code")
+                                    or (
+                                        acceptance.get("unique_blocker_code")
+                                        if isinstance(acceptance, dict)
+                                        else ""
+                                    ),
+                                )
+                            except Exception as _fact_err:
+                                logger.warning(
+                                    "AgentLoopStreamAPI: factual block reply failed: %s",
+                                    _fact_err,
+                                )
                         if _c_status == "blocked":
                             yield create_sse_data(
                                 {
@@ -4476,7 +4627,7 @@ class AgentLoopStreamAPIView(View):
                             exc_info=True,
                         )
 
-                # 证据门禁失败 / 阻塞答复与任务卡不一致：纠偏终答
+                # 证据门禁失败 / 未验证交付：纠偏终答（blocked 已在闭环处强制纠偏）
                 if (
                     not user_stopped
                     and not interrupt_detected
@@ -4486,8 +4637,6 @@ class AgentLoopStreamAPIView(View):
                     try:
                         from orchestrator_integration.final_response_policy import (
                             correction_for_unverified_delivery,
-                            factual_blocked_reply,
-                            should_correct_mismatched_block_reply,
                             should_correct_unverified_delivery,
                         )
                         from orchestrator_integration.task_state_closure import (
@@ -4504,82 +4653,10 @@ class AgentLoopStreamAPIView(View):
                         _corr_budget_left = (
                             _corr_max <= 0 or _corr_used < _corr_max
                         )
-                        _stage_now = ""
-                        _unique_blk = {}
-                        if _closure_task is not None:
-                            _stage_now = str(
-                                getattr(_closure_task, "current_stage", "") or ""
-                            )
-                            _unique_blk = dict(
-                                (getattr(_closure_task, "facts", None) or {}).get(
-                                    "unique_blocker"
-                                )
-                                or {}
-                            )
                         _acc_dict = (
                             acceptance if isinstance(acceptance, dict) else {}
                         )
-                        _closure_blocked = str(
-                            (closure_result or {}).get("status") or ""
-                        ) == "blocked" or str(
-                            getattr(_closure_task, "status", "") or ""
-                        ) == "blocked"
-                        # 已 blocked：终答必须与任务卡阻塞码/阶段一致（默认纠偏）
-                        if _closure_blocked and (
-                            _unique_blk
-                            or _acc_dict.get("unique_blocker_code")
-                            or should_correct_mismatched_block_reply(
-                                response_text=final_ai_text,
-                                acceptance=_acc_dict,
-                                current_stage=_stage_now,
-                                completed_business_steps=int(
-                                    _biz_snap.get("completed_business_steps") or 0
-                                ),
-                                expected_business_steps=int(
-                                    _biz_snap.get("expected_business_steps") or 0
-                                ),
-                            )
-                        ):
-                            final_response_corrected = True
-                            final_ai_text = factual_blocked_reply(
-                                acceptance=_acc_dict,
-                                current_stage=_stage_now,
-                                completed_business_steps=int(
-                                    _biz_snap.get("completed_business_steps") or 0
-                                ),
-                                expected_business_steps=int(
-                                    _biz_snap.get("expected_business_steps") or 0
-                                ),
-                                used_tool_actions=_corr_used,
-                                max_tool_actions=_corr_max,
-                                unique_blocker=_unique_blk,
-                            )
-                            await _persist_corrected_final_message(
-                                agent,
-                                invoke_config,
-                                original_final_ai_text,
-                                final_ai_text,
-                                "AgentLoopStreamAPI",
-                            )
-                            yield create_sse_data(
-                                {
-                                    "type": "final_answer",
-                                    "content": final_ai_text,
-                                    "response_locale": (
-                                        _response_locale
-                                        if "_response_locale" in locals()
-                                        else "zh-CN"
-                                    ),
-                                }
-                            )
-                            logger.warning(
-                                "AgentLoopStreamAPI: corrected mismatched block reply "
-                                "session=%s code=%s",
-                                session_id,
-                                _unique_blk.get("blocker_code")
-                                or _acc_dict.get("unique_blocker_code"),
-                            )
-                        elif should_correct_unverified_delivery(
+                        if should_correct_unverified_delivery(
                             response_text=final_ai_text,
                             acceptance=_acc_dict,
                             completed_business_steps=int(

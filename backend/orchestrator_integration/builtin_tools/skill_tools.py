@@ -1845,12 +1845,41 @@ def get_skill_tools(
                                 ),
                             }
                         if _np_decision:
-                            apply_loop_block(_task, _np_decision)
+                            from orchestrator_integration.execution_loop_control import (
+                                promote_block_decision as _promote_np,
+                            )
+
+                            _orig_code = str(
+                                _np_decision.get("blocker_code") or ""
+                            )
+                            _np_decision = _promote_np(_task, _np_decision)
+                            _applied = apply_loop_block(_task, _np_decision)
+                            _root = str(
+                                _applied.get("root_cause")
+                                or _np_decision.get("root_cause")
+                                or _applied.get("blocker_code")
+                                or _np_decision.get("blocker_code")
+                                or ""
+                            )
+                            _stop = str(
+                                _applied.get("stop_condition")
+                                or _np_decision.get("stop_condition")
+                                or (
+                                    _orig_code
+                                    if _orig_code and _orig_code != _root
+                                    else ""
+                                )
+                            )
+                            # 工具结果与任务卡同一口径：根因 + 停止条件
                             return _json.dumps(
                                 {
                                     "status": "blocked",
                                     "execution_status": "blocked",
-                                    "reason": _np_decision.get("blocker_code"),
+                                    "reason": _root,
+                                    "root_cause": _root,
+                                    "stop_condition": _stop,
+                                    "skill_name": _np_decision.get("skill_name")
+                                    or "",
                                     "retryable": False,
                                     "summary": "；".join(
                                         _np_decision.get("reasons") or []

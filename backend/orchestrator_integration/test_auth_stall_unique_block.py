@@ -152,9 +152,11 @@ class AuthStallUniqueBlockAcceptance(TestCase):
     def test_v4_stall_deduped(self):
         from orchestrator_integration.execution_loop_control import (
             apply_loop_block,
+            persist_stage_skill_requirements,
         )
 
         task = self._task()
+        persist_stage_skill_requirements(task)
         d = {
             "block": True,
             "blocker_code": "fetch_conditions_stall",
@@ -165,15 +167,22 @@ class AuthStallUniqueBlockAcceptance(TestCase):
         a1 = apply_loop_block(task, d)
         a2 = apply_loop_block(task, d)
         task.refresh_from_db()
+        unique = (task.facts or {}).get("unique_blocker") or {}
         codes = [
             str((b or {}).get("blocker_code") or "")
             for b in ((getattr(task, "acceptance", None) or {}).get("blockers") or [])
             if isinstance(b, dict)
         ]
+        # 缺下一阶段 Skill 时：根因提升为授权阻塞，stall 仅作停止条件；二次 apply 去重挂接
         self._record(
             "ASUB-V4-stall-dedupe",
-            a1.get("blocker_code") == "fetch_conditions_stall"
+            a1.get("blocker_code") == "waiting_skill_authorization"
+            and unique.get("blocker_code") == "waiting_skill_authorization"
+            and unique.get("stop_condition") == "fetch_conditions_stall"
             and a2.get("deduped") is True
+            and codes.count("waiting_skill_authorization") == 1
             and codes.count("fetch_conditions_stall") == 1,
-            f"a1={a1.get('action')} a2={a2.get('action')} codes={codes}",
+            f"a1={a1.get('action')}/{a1.get('blocker_code')} "
+            f"a2={a2.get('action')} unique={unique.get('blocker_code')} "
+            f"stop={unique.get('stop_condition')} codes={codes}",
         )

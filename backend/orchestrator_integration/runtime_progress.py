@@ -258,6 +258,12 @@ def progress_event(task_id):
     unique = dict((task.facts or {}).get("unique_blocker") or {})
     if unique.get("recovery") and not acceptance.get("recovery"):
         acceptance["recovery"] = unique.get("recovery")
+    if view.get("root_cause") and not acceptance.get("root_cause"):
+        acceptance["root_cause"] = view.get("root_cause")
+    if view.get("stop_condition") and not acceptance.get("stop_condition"):
+        acceptance["stop_condition"] = view.get("stop_condition")
+    if unique.get("skill_name") and not acceptance.get("skill_name"):
+        acceptance["skill_name"] = unique.get("skill_name")
     return {
         "type": "task_status",
         "task_id": task.public_task_id or str(task.pk),
@@ -271,6 +277,8 @@ def progress_event(task_id):
             "label": view.get("label"),
             "wait_kind": view.get("wait_kind"),
             "wait_label": view.get("wait_label"),
+            "root_cause": view.get("root_cause"),
+            "stop_condition": view.get("stop_condition"),
         },
         "effective_config": {
             **{
@@ -287,6 +295,8 @@ def progress_event(task_id):
             "phase_label": view.get("phase_label") or "",
             "wait_kind": view.get("wait_kind") or "",
             "wait_label": view.get("wait_label") or "",
+            "root_cause": view.get("root_cause") or "",
+            "stop_condition": view.get("stop_condition") or "",
         },
     }
 
