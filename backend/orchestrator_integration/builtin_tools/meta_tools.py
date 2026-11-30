@@ -557,6 +557,7 @@ def get_meta_tools() -> list:
         summary_s = (summary or "").strip()[:2000]
         missing_s = (missing_capability or "").strip()[:500]
         # 持久化 blocked + halt，避免聊天写 degraded 而任务卡仍「执行中」
+        persist_meta: dict = {"persisted": False}
         try:
             from orchestrator_integration.execution_loop_control import (
                 apply_loop_block,
@@ -567,8 +568,21 @@ def get_meta_tools() -> list:
             if getattr(ctx, "runtime_task_id", None):
                 task = AgentTask.objects.filter(pk=ctx.runtime_task_id).first()
             if task is not None:
+                from django.utils import timezone as _tz
+
+                # 终态/取消中也强制落 blocked，保证报告与任务卡同源
+                st_now = str(getattr(task, "status", "") or "")
+                if st_now in {"cancelled", "cancelling", "completed", "failed"}:
+                    try:
+                        type(task).objects.filter(pk=task.pk).update(
+                            status="blocked",
+                            updated_at=_tz.now(),
+                        )
+                        task.status = "blocked"
+                    except Exception:
+                        task.status = "blocked"
                 # 已有更高优先级根因（如 data_conflict）时挂接，不覆盖
-                apply_loop_block(
+                applied = apply_loop_block(
                     task,
                     {
                         "block": True,
@@ -591,8 +605,35 @@ def get_meta_tools() -> list:
                         },
                     },
                 )
+                try:
+                    task.refresh_from_db()
+                except Exception:
+                    pass
+                # 回写结构化结果，供任务卡与最终报告同口径
+                try:
+                    from orchestrator_integration.execute_flow_guard import (
+                        sync_structured_results,
+                    )
+
+                    _fx = dict(task.facts or {})
+                    _fx = sync_structured_results(_fx)
+                    _fx["last_final_report"] = (
+                        summary_s or _fx.get("last_final_report") or ""
+                    )[:8000]
+                    task.facts = _fx
+                    task.save(update_fields=["facts", "updated_at"])
+                except Exception:
+                    pass
+                persist_meta = {
+                    "persisted": True,
+                    "task_status": str(getattr(task, "status", "") or ""),
+                    "apply_action": (applied or {}).get("action"),
+                    "blocker_code": (applied or {}).get("blocker_code")
+                    or "degraded_draft",
+                }
         except Exception:
             logger.debug("report_task_blocked persist skipped", exc_info=True)
+            persist_meta = {"persisted": False}
         payload = {
             "status": "blocked",
             "mode": "draft_human_handoff",
@@ -600,6 +641,7 @@ def get_meta_tools() -> list:
             "wait_kind": "degraded_draft",
             "summary": summary_s,
             "missing_capability": missing_s,
+            "persist": persist_meta,
             "message": (
                 "任务已登记为 blocked（degraded_draft / draft_human_handoff）。"
                 "任务卡与持久化状态必须同步为未完成/阻塞，禁止仍显示「执行中」。"
