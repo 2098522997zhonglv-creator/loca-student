@@ -399,6 +399,12 @@ def classify_user_intent(message: str) -> IntentDecision:
     if not found:
         found.add(INTENT_QA)
 
+    # 回归任务标题（如「常规品分支全量回归」）不得落成纯问答：挂执行意图
+    if looks_like_testcase_execute_keywords(text):
+        found.add(INTENT_PLATFORM)
+        found.discard(INTENT_CHITCHAT)
+        found.discard(INTENT_META)
+
     # 「先读网页，总结后再问是否保存」——本轮主路径是读，不要当成立即落库
     if INTENT_WEB in found and INTENT_WRITE in found:
         if re.search(r"是否保存|问我是否|总结后.*问|先总结|问我要不要", text):
@@ -483,8 +489,16 @@ def looks_like_testcase_execute_keywords(message: str) -> bool:
         return True
     # Regression requests often name the product/type and say "功能回归" without
     # spelling out "执行用例". Route those through the testcase long-flow planner.
+    # Titles like「常规品分支全量回归」are imperative task names, not KB questions.
+    _regression_ask = bool(
+        re.search(
+            r"有哪些|是什么|什么标准|怎么写|如何写|如何定义|文档在哪|标准是",
+            text,
+        )
+    )
     if (
         "回归" in text
+        and not _regression_ask
         and any(
             cue in text
             for cue in (
@@ -497,10 +511,19 @@ def looks_like_testcase_execute_keywords(message: str) -> bool:
                 "检查点",
                 "截图",
                 "商品中心",
+                "分支",
+                "全量",
             )
         )
-        and re.search(
-            r"执行|开始|运行|跑|验证|复测|开展|帮我|请你|恢复执行|待办", text
+        and (
+            re.search(
+                r"执行|开始|运行|跑|验证|复测|开展|帮我|请你|恢复执行|待办",
+                text,
+            )
+            or re.search(
+                r"全量回归|功能回归|分支\s*回归|模块回归|做\s*回归|开展回归",
+                text,
+            )
         )
     ):
         return True

@@ -1849,6 +1849,40 @@ class AgentLoopStreamAPIView(View):
                     ):
                         mount_execute = True
                 skill_allowlist = set(_orch_mount.skill_allowlist)
+                # 全计划 primary_candidates 一并纳入主类（勿只挂当前 fetch 节点）
+                _plan_primary: set = set()
+                try:
+                    for _pn in getattr(_orch_plan, "nodes", None) or []:
+                        for _pc in getattr(_pn, "primary_candidates", None) or []:
+                            _name = str(_pc or "").strip()
+                            if _name and not _name.startswith("mcp:"):
+                                _plan_primary.add(_name)
+                except Exception:
+                    _plan_primary = set()
+                _exec_names = {
+                    "playwright-skill",
+                    "playwright-cli",
+                    "browser-use",
+                    "ui-automation",
+                    "loca-stude",
+                    "api-automation",
+                    "execute_skill_script",
+                    "read_skill_content",
+                }
+                if _plan_primary & _exec_names:
+                    mount_execute = True
+                    skill_allowlist |= {
+                        s
+                        for s in _plan_primary
+                        if s
+                        not in {
+                            "knowledge_search",
+                            "request_tool_expansion",
+                            "request_executor_heal",
+                            "assert_task_postcondition",
+                            "report_task_blocked",
+                        }
+                    }
                 if _preserve_exec:
                     skill_allowlist |= set(zone_skills(ZONE_BROWSER))
                 elif not skill_zone.allow_execute and kb_qa_mode:
@@ -1858,7 +1892,22 @@ class AgentLoopStreamAPIView(View):
                 # 将一层 skill 并入 commission 主类，避免旧 _assert 仍按辅类拒
                 try:
                     task_commission.primary_skills = frozenset(
-                        set(task_commission.primary_skills or []) | skill_allowlist
+                        set(task_commission.primary_skills or [])
+                        | skill_allowlist
+                        | {
+                            s
+                            for s in _plan_primary
+                            if s
+                            not in {
+                                "knowledge_search",
+                                "execute_skill_script",
+                                "read_skill_content",
+                                "request_tool_expansion",
+                                "request_executor_heal",
+                                "assert_task_postcondition",
+                                "report_task_blocked",
+                            }
+                        }
                     )
                     task_commission.granted_auxiliary = set(
                         task_commission.granted_auxiliary or []
@@ -2520,6 +2569,7 @@ class AgentLoopStreamAPIView(View):
                     try:
                         from orchestrator_integration.execution_loop_control import (
                             frozen_required_skills,
+                            grant_frozen_required_skills,
                             persist_stage_skill_requirements,
                         )
 
@@ -2529,14 +2579,40 @@ class AgentLoopStreamAPIView(View):
                         _frozen = await sync_to_async(
                             frozen_required_skills, thread_sensitive=False
                         )(runtime_task)
+                        _granted_primary = await sync_to_async(
+                            grant_frozen_required_skills, thread_sensitive=False
+                        )(runtime_task, commission=task_commission)
+                        if _granted_primary:
+                            # 主类不得再显示「(无)」；同步挂载白名单
+                            skill_allowlist = set(skill_allowlist or []) | set(
+                                _granted_primary
+                            )
+                            mount_execute = True
+                            try:
+                                from orchestrator_integration.task_orchestrator.node_runtime import (
+                                    apply_remount_to_context,
+                                )
+
+                                await sync_to_async(
+                                    apply_remount_to_context, thread_sensitive=False
+                                )(set(_granted_primary))
+                            except Exception as _rem_err:
+                                logger.debug(
+                                    "grant remount skipped: %s", _rem_err
+                                )
                         logger.info(
                             "AgentLoopStreamAPI: frozen_required_skills "
-                            "public_task_id=%s task_pk=%s skills=%s",
+                            "public_task_id=%s task_pk=%s skills=%s granted=%s "
+                            "primary=%s",
                             getattr(runtime_task, "public_task_id", None),
                             getattr(runtime_task, "pk", None),
                             _frozen,
+                            _granted_primary,
+                            sorted(task_commission.primary_skills or []),
                         )
-                        _frozen_required_skills_hint = list(_frozen or [])
+                        _frozen_required_skills_hint = list(
+                            _granted_primary or _frozen or []
+                        )
                     except Exception as _req_err:
                         logger.debug(
                             "persist_stage_skill_requirements skipped: %s", _req_err

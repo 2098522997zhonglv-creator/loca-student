@@ -149,6 +149,54 @@ class AuthStallUniqueBlockAcceptance(TestCase):
             f"advance={exit_decision.get('advance')} stage={task.current_stage}",
         )
 
+    def test_v7_grant_frozen_required_into_primary(self):
+        from orchestrator_integration.execution_loop_control import (
+            grant_frozen_required_skills,
+            persist_stage_skill_requirements,
+        )
+        from orchestrator_integration.task_commission import TaskCommission
+
+        task = self._task()
+        task.facts = {
+            **(task.facts or {}),
+            "task_plan": {
+                "nodes": [
+                    {
+                        "node_id": "fetch_conditions",
+                        "primary_candidates": ["knowledge_search"],
+                    },
+                    {
+                        "node_id": "check_executable",
+                        "primary_candidates": ["playwright-skill", "execute_skill_script"],
+                    },
+                ]
+            },
+        }
+        task.save(update_fields=["facts"])
+        persist_stage_skill_requirements(task)
+        commission = TaskCommission(
+            task_id="t1",
+            zone_id="kb_qa",
+            playbook_id="",
+            primary_skills=frozenset(),
+            auxiliary_skills=frozenset(),
+            short_circuit=False,
+            draft_writes=False,
+            channel="light",
+        )
+        granted = grant_frozen_required_skills(task, commission=commission)
+        task.refresh_from_db()
+        auth = dict(task.auth_scope or {})
+        self._record(
+            "ASUB-V7-grant-frozen-primary",
+            "playwright-skill" in granted
+            and "playwright-skill" in (commission.primary_skills or [])
+            and "playwright-skill" in set(auth.get("granted_skills") or [])
+            and "playwright-skill" in set(auth.get("effective_allowlist") or []),
+            f"granted={granted} primary={sorted(commission.primary_skills)} "
+            f"auth={auth.get('granted_skills')}",
+        )
+
     def test_v5_auth_block_converges_and_blocks_url_reader_drift(self):
         from orchestrator_integration.execution_loop_control import (
             block_skill_not_authorized,

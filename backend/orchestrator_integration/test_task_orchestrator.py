@@ -106,6 +106,8 @@ class BudgetPresetTests(unittest.TestCase):
 
         goal = "执行常规品功能回归测试 451-486"
         self.assertTrue(looks_like_testcase_execute_keywords(goal))
+        # 任务标题式「全量回归」必须当执行，不能落成主类(无)的 kb_qa
+        self.assertTrue(looks_like_testcase_execute_keywords("常规品分支全量回归"))
         self.assertFalse(looks_like_testcase_execute_keywords("常规品功能回归测试有哪些标准？"))
         self.assertEqual(
             infer_plan_kind(
@@ -114,6 +116,27 @@ class BudgetPresetTests(unittest.TestCase):
             ),
             PLAN_KIND_TESTCASE,
         )
+
+    def test_regression_title_commissions_playwright_primary(self):
+        from orchestrator_integration.intent_router import (
+            classify_user_intent,
+            decide_kb_access_policy,
+        )
+        from orchestrator_integration.playbooks import resolve_playbook
+        from orchestrator_integration.skill_zones import resolve_skill_zone
+        from orchestrator_integration.task_commission import commission_task
+
+        msg = "常规品分支全量回归"
+        decision = classify_user_intent(msg)
+        kb = decide_kb_access_policy(msg, decision)
+        zone = resolve_skill_zone(msg, decision, kb)
+        playbook = resolve_playbook(msg, zone, decision, kb)
+        commission = commission_task(
+            message=msg, zone=zone, playbook=playbook, decision=decision
+        )
+        self.assertTrue(zone.allow_execute)
+        self.assertIn("playwright-skill", commission.primary_skills)
+        self.assertNotEqual(zone.zone_id, "kb_qa")
 
     def test_execute_plan_attaches_budget_and_commission(self):
         from orchestrator_integration.playbooks import PLAYBOOK_TESTCASE_EXECUTE, Playbook
