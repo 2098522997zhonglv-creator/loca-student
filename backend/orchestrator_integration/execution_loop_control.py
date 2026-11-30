@@ -760,6 +760,76 @@ def frozen_required_skills(task) -> List[str]:
     return out
 
 
+def grant_frozen_required_skills(
+    task,
+    *,
+    commission=None,
+) -> List[str]:
+    """把冻结的必需 Skill 写入主类授权，避免「主类(无)」却卡 waiting_skill_authorization。
+
+    计划主键已声明的 Skill（如 check_executable→playwright-skill）在启动时授予；
+    不问用户点名，也不要求先 request_tool_expansion。
+    """
+    if task is None:
+        return []
+    needed = frozen_required_skills(task)
+    if not needed:
+        # 兜底：从 task_plan / stage_plan 再取一次
+        needed = []
+        for skills in stage_skill_requirements_from_plan(
+            getattr(task, "stage_plan", None) or []
+        ).values():
+            for s in skills or []:
+                if s and s not in needed:
+                    needed.append(s)
+        facts0 = _facts(task)
+        plan = facts0.get("task_plan") if isinstance(facts0.get("task_plan"), dict) else {}
+        for n in plan.get("nodes") or []:
+            if not isinstance(n, dict):
+                continue
+            for c in n.get("primary_candidates") or []:
+                name = str(c or "").strip()
+                if name and name not in _BUILTIN_CAPS and name not in needed:
+                    needed.append(name)
+    if not needed:
+        return []
+    live = set(needed)
+    if commission is not None:
+        try:
+            if hasattr(commission, "grant_skills"):
+                commission.grant_skills(live)
+            else:
+                commission.primary_skills = frozenset(
+                    set(commission.primary_skills or []) | live
+                )
+        except Exception:
+            pass
+    auth = dict(getattr(task, "auth_scope", None) or {})
+    for key in ("granted_skills", "effective_allowlist", "allowlist"):
+        prev = {str(x).strip() for x in (auth.get(key) or []) if x}
+        auth[key] = sorted(prev | live)
+    try:
+        task.auth_scope = auth
+        type(task).objects.filter(pk=task.pk).update(auth_scope=auth)
+    except Exception:
+        pass
+    facts = _facts(task)
+    prev_g = {str(x).strip() for x in (facts.get("granted_skills") or []) if x}
+    facts["granted_skills"] = sorted(prev_g | live)
+    facts["primary_skills_granted_at_start"] = sorted(live)
+    _save_facts(task, facts)
+    try:
+        from orchestrator_integration.telemetry_context import get_telemetry_context
+
+        ctx = get_telemetry_context()
+        ctx.granted_skills = set(ctx.granted_skills or []) | live
+        if commission is not None:
+            ctx.commission = commission
+    except Exception:
+        pass
+    return sorted(live)
+
+
 def short_circuit_unique_auth_block(
     task,
     *,
