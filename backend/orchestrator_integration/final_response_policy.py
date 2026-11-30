@@ -403,23 +403,42 @@ def factual_blocked_reply(
         if max_tool_actions
         else f"{used_tool_actions}/—"
     )
+    missing_ckpt = ""
+    if expected_business_steps > 0 and completed_business_steps <= 0:
+        if expected_business_steps == 3:
+            missing_ckpt = "三个检查点都缺证据"
+        else:
+            missing_ckpt = (
+                f"{expected_business_steps} 个检查点都缺证据"
+            )
+    elif expected_business_steps > completed_business_steps:
+        missing_ckpt = (
+            f"业务检查点仍缺证据"
+            f"（{completed_business_steps}/{expected_business_steps}）"
+        )
+
+    if code == "fetch_conditions_stall":
+        # 与任务卡事实对齐的口径（禁止编造预算门控 / 未发生的一律阻塞）
+        evidence_bit = missing_ckpt or "业务检查点仍缺证据"
+        lines = [
+            f"当前事实是：任务卡为 {code}，阶段仍在 {stage}，"
+            f"进度 {biz}，工具 {tools}；{evidence_bit}。"
+            "单发「继续」不会放行，也没有证据证明未列出的工具调用都被阻塞。",
+            "恢复依赖入口证据齐全且执行 Skill 已授权；"
+            "满足后，服务端才会把持久化阶段切到 check_executable 并自动续跑。"
+            "未发生阶段迁移和证据更新前，任务仍未推进。",
+        ]
+        return "".join(lines)
+
     reason_line = "；".join(reasons[:3]) if reasons else "见任务卡阻塞码"
     lines = [
-        f"任务未推进。阻塞码：{code}。",
-        f"当前阶段仍为 {stage}；业务进度 {biz}；工具 {tools}。",
+        f"当前事实是：任务卡为 {code}，阶段仍在 {stage}，"
+        f"进度 {biz}，工具 {tools}。",
         f"原因：{reason_line}。",
     ]
-    if code == "fetch_conditions_stall":
-        lines.append(
-            "这不是「运行时预算门控」另案；任务卡阻塞码即 fetch_conditions_stall。"
-            "阶段尚未切到 check_executable，也没有业务检查点证据。"
-        )
-        lines.append(
-            "仅发送「继续」不会自动放行。"
-            "服务端只会在入口证据齐全且执行 Skill 已授权时，"
-            "把持久化阶段切到 check_executable；届时业务进度才会变化。"
-        )
-    elif code == "waiting_skill_authorization":
+    if missing_ckpt:
+        lines.append(f"{missing_ckpt}。")
+    if code == "waiting_skill_authorization":
         skill = str(unique.get("skill_name") or "").strip()
         skill_bit = f"「{skill}」" if skill else "所需 Skill"
         lines.append(
@@ -429,8 +448,13 @@ def factual_blocked_reply(
     if recovery:
         rec = recovery.rstrip("。.;；") + "。"
         lines.append(f"恢复条件：{rec}")
+    else:
+        lines.append(
+            "单发「继续」不会放行；"
+            "未发生阶段迁移和证据更新前，任务仍未推进。"
+        )
     lines.append(
-        "未列出的后续工具调用不得断言为「已一律返回任务已阻塞」；"
+        "也没有证据证明未列出的工具调用都被阻塞；"
         "以任务卡阶段、阻塞码与业务进度为准。"
     )
     return "".join(lines)

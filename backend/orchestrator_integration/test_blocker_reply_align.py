@@ -120,16 +120,21 @@ class BlockerReplyAlignAcceptance(TestCase):
         self._record(
             "BRA-V1-factual-align",
             need is True
-            and "fetch_conditions_stall" in fixed
-            and "不是「运行时预算门控」" in fixed
-            and "业务进度 0/3" in fixed
-            and "不会自动放行" in fixed
-            and "不得断言" in fixed
+            and "任务卡为 fetch_conditions_stall" in fixed
+            and "阶段仍在 fetch_conditions" in fixed
+            and "进度 0/3" in fixed
+            and "三个检查点都缺证据" in fixed
+            and "单发「继续」不会放行" in fixed
+            and "没有证据证明未列出的工具调用都被阻塞" in fixed
+            and "入口证据齐全且执行 Skill 已授权" in fixed
+            and "check_executable" in fixed
+            and "仍未推进" in fixed
+            and "运行时预算门控" not in fixed
             and "从第 1 步" not in fixed
-            and "fetch_conditions_stall" in from_task
-            and "不是「运行时预算门控」" in from_task
-            and "运行时预算门控。" not in from_task.replace("不是「运行时预算门控」", ""),
-            f"need={need} fixed={fixed[:140]} from_task={from_task[:140]}",
+            and "任务卡为 fetch_conditions_stall" in from_task
+            and "单发「继续」不会放行" in from_task
+            and "运行时预算门控" not in from_task,
+            f"need={need} fixed={fixed[:160]} from_task={from_task[:160]}",
         )
 
     def test_v1b_keep_blocked_resume_stays_factual(self):
@@ -155,12 +160,15 @@ class BlockerReplyAlignAcceptance(TestCase):
             "BRA-V1b-keep-blocked-factual",
             out.status == "blocked"
             and recovery.get("advanced") is not True
-            and "fetch_conditions_stall" in reply
-            and "不是「运行时预算门控」" in reply
+            and "任务卡为 fetch_conditions_stall" in reply
+            and "单发「继续」不会放行" in reply
+            and "没有证据证明未列出的工具调用都被阻塞" in reply
+            and "check_executable" in reply
+            and "仍未推进" in reply
             and "就会放行" not in reply
-            and "后续所有执行调用一律返回" not in reply
-            and "不会自动放行" in reply,
-            f"status={out.status} recovery={recovery.get('action')} reply={reply[:160]}",
+            and "运行时预算门控" not in reply
+            and "后续所有执行调用一律返回" not in reply,
+            f"status={out.status} recovery={recovery.get('action')} reply={reply[:180]}",
         )
 
     def test_v2_continue_without_evidence_keeps_blocked(self):

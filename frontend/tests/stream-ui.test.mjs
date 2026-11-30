@@ -163,9 +163,11 @@ test('task_blocked stops liveGeneration so the Stop button can hide', () => {
   };
   projectRuntimeProgress(stream, {
     type: 'final_answer',
-    content: '任务未推进。阻塞码：fetch_conditions_stall。这不是「运行时预算门控」另案；',
+    content:
+      '当前事实是：任务卡为 fetch_conditions_stall，阶段仍在 fetch_conditions，进度 0/3，工具 11/76；三个检查点都缺证据。单发「继续」不会放行，也没有证据证明未列出的工具调用都被阻塞。',
   });
   assert.equal(stream.content.includes('fetch_conditions_stall'), true);
+  assert.equal(stream.content.includes('三个检查点都缺证据'), true);
   assert.equal(stream.content.includes('原因是运行时预算门控'), false);
   projectRuntimeProgress(stream, {
     type: 'task_blocked',
