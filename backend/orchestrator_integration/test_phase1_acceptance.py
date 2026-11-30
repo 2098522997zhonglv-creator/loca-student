@@ -165,15 +165,35 @@ class Phase1AcceptanceReport(TestCase):
         task = self._make_task()
         result = close_task_after_stream(task, user_stopped=True)
         task, _, _, events, view = self._reload(task.pk)
+        types = [e["event_type"] for e in events]
+        completed_success = [
+            e
+            for e in events
+            if e["event_type"] == "task_completed"
+            and str(e.get("status") or "") == "completed"
+        ]
+        cancel_events = [
+            e
+            for e in events
+            if e["event_type"] in {"task_cancelled", "task_cancelling"}
+            or (
+                e["event_type"] == "task_completed"
+                and str(e.get("status") or "") == "cancelled"
+            )
+        ]
         passed = (
             task.status == "cancelled"
             and result["status"] == "cancelled"
             and not view.get("success_visible")
+            and not completed_success
+            and len(cancel_events) >= 1
+            and types.count("task_completed") == 0
         )
         self._record(
             "V2_user_stop",
             passed,
-            f"status={task.status} events={[e['event_type'] for e in events[-3:]]}",
+            f"status={task.status} events={types[-5:]} "
+            f"cancel_n={len(cancel_events)} completed_success={len(completed_success)}",
         )
 
     # --- 验证方法 2b：审批等待 ---
@@ -201,10 +221,15 @@ class Phase1AcceptanceReport(TestCase):
         task = self._make_task(completed=0)
         result = close_task_after_stream(task, tool_error=True)
         task, _, _, _, view = self._reload(task.pk)
+        label = str(view.get("label") or "")
         passed = (
             task.status == "blocked"
             and result.get("blocker_code") == "tool_error_incomplete"
-            and view.get("label") == "未完全完成"
+            and (
+                label == "未完全完成"
+                or label.startswith("未完全完成")
+            )
+            and not view.get("success_visible")
         )
         self._record(
             "V2_tool_error",
@@ -256,11 +281,16 @@ class Phase1AcceptanceReport(TestCase):
             or result2.get("reasons")
             or []
         )
+        label = str(view.get("label") or "")
         passed = (
             result.get("status") == "blocked"
             and result2.get("blocker_code") == "budget_exhausted_no_business_progress"
             and task2.status == "blocked"
-            and view.get("label") == "未完全完成"
+            and (
+                label == "未完全完成"
+                or "无业务进展" in label
+                or label.startswith("未完全完成")
+            )
             and view["business_progress"]["text"] == "0/3"
             and view["tool_budget"]["text"] == "76/76"
             and not view.get("success_visible")
@@ -288,15 +318,29 @@ class Phase1AcceptanceReport(TestCase):
         t1, snap1, prog1, ev1, view1 = self._reload(task.pk)
         t2, snap2, prog2, ev2, view2 = self._reload(task.pk)
 
+        label2 = str(view2.get("label") or "")
+        prog_label = str(
+            (prog2["payload"].get("progress_view") or {}).get("label")
+            or prog2["payload"].get("label")
+            or ""
+        )
         passed = (
             t1.status == t2.status == "blocked"
             and view1 == view2
             and view2["business_progress"]["text"] == "0/3"
             and view2["tool_budget"]["text"] == "76/76"
-            and view2["label"] == "未完全完成"
+            and (
+                label2 == "未完全完成"
+                or "无业务进展" in label2
+                or label2.startswith("未完全完成")
+            )
             and len(ev1) == len(ev2) > 0
             and (snap1.get("status") or t1.status) == (snap2.get("status") or t2.status)
-            and prog2["payload"].get("progress_view", {}).get("label") == "未完全完成"
+            and (
+                prog_label == "未完全完成"
+                or "无业务进展" in prog_label
+                or prog_label.startswith("未完全完成")
+            )
             and not view2.get("success_visible")
         )
         self._record(

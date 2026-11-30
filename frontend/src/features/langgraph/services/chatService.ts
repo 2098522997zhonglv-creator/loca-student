@@ -869,6 +869,7 @@ export async function sendChatMessageStream(
           if (
             (parsed.type === 'task_started' ||
               parsed.type === 'task_completed' ||
+              parsed.type === 'task_cancelled' ||
               parsed.type === 'task_blocked' ||
               parsed.type === 'task_cancelling' ||
               parsed.type === 'task_status' ||
@@ -882,6 +883,7 @@ export async function sendChatMessageStream(
             if (
               parsed.type === 'task_started' ||
               parsed.type === 'task_completed' ||
+              parsed.type === 'task_cancelled' ||
               parsed.type === 'task_blocked' ||
               parsed.type === 'task_cancelling'
             ) {
@@ -963,6 +965,7 @@ export async function sendChatMessageStream(
             if (
               parsed.type === 'task_blocked' ||
               parsed.type === 'task_completed' ||
+              parsed.type === 'task_cancelled' ||
               (parsed.type === 'task_status' &&
                 String(parsed.status || '') === 'ambiguous')
             ) {
@@ -1575,6 +1578,7 @@ export function applyTaskSnapshotToStream(
   const terminal = new Set([
     'completed',
     'task_completed',
+    'task_cancelled',
     'failed',
     'cancelled',
     'blocked',

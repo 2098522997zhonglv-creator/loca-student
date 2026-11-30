@@ -25,12 +25,17 @@
     <ul v-if="blockerTags.length" class="task-stage-bar__codes">
       <li
         v-for="tag in blockerTags"
-        :key="`${tag.role}-${tag.code}`"
-        :class="tag.role === 'root_cause' ? 'is-root' : tag.role === 'stop_condition' ? 'is-stop' : ''"
+        :key="`${tag.role}-${tag.code}-${tag.step || ''}`"
+        :class="{
+          'is-root': tag.role === 'root_cause',
+          'is-stop': tag.role === 'stop_condition',
+          'is-affected': tag.role === 'affected_acceptance',
+        }"
       >
-        <span v-if="tag.role === 'root_cause'" class="role">根因</span>
+        <span v-if="tag.role === 'root_cause'" class="role">主阻塞</span>
         <span v-else-if="tag.role === 'stop_condition'" class="role">停止条件</span>
-        {{ tag.code }}
+        <span v-else-if="tag.role === 'affected_acceptance'" class="role">受影响验收</span>
+        {{ tag.code }}<template v-if="tag.step"> · {{ tag.step }}</template>
       </li>
     </ul>
   </div>
@@ -142,17 +147,21 @@ const recoveryHint = computed(() => {
 });
 
 const blockerTags = computed(() => {
-  const tags: Array<{ code: string; role: string }> = [];
+  const tags: Array<{ code: string; role: string; step?: string }> = [];
   const seen = new Set<string>();
-  const push = (code: string, role: string) => {
+  const push = (code: string, role: string, step = '') => {
     const c = String(code || '').trim();
-    if (!c || seen.has(c)) return;
-    seen.add(c);
-    tags.push({ code: c, role });
+    const key = `${role}:${c}:${step}`;
+    if (!c || seen.has(key)) return;
+    // 主阻塞码不要再以受影响验收重复出现
+    if (role === 'affected_acceptance' && seen.has(`root_cause:${c}:`)) return;
+    seen.add(key);
+    tags.push({ code: c, role, step: step || undefined });
   };
 
   const root = String(
-    props.acceptance?.root_cause
+    props.acceptance?.primary_blocker
+      || props.acceptance?.root_cause
       || props.acceptance?.unique_blocker_code
       || props.effectiveConfig?.root_cause
       || '',
@@ -171,12 +180,28 @@ const blockerTags = computed(() => {
       if (!b || typeof b !== 'object') continue;
       const code = String((b as { blocker_code?: string }).blocker_code || '');
       const role = String((b as { role?: string }).role || '');
+      const step = String((b as { step?: string }).step || '');
       if (!code) continue;
       if (role === 'root_cause' || role === 'stop_condition') {
-        push(code, role);
-      } else if (!seen.has(code)) {
-        push(code, role || 'other');
+        push(code, role, step);
+      } else if (role === 'affected_acceptance') {
+        push(code, 'affected_acceptance', step);
+      } else if (code === 'missing_evidence' || code === 'incomplete_checkpoints') {
+        push(code, 'affected_acceptance', step);
+      } else if (!seen.has(`root_cause:${code}:`) && !seen.has(`stop_condition:${code}:`)) {
+        push(code, role || 'other', step);
       }
+    }
+  }
+  const affected = props.acceptance?.affected_checkpoints;
+  if (Array.isArray(affected)) {
+    for (const b of affected) {
+      if (!b || typeof b !== 'object') continue;
+      push(
+        String((b as { blocker_code?: string }).blocker_code || 'missing_evidence'),
+        'affected_acceptance',
+        String((b as { step?: string }).step || ''),
+      );
     }
   }
   return tags;
@@ -304,6 +329,10 @@ function isDone(stageId: string): boolean {
 .task-stage-bar__codes li.is-stop {
   background: rgba(245, 158, 11, 0.18);
   color: #b45309;
+}
+.task-stage-bar__codes li.is-affected {
+  background: rgba(100, 116, 139, 0.12);
+  color: #475569;
 }
 .task-stage-bar__codes .role {
   margin-right: 4px;

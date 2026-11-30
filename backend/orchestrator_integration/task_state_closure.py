@@ -204,6 +204,23 @@ def public_progress_view(task) -> Dict[str, Any]:
         },
         "remaining_stages": chk.get("remaining_stages") or [],
         "reasons": list(chk.get("reasons") or []),
+        "primary_blocker": root_cause or "",
+        "affected_checkpoints": [
+            {
+                "blocker_code": "missing_evidence",
+                "role": "affected_acceptance",
+                "step": sid,
+            }
+            for sid in (chk.get("remaining_stages") or [])
+            if root_cause
+            in {
+                "waiting_skill_authorization",
+                "skill_not_authorized",
+                "missing_capability",
+                "fetch_conditions_stall",
+                "no_business_progress_threshold",
+            }
+        ],
     }
 
 
@@ -268,6 +285,7 @@ def _block_task(
         seed = {}
     unique_entry = {
         "blocker_code": code,
+        "role": "root_cause",
         "recovery": recovery,
         "step": str(
             seed.get("step")
@@ -276,9 +294,60 @@ def _block_task(
         ),
     }
     for k, v in seed.items():
-        if k not in {"blocker_code", "recovery", "step"} and v is not None:
+        if k not in {"blocker_code", "recovery", "step", "role"} and v is not None:
             unique_entry[k] = v
-    acc["blockers"] = prior_blockers + [unique_entry]
+    # 入口主阻塞 vs 受影响验收项分层：缺证据不是与授权并列的根因
+    _AFFECTED = frozenset(
+        {
+            "missing_evidence",
+            "incomplete_checkpoints",
+            "verified_without_evidence",
+            "acceptance_without_checkpoints",
+            "evidence_gate_failed",
+        }
+    )
+    kept: List[Dict[str, Any]] = []
+    affected: List[Dict[str, Any]] = []
+    for b in prior_blockers + [
+        x for x in (acc.get("blockers") or []) if isinstance(x, dict)
+    ]:
+        bc = str(b.get("blocker_code") or "")
+        if not bc or bc == code:
+            continue
+        if bc in _AFFECTED or str(b.get("role") or "") == "affected_acceptance":
+            item = dict(b)
+            item["role"] = "affected_acceptance"
+            if not any(str(x.get("blocker_code")) == bc for x in affected):
+                affected.append(item)
+        elif not any(str(x.get("blocker_code")) == bc for x in kept):
+            kept.append(b)
+    # 入口阻塞时，把未完成检查点投影为受影响验收项（非新根因）
+    if code in {
+        "waiting_skill_authorization",
+        "skill_not_authorized",
+        "missing_capability",
+        "missing_environment",
+        "fetch_conditions_stall",
+        "no_business_progress_threshold",
+    }:
+        chk_now = incomplete_checkpoints(task)
+        for sid in chk_now.get("remaining_stages") or []:
+            item = {
+                "blocker_code": "missing_evidence",
+                "role": "affected_acceptance",
+                "step": sid,
+                "wait_kind": "missing_evidence",
+                "note": "尚未执行到该检查点；入口阻塞解除并产出证据前不更新为通过",
+            }
+            if not any(
+                str(x.get("step") or "") == sid and str(x.get("blocker_code")) == "missing_evidence"
+                for x in affected
+            ):
+                affected.append(item)
+    acc["blockers"] = kept + [unique_entry] + affected
+    acc["affected_checkpoints"] = affected
+    acc["primary_blocker"] = code
+    acc["root_cause"] = code
     acc["recovery"] = recovery
     acc["closure"] = True
     acc["unique_blocker_code"] = code
@@ -588,7 +657,49 @@ def close_task_after_stream(
     chk = incomplete_checkpoints(task)
     has_budget = budget_remaining(task)
 
-    # 执行循环护栏：无进展阈值 / fetch 滞留 / 同类失败（facts 已记）
+    # 预算已耗尽：优先给出预算类阻塞码（比无进展阈值更具体）
+    if chk["incomplete"] and not has_budget:
+        snap = chk["budget"]
+        if no_business_progress(task) and snap["used_tool_actions"] > 0:
+            return _block_task(
+                task,
+                blocker_code="budget_exhausted_no_business_progress",
+                reasons=chk["reasons"]
+                + [
+                    f"工具预算已耗尽 "
+                    f"{snap['used_tool_actions']}/{snap['max_tool_actions']}，"
+                    f"但业务检查点仍为 "
+                    f"{snap['completed_business_steps']}/{snap['expected_business_steps']}"
+                    "（工具调用很多但业务未推进）"
+                ],
+                recovery=(
+                    "发送「继续」前先核对超时/选择器/浏览器异常；"
+                    "缩小目标或提高预算，禁止把工具空转告成已完成。"
+                ),
+                acceptance=acceptance,
+            )
+        return _block_task(
+            task,
+            blocker_code="budget_exhausted",
+            reasons=chk["reasons"]
+            + [
+                f"工具预算已耗尽 "
+                f"{snap['used_tool_actions']}/{snap['max_tool_actions']}"
+            ],
+            recovery="提高预算或缩小目标后发送「继续」；勿要求用户点名工具。",
+            acceptance=acceptance,
+        )
+
+    if tool_error and chk["incomplete"]:
+        return _block_task(
+            task,
+            blocker_code="tool_error_incomplete",
+            reasons=chk["reasons"] + ["工具调用异常，任务未完成"],
+            recovery="检查工具错误与环境后发送「继续」；未知结果先核对再重试。",
+            acceptance=acceptance,
+        )
+
+    # 执行循环护栏：预算仍有余量时的无进展阈值 / fetch 滞留 / 同类失败
     try:
         from orchestrator_integration.execution_loop_control import (
             FETCH_CONDITIONS_STALL_TOOLS,
@@ -662,48 +773,6 @@ def close_task_after_stream(
             )
     except Exception:
         pass
-
-    if tool_error and chk["incomplete"]:
-        return _block_task(
-            task,
-            blocker_code="tool_error_incomplete",
-            reasons=chk["reasons"] + ["工具调用异常，任务未完成"],
-            recovery="检查工具错误与环境后发送「继续」；未知结果先核对再重试。",
-            acceptance=acceptance,
-        )
-
-    if chk["incomplete"] and not has_budget:
-        snap = chk["budget"]
-        # 真实失败形态：工具调用烧满、业务检查点 0/N → 明确标注无进展
-        if no_business_progress(task) and snap["used_tool_actions"] > 0:
-            return _block_task(
-                task,
-                blocker_code="budget_exhausted_no_business_progress",
-                reasons=chk["reasons"]
-                + [
-                    f"工具预算已耗尽 "
-                    f"{snap['used_tool_actions']}/{snap['max_tool_actions']}，"
-                    f"但业务检查点仍为 "
-                    f"{snap['completed_business_steps']}/{snap['expected_business_steps']}"
-                    "（工具调用很多但业务未推进）"
-                ],
-                recovery=(
-                    "发送「继续」前先核对超时/选择器/浏览器异常；"
-                    "缩小目标或提高预算，禁止把工具空转告成已完成。"
-                ),
-                acceptance=acceptance,
-            )
-        return _block_task(
-            task,
-            blocker_code="budget_exhausted",
-            reasons=chk["reasons"]
-            + [
-                f"工具预算已耗尽 "
-                f"{snap['used_tool_actions']}/{snap['max_tool_actions']}"
-            ],
-            recovery="提高预算或缩小目标后发送「继续」；勿要求用户点名工具。",
-            acceptance=acceptance,
-        )
 
     if chk["incomplete"] and has_budget:
         # 本轮应已尝试 auto-continue；仍未完成则明确阻塞，禁止悬挂 running
