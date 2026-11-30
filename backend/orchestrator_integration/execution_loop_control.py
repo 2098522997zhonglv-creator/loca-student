@@ -561,13 +561,18 @@ def stage_skill_requirements_from_plan(stage_plan: Optional[List[Any]]) -> Dict[
 
 
 def persist_stage_skill_requirements(task) -> Dict[str, List[str]]:
-    """任务启动时写入 facts.stage_skill_requirements。"""
+    """任务启动时写入 facts.stage_skill_requirements（仅主候选，冻结）。
+
+    fallback（如 url-reader）写入 stage_skill_optional，不得升格为必需，
+    避免执行中技能需求漂移。
+    """
     if task is None:
         return {}
     req = stage_skill_requirements_from_plan(
         getattr(task, "stage_plan", None) or []
     )
-    # 编排 task_plan.nodes 兜底
+    optional: Dict[str, List[str]] = {}
+    # 编排 task_plan.nodes：主候选=必需，fallback=可选
     facts = _facts(task)
     plan = facts.get("task_plan") if isinstance(facts.get("task_plan"), dict) else {}
     for n in plan.get("nodes") or []:
@@ -588,9 +593,76 @@ def persist_stage_skill_requirements(task) -> Dict[str, List[str]]:
                 if s not in prev:
                     prev.append(s)
             req[sid] = prev
+        fb = [
+            str(c).strip()
+            for c in (n.get("fallback_candidates") or [])
+            if str(c).strip() and str(c).strip() not in _BUILTIN_CAPS
+        ]
+        if fb:
+            optional[sid] = [s for s in fb if s not in (req.get(sid) or [])]
+    # 一旦冻结，后续轮次勿用漂移后的 plan 覆盖（除非显式清空）
+    if facts.get("stage_skills_frozen") and facts.get("stage_skill_requirements"):
+        return dict(facts.get("stage_skill_requirements") or {})
     facts["stage_skill_requirements"] = req
+    facts["stage_skill_optional"] = optional
+    facts["stage_skills_frozen"] = True
     _save_facts(task, facts)
     return req
+
+
+def frozen_required_skills(task) -> List[str]:
+    """全任务已冻结的必需 Skill（去重保序）。"""
+    facts = _facts(task)
+    req_map = dict(facts.get("stage_skill_requirements") or {})
+    out: List[str] = []
+    for skills in req_map.values():
+        for s in skills or []:
+            name = str(s or "").strip()
+            if name and name not in out:
+                out.append(name)
+    return out
+
+
+def short_circuit_unique_auth_block(
+    task,
+    *,
+    skill_name: str = "",
+    action: str = "execute",
+) -> Optional[Dict[str, Any]]:
+    """已有 waiting_skill_authorization 唯一阻塞时，禁止继续烧工具。
+
+    仅允许针对同一 skill 的 request_tool_expansion；其它 read/execute/扩权一律短路。
+    """
+    if task is None or not has_unique_blocker(task, "waiting_skill_authorization"):
+        return None
+    unique = dict((_facts(task).get("unique_blocker") or {}))
+    blocked_skill = str(unique.get("skill_name") or "").strip()
+    want = (skill_name or "").strip()
+    if action == "expand" and want and blocked_skill and want == blocked_skill:
+        return None
+    return {
+        "ok": False,
+        "block": True,
+        "already_blocked": True,
+        "blocker_code": "waiting_skill_authorization",
+        "skill_name": blocked_skill,
+        "stop_condition": unique.get("stop_condition") or "",
+        "message": (
+            f"任务已因 Skill「{blocked_skill or '(未知)'}」未授权而唯一阻塞"
+            f"（waiting_skill_authorization）。"
+            f"禁止继续 {action}"
+            + (f"「{want}」" if want else "")
+            + "；"
+            f"仅可 request_tool_expansion(skill_name={blocked_skill or '该Skill'}) "
+            "获批后发送「继续」。不要改道申请其它备用 Skill（如 url-reader）。"
+        ),
+        "recovery": unique.get("recovery")
+        or (
+            f"request_tool_expansion(skill_name={blocked_skill}) 获批后再续跑。"
+            if blocked_skill
+            else "先完成当前唯一阻塞的授权再续跑。"
+        ),
+    }
 
 
 def authorized_skill_names(task) -> set:
@@ -862,26 +934,45 @@ def block_skill_not_authorized(
     if task is None:
         return {"action": "none"}
     name = (skill_name or "").strip() or "unknown"
+    required = set(frozen_required_skills(task))
+    is_required = name in required
+    if is_required:
+        reasons = [
+            message
+            or f"Skill「{name}」不在本任务授权内，已停止重复尝试。",
+            "等待 Skill 授权；不是业务验收通过，也未自动转入下一阶段。",
+            "已冻结为本阶段必需 Skill；禁止改道连续申请其它备用能力。",
+        ]
+        recovery = (
+            f"调用 request_tool_expansion(skill_name={name}) 获批后发送「继续」；"
+            "禁止在未授权时反复执行或改读其它 Skill 说明。"
+        )
+    else:
+        reasons = [
+            message
+            or f"Skill「{name}」不在本任务授权内，且非当前冻结的必需 Skill。",
+            "已停止重复尝试；请改回已授权主路径，勿把备用能力当新必需。",
+        ]
+        recovery = (
+            "改用任务启动时冻结的已授权主类 Skill 继续；"
+            f"不要为非必需的「{name}」反复 request_tool_expansion。"
+            "若确需该备用能力，须先说明主路径失败证据。"
+        )
     decision = {
         "block": True,
         "blocker_code": "waiting_skill_authorization",
         "wait_kind": "waiting_skill_authorization",
         "skill_name": name,
-        "reasons": [
-            message
-            or f"Skill「{name}」不在本任务授权内，已停止重复尝试。",
-            "等待 Skill 授权；不是业务验收通过，也未自动转入下一阶段。",
-        ],
-        "recovery": (
-            f"调用 request_tool_expansion(skill_name={name}) 获批后发送「继续」；"
-            "禁止在未授权时反复执行该 Skill。"
-        ),
+        "reasons": reasons,
+        "recovery": recovery,
         "acceptance": {
             "blockers": [
                 {
                     "blocker_code": "waiting_skill_authorization",
                     "wait_kind": "waiting_skill_authorization",
                     "skill_name": name,
+                    "role": "root_cause",
+                    "required_skill": is_required,
                     "step": str(getattr(task, "current_stage", "") or "tool_prep"),
                 }
             ]

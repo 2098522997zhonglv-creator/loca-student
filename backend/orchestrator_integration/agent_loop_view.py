@@ -157,6 +157,8 @@ _TASK_LANGUAGE_HINT = """
 - 审批恢复后同样遵守：进度中文、最终答复中文；禁止把工具前英文说明固化成普通回复。
 - 具体阻塞只能引用任务卡上的 blocker_code / wait_kind / reasons；禁止编造「运行时预算门控」「budget gate」或「后续调用一律返回已阻塞」等与卡片不符的说法。
 - 任务已 blocked 时不要承诺「再发继续就会放行」；未发生的阶段切换与业务进度不得写成已完成。
+- 任务启动时冻结的必需 Skill 以外的备用能力（如 url-reader）不得在主路径已可用时主动申请；knowledge_search 成功后不要仅为说明书再 read_skill_content。
+- 一旦出现 waiting_skill_authorization 唯一阻塞：立即停止继续调用工具，只处理该阻塞 Skill 的授权，禁止改道申请其它 Skill。
 """.strip()
 
 
@@ -2498,8 +2500,13 @@ class AgentLoopStreamAPIView(View):
                     resume_task_id=resume_task_id,
                 )
                 logger.info(
-                    "AgentLoopStreamAPI: runtime.start done task=%s status=%s stage=%s ambiguous=%s",
+                    "AgentLoopStreamAPI: runtime.start done "
+                    "public_task_id=%s task_pk=%s session_id=%s "
+                    "resume_task_id=%s status=%s stage=%s ambiguous=%s",
                     getattr(runtime_task, "public_task_id", None),
+                    getattr(runtime_task, "pk", None),
+                    session_id,
+                    resume_task_id or "",
                     getattr(runtime_task, "status", None),
                     getattr(runtime_task, "current_stage", None),
                     bool(
@@ -2512,12 +2519,23 @@ class AgentLoopStreamAPIView(View):
                 if runtime_task is not None:
                     try:
                         from orchestrator_integration.execution_loop_control import (
+                            frozen_required_skills,
                             persist_stage_skill_requirements,
                         )
 
                         await sync_to_async(
                             persist_stage_skill_requirements, thread_sensitive=False
                         )(runtime_task)
+                        _frozen = await sync_to_async(
+                            frozen_required_skills, thread_sensitive=False
+                        )(runtime_task)
+                        logger.info(
+                            "AgentLoopStreamAPI: frozen_required_skills "
+                            "public_task_id=%s task_pk=%s skills=%s",
+                            getattr(runtime_task, "public_task_id", None),
+                            getattr(runtime_task, "pk", None),
+                            _frozen,
+                        )
                     except Exception as _req_err:
                         logger.debug(
                             "persist_stage_skill_requirements skipped: %s", _req_err

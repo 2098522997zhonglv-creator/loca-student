@@ -220,6 +220,9 @@ class TaskStore:
                         "stage": recovery.get("stage")
                         or getattr(task, "current_stage", ""),
                         "message": (recovery.get("message") or "")[:400],
+                        "public_task_id": getattr(task, "public_task_id", "")
+                        or "",
+                        "task_pk": getattr(task, "pk", None),
                     }
                     if recovery.get("advanced"):
                         facts["resume_plan"]["hint"] = (
@@ -243,14 +246,59 @@ class TaskStore:
                         "advanced": False,
                     }
             task.facts = facts
-            if task.status in {"blocked", "paused"}:
-                if recovery.get("advanced") or recovery.get("action") in {
-                    "no_blocker",
-                    "advanced",
-                }:
-                    if recovery.get("action") != "keep_blocked":
-                        task.status = "running"
-                # keep_blocked：维持 blocked，避免「继续即放行」假象
+            # 仅当阶段真实推进才记「恢复成功」；无唯一阻塞的续跑不算恢复成功
+            _sess = ""
+            try:
+                _sess = str(
+                    getattr(getattr(task, "session", None), "session_id", "") or ""
+                )
+            except Exception:
+                _sess = ""
+            _pid = str(getattr(task, "public_task_id", "") or "")
+            _pk = getattr(task, "pk", None)
+            import logging as _logging
+
+            _log = _logging.getLogger("orchestrator_integration")
+            if task.status in {"blocked", "paused"} and recovery.get("advanced") is True:
+                task.status = "running"
+                _log.info(
+                    "blocker_recovery SUCCEEDED public_task_id=%s task_pk=%s "
+                    "session_id=%s action=%s stage=%s→%s",
+                    _pid,
+                    _pk,
+                    _sess,
+                    recovery.get("action"),
+                    recovery.get("from_stage") or "",
+                    recovery.get("stage") or getattr(task, "current_stage", ""),
+                )
+            elif (
+                task.status in {"blocked", "paused"}
+                and not (facts.get("unique_blocker") or {})
+                and recovery.get("action") == "no_blocker"
+            ):
+                # 无唯一阻塞码：允许续跑，但日志不得写「恢复成功」
+                task.status = "running"
+                _log.info(
+                    "blocker_recovery RESUME_NO_UNIQUE_BLOCKER public_task_id=%s "
+                    "task_pk=%s session_id=%s status→running stage=%s "
+                    "(not a stage-advance recovery)",
+                    _pid,
+                    _pk,
+                    _sess,
+                    getattr(task, "current_stage", ""),
+                )
+            elif task.status in {"blocked", "paused"}:
+                _log.info(
+                    "blocker_recovery NOT_ADVANCED public_task_id=%s task_pk=%s "
+                    "session_id=%s action=%s advanced=%s status=%s stage=%s",
+                    _pid,
+                    _pk,
+                    _sess,
+                    recovery.get("action"),
+                    bool(recovery.get("advanced")),
+                    task.status,
+                    getattr(task, "current_stage", ""),
+                )
             append_event(
                 task,
                 "resume_plan",
@@ -258,6 +306,10 @@ class TaskStore:
                 payload={
                     **(facts.get("resume_plan") or {}),
                     "blocker_recovery": facts.get("last_blocker_recovery") or {},
+                    "public_task_id": _pid,
+                    "task_pk": _pk,
+                    "session_id": _sess,
+                    "recovery_advanced": bool(recovery.get("advanced")),
                 },
             )
         except Exception:
