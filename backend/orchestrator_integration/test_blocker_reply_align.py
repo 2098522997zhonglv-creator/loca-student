@@ -121,7 +121,8 @@ class BlockerReplyAlignAcceptance(TestCase):
             and "不是「运行时预算门控」" in fixed
             and "业务进度 0/3" in fixed
             and "不会自动放行" in fixed
-            and "一律返回" not in fixed,
+            and "不得断言" in fixed
+            and "从第 1 步" not in fixed,
             f"need={need} fixed={fixed[:180]}",
         )
 
