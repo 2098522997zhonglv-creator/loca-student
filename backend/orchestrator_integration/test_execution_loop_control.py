@@ -174,6 +174,59 @@ class ExecutionLoopControlAcceptance(TestCase):
             f"biz={view.get('business_progress')} phase={view.get('phase')}",
         )
 
+    def test_v5_same_stage_no_progress_and_inspect_reuse(self):
+        """同阶段工具成功但不迁阶段 → 暂停；inspect_form 未变可复用。"""
+        from orchestrator_integration.execution_loop_control import (
+            SAME_STAGE_NO_PROGRESS_THRESHOLD,
+            apply_loop_block,
+            note_tool_outcome,
+            remember_inspect_form_result,
+            try_reuse_readonly_inspect,
+        )
+
+        task = self._task()
+        last = {}
+        for i in range(SAME_STAGE_NO_PROGRESS_THRESHOLD):
+            last = note_tool_outcome(
+                task,
+                skill_name="playwright-skill",
+                command=f"inspect_form list-{i}",
+                status="succeeded",
+                summary="inspect ok",
+            )
+        apply_loop_block(task, last)
+        task.refresh_from_db()
+        facts = dict(task.facts or {})
+        plan = {
+            "action": "inspect_form",
+            "url": "https://ps-local-test.example/admin/products",
+        }
+        remember_inspect_form_result(
+            task,
+            plan,
+            {
+                "browser_plan": {
+                    "action": "inspect_form",
+                    "status": "ok",
+                    "bindings": {"name": "#name", "sku": "#sku"},
+                }
+            },
+        )
+        task.refresh_from_db()
+        reused = try_reuse_readonly_inspect(task, plan)
+        self._record(
+            "ELC-V5-same-stage-inspect-reuse",
+            last.get("blocker_code") == "no_business_progress_threshold"
+            and last.get("wait_kind") == "same_stage_no_progress"
+            and task.status == "blocked"
+            and bool(facts.get("halt_agent_loop"))
+            and isinstance(reused, dict)
+            and reused.get("reused") is True
+            and int((task.budget or {}).get("completed_business_steps") or 0) == 0,
+            f"code={last.get('blocker_code')} wait={last.get('wait_kind')} "
+            f"halt={facts.get('halt_agent_loop')} reused={bool(reused)}",
+        )
+
     def test_v4_fetch_conditions_must_exit(self):
         """条件检索完成后转入可执行性检查；滞留则阻塞。"""
         from orchestrator_integration.execution_loop_control import (
