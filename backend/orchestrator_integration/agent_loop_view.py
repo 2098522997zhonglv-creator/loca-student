@@ -2506,6 +2506,20 @@ class AgentLoopStreamAPIView(View):
                         )
                     ),
                 )
+                # 启动时固化各阶段所需 Skill，供拒权/阶段推进诊断
+                if runtime_task is not None:
+                    try:
+                        from orchestrator_integration.execution_loop_control import (
+                            persist_stage_skill_requirements,
+                        )
+
+                        await sync_to_async(
+                            persist_stage_skill_requirements, thread_sensitive=False
+                        )(runtime_task)
+                    except Exception as _req_err:
+                        logger.debug(
+                            "persist_stage_skill_requirements skipped: %s", _req_err
+                        )
                 # 阶段3：环境就绪检查 — 缺 Skill/执行器则立即 blocked
                 if runtime_task is not None and not (
                     getattr(runtime_task, "task_scope", None) or {}

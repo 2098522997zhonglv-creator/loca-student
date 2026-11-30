@@ -1262,9 +1262,12 @@ def get_skill_tools(
             pass
         return False
 
-    def _note_auth_gate_reject(kind: str, message: str) -> str:
-        """门控拒绝不扣预算；扩权后仍拒或连续拒绝 → 立即报平台阻塞并停重试。"""
+    def _note_auth_gate_reject(
+        kind: str, message: str, skill_name: str = ""
+    ) -> str:
+        """门控拒绝不扣预算；主类未授权立即唯一阻塞；扩权后仍拒也停重试。"""
         escalate = False
+        auth_gap = False
         streak = 1
         try:
             from orchestrator_integration.models import AgentTask
@@ -1282,16 +1285,39 @@ def get_skill_tools(
                 facts["last_auth_gate_reject"] = {
                     "kind": kind,
                     "message": (message or "")[:400],
+                    "skill_name": (skill_name or "")[:120],
                 }
-                # 扩权后重试仍被同一门拒，或连续 2 次授权/分区门拒 → 停耗并落阻塞态
-                escalate = awaiting or streak >= 2
-                if escalate:
+                msg = message or ""
+                # 主类/辅类未授权：立即唯一阻塞，不靠重复诊断推进
+                auth_gap = kind == "allowlist" and (
+                    "不在本任务主类授权内" in msg
+                    or "辅类，尚未授权" in msg
+                    or "不在本轮分区白名单内" in msg
+                )
+                # 扩权后重试仍被同一门拒，或连续 2 次 → 平台阻塞
+                escalate = (not auth_gap) and (awaiting or streak >= 2)
+                if auth_gap or escalate:
                     facts["expansion_awaiting_retry"] = False
                     facts["platform_auth_blocked"] = True
                     facts["progress_phase"] = "tool_prep"
                 task.facts = facts
                 type(task).objects.filter(pk=task.pk).update(facts=facts)
-                if escalate:
+                if auth_gap:
+                    try:
+                        from orchestrator_integration.execution_loop_control import (
+                            block_skill_not_authorized,
+                        )
+
+                        # 从文案提取 skill 名兜底
+                        name = (skill_name or "").strip()
+                        if not name and "「" in msg and "」" in msg:
+                            name = msg.split("「", 1)[1].split("」", 1)[0].strip()
+                        block_skill_not_authorized(
+                            task, skill_name=name, message=msg[:300]
+                        )
+                    except Exception:
+                        pass
+                elif escalate:
                     try:
                         from orchestrator_integration.task_state_closure import (
                             _block_task,
@@ -1315,6 +1341,7 @@ def get_skill_tools(
                                         "blocker_code": "authorized_but_not_executable",
                                         "kind": kind,
                                         "step": "tool_prep",
+                                        "wait_kind": "authorized_but_not_executable",
                                     }
                                 ]
                             },
@@ -1323,6 +1350,13 @@ def get_skill_tools(
                         pass
         except Exception:
             escalate = streak >= 2
+        if auth_gap:
+            return (
+                f"{message}\n"
+                "【等待 Skill 授权】该 Skill 不在本任务授权内，已停止重复尝试并记录唯一阻塞。"
+                "请 request_tool_expansion 获批后发送「继续」；"
+                "在完成授权并实际进入下一阶段取得证据前，不得判定用例通过。"
+            )
         if escalate:
             return (
                 f"{message}\n"
@@ -1636,7 +1670,9 @@ def get_skill_tools(
         logger.info(f"[read_skill_content] skill_name={skill_name}")
         blocked = _assert_skill_allowed(skill_name)
         if blocked:
-            blocked = _note_auth_gate_reject("allowlist", blocked)
+            blocked = _note_auth_gate_reject(
+                "allowlist", blocked, skill_name=skill_name or ""
+            )
             logger.info("[read_skill_content] 分区拒绝: %s", blocked)
             _emit_telemetry(
                 tool_name="read_skill_content",
@@ -2362,7 +2398,11 @@ def get_skill_tools(
                     continue
                 blocked = _assert_skill_allowed(c.get("skill_name"))
                 if blocked:
-                    blocked = _note_auth_gate_reject("allowlist", blocked)
+                    blocked = _note_auth_gate_reject(
+                        "allowlist",
+                        blocked,
+                        skill_name=str(c.get("skill_name") or ""),
+                    )
                     logger.info("[execute_skill_script] 分区拒绝批量: %s", blocked)
                     _emit_telemetry(
                         tool_name="execute_skill_script",
@@ -2833,7 +2873,9 @@ def get_skill_tools(
 
         blocked = _assert_skill_allowed(skill_name)
         if blocked:
-            blocked = _note_auth_gate_reject("allowlist", blocked)
+            blocked = _note_auth_gate_reject(
+                "allowlist", blocked, skill_name=skill_name or ""
+            )
             logger.info("[execute_skill_script] 分区拒绝: %s", blocked)
             _emit_telemetry(
                 tool_name="execute_skill_script",

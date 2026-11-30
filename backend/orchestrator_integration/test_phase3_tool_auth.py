@@ -695,7 +695,13 @@ class Phase3ToolAuthAcceptance(TestCase):
                 )
             )
             facts = task.facts or {}
-            escalate_ok = "平台阻塞" in denied
+            # 未授权 Skill：立即唯一阻塞（等待授权）并停重试；不扣预算
+            escalate_ok = (
+                "平台阻塞" in denied
+                or "等待 Skill 授权" in denied
+                or str((facts.get("unique_blocker") or {}).get("blocker_code") or "")
+                == "waiting_skill_authorization"
+            )
             no_budget_burn = used_after == used_before
             # 获批 playwright：分区门应放行（不实际跑浏览器）
             from orchestrator_integration.skill_governance import (
@@ -716,11 +722,13 @@ class Phase3ToolAuthAcceptance(TestCase):
             zone_ok = (ctx.zone or "") != ZONE_KB_QA and pw_priv is None
             self._record(
                 "P3-V10-gate-stop-budget",
-                escalate_ok and no_budget_burn and zone_ok,
+                escalate_ok and no_budget_burn and zone_ok
+                and bool(facts.get("platform_auth_blocked")),
                 f"escalate={escalate_ok} budget_same={no_budget_burn} "
                 f"used={used_before}->{used_after} "
                 f"zone={ctx.zone} pw_priv={pw_priv} "
-                f"blocked={facts.get('platform_auth_blocked')}",
+                f"blocked={facts.get('platform_auth_blocked')} "
+                f"unique={(facts.get('unique_blocker') or {}).get('blocker_code')}",
             )
         finally:
             set_telemetry_context(None)

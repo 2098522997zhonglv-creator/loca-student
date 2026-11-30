@@ -134,6 +134,26 @@ def public_progress_view(task) -> Dict[str, Any]:
     )
     if phase == "tool_prep" and st in {"running", "blocked"} and not success_visible:
         label = f"{label} · {phase_label}"
+    unique = dict(facts.get("unique_blocker") or {})
+    wait_kind = str(unique.get("wait_kind") or unique.get("blocker_code") or "")
+    wait_label = ""
+    if wait_kind in {"waiting_skill_authorization", "skill_not_authorized"}:
+        wait_label = "等待 Skill 授权"
+        skill = str(unique.get("skill_name") or "").strip()
+        if skill:
+            wait_label = f"等待 Skill 授权（{skill}）"
+        label = wait_label
+    elif wait_kind in {"missing_capability", "missing_environment", "executor_bind_mismatch"}:
+        wait_label = "执行环境不可用"
+        label = wait_label
+    elif wait_kind in {"waiting_approval", "awaiting_approval"}:
+        wait_label = "等待用户批准"
+        label = wait_label
+    elif wait_kind == "fetch_conditions_stall":
+        wait_label = "条件检索停滞（未转入下一阶段）"
+        label = wait_label
+    elif st == "blocked" and unique.get("blocker_code"):
+        wait_label = str(unique.get("blocker_code"))
     return {
         "task_id": getattr(task, "public_task_id", None) or str(getattr(task, "pk", "")),
         "status": st,
@@ -141,6 +161,8 @@ def public_progress_view(task) -> Dict[str, Any]:
         "incomplete": bool(chk["incomplete"]),
         "success_visible": success_visible,
         "label": label,
+        "wait_kind": wait_kind,
+        "wait_label": wait_label,
         "phase": phase,
         "phase_label": phase_label,
         "business_progress": {
@@ -197,6 +219,7 @@ def _block_task(
 ) -> Dict[str, Any]:
     from orchestrator_integration.agent_runtime import append_event, apply_acceptance
 
+    code = str(blocker_code or "blocked").strip() or "blocked"
     acc = dict(acceptance or {})
     acc["ok"] = False
     acc_reasons = list(acc.get("reasons") or [])
@@ -204,17 +227,43 @@ def _block_task(
         if r and r not in acc_reasons:
             acc_reasons.append(r)
     acc["reasons"] = acc_reasons
-    blockers = list(acc.get("blockers") or [])
-    blockers.append(
-        {
-            "blocker_code": blocker_code,
-            "recovery": recovery,
-            "step": "stream_closure",
-        }
+    # 合并任务已有 blockers，同 code 只保留一条
+    existing_acc = {}
+    try:
+        existing_acc = dict(getattr(task, "acceptance", None) or {})
+    except Exception:
+        existing_acc = {}
+    prior_blockers = [
+        b
+        for b in (existing_acc.get("blockers") or [])
+        if isinstance(b, dict) and str(b.get("blocker_code") or "") != code
+    ]
+    seed = next(
+        (
+            b
+            for b in (acc.get("blockers") or [])
+            if isinstance(b, dict) and str(b.get("blocker_code") or "") == code
+        ),
+        {},
     )
-    acc["blockers"] = blockers
+    if not isinstance(seed, dict):
+        seed = {}
+    unique_entry = {
+        "blocker_code": code,
+        "recovery": recovery,
+        "step": str(
+            seed.get("step")
+            or getattr(task, "current_stage", "")
+            or "stream_closure"
+        ),
+    }
+    for k, v in seed.items():
+        if k not in {"blocker_code", "recovery", "step"} and v is not None:
+            unique_entry[k] = v
+    acc["blockers"] = prior_blockers + [unique_entry]
     acc["recovery"] = recovery
     acc["closure"] = True
+    acc["unique_blocker_code"] = code
 
     st = str(getattr(task, "status", "") or "")
     if st in TERMINAL_STATUSES or st == "cancelling":
@@ -222,6 +271,7 @@ def _block_task(
             "action": "already_terminal",
             "status": normalize_status(st),
             "acceptance": acc,
+            "blocker_code": code,
         }
 
     if st == "awaiting_approval":
@@ -229,9 +279,52 @@ def _block_task(
             "action": "keep_waiting_approval",
             "status": "waiting_approval",
             "acceptance": acc,
+            "blocker_code": code,
+        }
+
+    # 已 blocked 且同一唯一阻塞码 → 不再重复写事件
+    facts = dict(getattr(task, "facts", None) or {})
+    prev_unique = dict(facts.get("unique_blocker") or {})
+    if st == "blocked" and str(prev_unique.get("blocker_code") or "") == code:
+        try:
+            facts["unique_blocker"] = {
+                "blocker_code": code,
+                "recovery": recovery,
+                "reasons": acc_reasons[:6],
+                "updated_at": prev_unique.get("updated_at"),
+                "wait_kind": prev_unique.get("wait_kind")
+                or seed.get("wait_kind")
+                or code,
+            }
+            task.facts = facts
+            type(task).objects.filter(pk=task.pk).update(facts=facts)
+        except Exception:
+            pass
+        return {
+            "action": "already_blocked_same_code",
+            "status": "blocked",
+            "acceptance": acc,
+            "blocker_code": code,
+            "deduped": True,
         }
 
     evt = apply_acceptance(task, acc)
+    try:
+        from django.utils import timezone as _tz
+
+        facts = dict(getattr(task, "facts", None) or {})
+        facts["unique_blocker"] = {
+            "blocker_code": code,
+            "recovery": recovery,
+            "reasons": acc_reasons[:6],
+            "wait_kind": seed.get("wait_kind") or code,
+            "skill_name": seed.get("skill_name") or "",
+            "updated_at": _tz.now().isoformat(),
+        }
+        task.facts = facts
+        type(task).objects.filter(pk=task.pk).update(facts=facts)
+    except Exception:
+        pass
     # 补充显式闭环事件，便于刷新后还原
     try:
         append_event(
@@ -239,7 +332,7 @@ def _block_task(
             "stream_closure",
             status="blocked",
             payload={
-                "blocker_code": blocker_code,
+                "blocker_code": code,
                 "reasons": acc_reasons,
                 "recovery": recovery,
                 "budget": budget_snapshot(task),
@@ -253,8 +346,9 @@ def _block_task(
         "status": "blocked",
         "acceptance": acc,
         "event": evt,
-        "blocker_code": blocker_code,
+        "blocker_code": code,
         "recovery": recovery,
+        "deduped": False,
     }
 
 

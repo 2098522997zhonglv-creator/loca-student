@@ -192,12 +192,23 @@ def note_tool_outcome(
             facts.pop("pending_timeout_reconcile", None)
         _save_facts(task, facts)
 
+    # 已有唯一阻塞则不再叠加 stall / 无进展诊断
+    if has_unique_blocker(task):
+        return {
+            "ok": False,
+            "block": False,
+            "already_blocked": True,
+            "tools_since_business_progress": tools_since,
+            "fingerprint": fp,
+        }
+
     # 无业务进展烧工具（含工具准备/权限检查空转）
     if biz_done <= 0 and progress_metric >= NO_PROGRESS_TOOL_THRESHOLD:
         return {
             "ok": False,
             "block": True,
             "blocker_code": "no_business_progress_threshold",
+            "wait_kind": "no_business_progress_threshold",
             "reasons": [
                 f"工具已调用 {progress_metric} 次仍无业务检查点进展"
                 f"（阈值 {NO_PROGRESS_TOOL_THRESHOLD}）；"
@@ -211,12 +222,30 @@ def note_tool_outcome(
 
     stage = str(getattr(task, "current_stage", "") or "")
     if stage == "fetch_conditions" and progress_metric >= FETCH_CONDITIONS_STALL_TOOLS:
+        # 有入口证据但缺下一阶段授权 → 转唯一授权阻塞，而非重复 stall
+        missing = missing_skills_for_stage(task, "check_executable")
+        if missing:
+            return {
+                "ok": False,
+                "block": True,
+                "blocker_code": "waiting_skill_authorization",
+                "wait_kind": "waiting_skill_authorization",
+                "skill_name": missing[0],
+                "reasons": [
+                    f"条件检索停滞且无法转入 check_executable："
+                    f"Skill「{missing[0]}」未授权。",
+                ],
+                "recovery": (
+                    f"request_tool_expansion(skill_name={missing[0]}) 后发送「继续」。"
+                ),
+            }
         return {
             "ok": False,
             "block": True,
             "blocker_code": "fetch_conditions_stall",
+            "wait_kind": "fetch_conditions_stall",
             "reasons": [
-                f"长期停在 fetch_conditions（工具 {tools_since} 次），"
+                f"长期停在 fetch_conditions（工具 {progress_metric} 次），"
                 "条件检索完成后必须转入 check_executable；"
                 "禁止在本阶段反复消耗预算。"
             ],
@@ -299,7 +328,136 @@ def mark_business_progress(task) -> None:
     facts["tools_since_business_progress"] = 0
     facts["identical_failure"] = {}
     facts["progress_phase"] = "business_exec"
+    facts.pop("unique_blocker", None)
     _save_facts(task, facts)
+
+
+_BUILTIN_CAPS = frozenset(
+    {
+        "knowledge_search",
+        "read_skill_content",
+        "execute_skill_script",
+        "generate",
+        "request_tool_expansion",
+        "request_executor_heal",
+        "assert_task_postcondition",
+        "report_task_blocked",
+    }
+)
+
+
+def stage_skill_requirements_from_plan(stage_plan: Optional[List[Any]]) -> Dict[str, List[str]]:
+    """从 stage_plan 提取各阶段所需 Skill（排除内置工具名）。"""
+    out: Dict[str, List[str]] = {}
+    for raw in stage_plan or []:
+        if not isinstance(raw, dict):
+            continue
+        sid = str(raw.get("stage_id") or raw.get("node_id") or "").strip()
+        if not sid:
+            continue
+        caps = list(raw.get("tool_capabilities") or [])
+        caps.extend(raw.get("required_skills") or [])
+        caps.extend(raw.get("primary_candidates") or [])
+        skills: List[str] = []
+        for c in caps:
+            name = str(c or "").strip()
+            if not name or name in _BUILTIN_CAPS:
+                continue
+            if name not in skills:
+                skills.append(name)
+        out[sid] = skills
+    return out
+
+
+def persist_stage_skill_requirements(task) -> Dict[str, List[str]]:
+    """任务启动时写入 facts.stage_skill_requirements。"""
+    if task is None:
+        return {}
+    req = stage_skill_requirements_from_plan(
+        getattr(task, "stage_plan", None) or []
+    )
+    # 编排 task_plan.nodes 兜底
+    facts = _facts(task)
+    plan = facts.get("task_plan") if isinstance(facts.get("task_plan"), dict) else {}
+    for n in plan.get("nodes") or []:
+        if not isinstance(n, dict):
+            continue
+        sid = str(n.get("node_id") or "").strip()
+        if not sid:
+            continue
+        caps = list(n.get("primary_candidates") or [])
+        skills = [
+            str(c).strip()
+            for c in caps
+            if str(c).strip() and str(c).strip() not in _BUILTIN_CAPS
+        ]
+        if skills:
+            prev = list(req.get(sid) or [])
+            for s in skills:
+                if s not in prev:
+                    prev.append(s)
+            req[sid] = prev
+    facts["stage_skill_requirements"] = req
+    _save_facts(task, facts)
+    return req
+
+
+def authorized_skill_names(task) -> set:
+    """当前任务已授权 Skill 集合。"""
+    live: set = set()
+    if task is None:
+        return live
+    auth = dict(getattr(task, "auth_scope", None) or {})
+    for key in ("granted_skills", "effective_allowlist", "allowlist"):
+        for s in auth.get(key) or []:
+            if s:
+                live.add(str(s).strip())
+    facts = _facts(task)
+    for s in facts.get("granted_skills") or []:
+        if s:
+            live.add(str(s).strip())
+    try:
+        from orchestrator_integration.telemetry_context import get_telemetry_context
+
+        ctx = get_telemetry_context()
+        for s in getattr(ctx, "granted_skills", None) or []:
+            if s:
+                live.add(str(s).strip())
+        commission = getattr(ctx, "commission", None)
+        if commission is not None:
+            for s in commission.primary_skills or []:
+                if s:
+                    live.add(str(s).strip())
+            granted = commission.effective_allowlist()
+            if granted:
+                live |= set(granted)
+    except Exception:
+        pass
+    return {x for x in live if x}
+
+
+def missing_skills_for_stage(task, stage_id: str) -> List[str]:
+    """某阶段声明的 Skill 中尚未授权的列表。"""
+    facts = _facts(task)
+    req_map = dict(facts.get("stage_skill_requirements") or {})
+    if not req_map:
+        req_map = stage_skill_requirements_from_plan(
+            getattr(task, "stage_plan", None) or []
+        )
+    needed = list(req_map.get(str(stage_id or "").strip()) or [])
+    if not needed:
+        return []
+    live = authorized_skill_names(task)
+    return [s for s in needed if s not in live]
+
+
+def has_unique_blocker(task, blocker_code: str = "") -> bool:
+    facts = _facts(task)
+    unique = dict(facts.get("unique_blocker") or {})
+    code = str(unique.get("blocker_code") or "")
+    if not blocker_code:
+        return bool(code)
+    return code == str(blocker_code)
 
 
 def evaluate_stage_exit_fetch_conditions(
@@ -307,7 +465,7 @@ def evaluate_stage_exit_fetch_conditions(
     *,
     tool_results: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """fetch_conditions 已具备入口证据时，强制建议推进到 check_executable。"""
+    """fetch_conditions 有入口证据且下一阶段 Skill 已授权 → 才可推进。"""
     if task is None:
         return {"ok": True}
     stage = str(getattr(task, "current_stage", "") or "")
@@ -318,26 +476,71 @@ def evaluate_stage_exit_fetch_conditions(
         orch_node_acceptance,
     )
 
+    # 已有唯一阻塞则不再叠加 stall 诊断
+    if has_unique_blocker(task):
+        return {
+            "ok": False,
+            "block": False,
+            "already_blocked": True,
+            "blocker_code": (_facts(task).get("unique_blocker") or {}).get(
+                "blocker_code"
+            ),
+        }
+
     verdict = orch_node_acceptance("fetch_conditions", tool_results or [])
     if not verdict.get("ok"):
-        # 缺环境：探测并给出阻塞建议
-        facts = _facts(task)
-        tools_since = int(facts.get("tools_since_business_progress") or 0)
+        tools_since = effective_tools_without_business_progress(task)
         if tools_since >= FETCH_CONDITIONS_STALL_TOOLS:
             return {
                 "ok": False,
                 "block": True,
                 "blocker_code": "fetch_conditions_stall",
+                "wait_kind": "fetch_conditions_stall",
                 "reasons": [
                     "fetch_conditions 未取得可推进证据且持续消耗工具预算。",
                     str(verdict.get("reason") or "stage_not_accepted"),
                 ],
                 "recovery": (
                     "补齐入口 URL/规则后推进；缺执行器或 Skill 时报告环境缺口并 blocked。"
+                    "停止重复诊断，勿继续烧预算。"
                 ),
                 "verdict": verdict,
             }
         return {"ok": True, "advance": False, "verdict": verdict}
+
+    # 证据已具备：检查 check_executable 所需 Skill 是否已授权
+    missing = missing_skills_for_stage(task, "check_executable")
+    if missing:
+        skill = missing[0]
+        return {
+            "ok": False,
+            "block": True,
+            "advance": False,
+            "blocker_code": "waiting_skill_authorization",
+            "wait_kind": "waiting_skill_authorization",
+            "reasons": [
+                f"条件检索已有入口证据，但无法转入 check_executable："
+                f"Skill「{skill}」未授权。",
+                f"本阶段后继所需: {', '.join(missing)}。",
+                "检索到环境资料不能替代执行 Skill 授权。",
+            ],
+            "recovery": (
+                f"调用 request_tool_expansion(skill_name={skill}) 完成授权后发送「继续」；"
+                "禁止在未授权时重复尝试 playwright 执行。"
+            ),
+            "acceptance": {
+                "blockers": [
+                    {
+                        "blocker_code": "waiting_skill_authorization",
+                        "wait_kind": "waiting_skill_authorization",
+                        "skill_name": skill,
+                        "step": "check_executable",
+                        "missing_skills": missing,
+                    }
+                ]
+            },
+            "verdict": verdict,
+        }
 
     return {
         "ok": True,
@@ -345,34 +548,89 @@ def evaluate_stage_exit_fetch_conditions(
         "verdict": verdict,
         "next_stage": "check_executable",
         "message": (
-            "条件检索已具备入口证据，必须转入 check_executable 做可执行性检查；"
-            "勿继续在 fetch_conditions 消耗预算。"
+            "条件检索已具备入口证据且执行 Skill 已授权，"
+            "转入 check_executable；仅实际切换阶段后业务进度才递增。"
         ),
     }
 
 
 def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
-    """将护栏决策落为任务 blocked。"""
+    """将护栏决策落为任务 blocked（同码去重）。"""
     if not decision or not (decision.get("block") or decision.get("block_execute")):
         return {"action": "none"}
+    code = str(decision.get("blocker_code") or "execution_loop_guard")
+    if has_unique_blocker(task, code):
+        return {
+            "action": "already_blocked_same_code",
+            "status": "blocked",
+            "blocker_code": code,
+            "deduped": True,
+        }
     from orchestrator_integration.task_state_closure import _block_task
 
+    reasons = list(decision.get("reasons") or [])
+    if not reasons:
+        reasons = [str(decision.get("message") or "执行循环护栏触发")]
+    acceptance = dict(decision.get("acceptance") or {})
+    blockers = list(acceptance.get("blockers") or [])
+    if not any(
+        isinstance(b, dict) and str(b.get("blocker_code") or "") == code
+        for b in blockers
+    ):
+        blockers.append(
+            {
+                "blocker_code": code,
+                "wait_kind": decision.get("wait_kind") or code,
+                "skill_name": decision.get("skill_name") or "",
+                "step": str(getattr(task, "current_stage", "") or "execution"),
+            }
+        )
+    acceptance["blockers"] = blockers
     return _block_task(
         task,
-        blocker_code=str(
-            decision.get("blocker_code") or "execution_loop_guard"
-        ),
-        reasons=list(decision.get("reasons") or [decision.get("message") or "执行循环护栏触发"]),
+        blocker_code=code,
+        reasons=reasons,
         recovery=str(
             decision.get("recovery")
             or "核对超时/环境后发送「继续」；禁止盲目重试同一失败。"
         ),
-        acceptance={
+        acceptance=acceptance,
+    )
+
+
+def block_skill_not_authorized(
+    task,
+    *,
+    skill_name: str = "",
+    message: str = "",
+) -> Dict[str, Any]:
+    """Skill 拒权后立即唯一阻塞，停止重试。"""
+    if task is None:
+        return {"action": "none"}
+    name = (skill_name or "").strip() or "unknown"
+    decision = {
+        "block": True,
+        "blocker_code": "waiting_skill_authorization",
+        "wait_kind": "waiting_skill_authorization",
+        "skill_name": name,
+        "reasons": [
+            message
+            or f"Skill「{name}」不在本任务授权内，已停止重复尝试。",
+            "等待 Skill 授权；不是业务验收通过，也未自动转入下一阶段。",
+        ],
+        "recovery": (
+            f"调用 request_tool_expansion(skill_name={name}) 获批后发送「继续」；"
+            "禁止在未授权时反复执行该 Skill。"
+        ),
+        "acceptance": {
             "blockers": [
                 {
-                    "blocker_code": decision.get("blocker_code"),
-                    "step": str(getattr(task, "current_stage", "") or "execution"),
+                    "blocker_code": "waiting_skill_authorization",
+                    "wait_kind": "waiting_skill_authorization",
+                    "skill_name": name,
+                    "step": str(getattr(task, "current_stage", "") or "tool_prep"),
                 }
             ]
         },
-    )
+    }
+    return apply_loop_block(task, decision)

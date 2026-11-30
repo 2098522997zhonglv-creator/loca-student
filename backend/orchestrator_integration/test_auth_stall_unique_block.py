@@ -1,0 +1,179 @@
+"""授权缺口唯一阻塞、stall 去重、阶段 Skill 声明与真实推进。"""
+
+from __future__ import annotations
+
+import json
+
+from django.contrib.auth import get_user_model
+from django.test import TestCase
+
+
+class AuthStallUniqueBlockAcceptance(TestCase):
+    RESULTS = []
+
+    @classmethod
+    def tearDownClass(cls):
+        print("\n===== 授权/停滞唯一阻塞验收 =====")
+        for row in cls.RESULTS:
+            print(json.dumps(row, ensure_ascii=False))
+        print("===== END =====\n")
+        super().tearDownClass()
+
+    def _record(self, case_id: str, ok: bool, detail: str):
+        self.RESULTS.append({"case": case_id, "ok": ok, "detail": detail})
+        self.assertTrue(ok, msg=f"{case_id}: {detail}")
+
+    def _task(self, **kwargs):
+        from langgraph_integration.models import ChatSession
+        from orchestrator_integration.models import AgentTask
+
+        User = get_user_model()
+        n = AgentTask.objects.count()
+        user = User.objects.create_user(username=f"asub_{n}", password="x")
+        chat = ChatSession.objects.create(
+            user=user, session_id=f"asub-sess-{n}", title="asub"
+        )
+        defaults = dict(
+            session=chat,
+            user=user,
+            public_task_id=f"asub{n:08d}",
+            goal="常规品功能回归",
+            status="running",
+            current_stage="fetch_conditions",
+            stage_plan=[
+                {
+                    "stage_id": "fetch_conditions",
+                    "tool_capabilities": ["knowledge_search"],
+                },
+                {
+                    "stage_id": "check_executable",
+                    "tool_capabilities": [
+                        "playwright-skill",
+                        "execute_skill_script",
+                    ],
+                },
+                {
+                    "stage_id": "verify_deliver",
+                    "tool_capabilities": ["playwright-skill"],
+                },
+            ],
+            auth_scope={"granted_skills": []},
+            facts={},
+            budget={
+                "max_tool_actions": 76,
+                "used_tool_actions": 8,
+                "expected_business_steps": 3,
+                "completed_business_steps": 0,
+            },
+        )
+        defaults.update(kwargs)
+        return AgentTask.objects.create(**defaults)
+
+    def test_v1_persist_stage_skill_requirements(self):
+        from orchestrator_integration.execution_loop_control import (
+            persist_stage_skill_requirements,
+        )
+
+        task = self._task()
+        req = persist_stage_skill_requirements(task)
+        task.refresh_from_db()
+        stored = (task.facts or {}).get("stage_skill_requirements") or {}
+        self._record(
+            "ASUB-V1-stage-skills",
+            "playwright-skill" in (req.get("check_executable") or [])
+            and stored.get("check_executable") == req.get("check_executable"),
+            f"req={req}",
+        )
+
+    def test_v2_skill_deny_unique_waiting_auth(self):
+        from orchestrator_integration.execution_loop_control import (
+            block_skill_not_authorized,
+        )
+        from orchestrator_integration.task_state_closure import public_progress_view
+
+        task = self._task()
+        r1 = block_skill_not_authorized(
+            task,
+            skill_name="playwright-skill",
+            message="Skill「playwright-skill」不在本任务主类授权内。",
+        )
+        r2 = block_skill_not_authorized(
+            task,
+            skill_name="playwright-skill",
+            message="Skill「playwright-skill」不在本任务主类授权内。",
+        )
+        task.refresh_from_db()
+        acc = dict(getattr(task, "acceptance", None) or {})
+        codes = [
+            str((b or {}).get("blocker_code") or "")
+            for b in (acc.get("blockers") or [])
+            if isinstance(b, dict)
+        ]
+        stall_dup = codes.count("waiting_skill_authorization")
+        view = public_progress_view(task)
+        self._record(
+            "ASUB-V2-unique-auth-block",
+            r1.get("blocker_code") == "waiting_skill_authorization"
+            and r2.get("deduped") is True
+            and stall_dup == 1
+            and task.status == "blocked"
+            and "等待 Skill 授权" in (view.get("label") or ""),
+            f"r1={r1.get('action')} r2={r2.get('action')} codes={codes} "
+            f"label={view.get('label')} wait={view.get('wait_kind')}",
+        )
+
+    def test_v3_fetch_evidence_without_auth_does_not_advance(self):
+        from orchestrator_integration.execution_loop_control import (
+            apply_loop_block,
+            evaluate_stage_exit_fetch_conditions,
+            persist_stage_skill_requirements,
+        )
+
+        task = self._task()
+        persist_stage_skill_requirements(task)
+        exit_decision = evaluate_stage_exit_fetch_conditions(
+            task,
+            tool_results=["entry_url=https://ps-local-test.example/p1"],
+        )
+        if exit_decision.get("block"):
+            apply_loop_block(task, exit_decision)
+        task.refresh_from_db()
+        self._record(
+            "ASUB-V3-no-fake-advance",
+            exit_decision.get("advance") is not True
+            and exit_decision.get("blocker_code") == "waiting_skill_authorization"
+            and task.current_stage == "fetch_conditions"
+            and task.status == "blocked"
+            and int((task.budget or {}).get("completed_business_steps") or 0) == 0,
+            f"decision={exit_decision.get('blocker_code')} "
+            f"advance={exit_decision.get('advance')} stage={task.current_stage}",
+        )
+
+    def test_v4_stall_deduped(self):
+        from orchestrator_integration.execution_loop_control import (
+            apply_loop_block,
+        )
+
+        task = self._task()
+        d = {
+            "block": True,
+            "blocker_code": "fetch_conditions_stall",
+            "wait_kind": "fetch_conditions_stall",
+            "reasons": ["条件检索停滞"],
+            "recovery": "转入 check_executable 或报告缺口",
+        }
+        a1 = apply_loop_block(task, d)
+        a2 = apply_loop_block(task, d)
+        task.refresh_from_db()
+        codes = [
+            str((b or {}).get("blocker_code") or "")
+            for b in ((getattr(task, "acceptance", None) or {}).get("blockers") or [])
+            if isinstance(b, dict)
+        ]
+        self._record(
+            "ASUB-V4-stall-dedupe",
+            a1.get("blocker_code") == "fetch_conditions_stall"
+            and a2.get("deduped") is True
+            and codes.count("fetch_conditions_stall") == 1,
+            f"a1={a1.get('action')} a2={a2.get('action')} codes={codes}",
+        )
