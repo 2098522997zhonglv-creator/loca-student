@@ -3124,6 +3124,12 @@ class AgentLoopStreamAPIView(View):
                     _pv = _ppv(runtime_task)
                     _eff["progress_phase"] = _pv.get("phase") or ""
                     _eff["phase_label"] = _pv.get("phase_label") or ""
+                    _eff["wait_kind"] = _pv.get("wait_kind") or ""
+                    _eff["wait_label"] = _pv.get("wait_label") or ""
+                    _eff["root_cause"] = _pv.get("root_cause") or ""
+                    _eff["stop_condition"] = _pv.get("stop_condition") or ""
+                    _eff["evidence_summary"] = _pv.get("evidence_summary") or {}
+                    _eff["retry_state"] = _pv.get("retry_state") or ""
                 except Exception:
                     pass
                 yield create_sse_data(

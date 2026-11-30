@@ -3,11 +3,16 @@
 app.log 核对：zone=execute / playbook=testcase_execute 多次只跑
 get_testcases / get_testcase_detail / get_env / list_files，然后
 report_task_blocked(degraded_draft)，全程无 execute_testcase / 有效浏览器实测。
+
+发现结果（模块/用例/环境 URL/截图）必须解析并持久化为 facts.discovery_evidence，
+不能只留在对话上下文；工具 succeeded ≠ 检查点通过，但有效结果必须入账。
 """
 
 from __future__ import annotations
 
+import os
 import re
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
 _DISCOVERY_RE = re.compile(
@@ -38,6 +43,29 @@ _TERMINAL_RUN_RE = re.compile(
 _CASE_EVIDENCE_RE = re.compile(
     r"(?i)\"case_id\"\s*:\s*\d+|\"testcase_id\"\s*:\s*\d+|"
     r"case_id\s*[:=]\s*\d+|testcase_id\s*[:=]\s*\d+|get_testcases"
+)
+
+_CASE_ID_RE = re.compile(
+    r'(?i)"(?:case_id|testcase_id)"\s*:\s*(\d+)|(?:case_id|testcase_id)\s*[:=]\s*(\d+)'
+)
+_MODULE_ID_RE = re.compile(
+    r'(?i)"(?:module_id|moduleId)"\s*:\s*(\d+)|module_id\s*[:=]\s*(\d+)'
+)
+_MODULE_NAME_RE = re.compile(
+    r'(?i)"(?:module_name|moduleName|name)"\s*:\s*"([^"]{1,80})"'
+)
+_URL_RE = re.compile(r"https?://[^\s\"'<>\]\)]+", re.I)
+_SCREENSHOT_PATH_RE = re.compile(
+    r"(?i)(?:\[SCREENSHOT_DIR\]\s*(\S+)|"
+    r"((?:/|\./)?[\w./-]+\.(?:png|jpe?g|webp)))"
+)
+_PAGE_TITLE_RE = re.compile(
+    r'(?i)"(?:title|page_title)"\s*:\s*"([^"]{1,120})"|'
+    r"(?:page\.title|document\.title)\s*[:=]\s*[\"']([^\"']{1,120})"
+)
+_PAGE_URL_RE = re.compile(
+    r'(?i)"(?:url|page_url|current_url)"\s*:\s*"(https?://[^"]+)"|'
+    r"(?:page\.url|current_url)\s*[:=]\s*(https?://\S+)"
 )
 
 FORCE_RUN_NUDGE = (
@@ -118,3 +146,239 @@ def append_force_run_nudge(text: str, *, enabled: bool) -> str:
     if "【编排强制推进】" in base:
         return base
     return base + FORCE_RUN_NUDGE
+
+
+def _utcnow_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _uniq_ints(values: Sequence[Any], *, limit: int = 50) -> List[int]:
+    out: List[int] = []
+    seen = set()
+    for v in values:
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            continue
+        if n in seen:
+            continue
+        seen.add(n)
+        out.append(n)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _uniq_strs(values: Sequence[Any], *, limit: int = 30) -> List[str]:
+    out: List[str] = []
+    seen = set()
+    for v in values:
+        s = str(v or "").strip()
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def absorb_discovery_into_facts(
+    facts: Optional[Dict[str, Any]],
+    text: str,
+    *,
+    skill_name: str = "",
+    command: str = "",
+    stage_id: str = "",
+) -> Dict[str, Any]:
+    """把模块/用例/环境 URL/截图等发现结果写入 facts.discovery_evidence。
+
+    工具调用成功本身不推进检查点；这里只做「有效结果入账」，供验收与任务卡引用。
+    """
+    out = dict(facts or {})
+    blob = text if isinstance(text, str) else str(text or "")
+    if not blob.strip():
+        return out
+
+    disc = dict(out.get("discovery_evidence") or {})
+    changed = False
+
+    case_ids = _uniq_ints(
+        list(disc.get("case_ids") or [])
+        + [g for m in _CASE_ID_RE.finditer(blob) for g in m.groups() if g]
+    )
+    if case_ids != list(disc.get("case_ids") or []):
+        disc["case_ids"] = case_ids
+        changed = True
+
+    module_ids = _uniq_ints(
+        list(disc.get("module_ids") or [])
+        + [g for m in _MODULE_ID_RE.finditer(blob) for g in m.groups() if g]
+    )
+    if module_ids != list(disc.get("module_ids") or []):
+        disc["module_ids"] = module_ids
+        changed = True
+
+    module_names = _uniq_strs(
+        list(disc.get("module_names") or [])
+        + [g for m in _MODULE_NAME_RE.finditer(blob) for g in m.groups() if g]
+    )
+    # 过滤过泛的 name（整段 JSON 里大量 "name" 键）
+    if "get_modules" in (command or "").lower() or "module" in blob.lower()[:800]:
+        if module_names != list(disc.get("module_names") or []):
+            disc["module_names"] = module_names[:20]
+            changed = True
+
+    urls = _uniq_strs(
+        list(disc.get("urls") or []) + _URL_RE.findall(blob),
+        limit=20,
+    )
+    if urls != list(disc.get("urls") or []):
+        disc["urls"] = urls
+        changed = True
+
+    # 入口 URL 入账（不覆盖已有人工/上游绑定）
+    if urls and not out.get("entry_url"):
+        out["entry_url"] = urls[0]
+        changed = True
+    if urls and not out.get("env_base_url"):
+        out["env_base_url"] = urls[0]
+        changed = True
+    if urls and not out.get("product_url") and any(
+        k in (command or "").lower() for k in ("product", "goods", "sku")
+    ):
+        out["product_url"] = urls[0]
+        changed = True
+
+    # case_ref：有用例 ID 且尚未绑定
+    if case_ids and not (
+        isinstance(out.get("case_ref"), dict) and out["case_ref"].get("case_id")
+    ):
+        try:
+            from orchestrator_integration.task_orchestrator.execution_refs import (
+                make_case_ref,
+            )
+
+            out["case_ref"] = make_case_ref(
+                source_type="ui_testcase",
+                case_id=case_ids[0],
+            )
+            out.setdefault("case_id", case_ids[0])
+            changed = True
+        except Exception:
+            out.setdefault("case_id", case_ids[0])
+            changed = True
+
+    # 截图路径：记录存在性，供交付引用
+    shot_paths: List[str] = list(disc.get("screenshot_paths") or [])
+    for m in _SCREENSHOT_PATH_RE.finditer(blob):
+        p = next((g for g in m.groups() if g), None)
+        if not p:
+            continue
+        p = p.strip().rstrip(".,;）)")
+        exists = bool(p and (os.path.isdir(p) or os.path.isfile(p)))
+        entry = {"path": p, "exists": exists}
+        if entry not in shot_paths and p not in {x.get("path") for x in shot_paths if isinstance(x, dict)}:
+            shot_paths.append(entry)
+    if shot_paths != list(disc.get("screenshot_paths") or []):
+        disc["screenshot_paths"] = shot_paths[:30]
+        changed = True
+
+    page_url = None
+    for m in _PAGE_URL_RE.finditer(blob):
+        page_url = next((g for g in m.groups() if g), None)
+        if page_url:
+            break
+    page_title = None
+    for m in _PAGE_TITLE_RE.finditer(blob):
+        page_title = next((g for g in m.groups() if g), None)
+        if page_title:
+            break
+    observations = list(disc.get("page_observations") or [])
+    if page_url or page_title:
+        obs = {
+            "url": page_url or "",
+            "title": page_title or "",
+            "skill_name": skill_name or "",
+            "stage_id": stage_id or "",
+            "observed_at": _utcnow_iso(),
+        }
+        # 去重：同 URL+title 不重复堆
+        key = (obs["url"], obs["title"])
+        if key != ("", "") and key not in {
+            (str(x.get("url") or ""), str(x.get("title") or ""))
+            for x in observations
+            if isinstance(x, dict)
+        }:
+            observations.append(obs)
+            disc["page_observations"] = observations[-20:]
+            changed = True
+
+    if changed:
+        disc["updated_at"] = _utcnow_iso()
+        if skill_name:
+            disc["last_skill"] = skill_name
+        if command:
+            disc["last_command"] = (command or "")[:240]
+        if stage_id:
+            disc["last_stage_id"] = stage_id
+        if _DISCOVERY_RE.search(command or "") or _CASE_EVIDENCE_RE.search(blob):
+            disc["has_discovery"] = True
+        out["discovery_evidence"] = disc
+
+    return out
+
+
+def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """任务卡/阻塞说明用的已采集证据摘要（采到≠检查点通过）。"""
+    facts = dict(facts or {})
+    disc = dict(facts.get("discovery_evidence") or {})
+    case_ids = list(disc.get("case_ids") or [])
+    if not case_ids and isinstance(facts.get("case_ref"), dict):
+        cid = facts["case_ref"].get("case_id")
+        if cid not in (None, ""):
+            case_ids = [cid]
+    elif not case_ids and facts.get("case_id") not in (None, ""):
+        case_ids = [facts.get("case_id")]
+    urls = list(disc.get("urls") or [])
+    if facts.get("entry_url") and facts["entry_url"] not in urls:
+        urls = [facts["entry_url"]] + urls
+    if facts.get("env_base_url") and facts["env_base_url"] not in urls:
+        urls.append(facts["env_base_url"])
+    shots = list(disc.get("screenshot_paths") or [])
+    shots_exist = sum(
+        1 for s in shots if isinstance(s, dict) and s.get("exists")
+    )
+    observations = list(disc.get("page_observations") or [])
+    parts: List[str] = []
+    if disc.get("module_ids") or disc.get("module_names"):
+        n = len(disc.get("module_ids") or disc.get("module_names") or [])
+        parts.append(f"模块 {n} 个")
+    if case_ids:
+        parts.append(f"用例 ID {', '.join(str(x) for x in case_ids[:5])}")
+    if urls:
+        parts.append(f"入口/环境 URL {len(urls)} 个")
+    if shots:
+        parts.append(f"截图引用 {len(shots)}（落盘确认 {shots_exist}）")
+    if observations:
+        last = observations[-1] if isinstance(observations[-1], dict) else {}
+        bit = str(last.get("url") or last.get("title") or "已观测")
+        parts.append(f"页面观测 {len(observations)}（最近 {bit[:60]}）")
+    pending = facts.get("pending_timeout_reconcile")
+    if isinstance(pending, dict) and pending:
+        parts.append("有未核超时（结果未知）")
+    text = "；".join(parts) if parts else "本轮尚无已入账的发现证据"
+    return {
+        "text": text,
+        "case_ids": case_ids[:10],
+        "module_ids": list(disc.get("module_ids") or [])[:10],
+        "module_names": list(disc.get("module_names") or [])[:10],
+        "urls": urls[:10],
+        "screenshot_paths": shots[:10],
+        "page_observations": observations[-5:],
+        "has_discovery": bool(disc.get("has_discovery") or parts),
+        "pending_timeout_reconcile": bool(
+            isinstance(pending, dict) and pending
+        ),
+        "updated_at": disc.get("updated_at") or "",
+    }

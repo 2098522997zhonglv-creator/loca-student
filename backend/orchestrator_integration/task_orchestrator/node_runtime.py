@@ -277,26 +277,84 @@ def _evaluate_assertions_payload(text: str) -> Optional[bool]:
     return True
 
 
-def orch_node_acceptance(
-    stage_id: str, tool_results: Optional[List[str]] = None
+def _accumulate_ids_from_attempts(
+    attempts: List[str],
+    *,
+    facts: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """编排节点专用验收（可推进则 ok）。按最近一次有效尝试的结构化结果判定。"""
+    """跨多次工具输出累积正向标识；后续非空值覆盖先前值。"""
+    acc: Dict[str, Any] = {}
+    for a in attempts:
+        extracted = extract_execution_ids(a)
+        for k, v in extracted.items():
+            if v not in (None, ""):
+                acc[k] = v
+    facts = facts or {}
+    # 已持久化的发现/绑定优先补缺（不得被空最新输出冲掉）
+    for k in (
+        "entry_url",
+        "product_url",
+        "env_base_url",
+        "case_id",
+        "testcase_id",
+        "page_ok",
+    ):
+        if k not in acc and facts.get(k) not in (None, ""):
+            acc[k] = facts[k]
+    case_ref = facts.get("case_ref")
+    if isinstance(case_ref, dict):
+        if "case_id" not in acc and case_ref.get("case_id") not in (None, ""):
+            acc["case_id"] = case_ref.get("case_id")
+        if "testcase_id" not in acc and case_ref.get("testcase_id") not in (None, ""):
+            acc["testcase_id"] = case_ref.get("testcase_id")
+    disc = facts.get("discovery_evidence")
+    if isinstance(disc, dict):
+        cids = disc.get("case_ids") or []
+        if cids and "case_id" not in acc:
+            acc["case_id"] = cids[0]
+        urls = disc.get("urls") or []
+        if urls and "entry_url" not in acc:
+            acc["entry_url"] = urls[0]
+    return acc
+
+
+def orch_node_acceptance(
+    stage_id: str,
+    tool_results: Optional[List[str]] = None,
+    *,
+    facts: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """编排节点专用验收（可推进则 ok）。
+
+    最近一次尝试的失败仍否决本轮（X03）；正向证据可来自本阶段全部工具输出
+    与已持久化 facts（发现结果入账后，后续 get_env/nudge 不得冲掉 case/URL）。
+    """
     attempts = [str(x) for x in (tool_results or []) if x]
     latest = attempts[-1] if attempts else ""
-    # 历史文本仅作诊断；成败与 ID 以最近一次尝试为准（X03）
     joined = latest
     sid = stage_id or ""
-    ids = extract_execution_ids(latest)
+    ids_latest = extract_execution_ids(latest)
+    ids = _accumulate_ids_from_attempts(attempts, facts=facts)
+    # 合并：累积正向 ID，但保留 latest 的 status/inner_status 供失败判定
+    for k in ("status", "inner_status"):
+        if k in ids_latest:
+            ids[k] = ids_latest[k]
 
     if sid in {"query_cases"}:
-        if _looks_like_tool_failure(latest, ids):
-            return {"ok": False, "reason": "query_failed", "stage_id": sid, "ids": ids}
+        if _looks_like_tool_failure(latest, ids_latest):
+            return {
+                "ok": False,
+                "reason": "query_failed",
+                "stage_id": sid,
+                "ids": ids_latest,
+            }
         # 必须有真实 case 标识；动作名出现在错误文案中不算（F04）
         has_case = bool(ids.get("testcase_id") or ids.get("case_id"))
         if not has_case:
-            # JSON 列表成功形态：[{"case_id": N, "case_name": ...}]
+            # 扫全部尝试 + facts，避免最新 nudge/get_env 冲掉已查到的用例
+            blob = "\n".join(attempts)
             has_case = bool(
-                re.search(r'"case_id"\s*:\s*\d+|"testcase_id"\s*:\s*\d+', latest or "")
+                re.search(r'"case_id"\s*:\s*\d+|"testcase_id"\s*:\s*\d+', blob or "")
             )
         if has_case:
             return {"ok": True, "reason": "case_ref_found", "stage_id": sid, "ids": ids}
@@ -464,20 +522,23 @@ def orch_node_acceptance(
         "check_executable",
         "deliver",
     }:
-        if _looks_like_tool_failure(joined, ids):
+        if _looks_like_tool_failure(latest, ids_latest):
             return {
                 "ok": False,
                 "reason": "browser_node_failed",
                 "stage_id": sid,
-                "ids": ids,
+                "ids": ids_latest,
             }
+        all_blob = "\n".join(attempts) if attempts else joined
         if sid == "fetch_conditions":
             # 必须有入口/规则证据才算完成；纯 knowledge 旁白不得长期占住本阶段
+            # 证据可来自本阶段历史工具输出或已入账 facts（非仅最新一条）
             if (
                 ids.get("entry_url")
                 or ids.get("product_url")
-                or "entry_url" in joined
-                or bool(re.search(r"https?://\S+", joined, re.I))
+                or ids.get("env_base_url")
+                or "entry_url" in all_blob
+                or bool(re.search(r"https?://\S+", all_blob, re.I))
             ):
                 return {
                     "ok": True,
@@ -495,8 +556,8 @@ def orch_node_acceptance(
         if sid == "check_executable" and (
             _truthy_flag(ids.get("page_ok"))
             or ids.get("product_url")
-            or "page_ok" in joined
-            or "page_ok" in joined.lower()
+            or "page_ok" in all_blob
+            or "page_ok" in all_blob.lower()
         ):
             return {
                 "ok": True,
@@ -504,7 +565,7 @@ def orch_node_acceptance(
                 "stage_id": sid,
                 "ids": ids,
             }
-        if sid in {"deliver"} and joined.strip():
+        if sid in {"deliver"} and all_blob.strip():
             return {
                 "ok": True,
                 "reason": "browser_node_output",
@@ -688,12 +749,26 @@ def advance_orchestrator_on_task(
             "reason": "no_current_node",
         }
 
-    verdict = orch_node_acceptance(cur.node_id, tool_results)
+    verdict = orch_node_acceptance(cur.node_id, tool_results, facts=facts)
     # 合并本轮提取到的 ids 进 facts（推进前后都登记）
     ids = verdict.get("ids") or extract_execution_ids(
         "\n".join(str(x) for x in (tool_results or []) if x)
     )
     facts, note = merge_ids_into_facts(facts, ids, tool_succeeded=True)
+    # 发现结果入账（即使本轮未推进，也保留模块/用例/URL 证据）
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+        )
+
+        joined_for_absorb = "\n".join(str(x) for x in (tool_results or []) if x)
+        facts = absorb_discovery_into_facts(
+            facts,
+            joined_for_absorb,
+            stage_id=str(cur.node_id or ""),
+        )
+    except Exception:
+        pass
 
     if not force and not failed and not verdict.get("ok"):
         # 仍写回已提取 facts（标识尽早绑定）

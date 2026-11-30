@@ -403,6 +403,17 @@ def factual_blocked_reply_from_task(task) -> str:
             or acc.get("unique_blocker_code")
             or ""
         )
+    evidence_text = ""
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            summarize_discovery_evidence,
+        )
+
+        evidence_text = str(
+            (summarize_discovery_evidence(facts) or {}).get("text") or ""
+        )
+    except Exception:
+        evidence_text = ""
     return factual_blocked_reply(
         acceptance=acc,
         current_stage=str(getattr(task, "current_stage", "") or ""),
@@ -417,6 +428,7 @@ def factual_blocked_reply_from_task(task) -> str:
             budget.get("max_tool_actions") or budget.get("max_tool_steps") or 0
         ),
         unique_blocker=unique,
+        evidence_summary_text=evidence_text,
     )
 
 
@@ -429,6 +441,7 @@ def factual_blocked_reply(
     used_tool_actions: int = 0,
     max_tool_actions: int = 0,
     unique_blocker: Optional[Dict[str, Any]] = None,
+    evidence_summary_text: str = "",
 ) -> str:
     """仅用任务卡事实生成阻塞说明，禁止编造预算门控或未发生的调用。"""
     acc = acceptance or {}
@@ -478,12 +491,20 @@ def factual_blocked_reply(
         evidence_bit = missing_ckpt or "业务检查点仍缺证据"
         lines = [
             f"当前事实是：任务卡为 {code}，阶段仍在 {stage}，"
-            f"进度 {biz}，工具 {tools}；{evidence_bit}。"
-            "单发「继续」不会放行，也没有证据证明未列出的工具调用都被阻塞。",
-            "恢复依赖入口证据齐全且执行 Skill 已授权；"
-            "满足后，服务端才会把持久化阶段切到 check_executable 并自动续跑。"
-            "未发生阶段迁移和证据更新前，任务仍未推进。",
+            f"进度 {biz}，工具 {tools}；{evidence_bit}。",
         ]
+        if evidence_summary_text:
+            lines.append(
+                f"已入账发现（不等于检查点通过）：{evidence_summary_text}。"
+            )
+        lines.extend(
+            [
+                "单发「继续」不会放行，也没有证据证明未列出的工具调用都被阻塞。",
+                "恢复依赖入口证据齐全且执行 Skill 已授权；"
+                "满足后，服务端才会把持久化阶段切到 check_executable 并自动续跑。"
+                "未发生阶段迁移和证据更新前，任务仍未推进。",
+            ]
+        )
         return "".join(lines)
 
     reason_line = "；".join(reasons[:3]) if reasons else "见任务卡阻塞码"
@@ -492,6 +513,10 @@ def factual_blocked_reply(
         f"进度 {biz}，工具 {tools}。",
         f"原因：{reason_line}。",
     ]
+    if evidence_summary_text:
+        lines.append(
+            f"已入账发现（不等于检查点通过）：{evidence_summary_text}。"
+        )
     if missing_ckpt:
         lines.append(f"{missing_ckpt}。")
     if code == "waiting_skill_authorization":

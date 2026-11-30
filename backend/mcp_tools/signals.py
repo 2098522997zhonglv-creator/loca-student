@@ -14,9 +14,19 @@ def cleanup_mcp_sessions_on_exit():
     try:
         from mcp_tools.persistent_client import mcp_session_manager
 
+        rt_id = "-"
+        try:
+            from django.conf import settings as _dj_settings
+
+            rt_id = getattr(_dj_settings, "RUNTIME_INSTANCE_ID", "-") or "-"
+        except Exception:
+            rt_id = "-"
         try:
             asyncio.run(mcp_session_manager.cleanup_all())
-            logger.info("MCP sessions cleaned up on application exit")
+            logger.info(
+                "MCP sessions cleaned up on application exit runtime_instance_id=%s",
+                rt_id,
+            )
         except RuntimeError as exc:
             logger.debug(f"MCP cleanup skipped during exit: {exc}")
     except Exception as exc:

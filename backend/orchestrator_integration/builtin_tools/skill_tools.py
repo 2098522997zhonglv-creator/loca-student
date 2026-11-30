@@ -855,9 +855,11 @@ def _finalize_skill_result(
                                 compact if isinstance(compact, str) else str(compact)
                             )
                             ids = extract_execution_ids(raw_text)
+                            facts = dict(task.facts or {})
+                            note = ""
                             if ids:
                                 facts, note = merge_ids_into_facts(
-                                    dict(task.facts or {}),
+                                    facts,
                                     ids,
                                     skill_name=skill_name or "",
                                     tool_succeeded=tr.status
@@ -877,14 +879,31 @@ def _finalize_skill_result(
                                         setattr(tr, "_cross_tool_error", cross_err)
                                 except Exception:
                                     pass
+                            # 发现结果入账：模块/用例/URL/截图 → facts.discovery_evidence
+                            # （即使 extract 为空也要吸收；工具成功 ≠ 检查点通过）
+                            try:
+                                from orchestrator_integration.execute_flow_guard import (
+                                    absorb_discovery_into_facts,
+                                )
+
+                                facts = absorb_discovery_into_facts(
+                                    facts,
+                                    raw_text,
+                                    skill_name=skill_name or "",
+                                    command=command or "",
+                                    stage_id=ctx.current_stage or "",
+                                )
+                            except Exception:
+                                pass
+                            if facts != dict(task.facts or {}) or note:
                                 task.facts = facts
                                 task.save(update_fields=["facts", "updated_at"])
-                                if note:
-                                    tr.data = dict(tr.data or {})
-                                    tr.data["execution_note"] = note
-                                    # 附加到工具文本，避免模型把 succeeded 当 passed
-                                    #（classify 后再拼；见下方 return 路径）
-                                    setattr(tr, "_execution_note", note)
+                            if note:
+                                tr.data = dict(tr.data or {})
+                                tr.data["execution_note"] = note
+                                # 附加到工具文本，避免模型把 succeeded 当 passed
+                                #（classify 后再拼；见下方 return 路径）
+                                setattr(tr, "_execution_note", note)
                             # 编排：工具返回后尝试推进节点并同轮扩权下一节点 Skill
                             try:
                                 from orchestrator_integration.task_orchestrator.flag import (
@@ -1064,7 +1083,32 @@ def _finalize_skill_result(
                             except Exception:
                                 pass
                         tr.data["reconcile"] = plan
-                        tr.data["runtime_notices"] = [plan.get("hint") or ""]
+                        notices_rt = [plan.get("hint") or ""]
+                        if tr.status == "unknown" or getattr(
+                            tr, "error_code", None
+                        ) == "timeout_unknown":
+                            rt_id = "-"
+                            try:
+                                from django.conf import settings as _dj_settings
+
+                                rt_id = (
+                                    getattr(
+                                        _dj_settings, "RUNTIME_INSTANCE_ID", "-"
+                                    )
+                                    or "-"
+                                )
+                            except Exception:
+                                rt_id = "-"
+                            notices_rt.insert(
+                                0,
+                                "【结果未知】本轮调用超时或状态未确认，"
+                                "页面副作用是否已发生尚不确定；"
+                                "恢复时先核对当前 URL/登录态/表单，禁止盲目重复提交。"
+                                f" runtime_instance_id={rt_id}",
+                            )
+                        tr.data["runtime_notices"] = [
+                            n for n in notices_rt if n
+                        ]
                     except Exception:
                         pass
             except Exception:

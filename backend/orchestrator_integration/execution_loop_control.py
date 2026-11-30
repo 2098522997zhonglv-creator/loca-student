@@ -339,13 +339,22 @@ def note_tool_outcome(
             "summary": (summary or "")[:240],
             "updated_at": timezone.now().isoformat(),
         }
-        # 超时/未知：标记必须先核对
+        # 超时/未知：标记必须先核对（结果未知 ≠ 已确认失败/成功）
         if st == "unknown" or code == "timeout_unknown" or _TIMEOUT_RE.search(
             summary or ""
         ):
+            from orchestrator_integration.resume_execution import (
+                is_side_effect_command,
+            )
+
+            side_effect = is_side_effect_command(skill_name or "", command or "")
             facts["pending_timeout_reconcile"] = {
                 "skill_name": skill_name,
                 "fingerprint": fp,
+                "result_status": "unknown",
+                "side_effect_unknown": bool(side_effect),
+                "command_preview": (command or "")[:240],
+                "updated_at": timezone.now().isoformat(),
                 "hint": browser_timeout_reconcile_hint(skill_name)
                 or "超时结果先核对，禁止盲目重放副作用动作。",
             }
@@ -386,6 +395,25 @@ def note_tool_outcome(
     stage = str(getattr(task, "current_stage", "") or "")
     # 无业务进展烧工具（含工具准备/权限检查空转）
     if biz_done <= 0 and progress_metric >= NO_PROGRESS_TOOL_THRESHOLD:
+        evidence_bit = ""
+        try:
+            from orchestrator_integration.execute_flow_guard import (
+                summarize_discovery_evidence,
+            )
+
+            evidence_bit = str(
+                (summarize_discovery_evidence(facts) or {}).get("text") or ""
+            )
+        except Exception:
+            evidence_bit = ""
+        reasons = [
+            f"工具已调用 {progress_metric} 次仍无业务检查点进展"
+            f"（阈值 {NO_PROGRESS_TOOL_THRESHOLD}）；"
+            "工具成功 ≠ 检查点验收；反复准备/权限检查不等于业务进度。",
+            f"当前阶段「{stage or '(空)'}」未完成验收。",
+        ]
+        if evidence_bit:
+            reasons.append(f"已入账发现（未等于检查点通过）：{evidence_bit}")
         return promote_block_decision(
             task,
             {
@@ -393,11 +421,7 @@ def note_tool_outcome(
                 "block": True,
                 "blocker_code": "no_business_progress_threshold",
                 "wait_kind": "no_business_progress_threshold",
-                "reasons": [
-                    f"工具已调用 {progress_metric} 次仍无业务检查点进展"
-                    f"（阈值 {NO_PROGRESS_TOOL_THRESHOLD}）；"
-                    "工具成功 ≠ 检查点验收；反复准备/权限检查不等于业务进度。"
-                ],
+                "reasons": reasons,
                 "recovery": (
                     "取得当前检查点合格证据后再继续；"
                     "若缺环境/执行器请先修复，勿在准备阶段空转烧预算。"
@@ -407,6 +431,24 @@ def note_tool_outcome(
 
     # 同阶段工具成功但未迁移：暂停，避免 49 次工具仍 0/3 式空转
     if stage_tools >= SAME_STAGE_NO_PROGRESS_THRESHOLD:
+        evidence_bit = ""
+        try:
+            from orchestrator_integration.execute_flow_guard import (
+                summarize_discovery_evidence,
+            )
+
+            evidence_bit = str(
+                (summarize_discovery_evidence(facts) or {}).get("text") or ""
+            )
+        except Exception:
+            evidence_bit = ""
+        reasons = [
+            f"阶段「{stage or '(空)'}」内已连续 {stage_tools} 次工具调用"
+            f"仍未迁移（阈值 {SAME_STAGE_NO_PROGRESS_THRESHOLD}）；"
+            "页面 inspect / 工具 succeeded 不能替代检查点证据。",
+        ]
+        if evidence_bit:
+            reasons.append(f"已入账发现（未等于检查点通过）：{evidence_bit}")
         return promote_block_decision(
             task,
             {
@@ -415,11 +457,7 @@ def note_tool_outcome(
                 "blocker_code": "no_business_progress_threshold",
                 "wait_kind": "same_stage_no_progress",
                 "stop_condition": "same_stage_no_progress",
-                "reasons": [
-                    f"阶段「{stage or '(空)'}」内已连续 {stage_tools} 次工具调用"
-                    f"仍未迁移（阈值 {SAME_STAGE_NO_PROGRESS_THRESHOLD}）；"
-                    "页面 inspect / 工具 succeeded 不能替代检查点证据。",
-                ],
+                "reasons": reasons,
                 "recovery": (
                     "保存可追溯的页面状态/截图/检查点证据后再「继续」；"
                     "未变化的只读检查结果应复用，禁止原样重跑烧预算。"
@@ -513,17 +551,21 @@ def preflight_side_effect_after_timeout(
     hint = str(pending.get("hint") or "") or browser_timeout_reconcile_hint(
         skill_name
     )
+    side_unknown = bool(pending.get("side_effect_unknown"))
     return {
         "ok": False,
         "block_execute": True,
         "blocker_code": "timeout_must_reconcile_first",
         "message": (
-            "超时结果尚未核对，禁止重复执行可能产生副作用的动作。"
+            "上一轮浏览器/工具调用已超时，结果未知"
+            + ("（可能已产生页面副作用）" if side_unknown else "")
+            + "；核对当前页面/登录态/表单状态前，禁止重复填写、点击登录或提交。"
             + (f" {hint}" if hint else "")
         ),
         "recovery": hint
         or "用持久会话只读检查页面状态；确认失败后再有界重试。",
         "pending": pending,
+        "result_status": "unknown",
     }
 
 
@@ -957,19 +999,37 @@ def evaluate_stage_exit_fetch_conditions(
             ),
         }
 
-    verdict = orch_node_acceptance("fetch_conditions", tool_results or [])
+    facts_now = _facts(task)
+    verdict = orch_node_acceptance(
+        "fetch_conditions", tool_results or [], facts=facts_now
+    )
     if not verdict.get("ok"):
         tools_since = effective_tools_without_business_progress(task)
+        # 阻塞说明附带已入账证据，区分「没采到」与「采到了但未入账/未达标」
+        evidence_bit = ""
+        try:
+            from orchestrator_integration.execute_flow_guard import (
+                summarize_discovery_evidence,
+            )
+
+            evidence_bit = str(
+                (summarize_discovery_evidence(facts_now) or {}).get("text") or ""
+            )
+        except Exception:
+            evidence_bit = ""
         if tools_since >= FETCH_CONDITIONS_STALL_TOOLS:
+            reasons = [
+                "fetch_conditions 未取得可推进证据且持续消耗工具预算。",
+                str(verdict.get("reason") or "stage_not_accepted"),
+            ]
+            if evidence_bit:
+                reasons.append(f"已入账发现：{evidence_bit}")
             return {
                 "ok": False,
                 "block": True,
                 "blocker_code": "fetch_conditions_stall",
                 "wait_kind": "fetch_conditions_stall",
-                "reasons": [
-                    "fetch_conditions 未取得可推进证据且持续消耗工具预算。",
-                    str(verdict.get("reason") or "stage_not_accepted"),
-                ],
+                "reasons": reasons,
                 "recovery": (
                     "补齐入口 URL/规则后推进；缺执行器或 Skill 时报告环境缺口并 blocked。"
                     "停止重复诊断，勿继续烧预算。"

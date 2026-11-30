@@ -79,9 +79,20 @@ def record_tool_telemetry(
     with _LOCK:
         _RING.append(event)
     payload = event.to_log_dict()
+    try:
+        from django.conf import settings as _dj_settings
+
+        payload["runtime_instance_id"] = getattr(
+            _dj_settings, "RUNTIME_INSTANCE_ID", ""
+        )
+        payload["runtime_git"] = getattr(_dj_settings, "RUNTIME_GIT_HEAD", "")
+    except Exception:
+        payload["runtime_instance_id"] = ""
+        payload["runtime_git"] = ""
     logger.info(
         "tool_telemetry zone=%s playbook=%s tool=%s skill=%s ok=%s ms=%.1f "
-        "allowlist_reject=%s catalog_reject=%s kind=%s attr=%s",
+        "allowlist_reject=%s catalog_reject=%s kind=%s attr=%s "
+        "runtime_instance_id=%s git=%s",
         event.zone,
         event.playbook,
         event.tool_name,
@@ -92,6 +103,8 @@ def record_tool_telemetry(
         event.rejected_by_catalog,
         event.error_kind,
         event.attribution,
+        payload.get("runtime_instance_id") or "-",
+        payload.get("runtime_git") or "-",
     )
     try:
         _TELEMETRY_LOG.parent.mkdir(parents=True, exist_ok=True)

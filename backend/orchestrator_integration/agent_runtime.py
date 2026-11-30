@@ -1516,7 +1516,10 @@ def format_probe_hint(probe: Dict[str, Any]) -> str:
 
 
 def stage_acceptance_heuristic(
-    stage_id: str, tool_results: Optional[List[str]] = None
+    stage_id: str,
+    tool_results: Optional[List[str]] = None,
+    *,
+    facts: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """阶段级启发式验收（AC16）：用于自动推进，非整任务终态。
 
@@ -1588,7 +1591,7 @@ def stage_acceptance_heuristic(
                 orch_node_acceptance,
             )
 
-            return orch_node_acceptance(sid, tool_results)
+            return orch_node_acceptance(sid, tool_results, facts=facts)
         except Exception:
             pass
 
@@ -1735,7 +1738,8 @@ def advance_task_stage(
         if isinstance(s, dict)
     ]
     cur = task.current_stage or (stages[0].stage_id if stages else "")
-    verdict = stage_acceptance_heuristic(cur, tool_results)
+    facts = dict(task.facts or {})
+    verdict = stage_acceptance_heuristic(cur, tool_results, facts=facts)
     if not force and not verdict.get("ok"):
         return {
             "advanced": False,
@@ -1743,7 +1747,6 @@ def advance_task_stage(
             "reason": "stage_not_accepted",
             "verdict": verdict,
         }
-    facts = dict(task.facts or {})
     completed_ids = set(facts.get("completed_stage_ids") or [])
     failed_ids = set(facts.get("failed_stage_ids") or [])
     completed_ids.add(cur)
@@ -1980,7 +1983,10 @@ class AgentRuntime:
             )
             if need_stage_proof:
                 tool_results = list((acceptance.get("tool_results") or []))
-                last_verdict = stage_acceptance_heuristic(cur, tool_results)
+                _facts = dict(getattr(self.task, "facts", None) or {})
+                last_verdict = stage_acceptance_heuristic(
+                    cur, tool_results, facts=_facts
+                )
                 if not tool_results:
                     try:
                         from orchestrator_integration.models import AgentStep
@@ -1990,7 +1996,9 @@ class AgentRuntime:
                             .order_by("-step_number")
                             .values_list("tool_output_summary", flat=True)[:20]
                         )
-                        last_verdict = stage_acceptance_heuristic(cur, recent)
+                        last_verdict = stage_acceptance_heuristic(
+                            cur, recent, facts=_facts
+                        )
                     except Exception:
                         last_verdict = {"ok": False, "reason": "last_stage_unproven"}
                 if not last_verdict.get("ok"):

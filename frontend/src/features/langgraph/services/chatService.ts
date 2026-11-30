@@ -141,6 +141,8 @@ interface StreamState {
     wait_label?: string;
     root_cause?: string;
     stop_condition?: string;
+    evidence_summary?: Record<string, unknown>;
+    retry_state?: string;
   };
   /** RC11：任务语言 */
   responseLocale?: string;
@@ -938,6 +940,11 @@ export async function sendChatMessageStream(
                 wait_label: String(eff.wait_label || ''),
                 root_cause: String(eff.root_cause || ''),
                 stop_condition: String(eff.stop_condition || ''),
+                evidence_summary:
+                  eff.evidence_summary && typeof eff.evidence_summary === 'object'
+                    ? (eff.evidence_summary as Record<string, unknown>)
+                    : undefined,
+                retry_state: String(eff.retry_state || ''),
               };
               if (stream.effectiveConfig.response_locale) {
                 stream.responseLocale = stream.effectiveConfig.response_locale;
@@ -1548,6 +1555,11 @@ export function applyTaskSnapshotToStream(
       wait_label: String(eff.wait_label || ''),
       root_cause: String(eff.root_cause || ''),
       stop_condition: String(eff.stop_condition || ''),
+      evidence_summary:
+        eff.evidence_summary && typeof eff.evidence_summary === 'object'
+          ? (eff.evidence_summary as Record<string, unknown>)
+          : undefined,
+      retry_state: String(eff.retry_state || ''),
     };
     if (stream.effectiveConfig.response_locale) {
       stream.responseLocale = stream.effectiveConfig.response_locale;

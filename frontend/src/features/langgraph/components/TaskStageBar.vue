@@ -20,6 +20,8 @@
       </li>
     </ol>
     <p v-if="waitLabel" class="task-stage-bar__wait">{{ waitLabel }}</p>
+    <p v-if="evidenceText" class="task-stage-bar__evidence">已采集：{{ evidenceText }}</p>
+    <p v-if="retryState" class="task-stage-bar__retry">重试：{{ retryStateLabel }}</p>
     <p v-if="blockReason" class="task-stage-bar__block">{{ blockReason }}</p>
     <p v-if="recoveryHint" class="task-stage-bar__recovery">恢复：{{ recoveryHint }}</p>
     <ul v-if="blockerTags.length" class="task-stage-bar__codes">
@@ -64,6 +66,13 @@ export interface EffectiveConfig {
   wait_label?: string;
   root_cause?: string;
   stop_condition?: string;
+  evidence_summary?: {
+    text?: string;
+    has_discovery?: boolean;
+    case_ids?: Array<string | number>;
+    urls?: string[];
+  } | null;
+  retry_state?: string;
 }
 
 const props = defineProps<{
@@ -132,6 +141,29 @@ const statusLabel = computed(() => {
 const waitLabel = computed(() =>
   String(props.effectiveConfig?.wait_label || props.acceptance?.wait_label || '').trim(),
 );
+
+const evidenceText = computed(() => {
+  const fromCfg = props.effectiveConfig?.evidence_summary;
+  if (fromCfg && typeof fromCfg === 'object' && fromCfg.text) {
+    return String(fromCfg.text).trim();
+  }
+  const fromAcc = props.acceptance?.evidence_summary;
+  if (fromAcc && typeof fromAcc === 'object' && (fromAcc as { text?: string }).text) {
+    return String((fromAcc as { text?: string }).text || '').trim();
+  }
+  return '';
+});
+
+const retryState = computed(() =>
+  String(props.effectiveConfig?.retry_state || props.acceptance?.retry_state || '').trim(),
+);
+
+const retryStateLabel = computed(() => {
+  const s = retryState.value;
+  if (s === 'timeout_reconcile_pending') return '超时结果未知，须先核对页面/登录态';
+  if (s === 'halted') return '循环已暂停';
+  return s;
+});
 
 const blockReason = computed(() => {
   const reasons = props.acceptance?.reasons;
@@ -263,6 +295,15 @@ function isDone(stageId: string): boolean {
   margin: 0 0 4px;
   color: #b45309;
   font-weight: 600;
+}
+.task-stage-bar__evidence {
+  margin: 0 0 4px;
+  color: #334155;
+  line-height: 1.4;
+}
+.task-stage-bar__retry {
+  margin: 0 0 4px;
+  color: #9a3412;
 }
 .task-stage-bar__recovery {
   margin: 0 0 4px;

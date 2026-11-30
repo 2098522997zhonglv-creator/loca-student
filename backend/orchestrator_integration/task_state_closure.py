@@ -170,12 +170,25 @@ def public_progress_view(task) -> Dict[str, Any]:
         label = wait_label
     elif st == "blocked" and unique.get("blocker_code"):
         wait_label = str(unique.get("blocker_code"))
+    evidence_summary: Dict[str, Any] = {}
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            summarize_discovery_evidence,
+        )
+
+        evidence_summary = summarize_discovery_evidence(facts)
+    except Exception:
+        evidence_summary = {"text": "", "has_discovery": False}
+    retry_state = ""
+    pending_to = facts.get("pending_timeout_reconcile")
+    if isinstance(pending_to, dict) and pending_to:
+        retry_state = "timeout_reconcile_pending"
+    elif facts.get("halt_agent_loop"):
+        retry_state = "halted"
     return {
         "task_id": getattr(task, "public_task_id", None) or str(getattr(task, "pk", "")),
         "status": st,
         "display_status": display_status,
-        "incomplete": bool(chk["incomplete"]),
-        "success_visible": success_visible,
         "label": label,
         "wait_kind": wait_kind,
         "wait_label": wait_label,
@@ -183,6 +196,9 @@ def public_progress_view(task) -> Dict[str, Any]:
         "stop_condition": stop_condition,
         "phase": phase,
         "phase_label": phase_label,
+        "current_stage": str(getattr(task, "current_stage", "") or ""),
+        "incomplete": bool(chk["incomplete"]),
+        "success_visible": success_visible,
         "business_progress": {
             "completed": snap["completed_business_steps"],
             "expected": snap["expected_business_steps"],
@@ -205,6 +221,8 @@ def public_progress_view(task) -> Dict[str, Any]:
         "remaining_stages": chk.get("remaining_stages") or [],
         "reasons": list(chk.get("reasons") or []),
         "primary_blocker": root_cause or "",
+        "evidence_summary": evidence_summary,
+        "retry_state": retry_state,
         "affected_checkpoints": [
             {
                 "blocker_code": "missing_evidence",

@@ -229,7 +229,11 @@ def finalize_task_acceptance(
     if browser_persist and acceptance.get("ok"):
         from orchestrator_integration.agent_runtime import stage_acceptance_heuristic
 
-        verdict = stage_acceptance_heuristic(cur_stage or "browser_interact", tool_results)
+        verdict = stage_acceptance_heuristic(
+            cur_stage or "browser_interact",
+            tool_results,
+            facts=dict(getattr(task, "facts", None) or {}) if task is not None else None,
+        )
         if not verdict.get("ok"):
             acceptance["ok"] = False
             reasons = list(acceptance.get("reasons") or [])
