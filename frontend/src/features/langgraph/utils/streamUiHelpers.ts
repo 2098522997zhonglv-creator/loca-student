@@ -343,6 +343,18 @@ export function projectRuntimeProgress(stream: Record<string, any>, event: Recor
     stream.effectiveConfig = { ...(stream.effectiveConfig || {}), completed_business_steps: Number(payload.completed_business_steps) };
   }
   if (event.acceptance || payload.acceptance) stream.acceptance = event.acceptance || payload.acceptance;
+  // blocked/终态：立刻停生成态，避免任务卡已阻塞仍显示「停止」
+  const settled =
+    event.type === 'task_blocked' ||
+    event.type === 'task_completed' ||
+    status === 'blocked' ||
+    status === 'completed' ||
+    status === 'cancelled' ||
+    status === 'failed' ||
+    status === 'ambiguous';
+  if (settled) {
+    stream.liveGeneration = false;
+  }
 }
 
 /** Project one execution card per user turn, including stop/reload history. */

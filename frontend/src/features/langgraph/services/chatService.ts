@@ -962,6 +962,8 @@ export async function sendChatMessageStream(
               (parsed.type === 'task_status' &&
                 String(parsed.status || '') === 'ambiguous')
             ) {
+              // 业务已收口：停生成态，前端据此隐藏「停止」
+              stream.liveGeneration = false;
               const reasons = Array.isArray(parsed.acceptance?.reasons)
                 ? (parsed.acceptance.reasons as string[]).join('；')
                 : Array.isArray(

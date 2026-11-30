@@ -154,3 +154,28 @@ test('resuming a blocked task clears its stale acceptance from the live progress
   assert.equal(stream.acceptance, undefined);
   assert.equal(stream.effectiveConfig.max_tool_actions, 248);
 });
+
+test('task_blocked stops liveGeneration so the Stop button can hide', () => {
+  const stream = {
+    content: '原因是运行时预算门控。',
+    taskStatus: 'running',
+    liveGeneration: true,
+  };
+  projectRuntimeProgress(stream, {
+    type: 'final_answer',
+    content: '任务未推进。阻塞码：fetch_conditions_stall。这不是「运行时预算门控」另案；',
+  });
+  assert.equal(stream.content.includes('fetch_conditions_stall'), true);
+  assert.equal(stream.content.includes('原因是运行时预算门控'), false);
+  projectRuntimeProgress(stream, {
+    type: 'task_blocked',
+    status: 'blocked',
+    acceptance: {
+      ok: false,
+      unique_blocker_code: 'fetch_conditions_stall',
+      blockers: [{ blocker_code: 'fetch_conditions_stall' }],
+    },
+  });
+  assert.equal(stream.taskStatus, 'blocked');
+  assert.equal(stream.liveGeneration, false);
+});

@@ -327,6 +327,43 @@ def should_correct_mismatched_block_reply(
     return False
 
 
+def factual_blocked_reply_from_task(task) -> str:
+    """从持久化任务卡生成阻塞终答（续跑 keep_blocked / 流结束纠偏共用）。"""
+    if task is None:
+        return factual_blocked_reply()
+    acc = dict(getattr(task, "acceptance", None) or {})
+    facts = dict(getattr(task, "facts", None) or {})
+    unique = dict(facts.get("unique_blocker") or {})
+    budget = dict(getattr(task, "budget", None) or {})
+    recovery_msg = ""
+    last = dict(facts.get("last_blocker_recovery") or {})
+    if last.get("message"):
+        recovery_msg = str(last.get("message") or "")
+    if recovery_msg and recovery_msg not in (acc.get("reasons") or []):
+        reasons = list(acc.get("reasons") or [])
+        reasons.insert(0, recovery_msg)
+        acc["reasons"] = reasons[:6]
+    if last.get("recovery") and not acc.get("recovery"):
+        acc["recovery"] = last.get("recovery")
+    if unique.get("recovery") and not acc.get("recovery"):
+        acc["recovery"] = unique.get("recovery")
+    return factual_blocked_reply(
+        acceptance=acc,
+        current_stage=str(getattr(task, "current_stage", "") or ""),
+        completed_business_steps=int(budget.get("completed_business_steps") or 0),
+        expected_business_steps=int(budget.get("expected_business_steps") or 0),
+        used_tool_actions=int(
+            budget.get("used_tool_actions")
+            or budget.get("used_tool_steps")
+            or 0
+        ),
+        max_tool_actions=int(
+            budget.get("max_tool_actions") or budget.get("max_tool_steps") or 0
+        ),
+        unique_blocker=unique,
+    )
+
+
 def factual_blocked_reply(
     *,
     acceptance: Optional[Dict[str, Any]] = None,
@@ -390,7 +427,8 @@ def factual_blocked_reply(
             "在扩权完成前阶段不会切换。"
         )
     if recovery:
-        lines.append(f"恢复条件：{recovery}")
+        rec = recovery.rstrip("。.;；") + "。"
+        lines.append(f"恢复条件：{rec}")
     lines.append(
         "未列出的后续工具调用不得断言为「已一律返回任务已阻塞」；"
         "以任务卡阶段、阻塞码与业务进度为准。"
