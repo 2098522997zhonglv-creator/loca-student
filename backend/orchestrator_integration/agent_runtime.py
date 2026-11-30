@@ -622,14 +622,45 @@ def finalize_cancel(task, *, force: bool = False) -> Dict[str, Any]:
             "uncertain_steps": uncertain,
             "note": "仍有在途或未核对外部动作，保持 cancelling，不能视为业务影响已停止",
         }
-    AgentTask.objects.filter(pk=task.pk, status="cancelling").update(
+    task.refresh_from_db()
+    if str(getattr(task, "status", "") or "") == "cancelled":
+        # 已取消：禁止再追加 task_completed / 重复终态事件
+        return {
+            "status": "cancelled",
+            "task_id": task.public_task_id or str(task.id),
+            "in_flight_count": 0,
+            "uncertain_count": 0,
+            "deduped": True,
+        }
+    updated = AgentTask.objects.filter(pk=task.pk, status="cancelling").update(
         status="cancelled",
         completed_at=timezone.now(),
         updated_at=timezone.now(),
         lease_owner="",
         lease_expires_at=None,
     )
-    append_event(task, "task_completed", status="cancelled", payload={})
+    if not updated and str(getattr(task, "status", "") or "") != "cancelling":
+        # 非 cancelling 且非 cancelled：不伪造完成事件
+        return {
+            "status": str(getattr(task, "status", "") or ""),
+            "task_id": task.public_task_id or str(task.id),
+            "in_flight_count": len(in_flight),
+            "uncertain_count": len(uncertain),
+            "note": "任务非 cancelling，未写入取消终态",
+        }
+    try:
+        task.refresh_from_db()
+    except Exception:
+        pass
+    append_event(
+        task,
+        "task_cancelled",
+        status="cancelled",
+        payload={
+            "public_task_id": getattr(task, "public_task_id", "") or "",
+            "task_pk": getattr(task, "pk", None),
+        },
+    )
     return {
         "status": "cancelled",
         "task_id": task.public_task_id or str(task.id),

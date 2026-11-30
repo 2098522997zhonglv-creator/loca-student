@@ -319,7 +319,7 @@ export function projectRuntimeProgress(stream: Record<string, any>, event: Recor
     stream.content = String(event.content || '');
     return;
   }
-  if (!['task_started', 'task_status', 'task_completed', 'task_blocked', 'task_cancelling', 'step_result', 'stage_changed'].includes(event.type)) return;
+  if (!['task_started', 'task_status', 'task_completed', 'task_cancelled', 'task_blocked', 'task_cancelling', 'step_result', 'stage_changed'].includes(event.type)) return;
   const payload = event.payload || {};
   const current = String(stream.taskStatus || '');
   const status = String(event.status || '');
@@ -347,6 +347,7 @@ export function projectRuntimeProgress(stream: Record<string, any>, event: Recor
   const settled =
     event.type === 'task_blocked' ||
     event.type === 'task_completed' ||
+    event.type === 'task_cancelled' ||
     status === 'blocked' ||
     status === 'completed' ||
     status === 'cancelled' ||
