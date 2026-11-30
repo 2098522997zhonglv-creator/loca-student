@@ -43,7 +43,8 @@ class AbsorbDiscoveryEvidenceTests(SimpleTestCase):
         self.assertTrue(str(facts.get("entry_url") or "").startswith("https://"))
         summary = summarize_discovery_evidence(facts)
         self.assertTrue(summary.get("has_discovery"))
-        self.assertIn("用例 ID", summary.get("text") or "")
+        self.assertIn("用例", summary.get("text") or "")
+        self.assertIn("901", summary.get("text") or "")
 
     def test_screenshot_path_existence_recorded(self):
         from orchestrator_integration.execute_flow_guard import (
@@ -183,7 +184,8 @@ class PublicProgressEvidenceSummary(SimpleTestCase):
         }
         view = public_progress_view(task)
         self.assertIn("evidence_summary", view)
-        self.assertIn("用例 ID", (view["evidence_summary"] or {}).get("text") or "")
+        self.assertIn("用例", (view["evidence_summary"] or {}).get("text") or "")
+        self.assertIn("901", (view["evidence_summary"] or {}).get("text") or "")
         self.assertEqual(view.get("retry_state"), "timeout_reconcile_pending")
         self.assertIn("loop_guard", view)
         self.assertEqual(view.get("no_progress_threshold"), 12)

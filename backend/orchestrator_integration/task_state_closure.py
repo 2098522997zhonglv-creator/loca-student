@@ -189,6 +189,9 @@ def public_progress_view(task) -> Dict[str, Any]:
     elif wait_kind == "detail_read_limit":
         wait_label = "用例详情读取已达上限"
         label = wait_label
+    elif wait_kind == "detail_read_failed":
+        wait_label = "用例详情读取失败（检查点未完成）"
+        label = wait_label
     elif wait_kind == "project_context_drift":
         wait_label = "项目上下文漂移"
         label = wait_label
@@ -276,6 +279,7 @@ def public_progress_view(task) -> Dict[str, Any]:
         ),
         "retry_state": retry_state,
         "checkpoint_evidence": dict(facts.get("checkpoint_evidence") or {}),
+        "structured_results": dict(facts.get("structured_results") or {}),
         "data_conflict": (
             dict(facts.get("data_conflict") or {})
             if isinstance(facts.get("data_conflict"), dict)
@@ -666,6 +670,40 @@ def close_task_after_stream(
             "finalize": fin,
             "recovery": "任务已取消；需要结果请新开任务或明确续跑指令。",
         }
+
+    # 列表成功 + 详情失败：优先于通用 acceptance_failed，明确 blocked
+    facts_early = dict(getattr(task, "facts", None) or {})
+    chk_early = incomplete_checkpoints(task)
+    if chk_early["incomplete"] and (
+        facts_early.get("detail_read_failed")
+        or (facts_early.get("discovery_evidence") or {}).get("detail_read_failures")
+    ):
+        drf = dict(facts_early.get("detail_read_failed") or {})
+        return _block_task(
+            task,
+            blocker_code="detail_read_failed",
+            reasons=list(chk_early["reasons"] or [])
+            + [
+                x
+                for x in (
+                    "用例列表已读但详情业务失败，检查点未完成",
+                    f"case_id={drf.get('case_id')}" if drf.get("case_id") else "",
+                )
+                if x
+            ],
+            recovery=(
+                "发送「继续」重试 first_case_id 详情，或确认阻塞后保持 blocked；"
+                "禁止把任务卡标成已完成。"
+            ),
+            acceptance=acceptance
+            or {
+                "ok": False,
+                "root_cause": "detail_read_failed",
+                "structured_results": dict(
+                    facts_early.get("structured_results") or {}
+                ),
+            },
+        )
 
     # 验收已明确通过 → completed
     if acceptance and acceptance.get("ok"):

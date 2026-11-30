@@ -434,51 +434,77 @@ def _build_nodes(
         )
     )
     if readonly_verify:
+        # 三段可验证检查点（与用户要求对齐，禁止压成两项）：
+        # 1 知识库检索 → 2 项目/模块查询 → 3 用例列表 + 首条详情
         return [
             PlanNode(
-                node_id="query_cases",
+                node_id="kb_rules",
                 goal=(
-                    "只读查询模块/用例/环境标识并校验列表与详情归属一致性；"
-                    "禁止 execute_testcase / run_testcase / 打开浏览器登录执行"
+                    "检索并固化知识库操作规则/来源；"
+                    "命中后复用，禁止同条件重复检索"
                 ),
+                primary_candidates=["knowledge_search", "read_skill_content"],
+                fallback_candidates=["report_task_blocked"],
+                output_keys=["knowledge_hits", "rule_sources"],
+                completion_checks=[
+                    "已写入规则摘要与来源；无命中则明确缺资料，不得空转重复查"
+                ],
+            ),
+            PlanNode(
+                node_id="query_modules",
+                goal=(
+                    "只读查询目标项目与模块标识（project_id/module_id/模块名）；"
+                    "写入 query_context 与 module_ids，供后续列表/详情对齐；"
+                    "禁止 execute_testcase / 打开浏览器登录"
+                ),
+                depends_on=["kb_rules"],
                 primary_candidates=[
                     "loca-stude",
                     "ui-automation",
                     "execute_skill_script",
-                    "knowledge_search",
+                    "read_skill_content",
                 ],
-                fallback_candidates=["read_skill_content", "report_task_blocked"],
+                fallback_candidates=["report_task_blocked"],
                 output_keys=[
-                    "case_ref",
-                    "testcase_id",
                     "module_ids",
-                    "discovery_evidence",
+                    "module_names",
                     "query_context",
+                    "discovery_evidence",
                 ],
                 completion_checks=[
-                    "已核对列表与抽样详情归属；冲突记 data_conflict；"
-                    "空查询标明未发现记录，不得冒充零覆盖"
+                    "已写入至少一个 module_id 或明确空模块结果；"
+                    "与知识库目标范围一致"
                 ],
             ),
             PlanNode(
-                node_id="verify_readonly",
+                node_id="query_cases",
                 goal=(
-                    "按只读授权汇总知识规则、数据核对与 UI 覆盖证据；"
-                    "允许报告冲突/未确证/未通过，禁止要求运行用例才能终态"
+                    "只读：按已核模块拉取用例列表，再单独 get_testcase_detail "
+                    "读取列表首条（first_case_id）详情并校验归属；"
+                    "列表命中 ≠ 详情已核；详情业务失败不得记成功、不得跳过；"
+                    "禁止 execute_testcase / 打开浏览器登录"
                 ),
-                depends_on=["query_cases"],
+                depends_on=["query_modules"],
                 primary_candidates=[
-                    "assert_task_postcondition",
                     "loca-stude",
-                    "knowledge_search",
-                    "report_task_blocked",
+                    "ui-automation",
+                    "execute_skill_script",
+                    "read_skill_content",
                 ],
-                fallback_candidates=["read_skill_content"],
-                input_refs=["discovery_evidence", "query_context"],
-                output_keys=["assertions", "summary", "coverage_claim"],
+                fallback_candidates=["report_task_blocked"],
+                output_keys=[
+                    "case_ref",
+                    "testcase_id",
+                    "first_case_id",
+                    "discovery_evidence",
+                    "query_context",
+                    "detail_reads",
+                    "structured_results",
+                ],
                 completion_checks=[
-                    "检查点结论与授权范围一致；通过项有合格证据；"
-                    "失败/冲突/未确证分项写清，不强制 execution_id/record_id"
+                    "列表已入账且 first_case_id 详情成功（或显式 data_conflict/"
+                    "detail_read_failed blocked）；"
+                    "空列表标明未发现记录，不得冒充零覆盖"
                 ],
             ),
         ]

@@ -1621,6 +1621,7 @@ def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
         "degraded_draft",
         "draft_human_handoff",
         "detail_read_limit",
+        "detail_read_failed",
         "project_context_drift",
         "same_stage_no_progress",
         "prep_stall",
@@ -1629,11 +1630,26 @@ def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
     }:
         try:
             facts = _facts(task)
+            # 先落阻塞终态摘要，再 halt，避免补救/report 时任务已不可写
+            reasons_txt = "；".join(str(x) for x in reasons[:4] if x)
+            if reasons_txt and not facts.get("last_final_report"):
+                facts["last_final_report"] = (
+                    f"[blocked:{code}] {reasons_txt}"
+                )[:8000]
             facts["halt_agent_loop"] = True
             facts["halt_agent_loop_reason"] = code
             facts["loop_guard"] = acceptance.get("loop_guard") or loop_guard_config_snapshot()
             if acceptance.get("tool_call_summary"):
                 facts["last_tool_call_summary"] = acceptance.get("tool_call_summary")
+            # 同步 structured_results 到任务卡口径
+            try:
+                from orchestrator_integration.execute_flow_guard import (
+                    summarize_discovery_evidence as _sum_disc,
+                )
+
+                facts["progress_evidence_snapshot"] = _sum_disc(facts)
+            except Exception:
+                pass
             _save_facts(task, facts)
         except Exception:
             pass

@@ -78,9 +78,26 @@ def _start_call_once(task_id, call_id, name, args):
     previous = AgentStep.objects.filter(task=task, step_id=call_id).first()
     if previous:
         return {"replay": previous.structured_result or {"status": previous.status}, "precharged": False}
+    # 终态工具白名单：阻塞后仍允许写入明确 blocked 报告，避免「跳过后无法落态」
+    _CLOSURE_TOOLS = {
+        "report_task_blocked",
+        "assert_task_postcondition",
+    }
     if task.status in {"completed", "failed", "cancelled", "cancelling", "blocked"}:
-        reason = "任务已阻塞" if task.status == "blocked" else "任务已结束或正在取消"
-        return {"reject": f"{reason}，不启动新的动作。", "precharged": False}
+        if name in _CLOSURE_TOOLS and task.status in {
+            "blocked",
+            "cancelling",
+        }:
+            # 允许闭环工具落态；其它动作仍拒绝
+            pass
+        else:
+            reason = (
+                "任务已阻塞" if task.status == "blocked" else "任务已结束或正在取消"
+            )
+            return {
+                "reject": f"{reason}，不启动新的动作。",
+                "precharged": False,
+            }
     latest_step = AgentStep.objects.filter(task=task).aggregate(value=Max("step_number"))["value"] or 0
     # `current_step` can lag after an interrupted write or be advanced by
     # budget accounting. The persisted ledger is authoritative for numbering.
