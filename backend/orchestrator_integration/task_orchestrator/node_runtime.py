@@ -348,16 +348,60 @@ def orch_node_acceptance(
                 "stage_id": sid,
                 "ids": ids_latest,
             }
-        # 必须有真实 case 标识；动作名出现在错误文案中不算（F04）
-        has_case = bool(ids.get("testcase_id") or ids.get("case_id"))
+        # 必须有真实数值 case 标识；占位 browser_fallback / 动作名不算（F04）
+        def _real_case_id(val: Any) -> bool:
+            if val in (None, "", "browser_fallback", "ad_hoc_browser"):
+                return False
+            s = str(val).strip()
+            return s.isdigit() or bool(re.fullmatch(r"[A-Za-z0-9_-]{2,64}", s)) and s not in {
+                "browser_fallback",
+                "temp_browser_script",
+                "ad_hoc_browser",
+            }
+
+        has_case = _real_case_id(ids.get("testcase_id")) or _real_case_id(
+            ids.get("case_id")
+        )
+        blob = "\n".join(attempts)
         if not has_case:
             # 扫全部尝试 + facts，避免最新 nudge/get_env 冲掉已查到的用例
-            blob = "\n".join(attempts)
             has_case = bool(
                 re.search(r'"case_id"\s*:\s*\d+|"testcase_id"\s*:\s*\d+', blob or "")
             )
+        # 已绑定的真实 case_ref（非临时浏览器占位）
+        if not has_case and isinstance((facts or {}).get("case_ref"), dict):
+            cref = facts["case_ref"]
+            src = str(cref.get("source_type") or "")
+            if src not in {
+                "temp_browser_script",
+                "ad_hoc_browser",
+                "browser_fallback",
+            } and _real_case_id(cref.get("case_id") or cref.get("testcase_id")):
+                has_case = True
+                ids = dict(ids)
+                ids.setdefault("case_id", cref.get("case_id"))
         if has_case:
             return {"ok": True, "reason": "case_ref_found", "stage_id": sid, "ids": ids}
+        # 计划允许：无 UiTestCase 时记录可转临时浏览器并进入 run_or_browser
+        try:
+            from orchestrator_integration.execute_flow_guard import (
+                detect_browser_fallback_decision,
+            )
+
+            fb = detect_browser_fallback_decision(blob, facts=facts)
+            if fb.get("ok"):
+                ids = dict(ids)
+                ids.setdefault("source_type", "temp_browser_script")
+                ids.setdefault("query_outcome", "browser_fallback")
+                return {
+                    "ok": True,
+                    "reason": "browser_fallback",
+                    "stage_id": sid,
+                    "ids": ids,
+                    "next_hint": "run_or_browser",
+                }
+        except Exception:
+            pass
         return {"ok": False, "reason": "missing_case_ref", "stage_id": sid}
 
     if sid in {"prepare_data", "api_prepare_or_run"}:

@@ -185,6 +185,97 @@ class PublicProgressEvidenceSummary(SimpleTestCase):
         self.assertIn("evidence_summary", view)
         self.assertIn("用例 ID", (view["evidence_summary"] or {}).get("text") or "")
         self.assertEqual(view.get("retry_state"), "timeout_reconcile_pending")
+        self.assertIn("loop_guard", view)
+        self.assertEqual(view.get("no_progress_threshold"), 12)
+
+
+class QueryCasesBrowserFallback(SimpleTestCase):
+    def test_empty_ui_cases_after_query_accepts_browser_fallback(self):
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+        )
+        from orchestrator_integration.task_orchestrator.node_runtime import (
+            orch_node_acceptance,
+        )
+
+        text = (
+            'get_testcases result: {"status":"success","cases":[],"total":0}\n'
+            "无 UI 用例，转为临时浏览器脚本实测"
+        )
+        facts = absorb_discovery_into_facts(
+            {},
+            text,
+            skill_name="ui-automation",
+            command="python ui_automation_tools.py --action get_testcases",
+            stage_id="query_cases",
+        )
+        self.assertEqual(facts.get("query_outcome"), "browser_fallback")
+        v = orch_node_acceptance("query_cases", [text], facts=facts)
+        self.assertTrue(v.get("ok"), msg=v)
+        self.assertEqual(v.get("reason"), "browser_fallback")
+
+    def test_prep_calls_do_not_count_toward_no_progress(self):
+        from orchestrator_integration.execution_loop_control import (
+            PREP_STALL_TOOL_THRESHOLD,
+            classify_tool_call,
+            note_tool_outcome,
+        )
+
+        self.assertEqual(
+            classify_tool_call(skill_name="read_skill_content", command="SKILL.md"),
+            "tool_prep",
+        )
+        self.assertEqual(
+            classify_tool_call(
+                skill_name="loca-stude",
+                command="python x.py --action get_testcases",
+            ),
+            "discovery",
+        )
+
+        task = MagicMock()
+        task.pk = 9
+        task.current_stage = "query_cases"
+        task.status = "running"
+        task.budget = {
+            "completed_business_steps": 0,
+            "expected_business_steps": 3,
+            "used_tool_actions": 0,
+            "max_tool_actions": 80,
+        }
+        task.facts = {}
+        task.acceptance = {}
+
+        # 准备类调用计入 prep，不推高 tools_since_business_progress
+        for i in range(PREP_STALL_TOOL_THRESHOLD - 1):
+            out = note_tool_outcome(
+                task,
+                skill_name="read_skill_content",
+                command=f"SKILL.md #{i}",
+                status="succeeded",
+                summary="说明文档",
+            )
+            self.assertFalse(out.get("block"), msg=out)
+        self.assertEqual(
+            int((task.facts or {}).get("prep_tool_calls") or 0),
+            PREP_STALL_TOOL_THRESHOLD - 1,
+        )
+        self.assertEqual(
+            int((task.facts or {}).get("tools_since_business_progress") or 0), 0
+        )
+        # 达到准备空转阈值才阻塞，且 wait_kind=prep_stall
+        stalled = note_tool_outcome(
+            task,
+            skill_name="read_skill_content",
+            command="SKILL.md again",
+            status="succeeded",
+            summary="说明文档",
+        )
+        self.assertTrue(stalled.get("block"), msg=stalled)
+        self.assertEqual(stalled.get("wait_kind"), "prep_stall")
+        self.assertEqual(
+            int((task.facts or {}).get("tools_since_business_progress") or 0), 0
+        )
 
 
 if __name__ == "__main__":

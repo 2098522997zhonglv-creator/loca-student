@@ -20,12 +20,29 @@ _BROWSER_SKILLS = frozenset(
 
 # 同类失败（同指纹）连续上限
 MAX_IDENTICAL_FAILURES = 2
-# 业务进度仍为 0 时，工具调用超过该阈值 → 无进展阻塞
+# 业务进度仍为 0 时，非准备类工具调用超过该阈值 → 无进展阻塞
+# （截图里的「12」对应此常量，不是总预算上限）
 NO_PROGRESS_TOOL_THRESHOLD = 12
-# 同一持久阶段无迁移时工具调用上限（含工具成功但检查点未验收）
+# 同一持久阶段无迁移时（非准备类）工具调用上限
 SAME_STAGE_NO_PROGRESS_THRESHOLD = 8
 # 长期停在 fetch_conditions 烧预算的上限
 FETCH_CONDITIONS_STALL_TOOLS = 8
+# 准备/读说明/扩权空转上限（不与业务无进展阈值混用）
+PREP_STALL_TOOL_THRESHOLD = 8
+# 工具调用台账保留条数
+TOOL_CALL_LEDGER_LIMIT = 24
+
+_PREP_TOOLS = frozenset(
+    {
+        "read_skill_content",
+        "request_tool_expansion",
+        "request_executor_heal",
+    }
+)
+_PREP_COMMAND_RE = re.compile(
+    r"(?i)SKILL\.md|read_skill_content|request_tool_expansion|"
+    r"list_available_skills|tool_catalog|扩权|授权申请"
+)
 
 # 可操作根因优先于纯停止条件，避免无进展码覆盖授权缺口
 _ROOT_CAUSE_PRIORITY = {
@@ -46,6 +63,152 @@ _STOP_CONDITION_CODES = frozenset(
 )
 
 _TIMEOUT_RE = re.compile(r"timeout|timed out|超时", re.I)
+
+
+def loop_guard_config_snapshot() -> Dict[str, Any]:
+    """任务卡可展示的护栏阈值与来源（便于对齐线上进程版本）。"""
+    git_sha = ""
+    runtime_id = ""
+    try:
+        from django.conf import settings as _dj_settings
+
+        git_sha = str(getattr(_dj_settings, "RUNTIME_GIT_HEAD", "") or "")
+        runtime_id = str(getattr(_dj_settings, "RUNTIME_INSTANCE_ID", "") or "")
+    except Exception:
+        git_sha = ""
+        runtime_id = ""
+    return {
+        "no_progress_tool_threshold": NO_PROGRESS_TOOL_THRESHOLD,
+        "same_stage_no_progress_threshold": SAME_STAGE_NO_PROGRESS_THRESHOLD,
+        "fetch_conditions_stall_tools": FETCH_CONDITIONS_STALL_TOOLS,
+        "prep_stall_tool_threshold": PREP_STALL_TOOL_THRESHOLD,
+        "max_identical_failures": MAX_IDENTICAL_FAILURES,
+        "threshold_source": "execution_loop_control.NO_PROGRESS_TOOL_THRESHOLD",
+        "runtime_git": git_sha,
+        "runtime_instance_id": runtime_id,
+    }
+
+
+def classify_tool_call(
+    *,
+    skill_name: str = "",
+    command: str = "",
+    tool_name: str = "",
+) -> str:
+    """区分准备 / 发现 / 业务执行，避免读说明被当成业务进展。"""
+    name = (tool_name or skill_name or "").strip()
+    cmd = command or ""
+    low = f"{name}\n{cmd}".lower()
+    if name in _PREP_TOOLS or _PREP_COMMAND_RE.search(cmd):
+        return "tool_prep"
+    try:
+        from orchestrator_integration.execute_flow_guard import _DISCOVERY_RE, _RUN_RE
+
+        if _RUN_RE.search(cmd) or any(
+            k in low
+            for k in (
+                "execute_testcase",
+                "page.goto",
+                "run_form_test",
+                "add_to_cart",
+                "click(",
+                "fill(",
+            )
+        ):
+            return "business"
+        if _DISCOVERY_RE.search(cmd) or any(
+            k in low
+            for k in (
+                "get_modules",
+                "get_testcases",
+                "get_env",
+                "knowledge_search",
+            )
+        ):
+            return "discovery"
+    except Exception:
+        pass
+    if name in {"knowledge_search"}:
+        return "discovery"
+    if name in {"execute_skill_script", "playwright-skill", "playwright-cli", "browser-use"}:
+        # 无明确 action 时仍属执行通道，按业务侧计
+        return "business"
+    return "other"
+
+
+def append_tool_call_ledger(
+    facts: Dict[str, Any],
+    *,
+    skill_name: str = "",
+    command: str = "",
+    status: str = "",
+    category: str = "",
+    summary: str = "",
+) -> Dict[str, Any]:
+    """追加可追溯的调用分类台账，供阻塞卡展示重复名与最近有效结果。"""
+    out = dict(facts or {})
+    ledger = list(out.get("tool_call_ledger") or [])
+    entry = {
+        "skill_name": (skill_name or "")[:80],
+        "command": (command or "")[:160],
+        "status": (status or "")[:40],
+        "category": category or "other",
+        "summary": (summary or "")[:160],
+        "at": timezone.now().isoformat(),
+    }
+    ledger.append(entry)
+    out["tool_call_ledger"] = ledger[-TOOL_CALL_LEDGER_LIMIT:]
+    counts = dict(out.get("tool_call_category_counts") or {})
+    counts[category or "other"] = int(counts.get(category or "other") or 0) + 1
+    out["tool_call_category_counts"] = counts
+    # 重复调用名（同 skill+category）
+    repeats: Dict[str, int] = {}
+    for item in out["tool_call_ledger"]:
+        if not isinstance(item, dict):
+            continue
+        key = f"{item.get('category')}:{item.get('skill_name') or '?'}"
+        repeats[key] = int(repeats.get(key) or 0) + 1
+    out["tool_call_repeats"] = {
+        k: v for k, v in sorted(repeats.items(), key=lambda kv: (-kv[1], kv[0])) if v >= 2
+    }
+    return out
+
+
+def summarize_tool_call_ledger(facts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    facts = dict(facts or {})
+    ledger = [x for x in (facts.get("tool_call_ledger") or []) if isinstance(x, dict)]
+    counts = dict(facts.get("tool_call_category_counts") or {})
+    repeats = dict(facts.get("tool_call_repeats") or {})
+    last_valid = None
+    for item in reversed(ledger):
+        if str(item.get("status") or "").lower() in {"succeeded", "success", "ok"}:
+            if str(item.get("category") or "") in {"discovery", "business"}:
+                last_valid = item
+                break
+    top_repeats = [
+        f"{k}×{v}" for k, v in list(repeats.items())[:5]
+    ]
+    parts = []
+    if counts:
+        parts.append(
+            "分类 "
+            + ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+        )
+    if top_repeats:
+        parts.append("重复 " + "；".join(top_repeats))
+    if last_valid:
+        parts.append(
+            "最近有效 "
+            f"{last_valid.get('category')}/{last_valid.get('skill_name')}: "
+            f"{(last_valid.get('summary') or last_valid.get('command') or '')[:80]}"
+        )
+    return {
+        "text": "；".join(parts) if parts else "尚无调用分类台账",
+        "category_counts": counts,
+        "repeats": repeats,
+        "last_valid": last_valid,
+        "ledger_tail": ledger[-8:],
+    }
 
 
 def blocker_priority(code: str) -> int:
@@ -296,34 +459,55 @@ def note_tool_outcome(
     )
 
     stage_now = str(getattr(task, "current_stage", "") or "")
+    category = classify_tool_call(skill_name=skill_name, command=command)
+    facts = append_tool_call_ledger(
+        facts,
+        skill_name=skill_name,
+        command=command,
+        status=st,
+        category=category,
+        summary=summary,
+    )
     # 业务阶段推进则清零无进展与同类失败 streak
     if advanced_stage:
         facts["identical_failure"] = {}
         facts["tools_since_business_progress"] = 0
         facts["tools_since_stage_progress"] = 0
+        facts["prep_tool_calls"] = 0
         facts["stage_at_last_progress"] = stage_now
         facts.pop("pending_timeout_reconcile", None)
         _save_facts(task, facts)
-        return {"ok": True, "cleared": True}
+        return {"ok": True, "cleared": True, "category": category}
 
-    tools_since = int(facts.get("tools_since_business_progress") or 0) + 1
-    facts["tools_since_business_progress"] = tools_since
-    stage_at = str(facts.get("stage_at_last_progress") or stage_now)
-    if stage_at != stage_now:
-        # 阶段字段变了但未走 advanced_stage：重置同阶段计数
-        facts["tools_since_stage_progress"] = 1
-        facts["stage_at_last_progress"] = stage_now
+    # 准备类（读说明/扩权）与发现/业务分计数，避免准备空转冒充业务无进展
+    if category == "tool_prep":
+        prep_tools = int(facts.get("prep_tool_calls") or 0) + 1
+        facts["prep_tool_calls"] = prep_tools
+        tools_since = int(facts.get("tools_since_business_progress") or 0)
+        stage_tools = int(facts.get("tools_since_stage_progress") or 0)
     else:
-        facts["tools_since_stage_progress"] = int(
-            facts.get("tools_since_stage_progress") or 0
-        ) + 1
-    stage_tools = int(facts.get("tools_since_stage_progress") or 0)
+        tools_since = int(facts.get("tools_since_business_progress") or 0) + 1
+        facts["tools_since_business_progress"] = tools_since
+        stage_at = str(facts.get("stage_at_last_progress") or stage_now)
+        if stage_at != stage_now:
+            facts["tools_since_stage_progress"] = 1
+            facts["stage_at_last_progress"] = stage_now
+        else:
+            facts["tools_since_stage_progress"] = int(
+                facts.get("tools_since_stage_progress") or 0
+            ) + 1
+        stage_tools = int(facts.get("tools_since_stage_progress") or 0)
+        prep_tools = int(facts.get("prep_tool_calls") or 0)
 
     budget = dict(getattr(task, "budget", None) or {})
     biz_done = int(budget.get("completed_business_steps") or 0)
-    # 与 budget 对齐，避免仅烧 used_tool_actions 时 facts 滞后
     used_budget = int(budget.get("used_tool_actions") or 0)
-    progress_metric = max(tools_since, used_budget if biz_done <= 0 else tools_since)
+    # 无进展度量：只用非准备类计数；总 used 扣掉已登记的准备次数后作兜底
+    used_non_prep = max(0, used_budget - int(facts.get("prep_tool_calls") or 0))
+    progress_metric = max(
+        tools_since,
+        used_non_prep if biz_done <= 0 else tools_since,
+    )
 
     if is_fail:
         prev = dict(facts.get("identical_failure") or {})
@@ -393,24 +577,61 @@ def note_tool_outcome(
         }
 
     stage = str(getattr(task, "current_stage", "") or "")
-    # 无业务进展烧工具（含工具准备/权限检查空转）
-    if biz_done <= 0 and progress_metric >= NO_PROGRESS_TOOL_THRESHOLD:
-        evidence_bit = ""
-        try:
-            from orchestrator_integration.execute_flow_guard import (
-                summarize_discovery_evidence,
-            )
+    ledger_sum = summarize_tool_call_ledger(facts)
+    evidence_bit = ""
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            summarize_discovery_evidence,
+        )
 
-            evidence_bit = str(
-                (summarize_discovery_evidence(facts) or {}).get("text") or ""
-            )
-        except Exception:
-            evidence_bit = ""
+        evidence_bit = str(
+            (summarize_discovery_evidence(facts) or {}).get("text") or ""
+        )
+    except Exception:
+        evidence_bit = ""
+
+    # 准备类空转：读说明/扩权循环，尚未进入 get_modules/get_testcases
+    if (
+        category == "tool_prep"
+        and int(facts.get("prep_tool_calls") or 0) >= PREP_STALL_TOOL_THRESHOLD
+        and int(facts.get("tools_since_business_progress") or 0) <= 0
+        and biz_done <= 0
+    ):
         reasons = [
-            f"工具已调用 {progress_metric} 次仍无业务检查点进展"
-            f"（阈值 {NO_PROGRESS_TOOL_THRESHOLD}）；"
-            "工具成功 ≠ 检查点验收；反复准备/权限检查不等于业务进度。",
-            f"当前阶段「{stage or '(空)'}」未完成验收。",
+            f"准备/权限/读说明已连续 {facts.get('prep_tool_calls')} 次"
+            f"（阈值 {PREP_STALL_TOOL_THRESHOLD}），仍无 get_modules/get_testcases 等发现动作。",
+            f"调用台账：{ledger_sum.get('text') or '无'}",
+        ]
+        if evidence_bit:
+            reasons.append(f"已入账发现：{evidence_bit}")
+        return promote_block_decision(
+            task,
+            {
+                "ok": False,
+                "block": True,
+                "blocker_code": "no_business_progress_threshold",
+                "wait_kind": "prep_stall",
+                "stop_condition": "prep_stall",
+                "reasons": reasons,
+                "recovery": (
+                    "停止重复 read_skill_content；立刻执行 get_modules / get_testcases；"
+                    "无 UiTestCase 时记录转浏览器实测并进入 run_or_browser。"
+                ),
+                "loop_guard": loop_guard_config_snapshot(),
+                "tool_call_summary": ledger_sum,
+            },
+        )
+
+    # 无业务进展（仅非准备类计数）
+    if biz_done <= 0 and progress_metric >= NO_PROGRESS_TOOL_THRESHOLD:
+        reasons = [
+            f"非准备类工具已调用 {progress_metric} 次仍无业务检查点进展"
+            f"（阈值 {NO_PROGRESS_TOOL_THRESHOLD}，来源 "
+            f"execution_loop_control.NO_PROGRESS_TOOL_THRESHOLD）；"
+            "工具成功 ≠ 检查点验收。",
+            f"当前阶段「{stage or '(空)'}」未完成验收；"
+            f"准备类调用 {int(facts.get('prep_tool_calls') or 0)} 次已分列计数。",
+            f"调用台账：{ledger_sum.get('text') or '无'}",
         ]
         if evidence_bit:
             reasons.append(f"已入账发现（未等于检查点通过）：{evidence_bit}")
@@ -424,28 +645,21 @@ def note_tool_outcome(
                 "reasons": reasons,
                 "recovery": (
                     "取得当前检查点合格证据后再继续；"
-                    "若缺环境/执行器请先修复，勿在准备阶段空转烧预算。"
+                    "query_cases 需有 case_id 或明确「无 UI 用例→浏览器实测」记录；"
+                    "勿在准备阶段空转烧预算。"
                 ),
+                "loop_guard": loop_guard_config_snapshot(),
+                "tool_call_summary": ledger_sum,
             },
         )
 
     # 同阶段工具成功但未迁移：暂停，避免 49 次工具仍 0/3 式空转
     if stage_tools >= SAME_STAGE_NO_PROGRESS_THRESHOLD:
-        evidence_bit = ""
-        try:
-            from orchestrator_integration.execute_flow_guard import (
-                summarize_discovery_evidence,
-            )
-
-            evidence_bit = str(
-                (summarize_discovery_evidence(facts) or {}).get("text") or ""
-            )
-        except Exception:
-            evidence_bit = ""
         reasons = [
-            f"阶段「{stage or '(空)'}」内已连续 {stage_tools} 次工具调用"
+            f"阶段「{stage or '(空)'}」内已连续 {stage_tools} 次非准备类工具调用"
             f"仍未迁移（阈值 {SAME_STAGE_NO_PROGRESS_THRESHOLD}）；"
             "页面 inspect / 工具 succeeded 不能替代检查点证据。",
+            f"调用台账：{ledger_sum.get('text') or '无'}",
         ]
         if evidence_bit:
             reasons.append(f"已入账发现（未等于检查点通过）：{evidence_bit}")
@@ -462,6 +676,8 @@ def note_tool_outcome(
                     "保存可追溯的页面状态/截图/检查点证据后再「继续」；"
                     "未变化的只读检查结果应复用，禁止原样重跑烧预算。"
                 ),
+                "loop_guard": loop_guard_config_snapshot(),
+                "tool_call_summary": ledger_sum,
             },
         )
 
@@ -1158,6 +1374,14 @@ def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
             }
         )
     acceptance["blockers"] = blockers
+    if decision.get("loop_guard"):
+        acceptance["loop_guard"] = decision.get("loop_guard")
+    else:
+        acceptance["loop_guard"] = loop_guard_config_snapshot()
+    if decision.get("tool_call_summary"):
+        acceptance["tool_call_summary"] = decision.get("tool_call_summary")
+    else:
+        acceptance["tool_call_summary"] = summarize_tool_call_ledger(_facts(task))
     result = _block_task(
         task,
         blocker_code=code,
@@ -1180,6 +1404,9 @@ def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
             facts = _facts(task)
             facts["halt_agent_loop"] = True
             facts["halt_agent_loop_reason"] = code
+            facts["loop_guard"] = acceptance.get("loop_guard") or loop_guard_config_snapshot()
+            if acceptance.get("tool_call_summary"):
+                facts["last_tool_call_summary"] = acceptance.get("tool_call_summary")
             _save_facts(task, facts)
         except Exception:
             pass

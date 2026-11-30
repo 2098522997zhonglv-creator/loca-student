@@ -3129,6 +3129,11 @@ class AgentLoopStreamAPIView(View):
                     _eff["root_cause"] = _pv.get("root_cause") or ""
                     _eff["stop_condition"] = _pv.get("stop_condition") or ""
                     _eff["evidence_summary"] = _pv.get("evidence_summary") or {}
+                    _eff["tool_call_summary"] = _pv.get("tool_call_summary") or {}
+                    _eff["loop_guard"] = _pv.get("loop_guard") or {}
+                    _eff["runtime_git"] = _pv.get("runtime_git") or ""
+                    _eff["runtime_instance_id"] = _pv.get("runtime_instance_id") or ""
+                    _eff["no_progress_threshold"] = _pv.get("no_progress_threshold") or 0
                     _eff["retry_state"] = _pv.get("retry_state") or ""
                 except Exception:
                     pass

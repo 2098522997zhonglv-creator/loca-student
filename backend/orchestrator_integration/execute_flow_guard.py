@@ -68,6 +68,23 @@ _PAGE_URL_RE = re.compile(
     r"(?:page\.url|current_url)\s*[:=]\s*(https?://\S+)"
 )
 
+# 明确「无结构化 UI 用例 → 转临时浏览器」的合格信号
+_EMPTY_UI_CASES_RE = re.compile(
+    r"(?i)(?:"
+    r"\"(?:cases|testcases|ui_testcases|items)\"\s*:\s*\[\s*\]|"
+    r"\"(?:total|count|total_count|case_count)\"\s*:\s*0\b|"
+    r"无\s*(?:结构化\s*)?(?:UI|Ui)?\s*用例|"
+    r"UiTestCase[^\n]{0,40}(?:为\s*0|为空|不存在|未找到)|"
+    r"(?:no|没有|未找到)\s*(?:structured\s+)?(?:ui\s+)?(?:test\s*)?cases?|"
+    r"转(?:为|入)?临时浏览器|ad[_-]?hoc[_-]?browser|browser_fallback|"
+    r"无\s*UiTestCase\s*时\s*记录可转临时浏览器"
+    r")"
+)
+_QUERY_ATTEMPTED_RE = re.compile(
+    r"(?i)(?:get_testcases|list_testcases|get_ui_modules|get_modules|"
+    r"get_testcase_detail|--action\s+get_testcases)"
+)
+
 FORCE_RUN_NUDGE = (
     "\n\n【编排强制推进】已查到可执行用例线索，但尚未真正执行。"
     "立刻二选一，禁止再堆 get_testcase_detail / list_files / get_env / "
@@ -92,6 +109,51 @@ def _join_texts(texts: Optional[Sequence[Any]]) -> str:
     return "\n".join(str(x) for x in (texts or []) if x)
 
 
+def detect_browser_fallback_decision(
+    text: str = "",
+    *,
+    facts: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """识别「已查询且无结构化 UI 用例 → 可转浏览器实测」的合格结果。"""
+    facts = dict(facts or {})
+    blob = text if isinstance(text, str) else str(text or "")
+    disc = dict(facts.get("discovery_evidence") or {})
+    explicit = str(facts.get("query_outcome") or "").strip().lower() in {
+        "browser_fallback",
+        "ad_hoc_browser",
+        "temp_browser_script",
+        "no_ui_cases",
+    }
+    source = ""
+    if isinstance(facts.get("case_ref"), dict):
+        source = str(facts["case_ref"].get("source_type") or "")
+    if source in {
+        "ad_hoc_browser",
+        "browser_fallback",
+        "functional_browser",
+        "temp_browser_script",
+    }:
+        explicit = True
+    empty = bool(_EMPTY_UI_CASES_RE.search(blob)) or bool(disc.get("ui_cases_empty"))
+    queried = bool(_QUERY_ATTEMPTED_RE.search(blob)) or bool(
+        disc.get("has_discovery") or disc.get("query_attempted")
+    )
+    # 功能用例 ID 存在但明确不是 UiTestCase，也可转浏览器
+    functional_only = bool(disc.get("case_ids")) and empty
+    ok = explicit or (empty and queried) or functional_only
+    return {
+        "ok": ok,
+        "empty_ui_cases": empty,
+        "query_attempted": queried,
+        "explicit": explicit,
+        "reason": (
+            "browser_fallback"
+            if ok
+            else ("ui_cases_empty_unconfirmed" if empty else "missing_case_ref")
+        ),
+    }
+
+
 def analyze_execute_progress(
     tool_results: Optional[Sequence[Any]] = None,
     *,
@@ -106,11 +168,14 @@ def analyze_execute_progress(
     discovery_hits = len(_DISCOVERY_RE.findall(joined))
     has_cases = bool(_CASE_EVIDENCE_RE.search(joined))
     has_run = bool(_RUN_RE.search(joined))
+    fallback = detect_browser_fallback_decision(joined)
     return {
         "discovery_hits": discovery_hits,
         "has_cases": has_cases,
         "has_run": has_run,
         "joined_len": len(joined),
+        "browser_fallback": bool(fallback.get("ok")),
+        "empty_ui_cases": bool(fallback.get("empty_ui_cases")),
     }
 
 
@@ -250,9 +315,52 @@ def absorb_discovery_into_facts(
         out["product_url"] = urls[0]
         changed = True
 
-    # case_ref：有用例 ID 且尚未绑定
+    # 查询动作与空用例结果入账（供 query_cases 浏览器回退验收）
+    cmd_blob = f"{command or ''}\n{blob}"
+    if _QUERY_ATTEMPTED_RE.search(cmd_blob) and not disc.get("query_attempted"):
+        disc["query_attempted"] = True
+        changed = True
+    if _EMPTY_UI_CASES_RE.search(blob) and not disc.get("ui_cases_empty"):
+        disc["ui_cases_empty"] = True
+        changed = True
+    # 已查询且确认空 UI 用例 → 记录可转浏览器（不冒充 UiTestCase 通过）
+    if disc.get("ui_cases_empty") and disc.get("query_attempted"):
+        if out.get("query_outcome") not in {
+            "browser_fallback",
+            "ad_hoc_browser",
+            "temp_browser_script",
+            "case_bound",
+        }:
+            out["query_outcome"] = "browser_fallback"
+            out["source_type"] = "temp_browser_script"
+            changed = True
+        if not (
+            isinstance(out.get("case_ref"), dict) and out["case_ref"].get("case_id")
+        ):
+            try:
+                from orchestrator_integration.task_orchestrator.execution_refs import (
+                    CASE_SOURCE_TEMP_BROWSER,
+                    make_case_ref,
+                )
+
+                out["case_ref"] = make_case_ref(
+                    source_type=CASE_SOURCE_TEMP_BROWSER,
+                    case_id="browser_fallback",
+                )
+                changed = True
+            except Exception:
+                out["case_ref"] = {
+                    "source_type": "temp_browser_script",
+                    "case_id": "browser_fallback",
+                }
+                changed = True
+
+    # case_ref：有用例 ID 且尚未绑定（真实 UiTestCase 优先于浏览器回退占位）
     if case_ids and not (
-        isinstance(out.get("case_ref"), dict) and out["case_ref"].get("case_id")
+        isinstance(out.get("case_ref"), dict)
+        and out["case_ref"].get("case_id")
+        and str(out["case_ref"].get("source_type") or "")
+        not in {"ad_hoc_browser", "temp_browser_script", "browser_fallback"}
     ):
         try:
             from orchestrator_integration.task_orchestrator.execution_refs import (
@@ -264,9 +372,11 @@ def absorb_discovery_into_facts(
                 case_id=case_ids[0],
             )
             out.setdefault("case_id", case_ids[0])
+            out["query_outcome"] = "case_bound"
             changed = True
         except Exception:
             out.setdefault("case_id", case_ids[0])
+            out["query_outcome"] = "case_bound"
             changed = True
 
     # 截图路径：记录存在性，供交付引用
@@ -354,8 +464,16 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
     if disc.get("module_ids") or disc.get("module_names"):
         n = len(disc.get("module_ids") or disc.get("module_names") or [])
         parts.append(f"模块 {n} 个")
-    if case_ids:
+    if case_ids and not (
+        len(case_ids) == 1 and str(case_ids[0]) == "browser_fallback"
+    ):
         parts.append(f"用例 ID {', '.join(str(x) for x in case_ids[:5])}")
+    if disc.get("ui_cases_empty") or facts.get("query_outcome") in {
+        "browser_fallback",
+        "temp_browser_script",
+        "ad_hoc_browser",
+    }:
+        parts.append("已确认无结构化 UI 用例→可转浏览器实测")
     if urls:
         parts.append(f"入口/环境 URL {len(urls)} 个")
     if shots:
@@ -377,6 +495,8 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
         "screenshot_paths": shots[:10],
         "page_observations": observations[-5:],
         "has_discovery": bool(disc.get("has_discovery") or parts),
+        "ui_cases_empty": bool(disc.get("ui_cases_empty")),
+        "query_outcome": str(facts.get("query_outcome") or ""),
         "pending_timeout_reconcile": bool(
             isinstance(pending, dict) and pending
         ),

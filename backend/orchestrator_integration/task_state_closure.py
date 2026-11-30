@@ -168,6 +168,12 @@ def public_progress_view(task) -> Dict[str, Any]:
     elif wait_kind == "no_business_progress_threshold":
         wait_label = "无业务进展已停工具"
         label = wait_label
+    elif wait_kind == "prep_stall":
+        wait_label = "准备/读说明空转已停"
+        label = wait_label
+    elif wait_kind == "same_stage_no_progress":
+        wait_label = "同阶段无迁移已停工具"
+        label = wait_label
     elif st == "blocked" and unique.get("blocker_code"):
         wait_label = str(unique.get("blocker_code"))
     evidence_summary: Dict[str, Any] = {}
@@ -179,6 +185,22 @@ def public_progress_view(task) -> Dict[str, Any]:
         evidence_summary = summarize_discovery_evidence(facts)
     except Exception:
         evidence_summary = {"text": "", "has_discovery": False}
+    tool_call_summary: Dict[str, Any] = {}
+    loop_guard: Dict[str, Any] = {}
+    try:
+        from orchestrator_integration.execution_loop_control import (
+            loop_guard_config_snapshot,
+            summarize_tool_call_ledger,
+        )
+
+        tool_call_summary = (
+            dict(facts.get("last_tool_call_summary") or {})
+            or summarize_tool_call_ledger(facts)
+        )
+        loop_guard = dict(facts.get("loop_guard") or {}) or loop_guard_config_snapshot()
+    except Exception:
+        tool_call_summary = {}
+        loop_guard = {}
     retry_state = ""
     pending_to = facts.get("pending_timeout_reconcile")
     if isinstance(pending_to, dict) and pending_to:
@@ -222,6 +244,15 @@ def public_progress_view(task) -> Dict[str, Any]:
         "reasons": list(chk.get("reasons") or []),
         "primary_blocker": root_cause or "",
         "evidence_summary": evidence_summary,
+        "tool_call_summary": tool_call_summary,
+        "loop_guard": loop_guard,
+        "runtime_git": str((loop_guard or {}).get("runtime_git") or ""),
+        "runtime_instance_id": str(
+            (loop_guard or {}).get("runtime_instance_id") or ""
+        ),
+        "no_progress_threshold": int(
+            (loop_guard or {}).get("no_progress_tool_threshold") or 0
+        ),
         "retry_state": retry_state,
         "affected_checkpoints": [
             {

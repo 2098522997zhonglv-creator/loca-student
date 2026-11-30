@@ -21,6 +21,8 @@
     </ol>
     <p v-if="waitLabel" class="task-stage-bar__wait">{{ waitLabel }}</p>
     <p v-if="evidenceText" class="task-stage-bar__evidence">已采集：{{ evidenceText }}</p>
+    <p v-if="toolCallText" class="task-stage-bar__tools">调用：{{ toolCallText }}</p>
+    <p v-if="runtimeMeta" class="task-stage-bar__runtime">{{ runtimeMeta }}</p>
     <p v-if="retryState" class="task-stage-bar__retry">重试：{{ retryStateLabel }}</p>
     <p v-if="blockReason" class="task-stage-bar__block">{{ blockReason }}</p>
     <p v-if="recoveryHint" class="task-stage-bar__recovery">恢复：{{ recoveryHint }}</p>
@@ -72,6 +74,16 @@ export interface EffectiveConfig {
     case_ids?: Array<string | number>;
     urls?: string[];
   } | null;
+  tool_call_summary?: { text?: string } | null;
+  loop_guard?: {
+    no_progress_tool_threshold?: number;
+    runtime_git?: string;
+    runtime_instance_id?: string;
+    threshold_source?: string;
+  } | null;
+  runtime_git?: string;
+  runtime_instance_id?: string;
+  no_progress_threshold?: number;
   retry_state?: string;
 }
 
@@ -152,6 +164,33 @@ const evidenceText = computed(() => {
     return String((fromAcc as { text?: string }).text || '').trim();
   }
   return '';
+});
+
+const toolCallText = computed(() => {
+  const fromCfg = props.effectiveConfig?.tool_call_summary;
+  if (fromCfg && typeof fromCfg === 'object' && fromCfg.text) {
+    return String(fromCfg.text).trim();
+  }
+  const fromAcc = props.acceptance?.tool_call_summary;
+  if (fromAcc && typeof fromAcc === 'object' && (fromAcc as { text?: string }).text) {
+    return String((fromAcc as { text?: string }).text || '').trim();
+  }
+  return '';
+});
+
+const runtimeMeta = computed(() => {
+  const cfg = props.effectiveConfig || {};
+  const guard = cfg.loop_guard || {};
+  const git = String(cfg.runtime_git || guard.runtime_git || '').trim();
+  const rid = String(cfg.runtime_instance_id || guard.runtime_instance_id || '').trim();
+  const thr = Number(
+    cfg.no_progress_threshold ?? guard.no_progress_tool_threshold ?? 0,
+  );
+  const bits: string[] = [];
+  if (git) bits.push(`git=${git}`);
+  if (rid) bits.push(`runtime=${rid}`);
+  if (thr) bits.push(`无进度阈值=${thr}`);
+  return bits.length ? bits.join(' · ') : '';
 });
 
 const retryState = computed(() =>
@@ -300,6 +339,16 @@ function isDone(stageId: string): boolean {
   margin: 0 0 4px;
   color: #334155;
   line-height: 1.4;
+}
+.task-stage-bar__tools {
+  margin: 0 0 4px;
+  color: #475569;
+  line-height: 1.4;
+}
+.task-stage-bar__runtime {
+  margin: 0 0 4px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
 }
 .task-stage-bar__retry {
   margin: 0 0 4px;
