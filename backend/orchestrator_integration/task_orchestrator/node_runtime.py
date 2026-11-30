@@ -518,12 +518,14 @@ def orch_node_acceptance(
                 else False
             )
             if conflict:
+                # 冲突不得推进/标通过；由 apply_loop_block 落 blocked
                 return {
-                    "ok": True,
+                    "ok": False,
                     "reason": "readonly_list_detail_conflict",
                     "stage_id": sid,
                     "ids": ids,
                     "conflict": conflict,
+                    "hint": "详情归属与查询/列表声明不一致，检查点保持未完成",
                 }
             if detail_fails or detail_failed_flag:
                 if not detail_reads:
@@ -647,11 +649,12 @@ def orch_node_acceptance(
             coverage = str(struct.get("coverage_claim") or coverage)
         if conflict:
             return {
-                "ok": True,
+                "ok": False,
                 "reason": "readonly_conflict_reported",
                 "stage_id": sid,
                 "ids": ids,
                 "conflict": conflict,
+                "hint": "归属冲突已登记，检查点不得标通过",
             }
         # 必须显式覆盖结论，禁止仅凭列表 case_ids 通过
         if coverage in {
@@ -1147,10 +1150,20 @@ def advance_orchestrator_on_task(
                 "max_attempts": 4,
             }
     completed = set(facts.get("completed_stage_ids") or [])
-    if from_id and (verdict.get("ok") or force) and not failed:
+    # 有 data_conflict / detail_read_failed 时禁止把当前节点标 passed
+    hard_block = bool(
+        facts.get("data_conflict") or facts.get("detail_read_failed")
+    )
+    if (
+        from_id
+        and (verdict.get("ok") or force)
+        and not failed
+        and not hard_block
+    ):
         completed.add(from_id)
         try:
             from orchestrator_integration.execute_flow_guard import (
+                sync_structured_results,
                 update_checkpoint_evidence,
             )
 
@@ -1173,9 +1186,12 @@ def advance_orchestrator_on_task(
                     "detail_reads": list(disc_ev.get("detail_reads") or [])[:10],
                     "case_ids": list(
                         struct_ev.get("case_ids")
+                        or disc_ev.get("list_case_ids")
                         or disc_ev.get("case_ids")
                         or []
                     )[:10],
+                    "first_case_id": struct_ev.get("first_case_id")
+                    or disc_ev.get("first_case_id"),
                     "screenshot_confirmed": int(
                         struct_ev.get("screenshot_confirmed") or 0
                     ),
@@ -1193,6 +1209,34 @@ def advance_orchestrator_on_task(
                 },
                 reason=str(verdict.get("reason") or "accepted"),
             )
+            facts = sync_structured_results(facts)
+        except Exception:
+            pass
+    elif hard_block and from_id:
+        try:
+            from orchestrator_integration.execute_flow_guard import (
+                sync_structured_results,
+                update_checkpoint_evidence,
+            )
+
+            facts = update_checkpoint_evidence(
+                facts,
+                stage_id=from_id,
+                status="blocked",
+                evidence={
+                    "reason": "data_conflict"
+                    if facts.get("data_conflict")
+                    else "detail_read_failed",
+                    "conflict": facts.get("data_conflict"),
+                    "summary": "归属冲突或详情失败，不得标检查点通过",
+                },
+                reason=(
+                    "data_conflict"
+                    if facts.get("data_conflict")
+                    else "detail_read_failed"
+                ),
+            )
+            facts = sync_structured_results(facts)
         except Exception:
             pass
     if failed:

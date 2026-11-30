@@ -78,17 +78,14 @@ def _start_call_once(task_id, call_id, name, args):
     previous = AgentStep.objects.filter(task=task, step_id=call_id).first()
     if previous:
         return {"replay": previous.structured_result or {"status": previous.status}, "precharged": False}
-    # 终态工具白名单：阻塞后仍允许写入明确 blocked 报告，避免「跳过后无法落态」
+    # 闭环工具：任意终态/取消中仍允许落 blocked 报告，避免「任务已结束却写不进阻塞」
     _CLOSURE_TOOLS = {
         "report_task_blocked",
         "assert_task_postcondition",
     }
     if task.status in {"completed", "failed", "cancelled", "cancelling", "blocked"}:
-        if name in _CLOSURE_TOOLS and task.status in {
-            "blocked",
-            "cancelling",
-        }:
-            # 允许闭环工具落态；其它动作仍拒绝
+        if name in _CLOSURE_TOOLS:
+            # 允许闭环工具写库；其它动作仍拒绝
             pass
         else:
             reason = (
@@ -97,6 +94,11 @@ def _start_call_once(task_id, call_id, name, args):
             return {
                 "reject": f"{reason}，不启动新的动作。",
                 "precharged": False,
+                "reject_code": (
+                    "task_blocked"
+                    if task.status == "blocked"
+                    else "task_terminal"
+                ),
             }
     latest_step = AgentStep.objects.filter(task=task).aggregate(value=Max("step_number"))["value"] or 0
     # `current_step` can lag after an interrupted write or be advanced by
@@ -400,7 +402,15 @@ class RuntimeProgressMiddleware(AgentMiddleware):
         if info.get("replay"):
             return ToolMessage(content=json.dumps(info["replay"], ensure_ascii=False), tool_call_id=call["id"], name=call["name"])
         try:
-            result = self._rejected(call, info["reject"]) if info.get("reject") else handler(request)
+            result = (
+                self._rejected(
+                    call,
+                    info["reject"],
+                    reject_code=str(info.get("reject_code") or ""),
+                )
+                if info.get("reject")
+                else handler(request)
+            )
         except Exception as error:
             self._finish(call, self._unknown(call, error), started)
             raise
@@ -414,7 +424,15 @@ class RuntimeProgressMiddleware(AgentMiddleware):
         if info.get("replay"):
             return ToolMessage(content=json.dumps(info["replay"], ensure_ascii=False), tool_call_id=call["id"], name=call["name"])
         if info.get("reject"):
-            return await sync_to_async(self._finish, thread_sensitive=True)(call, self._rejected(call, info["reject"]), started)
+            return await sync_to_async(self._finish, thread_sensitive=True)(
+                call,
+                self._rejected(
+                    call,
+                    info["reject"],
+                    reject_code=str(info.get("reject_code") or ""),
+                ),
+                started,
+            )
         work = asyncio.create_task(handler(request))
         _BACKGROUND_CALLS.add(work)
         try:
@@ -447,9 +465,20 @@ class RuntimeProgressMiddleware(AgentMiddleware):
         return ToolMessage(content=tr.to_tool_text(), tool_call_id=call["id"], name=call["name"])
 
     @staticmethod
-    def _rejected(call, reason):
-        tr = ToolResult(status="skipped", operation_id=call["id"], error_code="test_row_already_observed",
-                        data={"next_action": reason}, summary=reason)
+    def _rejected(call, reason, reject_code: str = ""):
+        # 任务终态拒绝 ≠ 浏览器行已观察；按原因区分 error_code
+        code = reject_code or (
+            "task_terminal"
+            if "结束" in str(reason) or "取消" in str(reason) or "阻塞" in str(reason)
+            else "test_row_already_observed"
+        )
+        tr = ToolResult(
+            status="skipped",
+            operation_id=call["id"],
+            error_code=code,
+            data={"next_action": reason, "reject_code": code},
+            summary=reason,
+        )
         return ToolMessage(content=tr.to_tool_text(), tool_call_id=call["id"], name=call["name"])
 
     def wrap_model_call(self, request, handler):

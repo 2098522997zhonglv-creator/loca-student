@@ -344,6 +344,25 @@ def _extract_cmd_context(command: str = "") -> Dict[str, Any]:
     return out
 
 
+def _parse_case_module_pairs(blob: str) -> Dict[str, int]:
+    """从列表/详情 JSON 中解析 case_id→module_id（就近窗口，不整表冒充）。"""
+    out: Dict[str, int] = {}
+    text = blob or ""
+    # case 在前
+    for m in re.finditer(
+        r'(?is)"(?:case_id|testcase_id)"\s*:\s*(\d+).{0,240}?"(?:module_id|moduleId)"\s*:\s*(\d+)',
+        text,
+    ):
+        out[str(int(m.group(1)))] = int(m.group(2))
+    # module 在前
+    for m in re.finditer(
+        r'(?is)"(?:module_id|moduleId)"\s*:\s*(\d+).{0,240}?"(?:case_id|testcase_id)"\s*:\s*(\d+)',
+        text,
+    ):
+        out.setdefault(str(int(m.group(2))), int(m.group(1)))
+    return out
+
+
 def detect_affiliation_conflict(
     facts: Optional[Dict[str, Any]],
     text: str,
@@ -352,8 +371,13 @@ def detect_affiliation_conflict(
 ) -> Optional[Dict[str, Any]]:
     """列表查询上下文与详情归属不一致 → data_conflict。
 
-    例：get_testcases --module_id 35 返回 584–603，但 get_testcase_detail
-    返回 module_id=41 → 冲突，不得静默当作通过证据。
+    归属规则（只读验收）：
+    1) 查询 module_id=N 的列表可能包含子模块用例（平台父子口径）；
+    2) 详情返回的 module_id 为权威归属；
+    3) 若详情归属 ≠ 查询上下文 module_id，且也不等于该 case 在列表项中声明的
+       module_id，则记 data_conflict；列表项声明与查询上下文不同时，记
+       scope_includes_descendants，详情仍须与声明一致。
+    例：get_testcases --module_id 35 列表含 603，详情返回 module_id=41 → 冲突。
     """
     facts = dict(facts or {})
     blob = text if isinstance(text, str) else str(text or "")
@@ -383,18 +407,42 @@ def detect_affiliation_conflict(
     detail_cases = _uniq_ints(
         [g for m in _CASE_ID_RE.finditer(blob) for g in m.groups() if g]
     )
+    # 命令指定的 case 优先
+    if cmd_ctx.get("case_id") is not None:
+        detail_cases = _uniq_ints([cmd_ctx.get("case_id")] + detail_cases)
     case_map = dict(ctx.get("case_module_map") or {})
     # 无详情信号且无 case→module 映射可对时，跳过
     if not is_detail and not (case_map and detail_cases and detail_modules):
         return None
     conflicts: List[str] = []
+    policy = {
+        "rule": "detail_module_is_authoritative",
+        "parent_list_may_include_descendants": True,
+        "requested_module_id": expected_module,
+        "note": (
+            "父模块列表可含子孙模块用例；详情 module_id 为权威归属，"
+            "与查询上下文或列表项声明不一致即 data_conflict"
+        ),
+    }
+    # 详情权威归属 vs 查询上下文
     if expected_module not in (None, "") and detail_modules:
         bad = [m for m in detail_modules if int(m) != int(expected_module)]
         if bad:
-            conflicts.append(
-                f"module_id 冲突：查询上下文 module_id={expected_module}，"
-                f"详情返回 {bad}"
-            )
+            # 若列表项声明了不同 module，冲突文案标明父子口径
+            declared = None
+            if detail_cases:
+                declared = case_map.get(str(detail_cases[0]))
+            if declared is not None and int(declared) != int(expected_module):
+                conflicts.append(
+                    f"module_id 冲突：查询父模块 module_id={expected_module}，"
+                    f"列表项声明 module_id={declared}，详情返回 {bad}"
+                    f"（父子口径：详情权威，不得记查询模块通过）"
+                )
+            else:
+                conflicts.append(
+                    f"module_id 冲突：查询上下文 module_id={expected_module}，"
+                    f"详情返回 {bad}"
+                )
     if expected_project not in (None, "") and detail_projects:
         bad_p = [p for p in detail_projects if int(p) != int(expected_project)]
         if bad_p:
@@ -402,7 +450,7 @@ def detect_affiliation_conflict(
                 f"project_id 冲突：查询上下文 project_id={expected_project}，"
                 f"详情返回 {bad_p}"
             )
-    # 列表阶段登记的 case→module 映射与详情不一致
+    # 列表项声明归属与详情不一致（比查询上下文更贴近单条）
     if case_map and detail_cases and detail_modules:
         for cid in detail_cases:
             exp = case_map.get(str(cid))
@@ -411,7 +459,7 @@ def detect_affiliation_conflict(
             for mid in detail_modules:
                 if int(mid) != int(exp):
                     conflicts.append(
-                        f"case_id={cid} 列表归属 module_id={exp}，"
+                        f"case_id={cid} 列表声明 module_id={exp}，"
                         f"详情返回 module_id={mid}"
                     )
     if not conflicts:
@@ -423,6 +471,7 @@ def detect_affiliation_conflict(
         "expected_module_id": expected_module,
         "detail_module_ids": detail_modules[:10],
         "detail_case_ids": detail_cases[:10],
+        "affiliation_policy": policy,
         "raw_excerpt": (blob or "")[:500],
     }
 
@@ -684,6 +733,90 @@ def _blob_looks_like_business_failure(blob: str) -> bool:
     return False
 
 
+def sync_structured_results(
+    facts: Optional[Dict[str, Any]],
+    *,
+    op_kind: str = "",
+) -> Dict[str, Any]:
+    """任务卡与最终报告唯一结构化口径。"""
+    target = dict(facts or {})
+    d = dict(target.get("discovery_evidence") or {})
+    case_ids_now = list(d.get("list_case_ids") or d.get("case_ids") or [])
+    module_ids_now = list(d.get("module_ids") or [])
+    detail_reads_now = list(d.get("detail_reads") or [])
+    shots_now = list(d.get("screenshot_paths") or [])
+    shots_ok = [
+        s for s in shots_now if isinstance(s, dict) and s.get("exists")
+    ]
+    first_case = (
+        d.get("first_case_id")
+        or (target.get("query_context") or {}).get("first_case_id")
+        or (
+            case_ids_now[0]
+            if case_ids_now and str(case_ids_now[0]) != "browser_fallback"
+            else None
+        )
+    )
+    detail_fails = list(d.get("detail_read_failures") or [])
+    ckpt = dict(target.get("checkpoint_evidence") or {})
+    passed_n = sum(
+        1
+        for v in ckpt.values()
+        if isinstance(v, dict) and v.get("status") == "passed"
+    )
+    blocked_n = sum(
+        1
+        for v in ckpt.values()
+        if isinstance(v, dict) and v.get("status") == "blocked"
+    )
+    failed_n = sum(
+        1
+        for v in ckpt.values()
+        if isinstance(v, dict) and v.get("status") == "failed"
+    )
+    # 有阻塞/失败时禁止对外呈现「全通过」
+    evidence_all_passed = (
+        bool(ckpt)
+        and passed_n == len(ckpt)
+        and not blocked_n
+        and not failed_n
+        and not target.get("data_conflict")
+    )
+    target["structured_results"] = {
+        "case_count": len(
+            [c for c in case_ids_now if str(c) != "browser_fallback"]
+        ),
+        "case_ids": case_ids_now[:50],
+        "first_case_id": first_case,
+        "module_ids": module_ids_now[:20],
+        "module_count": len(module_ids_now),
+        "detail_reads": detail_reads_now[:20],
+        "detail_read_count": len(detail_reads_now),
+        "detail_failed": bool(target.get("detail_read_failed") or detail_fails),
+        "detail_read_failures": detail_fails[-5:],
+        "coverage_claim": d.get("coverage_claim") or "",
+        "empty_queries": d.get("empty_queries") or {},
+        "screenshot_confirmed": len(shots_ok),
+        "screenshot_unconfirmed_refs": max(0, len(shots_now) - len(shots_ok)),
+        "query_context": dict(target.get("query_context") or {}),
+        "scope_includes_descendants": bool(
+            d.get("scope_includes_descendants")
+            or (target.get("query_context") or {}).get(
+                "scope_includes_descendants"
+            )
+        ),
+        "data_conflict": bool(target.get("data_conflict")),
+        "checkpoint_passed": passed_n,
+        "checkpoint_blocked": blocked_n,
+        "checkpoint_failed": failed_n,
+        "checkpoint_total": len(ckpt),
+        "checkpoint_all_passed": evidence_all_passed,
+        "op_kind_last": op_kind or "",
+        "updated_at": _utcnow_iso(),
+    }
+    return target
+
+
 def absorb_discovery_into_facts(
     facts: Optional[Dict[str, Any]],
     text: str,
@@ -789,7 +922,7 @@ def absorb_discovery_into_facts(
                 disc["detail_limit_hit"] = True
                 disc["updated_at"] = _utcnow_iso()
                 out["discovery_evidence"] = disc
-                return out
+                return sync_structured_results(out, op_kind=op_kind)
             detail_ids.append(cid)
             disc["detail_reads"] = detail_ids
             # 成功详情后清除「仅失败」阻塞标记
@@ -824,42 +957,87 @@ def absorb_discovery_into_facts(
             changed = True
 
     # 列表/模块查询：冻结查询上下文（project/module）
-    if re.search(r"(?i)get_testcases|list_testcases|get_modules", command or ""):
+    is_list_cases = bool(
+        re.search(r"(?i)get_testcases|list_testcases", command or "")
+    )
+    is_list_modules = bool(re.search(r"(?i)get_modules\b", command or ""))
+    if is_list_cases or is_list_modules:
         if cmd_ctx.get("module_id") is not None:
             ctx["module_id"] = cmd_ctx["module_id"]
             changed = True
         if cmd_ctx.get("project_id") is not None:
             ctx["project_id"] = cmd_ctx["project_id"]
             changed = True
-        # 从列表结果建立 case→module 映射（同批 module）
         list_cases = _uniq_ints(
             [g for m in _CASE_ID_RE.finditer(blob) for g in m.groups() if g]
         )
+        pairs = _parse_case_module_pairs(blob)
         mid = ctx.get("module_id")
-        if mid is not None and list_cases:
+        if list_cases:
             cmap = dict(ctx.get("case_module_map") or {})
+            descendant_hits = 0
             for cid in list_cases:
-                cmap[str(cid)] = int(mid)
+                key = str(cid)
+                if key in pairs:
+                    cmap[key] = int(pairs[key])
+                    if mid is not None and int(pairs[key]) != int(mid):
+                        descendant_hits += 1
+                elif mid is not None and key not in cmap:
+                    # 列表项未声明 module 时，才回退为查询上下文（并标注可能含子孙）
+                    cmap[key] = int(mid)
             ctx["case_module_map"] = cmap
+            if descendant_hits:
+                ctx["scope_includes_descendants"] = True
+                disc["scope_includes_descendants"] = True
+                disc["descendant_case_count"] = descendant_hits
             changed = True
-        # 首条用例：按列表出现顺序，禁止用末条冒充首条
-        if list_cases and re.search(
-            r"(?i)get_testcases|list_testcases", command or ""
+        # 首条/列表：只在用例列表成功时冻结，详情/失败不得改写
+        if (
+            list_cases
+            and is_list_cases
+            and not biz_failed
+            and not disc.get("list_case_ids")
         ):
             first = list_cases[0]
             disc["list_case_ids"] = list_cases[:50]
             disc["first_case_id"] = first
             ctx["first_case_id"] = first
+            disc["case_ids"] = list_cases[:50]
+            changed = True
+        elif list_cases and is_list_cases and not biz_failed:
+            # 同任务再次列表：刷新冻结列表与首条
+            first = list_cases[0]
+            disc["list_case_ids"] = list_cases[:50]
+            disc["first_case_id"] = first
+            ctx["first_case_id"] = first
+            disc["case_ids"] = list_cases[:50]
             changed = True
         out["query_context"] = ctx
 
-    case_ids = _uniq_ints(
-        list(disc.get("case_ids") or [])
-        + [g for m in _CASE_ID_RE.finditer(blob) for g in m.groups() if g]
-    )
-    if case_ids != list(disc.get("case_ids") or []):
-        disc["case_ids"] = case_ids
-        changed = True
+    # 非列表：允许补充 case_ids，但不得打乱已冻结的 list_case_ids 顺序
+    if not is_list_cases:
+        frozen = list(disc.get("list_case_ids") or [])
+        extra = _uniq_ints(
+            [g for m in _CASE_ID_RE.finditer(blob) for g in m.groups() if g]
+        )
+        if frozen:
+            # 保持列表顺序，仅追加未见过的 id
+            merged = list(frozen)
+            seen = {str(x) for x in frozen}
+            for cid in extra:
+                if str(cid) not in seen:
+                    merged.append(cid)
+                    seen.add(str(cid))
+            if merged != list(disc.get("case_ids") or []):
+                disc["case_ids"] = merged[:50]
+                changed = True
+        else:
+            case_ids = _uniq_ints(
+                list(disc.get("case_ids") or []) + extra
+            )
+            if case_ids != list(disc.get("case_ids") or []):
+                disc["case_ids"] = case_ids
+                changed = True
 
     module_ids = _uniq_ints(
         list(disc.get("module_ids") or [])
@@ -880,10 +1058,14 @@ def absorb_discovery_into_facts(
             out,
             stage_id=stage_id or "query_cases",
             status="blocked",
-            evidence={"conflict": conflict},
+            evidence={
+                "conflict": conflict,
+                "op_kind": "detail_case",
+                "summary": "；".join(conflict.get("conflicts") or [])[:240],
+            },
             reason="data_conflict",
         )
-        return out
+        return sync_structured_results(out, op_kind=op_kind)
 
     # 空查询分类：按操作种类分桶，避免 UI 空结果覆盖用例列表证据
     empty_kind = classify_empty_query_result(blob, command=command, facts=out)
@@ -974,8 +1156,16 @@ def absorb_discovery_into_facts(
                 }
                 changed = True
 
-    # case_ref：有用例 ID 且尚未绑定（真实 UiTestCase 优先于浏览器回退占位）
-    if case_ids and not (
+    # case_ref：优先绑定冻结的首条用例，禁止用详情尾号冒充
+    bind_cases = list(
+        disc.get("list_case_ids")
+        or disc.get("case_ids")
+        or []
+    )
+    bind_first = disc.get("first_case_id") or (
+        bind_cases[0] if bind_cases else None
+    )
+    if bind_first not in (None, "", "browser_fallback") and not (
         isinstance(out.get("case_ref"), dict)
         and out["case_ref"].get("case_id")
         and str(out["case_ref"].get("source_type") or "")
@@ -988,13 +1178,13 @@ def absorb_discovery_into_facts(
 
             out["case_ref"] = make_case_ref(
                 source_type="ui_testcase",
-                case_id=case_ids[0],
+                case_id=bind_first,
             )
-            out.setdefault("case_id", case_ids[0])
+            out.setdefault("case_id", bind_first)
             out["query_outcome"] = "case_bound"
             changed = True
         except Exception:
-            out.setdefault("case_id", case_ids[0])
+            out.setdefault("case_id", bind_first)
             out["query_outcome"] = "case_bound"
             changed = True
 
@@ -1056,58 +1246,9 @@ def absorb_discovery_into_facts(
         out["discovery_evidence"] = disc
 
     # 统一结构化结果：任务卡与最终报告共用
-    case_ids_now = list((out.get("discovery_evidence") or {}).get("case_ids") or [])
-    module_ids_now = list(
-        (out.get("discovery_evidence") or {}).get("module_ids") or []
-    )
-    detail_reads_now = list(
-        (out.get("discovery_evidence") or {}).get("detail_reads") or []
-    )
-    shots_now = list(
-        (out.get("discovery_evidence") or {}).get("screenshot_paths") or []
-    )
-    shots_ok = [
-        s for s in shots_now if isinstance(s, dict) and s.get("exists")
-    ]
-    disc_now = out.get("discovery_evidence") or {}
-    first_case = (
-        (disc_now or {}).get("first_case_id")
-        or (out.get("query_context") or {}).get("first_case_id")
-        or (
-            case_ids_now[0]
-            if case_ids_now and str(case_ids_now[0]) != "browser_fallback"
-            else None
-        )
-    )
-    detail_fails = list((disc_now or {}).get("detail_read_failures") or [])
-    out["structured_results"] = {
-        "case_count": len(
-            [c for c in case_ids_now if str(c) != "browser_fallback"]
-        ),
-        "case_ids": case_ids_now[:50],
-        "first_case_id": first_case,
-        "module_ids": module_ids_now[:20],
-        "module_count": len(module_ids_now),
-        "detail_reads": detail_reads_now[:20],
-        "detail_read_count": len(detail_reads_now),
-        "detail_failed": bool(out.get("detail_read_failed") or detail_fails),
-        "detail_read_failures": detail_fails[-5:],
-        "coverage_claim": (out.get("discovery_evidence") or {}).get(
-            "coverage_claim"
-        )
-        or "",
-        "empty_queries": (out.get("discovery_evidence") or {}).get(
-            "empty_queries"
-        )
-        or {},
-        "screenshot_confirmed": len(shots_ok),
-        "screenshot_unconfirmed_refs": max(0, len(shots_now) - len(shots_ok)),
-        "query_context": dict(out.get("query_context") or {}),
-        "op_kind_last": op_kind or "",
-        "updated_at": _utcnow_iso(),
-    }
-
-    return out
+    if changed:
+        out["discovery_evidence"] = disc
+    return sync_structured_results(out, op_kind=op_kind)
 
 
 def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1211,26 +1352,39 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
     elif empty_q and empty_q.get("label") and not real_cases:
         parts.append(str(empty_q.get("label")))
     ckpt = dict(facts.get("checkpoint_evidence") or {})
-    if ckpt:
-        passed = sum(
-            1
-            for v in ckpt.values()
-            if isinstance(v, dict) and v.get("status") == "passed"
-        )
-        blocked = sum(
-            1
-            for v in ckpt.values()
-            if isinstance(v, dict) and v.get("status") == "blocked"
-        )
-        pending_n = sum(
-            1
-            for v in ckpt.values()
-            if isinstance(v, dict)
-            and v.get("status") in {"pending", "failed", ""}
-        )
-        parts.append(
-            f"检查点证据 通过{passed}/阻塞{blocked}/未完成{pending_n}/共{len(ckpt)}"
-        )
+    if ckpt or struct.get("checkpoint_total"):
+        passed = int(struct.get("checkpoint_passed") or 0)
+        blocked = int(struct.get("checkpoint_blocked") or 0)
+        failed_n = int(struct.get("checkpoint_failed") or 0)
+        total = int(struct.get("checkpoint_total") or len(ckpt))
+        if not struct.get("checkpoint_total"):
+            passed = sum(
+                1
+                for v in ckpt.values()
+                if isinstance(v, dict) and v.get("status") == "passed"
+            )
+            blocked = sum(
+                1
+                for v in ckpt.values()
+                if isinstance(v, dict) and v.get("status") == "blocked"
+            )
+            failed_n = sum(
+                1
+                for v in ckpt.values()
+                if isinstance(v, dict) and v.get("status") == "failed"
+            )
+            total = len(ckpt)
+        pending_n = max(0, total - passed - blocked - failed_n)
+        # 有阻塞时禁止显示「通过 total/total」
+        if blocked or failed_n or facts.get("data_conflict"):
+            parts.append(
+                f"检查点证据 通过{passed}/阻塞{blocked}/失败{failed_n}/未完成{pending_n}/共{total}"
+                f"（未全通过）"
+            )
+        else:
+            parts.append(
+                f"检查点证据 通过{passed}/阻塞{blocked}/未完成{pending_n}/共{total}"
+            )
     batch = facts.get("last_batch_summary")
     if isinstance(batch, dict) and batch.get("partial"):
         parts.append(

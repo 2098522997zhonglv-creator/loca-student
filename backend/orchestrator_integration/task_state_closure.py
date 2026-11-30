@@ -107,7 +107,15 @@ def public_progress_view(task) -> Dict[str, Any]:
         # 未完成不得显示成功
         if st == "completed":
             display_status = "blocked"
-    success_visible = st == "completed" and not chk["incomplete"]
+    success_visible = (
+        st == "completed"
+        and not chk["incomplete"]
+        and not facts.get("data_conflict")
+        and not (facts.get("structured_results") or {}).get("data_conflict")
+        and bool(
+            (facts.get("structured_results") or {}).get("checkpoint_all_passed", True)
+        )
+    )
     # 工具准备：业务 0 且仅在门禁/扩权/阻塞，或显式标记
     phase = str(facts.get("progress_phase") or "").strip()
     if not phase:
@@ -280,6 +288,10 @@ def public_progress_view(task) -> Dict[str, Any]:
         "retry_state": retry_state,
         "checkpoint_evidence": dict(facts.get("checkpoint_evidence") or {}),
         "structured_results": dict(facts.get("structured_results") or {}),
+        # 业务进度与证据摘要必须同源：有阻塞时禁止 success_visible
+        "evidence_checkpoint_all_passed": bool(
+            (facts.get("structured_results") or {}).get("checkpoint_all_passed")
+        ),
         "data_conflict": (
             dict(facts.get("data_conflict") or {})
             if isinstance(facts.get("data_conflict"), dict)
