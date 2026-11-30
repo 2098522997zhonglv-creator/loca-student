@@ -92,6 +92,7 @@ def deferred_execution_actually_recovered(
 
 _EARLY_FINAL_CLAIM = re.compile(
     r"(?:任务(?:已)?完成|已全部完成|全部检查点|交付完成|验收通过|"
+    r"只读验收已完成|验收已完成|核验已完成|检查已完成|"
     r"最终结果|最终回复|到此结束|无需再执行|可以结束了|"
     r"completed successfully|all (?:done|complete)|mission accomplished)",
     re.I,
@@ -157,6 +158,11 @@ def should_correct_unverified_delivery(
         return False
     if claims_unverified_business_completion(text):
         return True
+    # 业务检查点未齐却宣告完成 → 必须纠偏（含「只读验收已完成」）
+    if incomplete_biz and looks_like_early_final_answer(text):
+        return True
+    if zero_biz_blocked and looks_like_early_final_answer(text):
+        return True
     if evidence_gap and looks_like_early_final_answer(text):
         return True
     if evidence_gap and _HISTORICAL_EVIDENCE_DIR.search(text):
@@ -184,6 +190,7 @@ def correction_for_unverified_delivery(
         next_step = (
             "服务端将在预算内自动续跑采集本轮页面/截图/工具证据；"
             "禁止要求用户代为提供执行证据或手动重挂工具。"
+            "最终结论必须以任务卡持久化状态为准，聊天回复不得先行宣告完成。"
         )
     elif not executor_mounted:
         next_step = (
@@ -195,11 +202,28 @@ def correction_for_unverified_delivery(
             "工具预算已耗尽且仍缺本轮证据；缩小目标或提高预算后由服务端续跑，"
             "禁止要求用户代为提供执行证据。"
         )
+    conflict_hint = ""
+    blockers = acc.get("blockers") or []
+    codes = {
+        str((b or {}).get("blocker_code") or "")
+        for b in blockers
+        if isinstance(b, dict)
+    }
+    if (
+        "data_conflict" in codes
+        or str(acc.get("root_cause") or "") == "data_conflict"
+        or str(acc.get("unique_blocker_code") or "") == "data_conflict"
+    ):
+        conflict_hint = (
+            "检测到列表与详情归属冲突（data_conflict），"
+            "冲突详情不得作为通过依据。"
+        )
     return (
-        "更正：本轮不能据此声称商品检查/业务验收已完成。"
-        f"业务进度 {biz}；{reason_line}。"
+        "更正：本轮不能据此声称只读验收/业务验收已完成。"
+        f"任务卡业务进度 {biz}，持久化状态未进入终态；{reason_line}。"
+        f"{conflict_hint}"
         "历史截图目录或上一轮产物不得当作本轮验证证据。"
-        f"任务保持未完成；{next_step}"
+        f"聊天回复必须与任务卡一致；{next_step}"
     )
 
 

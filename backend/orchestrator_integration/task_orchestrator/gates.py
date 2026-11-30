@@ -153,12 +153,40 @@ def check_input_refs(
     )
 
 
+def assert_case_module_affiliation(
+    facts: Optional[Dict[str, Any]],
+    tool_text: str,
+    *,
+    command: str = "",
+) -> Optional[str]:
+    """用例详情的 project/module/case 须与查询上下文一致；冲突则 data_conflict。"""
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            detect_affiliation_conflict,
+        )
+    except Exception:
+        return None
+    conflict = detect_affiliation_conflict(
+        facts if isinstance(facts, dict) else {},
+        tool_text or "",
+        command=command or "",
+    )
+    if not conflict:
+        return None
+    bits = list(conflict.get("conflicts") or [])[:3]
+    return "data_conflict：" + ("；".join(bits) if bits else "列表与详情归属不一致")
+
+
 def assert_cross_tool_object_ids(
     facts: Optional[Dict[str, Any]],
     tool_text: str,
 ) -> Optional[str]:
     """API→浏览器等跨工具传递时，对象 ID 必须原样一致。"""
     facts = facts if isinstance(facts, dict) else {}
+    # 先查用例/模块归属
+    aff = assert_case_module_affiliation(facts, tool_text or "")
+    if aff:
+        return aff
     ids = extract_execution_ids(tool_text or "")
     checks = (
         ("object_id", _fact_value(facts, "object_id")),

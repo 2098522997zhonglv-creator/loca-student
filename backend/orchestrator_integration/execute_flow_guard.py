@@ -51,6 +51,15 @@ _CASE_ID_RE = re.compile(
 _MODULE_ID_RE = re.compile(
     r'(?i)"(?:module_id|moduleId)"\s*:\s*(\d+)|module_id\s*[:=]\s*(\d+)'
 )
+_PROJECT_ID_RE = re.compile(
+    r'(?i)"(?:project_id|projectId)"\s*:\s*(\d+)|(?:--project[_-]?id|project_id)\s*[:=\s]+(\d+)'
+)
+_CMD_MODULE_RE = re.compile(
+    r"(?i)--module(?:_id)?\s+(\d+)|module_id\s*[:=]\s*(\d+)"
+)
+_CMD_CASE_RE = re.compile(
+    r"(?i)--(?:case|testcase)_?id\s+(\d+)|(?:case_id|testcase_id)\s*[:=]\s*(\d+)"
+)
 _MODULE_NAME_RE = re.compile(
     r'(?i)"(?:module_name|moduleName|name)"\s*:\s*"([^"]{1,80})"'
 )
@@ -248,6 +257,296 @@ def _uniq_strs(values: Sequence[Any], *, limit: int = 30) -> List[str]:
     return out
 
 
+def _extract_cmd_context(command: str = "") -> Dict[str, Any]:
+    cmd = command or ""
+    out: Dict[str, Any] = {}
+    m = _CMD_MODULE_RE.search(cmd)
+    if m:
+        out["module_id"] = int(next(g for g in m.groups() if g))
+    c = _CMD_CASE_RE.search(cmd)
+    if c:
+        out["case_id"] = int(next(g for g in c.groups() if g))
+    p = _PROJECT_ID_RE.search(cmd)
+    if p:
+        out["project_id"] = int(next(g for g in p.groups() if g))
+    return out
+
+
+def detect_affiliation_conflict(
+    facts: Optional[Dict[str, Any]],
+    text: str,
+    *,
+    command: str = "",
+) -> Optional[Dict[str, Any]]:
+    """列表查询上下文与详情归属不一致 → data_conflict。
+
+    例：get_testcases --module_id 35 返回 584–603，但 get_testcase_detail
+    返回 module_id=41 → 冲突，不得静默当作通过证据。
+    """
+    facts = dict(facts or {})
+    blob = text if isinstance(text, str) else str(text or "")
+    cmd = command or ""
+    # 列表类动作不在此校验（避免把列表自身的 module_id 误判为冲突）
+    if re.search(r"(?i)get_testcases|list_testcases|get_modules\b", cmd):
+        return None
+    ctx = dict(facts.get("query_context") or {})
+    cmd_ctx = _extract_cmd_context(cmd)
+    expected_module = cmd_ctx.get("module_id") or ctx.get("module_id")
+    expected_project = cmd_ctx.get("project_id") or ctx.get("project_id")
+    # 详情类：get_testcase_detail / get_testcase（单数，非 get_testcases）
+    is_detail = bool(
+        re.search(
+            r"(?i)get_testcase_detail|get_case_detail|"
+            r"(?:--action\s+)?get_testcase(?:\s|$)|"
+            r"--(?:case|testcase)_?id\s+\d+",
+            cmd,
+        )
+    )
+    detail_modules = _uniq_ints(
+        [g for m in _MODULE_ID_RE.finditer(blob) for g in m.groups() if g]
+    )
+    detail_projects = _uniq_ints(
+        [g for m in _PROJECT_ID_RE.finditer(blob) for g in m.groups() if g]
+    )
+    detail_cases = _uniq_ints(
+        [g for m in _CASE_ID_RE.finditer(blob) for g in m.groups() if g]
+    )
+    case_map = dict(ctx.get("case_module_map") or {})
+    # 无详情信号且无 case→module 映射可对时，跳过
+    if not is_detail and not (case_map and detail_cases and detail_modules):
+        return None
+    conflicts: List[str] = []
+    if expected_module not in (None, "") and detail_modules:
+        bad = [m for m in detail_modules if int(m) != int(expected_module)]
+        if bad:
+            conflicts.append(
+                f"module_id 冲突：查询上下文 module_id={expected_module}，"
+                f"详情返回 {bad}"
+            )
+    if expected_project not in (None, "") and detail_projects:
+        bad_p = [p for p in detail_projects if int(p) != int(expected_project)]
+        if bad_p:
+            conflicts.append(
+                f"project_id 冲突：查询上下文 project_id={expected_project}，"
+                f"详情返回 {bad_p}"
+            )
+    # 列表阶段登记的 case→module 映射与详情不一致
+    if case_map and detail_cases and detail_modules:
+        for cid in detail_cases:
+            exp = case_map.get(str(cid))
+            if exp is None:
+                continue
+            for mid in detail_modules:
+                if int(mid) != int(exp):
+                    conflicts.append(
+                        f"case_id={cid} 列表归属 module_id={exp}，"
+                        f"详情返回 module_id={mid}"
+                    )
+    if not conflicts:
+        return None
+    return {
+        "blocker_code": "data_conflict",
+        "wait_kind": "data_conflict",
+        "conflicts": conflicts[:8],
+        "expected_module_id": expected_module,
+        "detail_module_ids": detail_modules[:10],
+        "detail_case_ids": detail_cases[:10],
+        "raw_excerpt": (blob or "")[:500],
+    }
+
+
+def classify_empty_query_result(
+    text: str = "",
+    *,
+    command: str = "",
+    facts: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """区分：本次查询未发现记录 / 关联未核验 / 确认为零覆盖。"""
+    blob = f"{command or ''}\n{text or ''}"
+    empty = bool(
+        re.search(
+            r'(?i)"(?:cases|testcases|pages|items|ui_pages)"\s*:\s*\[\s*\]|'
+            r'"(?:total|count|total_count)"\s*:\s*0\b|'
+            r"0\s*条|为空|未找到|no\s+records?",
+            blob,
+        )
+    )
+    if not empty:
+        return {"kind": "has_records", "label": "查询返回了记录"}
+    # 有明确目标 module 且结果证明同 module → verified_zero
+    ctx = dict((facts or {}).get("query_context") or {})
+    target = ctx.get("module_id")
+    detail_modules = _uniq_ints(
+        [g for m in _MODULE_ID_RE.finditer(text or "") for g in m.groups() if g]
+    )
+    unrelated = bool(detail_modules and target and all(
+        int(m) != int(target) for m in detail_modules
+    ))
+    if unrelated:
+        return {
+            "kind": "unrelated_scope",
+            "label": (
+                "本次查询返回了无关模块/范围，不能据此断言目标模块覆盖为零"
+            ),
+            "target_module_id": target,
+            "returned_module_ids": detail_modules[:10],
+        }
+    if target and not unrelated:
+        # 空且无无关模块 → 本次查询未发现记录（尚未核验「确认为零」除非显式确认）
+        return {
+            "kind": "query_no_records",
+            "label": "本次查询未发现记录（不等于已核验的零覆盖）",
+            "target_module_id": target,
+        }
+    return {
+        "kind": "query_no_records",
+        "label": "本次查询未发现记录",
+    }
+
+
+def update_checkpoint_evidence(
+    facts: Optional[Dict[str, Any]],
+    *,
+    stage_id: str,
+    status: str,
+    evidence: Optional[Dict[str, Any]] = None,
+    reason: str = "",
+) -> Dict[str, Any]:
+    """检查点证据账本：pending / passed / failed / blocked。"""
+    out = dict(facts or {})
+    ledger = dict(out.get("checkpoint_evidence") or {})
+    sid = str(stage_id or "").strip() or "unknown"
+    prev = dict(ledger.get(sid) or {})
+    # 已通过的不被失败静默覆盖（批量部分失败场景）
+    if prev.get("status") == "passed" and status in {"failed", "pending"}:
+        entry = dict(prev)
+        entry["last_failed_attempt"] = {
+            "reason": reason,
+            "evidence": evidence or {},
+            "at": _utcnow_iso(),
+        }
+    else:
+        entry = {
+            "status": status,
+            "reason": reason or prev.get("reason") or "",
+            "evidence": {
+                **(dict(prev.get("evidence") or {})),
+                **(dict(evidence or {})),
+            },
+            "updated_at": _utcnow_iso(),
+        }
+    ledger[sid] = entry
+    out["checkpoint_evidence"] = ledger
+    return out
+
+
+def absorb_batch_sub_results_into_facts(
+    facts: Optional[Dict[str, Any]],
+    batch_payload: Any,
+    *,
+    stage_id: str = "",
+) -> Dict[str, Any]:
+    """批量工具：按子操作拆分入账；成功项推进证据，失败项单独记录。"""
+    out = dict(facts or {})
+    data = batch_payload
+    if isinstance(batch_payload, str):
+        try:
+            import json as _json
+
+            data = _json.loads(batch_payload)
+        except Exception:
+            data = None
+    if not isinstance(data, dict):
+        return out
+    results = data.get("results")
+    if not isinstance(results, list):
+        return out
+    summary = dict(data.get("summary") or {})
+    sub_ledger = list(out.get("batch_sub_results") or [])
+    ok_n = 0
+    fail_n = 0
+    for r in results:
+        if not isinstance(r, dict):
+            continue
+        status = str(r.get("status") or "").lower()
+        text = str(r.get("result") or r.get("error") or "")
+        cmd = str(r.get("command") or "")
+        skill = str(r.get("skill_name") or "")
+        entry = {
+            "index": r.get("index"),
+            "step_id": r.get("step_id"),
+            "skill_name": skill,
+            "command": cmd[:240],
+            "status": status,
+            "at": _utcnow_iso(),
+        }
+        if status in {"succeeded", "success", "ok"}:
+            ok_n += 1
+            out = absorb_discovery_into_facts(
+                out,
+                text,
+                skill_name=skill,
+                command=cmd,
+                stage_id=stage_id,
+            )
+            # 冲突检测
+            conflict = detect_affiliation_conflict(out, text, command=cmd)
+            if conflict:
+                fail_n += 1
+                entry["status"] = "data_conflict"
+                entry["conflict"] = conflict
+                out["data_conflict"] = conflict
+                out = update_checkpoint_evidence(
+                    out,
+                    stage_id=stage_id or "query_cases",
+                    status="blocked",
+                    evidence={"conflict": conflict, "command": cmd[:200]},
+                    reason="data_conflict",
+                )
+            else:
+                entry["absorbed"] = True
+        elif status in {"failed", "error", "unknown"}:
+            fail_n += 1
+            entry["error"] = str(r.get("error") or text)[:240]
+        sub_ledger.append(entry)
+    out["batch_sub_results"] = sub_ledger[-40:]
+    out["last_batch_summary"] = {
+        "total": summary.get("total") or len(results),
+        "success": summary.get("success") if "success" in summary else ok_n,
+        "error": summary.get("error") if "error" in summary else fail_n,
+        "partial": bool(ok_n and fail_n),
+        "message": summary.get("message") or "",
+    }
+    # 有成功子项：推进证据账本；失败/冲突不回滚已吸收结果
+    if ok_n > 0:
+        has_case = bool(
+            (out.get("discovery_evidence") or {}).get("case_ids")
+            or (
+                isinstance(out.get("case_ref"), dict)
+                and out["case_ref"].get("case_id")
+            )
+        )
+        out = update_checkpoint_evidence(
+            out,
+            stage_id=stage_id or "query_cases",
+            status="passed" if has_case and not out.get("data_conflict") else "pending",
+            evidence={
+                "batch_partial_success": bool(fail_n or out.get("data_conflict")),
+                "success": ok_n,
+                "error": fail_n,
+                "case_ids": list(
+                    (out.get("discovery_evidence") or {}).get("case_ids") or []
+                )[:10],
+            },
+            reason=(
+                "data_conflict"
+                if out.get("data_conflict")
+                else ("batch_partial_success" if fail_n else "batch_success")
+            ),
+        )
+    return out
+
+
 def absorb_discovery_into_facts(
     facts: Optional[Dict[str, Any]],
     text: str,
@@ -267,6 +566,29 @@ def absorb_discovery_into_facts(
 
     disc = dict(out.get("discovery_evidence") or {})
     changed = False
+    cmd_ctx = _extract_cmd_context(command)
+    ctx = dict(out.get("query_context") or {})
+
+    # 列表查询：冻结查询上下文（project/module）
+    if re.search(r"(?i)get_testcases|list_testcases|get_modules", command or ""):
+        if cmd_ctx.get("module_id") is not None:
+            ctx["module_id"] = cmd_ctx["module_id"]
+            changed = True
+        if cmd_ctx.get("project_id") is not None:
+            ctx["project_id"] = cmd_ctx["project_id"]
+            changed = True
+        # 从列表结果建立 case→module 映射（同批 module）
+        list_cases = _uniq_ints(
+            [g for m in _CASE_ID_RE.finditer(blob) for g in m.groups() if g]
+        )
+        mid = ctx.get("module_id")
+        if mid is not None and list_cases:
+            cmap = dict(ctx.get("case_module_map") or {})
+            for cid in list_cases:
+                cmap[str(cid)] = int(mid)
+            ctx["case_module_map"] = cmap
+            changed = True
+        out["query_context"] = ctx
 
     case_ids = _uniq_ints(
         list(disc.get("case_ids") or [])
@@ -283,6 +605,33 @@ def absorb_discovery_into_facts(
     if module_ids != list(disc.get("module_ids") or []):
         disc["module_ids"] = module_ids
         changed = True
+
+    # 详情归属冲突：不得入账为合格证据
+    conflict = detect_affiliation_conflict(out, blob, command=command)
+    if conflict:
+        out["data_conflict"] = conflict
+        disc["last_conflict"] = conflict
+        changed = True
+        out["discovery_evidence"] = disc
+        out = update_checkpoint_evidence(
+            out,
+            stage_id=stage_id or "query_cases",
+            status="blocked",
+            evidence={"conflict": conflict},
+            reason="data_conflict",
+        )
+        return out
+
+    # 空查询分类（UI/用例）
+    empty_kind = classify_empty_query_result(blob, command=command, facts=out)
+    if empty_kind.get("kind") in {"query_no_records", "unrelated_scope"}:
+        disc["empty_query"] = empty_kind
+        changed = True
+        if empty_kind.get("kind") == "unrelated_scope":
+            # 无关范围不能写成目标模块零覆盖
+            disc["coverage_claim"] = "unverified"
+        elif empty_kind.get("kind") == "query_no_records":
+            disc["coverage_claim"] = "query_no_records"
 
     module_names = _uniq_strs(
         list(disc.get("module_names") or [])
@@ -485,6 +834,25 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
     pending = facts.get("pending_timeout_reconcile")
     if isinstance(pending, dict) and pending:
         parts.append("有未核超时（结果未知）")
+    conflict = facts.get("data_conflict")
+    if isinstance(conflict, dict) and conflict:
+        bits = list(conflict.get("conflicts") or [])[:2]
+        parts.append(
+            "数据冲突：" + ("；".join(bits) if bits else "列表与详情归属不一致")
+        )
+    empty_q = disc.get("empty_query") if isinstance(disc.get("empty_query"), dict) else None
+    if empty_q and empty_q.get("label"):
+        parts.append(str(empty_q.get("label")))
+    ckpt = dict(facts.get("checkpoint_evidence") or {})
+    if ckpt:
+        passed = sum(1 for v in ckpt.values() if isinstance(v, dict) and v.get("status") == "passed")
+        blocked = sum(1 for v in ckpt.values() if isinstance(v, dict) and v.get("status") == "blocked")
+        parts.append(f"检查点证据 通过{passed}/阻塞{blocked}/共{len(ckpt)}")
+    batch = facts.get("last_batch_summary")
+    if isinstance(batch, dict) and batch.get("partial"):
+        parts.append(
+            f"批量子结果 {batch.get('success')}/{batch.get('total')} 成功"
+        )
     text = "；".join(parts) if parts else "本轮尚无已入账的发现证据"
     return {
         "text": text,
@@ -500,5 +868,10 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
         "pending_timeout_reconcile": bool(
             isinstance(pending, dict) and pending
         ),
+        "data_conflict": conflict if isinstance(conflict, dict) else None,
+        "empty_query": empty_q,
+        "coverage_claim": disc.get("coverage_claim") or "",
+        "checkpoint_evidence": ckpt,
+        "last_batch_summary": batch if isinstance(batch, dict) else None,
         "updated_at": disc.get("updated_at") or "",
     }

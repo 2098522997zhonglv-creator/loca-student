@@ -180,6 +180,9 @@ def public_progress_view(task) -> Dict[str, Any]:
     elif wait_kind in {"browser_oneshot_exhausted", "browser_oneshot_login_blocked"}:
         wait_label = "浏览器只读回退已结束"
         label = wait_label
+    elif wait_kind == "data_conflict":
+        wait_label = "数据冲突（列表与详情归属不一致）"
+        label = wait_label
     elif st == "blocked" and unique.get("blocker_code"):
         wait_label = str(unique.get("blocker_code"))
     evidence_summary: Dict[str, Any] = {}
@@ -260,6 +263,12 @@ def public_progress_view(task) -> Dict[str, Any]:
             (loop_guard or {}).get("no_progress_tool_threshold") or 0
         ),
         "retry_state": retry_state,
+        "checkpoint_evidence": dict(facts.get("checkpoint_evidence") or {}),
+        "data_conflict": (
+            dict(facts.get("data_conflict") or {})
+            if isinstance(facts.get("data_conflict"), dict)
+            else None
+        ),
         "affected_checkpoints": [
             {
                 "blocker_code": "missing_evidence",
@@ -274,6 +283,7 @@ def public_progress_view(task) -> Dict[str, Any]:
                 "missing_capability",
                 "fetch_conditions_stall",
                 "no_business_progress_threshold",
+                "data_conflict",
             }
         ],
     }

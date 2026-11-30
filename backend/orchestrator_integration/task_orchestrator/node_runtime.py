@@ -340,6 +340,17 @@ def orch_node_acceptance(
         if k in ids_latest:
             ids[k] = ids_latest[k]
 
+    # 详情归属冲突：除 query_cases（可用列表证据推进）外，一律否决
+    conflict = (facts or {}).get("data_conflict") if isinstance(facts, dict) else None
+    if conflict and sid not in {"query_cases", "fetch_conditions"}:
+        return {
+            "ok": False,
+            "reason": "data_conflict",
+            "stage_id": sid,
+            "ids": ids,
+            "conflict": conflict,
+        }
+
     if sid in {"query_cases"}:
         if _looks_like_tool_failure(latest, ids_latest):
             return {
@@ -896,6 +907,33 @@ def advance_orchestrator_on_task(
     completed = set(facts.get("completed_stage_ids") or [])
     if from_id and (verdict.get("ok") or force) and not failed:
         completed.add(from_id)
+        try:
+            from orchestrator_integration.execute_flow_guard import (
+                update_checkpoint_evidence,
+            )
+
+            facts = update_checkpoint_evidence(
+                facts,
+                stage_id=from_id,
+                status="passed",
+                evidence={
+                    "reason": verdict.get("reason") or "accepted",
+                    "ids": {
+                        k: ids.get(k)
+                        for k in (
+                            "case_id",
+                            "testcase_id",
+                            "module_id",
+                            "execution_id",
+                            "record_id",
+                        )
+                        if ids.get(k) not in (None, "")
+                    },
+                },
+                reason=str(verdict.get("reason") or "accepted"),
+            )
+        except Exception:
+            pass
     if failed:
         failed_ids = set(facts.get("failed_stage_ids") or [])
         failed_ids.add(from_id)

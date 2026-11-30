@@ -50,6 +50,7 @@ _ROOT_CAUSE_PRIORITY = {
     "skill_not_authorized": 100,
     "action_not_allowed": 95,
     "action_denied": 95,
+    "data_conflict": 92,
     "missing_capability": 90,
     "missing_environment": 90,
     "executor_bind_mismatch": 90,

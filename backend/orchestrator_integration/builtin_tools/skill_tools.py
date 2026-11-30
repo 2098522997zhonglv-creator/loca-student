@@ -895,6 +895,21 @@ def _finalize_skill_result(
                                 )
                             except Exception:
                                 pass
+                            # 列表/详情归属冲突 → 保留原文并记入 note，后续阻塞核验
+                            conflict = (
+                                facts.get("data_conflict")
+                                if isinstance(facts, dict)
+                                else None
+                            )
+                            if isinstance(conflict, dict) and conflict:
+                                bits = list(conflict.get("conflicts") or [])[:2]
+                                cnote = "data_conflict：" + (
+                                    "；".join(bits)
+                                    if bits
+                                    else "列表与详情归属不一致"
+                                )
+                                note = (note + "；" if note else "") + cnote
+                                setattr(tr, "_cross_tool_error", cnote)
                             if facts != dict(task.facts or {}) or note:
                                 task.facts = facts
                                 task.save(update_fields=["facts", "updated_at"])
@@ -905,6 +920,7 @@ def _finalize_skill_result(
                                 #（classify 后再拼；见下方 return 路径）
                                 setattr(tr, "_execution_note", note)
                             # 编排：工具返回后尝试推进节点并同轮扩权下一节点 Skill
+                            # （先推进已核验子结果，再登记冲突阻塞，避免整批吞掉进度）
                             try:
                                 from orchestrator_integration.task_orchestrator.flag import (
                                     STRATEGY_VERSION as _SV,
@@ -941,6 +957,37 @@ def _finalize_skill_result(
                                 logger.debug(
                                     "orch mid-turn advance skipped: %s", orch_adv_err
                                 )
+                            # 冲突：保留已推进检查点，登记唯一阻塞，禁止据此下结论
+                            if isinstance(conflict, dict) and conflict:
+                                try:
+                                    from orchestrator_integration.execution_loop_control import (
+                                        apply_loop_block,
+                                    )
+
+                                    task.refresh_from_db()
+                                    apply_loop_block(
+                                        task,
+                                        {
+                                            "block": True,
+                                            "blocker_code": "data_conflict",
+                                            "wait_kind": "data_conflict",
+                                            "message": note
+                                            or "列表与详情归属不一致",
+                                            "reasons": list(
+                                                conflict.get("conflicts") or []
+                                            )[:5]
+                                            or [
+                                                "用例详情 module_id/project_id "
+                                                "与查询上下文不一致"
+                                            ],
+                                            "acceptance": {
+                                                "ok": False,
+                                                "root_cause": "data_conflict",
+                                            },
+                                        },
+                                    )
+                                except Exception:
+                                    pass
                     except Exception as step_err:
                         logger.debug("record_step_result 失败: %s", step_err)
                 # 执行循环护栏：同类失败封顶 / 无进展 / fetch_conditions 滞留
@@ -3149,21 +3196,114 @@ def get_skill_tools(
                 f"[execute_skill_script] 批量完成: {success_count} 成功, "
                 f"{error_count} 失败, {skipped_count} 跳过"
             )
-            out = json.dumps(
-                {
-                    "summary": {
-                        "total": len(commands),
-                        "success": success_count,
-                        "error": error_count,
-                        "skipped": skipped_count,
-                        "all_success": batch_summary.get("ok", False),
-                        "message": batch_summary.get("message"),
-                        "parallel": run_parallel,
-                        "user_confirmed": user_confirmed,
-                        "policy_notes": list(batch_plan.notes),
-                    },
-                    "results": [r for r in results if r is not None],
+            batch_payload = {
+                "summary": {
+                    "total": len(commands),
+                    "success": success_count,
+                    "error": error_count,
+                    "skipped": skipped_count,
+                    "all_success": batch_summary.get("ok", False),
+                    "message": batch_summary.get("message"),
+                    "parallel": run_parallel,
+                    "user_confirmed": user_confirmed,
+                    "policy_notes": list(batch_plan.notes),
                 },
+                "results": [r for r in results if r is not None],
+            }
+            # 批量子结果拆分入账：成功项推进检查点，失败/冲突单独保留
+            try:
+                from orchestrator_integration.execute_flow_guard import (
+                    absorb_batch_sub_results_into_facts,
+                )
+                from orchestrator_integration.models import AgentTask as _ATBatch
+                from orchestrator_integration.telemetry_context import (
+                    get_telemetry_context as _gtc_batch,
+                )
+
+                _ctxb = _gtc_batch()
+                _taskb = None
+                if getattr(_ctxb, "runtime_task_id", None):
+                    _taskb = _ATBatch.objects.filter(
+                        pk=_ctxb.runtime_task_id
+                    ).first()
+                if _taskb is not None:
+                    _facts_b = absorb_batch_sub_results_into_facts(
+                        dict(_taskb.facts or {}),
+                        batch_payload,
+                        stage_id=str(
+                            getattr(_ctxb, "current_stage", None) or "query_cases"
+                        ),
+                    )
+                    _taskb.facts = _facts_b
+                    _taskb.save(update_fields=["facts", "updated_at"])
+                    # 成功子项可推进编排（不等整批全成功）
+                    try:
+                        from orchestrator_integration.task_orchestrator.flag import (
+                            STRATEGY_VERSION as _SVB,
+                        )
+                        from orchestrator_integration.task_orchestrator.node_runtime import (
+                            advance_orchestrator_on_task as _adv_batch,
+                        )
+
+                        if (
+                            _facts_b.get("strategy_version") == _SVB
+                            and isinstance(_facts_b.get("task_plan"), dict)
+                        ):
+                            _sub_texts = [
+                                str(r.get("result") or "")
+                                for r in (batch_payload.get("results") or [])
+                                if isinstance(r, dict)
+                                and str(r.get("status") or "").lower()
+                                in {"succeeded", "success", "ok"}
+                                and r.get("result")
+                            ]
+                            if _sub_texts:
+                                _adv_batch(_taskb, tool_results=_sub_texts)
+                    except Exception as _adv_b_err:
+                        logger.debug(
+                            "batch orch advance skipped: %s", _adv_b_err
+                        )
+                    # 冲突单独阻塞，不回滚已推进检查点
+                    if isinstance(_facts_b.get("data_conflict"), dict):
+                        try:
+                            from orchestrator_integration.execution_loop_control import (
+                                apply_loop_block as _alb_batch,
+                            )
+
+                            _taskb.refresh_from_db()
+                            _cfl = _facts_b["data_conflict"]
+                            _alb_batch(
+                                _taskb,
+                                {
+                                    "block": True,
+                                    "blocker_code": "data_conflict",
+                                    "wait_kind": "data_conflict",
+                                    "message": "批量子结果存在列表/详情归属冲突",
+                                    "reasons": list(
+                                        _cfl.get("conflicts") or []
+                                    )[:5]
+                                    or ["data_conflict"],
+                                    "acceptance": {
+                                        "ok": False,
+                                        "root_cause": "data_conflict",
+                                    },
+                                },
+                            )
+                        except Exception:
+                            pass
+                    batch_payload["checkpoint_absorb"] = {
+                        "batch_summary": _facts_b.get("last_batch_summary"),
+                        "data_conflict": bool(_facts_b.get("data_conflict")),
+                        "checkpoint_evidence": _facts_b.get(
+                            "checkpoint_evidence"
+                        ),
+                    }
+            except Exception as _batch_absorb_err:
+                logger.debug(
+                    "batch sub-result absorb skipped: %s", _batch_absorb_err
+                )
+            out = json.dumps(
+                batch_payload,
                 ensure_ascii=False,
                 indent=2,
             )
