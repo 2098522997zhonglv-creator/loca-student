@@ -397,20 +397,55 @@ def orch_node_acceptance(
             if isinstance(facts, dict)
             else None
         )
-        has_kb = bool(
-            (isinstance(cache, dict) and cache)
+        assess = {}
+        if isinstance(facts, dict):
+            assess = dict(
+                facts.get("kb_rules_assessment")
+                or (
+                    (disc or {}).get("kb_rules_assessment")
+                    if isinstance(disc, dict)
+                    else {}
+                )
+                or {}
+            )
+        # 无评估时再扫正文；命中 ≠ 满足
+        if not assess and joined:
+            try:
+                from orchestrator_integration.execute_flow_guard import (
+                    assess_kb_rules_satisfaction,
+                )
+
+                assess = assess_kb_rules_satisfaction(joined)
+            except Exception:
+                assess = {}
+        has_kb_hit = bool(
+            assess.get("hit")
+            or (isinstance(cache, dict) and cache)
             or (isinstance(disc, dict) and disc.get("urls"))
             or re.search(
                 r"(?i)knowledge_search|相似度|来源:|命中|操作要点|规则",
                 joined or "",
             )
         )
-        if has_kb:
+        if assess.get("satisfies_checkpoint"):
             return {
                 "ok": True,
-                "reason": "kb_rules_evidence",
+                "reason": "kb_rules_satisfied",
                 "stage_id": sid,
                 "ids": ids,
+                "kb_grade": assess.get("grade") or "full",
+            }
+        if has_kb_hit or assess.get("grade") in {"partial", "miss"}:
+            return {
+                "ok": False,
+                "reason": "kb_rules_partial_or_miss",
+                "stage_id": sid,
+                "ids": ids,
+                "kb_grade": assess.get("grade") or "partial",
+                "hint": (
+                    "检索命中 ≠ 内容满足检查点；需含模块/用例列表/详情查询规则，"
+                    "无关商城/支付文档不得标通过"
+                ),
             }
         return {
             "ok": False,
@@ -430,8 +465,36 @@ def orch_node_acceptance(
             if isinstance(facts, dict)
             else None
         )
+        struct = (
+            (facts or {}).get("structured_results")
+            if isinstance(facts, dict)
+            else None
+        )
+        # 优先 get_modules 成功列表；零星 module_id 不足
+        has_mod_list = bool(
+            isinstance(disc, dict)
+            and (
+                disc.get("module_list_ids")
+                or disc.get("module_list_count")
+                or disc.get("modules_operation_id")
+            )
+        ) or bool(
+            isinstance(struct, dict)
+            and (
+                struct.get("module_list_ids")
+                or struct.get("modules_operation_id")
+                or (
+                    int(struct.get("module_count") or 0) > 0
+                    and struct.get("modules_operation_id")
+                )
+            )
+        )
         has_mod = bool(
-            (isinstance(disc, dict) and (disc.get("module_ids") or disc.get("module_names")))
+            has_mod_list
+            or (
+                isinstance(disc, dict)
+                and (disc.get("module_ids") or disc.get("module_names"))
+            )
             or (
                 isinstance(ctx, dict)
                 and (
@@ -451,6 +514,16 @@ def orch_node_acceptance(
                 "reason": "modules_bound",
                 "stage_id": sid,
                 "ids": ids,
+                "modules_operation_id": (
+                    (disc or {}).get("modules_operation_id")
+                    if isinstance(disc, dict)
+                    else ""
+                )
+                or (
+                    (struct or {}).get("modules_operation_id")
+                    if isinstance(struct, dict)
+                    else ""
+                ),
             }
         return {
             "ok": False,
@@ -467,6 +540,43 @@ def orch_node_acceptance(
                 "stage_id": sid,
                 "ids": ids_latest,
             }
+        disc = (
+            (facts or {}).get("discovery_evidence")
+            if isinstance(facts, dict)
+            else {}
+        )
+        struct = (
+            (facts or {}).get("structured_results")
+            if isinstance(facts, dict)
+            else {}
+        )
+        list_failed = bool(
+            (isinstance(disc, dict) and disc.get("list_query_failed"))
+            or (isinstance(struct, dict) and struct.get("list_query_failed"))
+        )
+        list_ok = bool(
+            (
+                isinstance(disc, dict)
+                and disc.get("list_query_ok")
+                and disc.get("list_case_ids")
+            )
+            or (
+                isinstance(struct, dict)
+                and struct.get("list_query_ok")
+                and struct.get("case_ids")
+            )
+        )
+        if readonly_plan and list_failed and not list_ok:
+            return {
+                "ok": False,
+                "reason": "list_query_failed",
+                "stage_id": sid,
+                "ids": ids_latest,
+                "hint": (
+                    "用例列表业务拒绝，不得标通过；"
+                    "需成功列表 operation_id 证据后再读详情"
+                ),
+            }
         # 必须有真实数值 case 标识；占位 browser_fallback / 动作名不算（F04）
         def _real_case_id(val: Any) -> bool:
             if val in (None, "", "browser_fallback", "ad_hoc_browser"):
@@ -478,34 +588,55 @@ def orch_node_acceptance(
                 "ad_hoc_browser",
             }
 
-        has_case = _real_case_id(ids.get("testcase_id")) or _real_case_id(
-            ids.get("case_id")
-        )
-        blob = "\n".join(attempts)
-        if not has_case:
-            # 扫全部尝试 + facts，避免最新 nudge/get_env 冲掉已查到的用例
-            has_case = bool(
-                re.search(r'"case_id"\s*:\s*\d+|"testcase_id"\s*:\s*\d+', blob or "")
+        has_case = False
+        if list_ok:
+            first = (
+                (disc or {}).get("first_case_id")
+                if isinstance(disc, dict)
+                else None
+            ) or (
+                (struct or {}).get("first_case_id")
+                if isinstance(struct, dict)
+                else None
             )
-        # 已绑定的真实 case_ref（非临时浏览器占位）
-        if not has_case and isinstance((facts or {}).get("case_ref"), dict):
-            cref = facts["case_ref"]
-            src = str(cref.get("source_type") or "")
-            if src not in {
-                "temp_browser_script",
-                "ad_hoc_browser",
-                "browser_fallback",
-            } and _real_case_id(cref.get("case_id") or cref.get("testcase_id")):
-                has_case = True
-                ids = dict(ids)
-                ids.setdefault("case_id", cref.get("case_id"))
-        # 只读：列表命中后必须有成功详情（或显式冲突）；失败详情不得通过
-        if readonly_plan and has_case:
-            disc = (
-                (facts or {}).get("discovery_evidence")
-                if isinstance(facts, dict)
-                else {}
+            has_case = _real_case_id(first) or _real_case_id(
+                ids.get("testcase_id")
+            ) or _real_case_id(ids.get("case_id"))
+            if not has_case and isinstance(disc, dict):
+                ids_list = list(disc.get("list_case_ids") or [])
+                has_case = bool(ids_list and _real_case_id(ids_list[0]))
+        elif not readonly_plan:
+            has_case = _real_case_id(ids.get("testcase_id")) or _real_case_id(
+                ids.get("case_id")
             )
+            blob = "\n".join(attempts)
+            if not has_case:
+                has_case = bool(
+                    re.search(
+                        r'"case_id"\s*:\s*\d+|"testcase_id"\s*:\s*\d+', blob or ""
+                    )
+                )
+            if not has_case and isinstance((facts or {}).get("case_ref"), dict):
+                cref = facts["case_ref"]
+                src = str(cref.get("source_type") or "")
+                if src not in {
+                    "temp_browser_script",
+                    "ad_hoc_browser",
+                    "browser_fallback",
+                } and _real_case_id(cref.get("case_id") or cref.get("testcase_id")):
+                    has_case = True
+                    ids = dict(ids)
+                    ids.setdefault("case_id", cref.get("case_id"))
+        # 只读：必须成功列表 + 成功详情；失败不得通过
+        if readonly_plan:
+            if not list_ok:
+                return {
+                    "ok": False,
+                    "reason": "readonly_list_required",
+                    "stage_id": sid,
+                    "ids": ids,
+                    "hint": "缺少成功用例列表（含可核对 operation_id），不得标通过",
+                }
             detail_reads = list(
                 (disc or {}).get("detail_reads") or []
             ) if isinstance(disc, dict) else []
@@ -517,8 +648,12 @@ def orch_node_acceptance(
                 if isinstance(facts, dict)
                 else False
             )
+            detail_ops = list(
+                (disc or {}).get("detail_operation_ids")
+                or (struct or {}).get("detail_operation_ids")
+                or []
+            )
             if conflict:
-                # 冲突不得推进/标通过；由 apply_loop_block 落 blocked
                 return {
                     "ok": False,
                     "reason": "readonly_list_detail_conflict",
@@ -552,6 +687,17 @@ def orch_node_acceptance(
                 "reason": "readonly_list_and_detail",
                 "stage_id": sid,
                 "ids": ids,
+                "list_operation_id": (
+                    (disc or {}).get("list_operation_id")
+                    if isinstance(disc, dict)
+                    else ""
+                )
+                or (
+                    (struct or {}).get("list_operation_id")
+                    if isinstance(struct, dict)
+                    else ""
+                ),
+                "detail_operation_ids": detail_ops[:10],
             }
         if has_case:
             return {"ok": True, "reason": "case_ref_found", "stage_id": sid, "ids": ids}
@@ -1150,9 +1296,21 @@ def advance_orchestrator_on_task(
                 "max_attempts": 4,
             }
     completed = set(facts.get("completed_stage_ids") or [])
-    # 有 data_conflict / detail_read_failed 时禁止把当前节点标 passed
+    # 有冲突/详情失败/列表失败时禁止把当前节点标 passed
+    disc_hb = (
+        facts.get("discovery_evidence")
+        if isinstance(facts.get("discovery_evidence"), dict)
+        else {}
+    )
     hard_block = bool(
-        facts.get("data_conflict") or facts.get("detail_read_failed")
+        facts.get("data_conflict")
+        or facts.get("detail_read_failed")
+        or (
+            disc_hb.get("list_query_failed")
+            and not (
+                disc_hb.get("list_query_ok") and disc_hb.get("list_case_ids")
+            )
+        )
     )
     if (
         from_id
@@ -1189,9 +1347,36 @@ def advance_orchestrator_on_task(
                         or disc_ev.get("list_case_ids")
                         or disc_ev.get("case_ids")
                         or []
-                    )[:10],
+                    )[:10]
+                    if (
+                        struct_ev.get("list_query_ok")
+                        or disc_ev.get("list_query_ok")
+                        or from_id != "query_cases"
+                    )
+                    else [],
                     "first_case_id": struct_ev.get("first_case_id")
                     or disc_ev.get("first_case_id"),
+                    "list_operation_id": struct_ev.get("list_operation_id")
+                    or disc_ev.get("list_operation_id")
+                    or verdict.get("list_operation_id")
+                    or "",
+                    "detail_operation_ids": list(
+                        struct_ev.get("detail_operation_ids")
+                        or disc_ev.get("detail_operation_ids")
+                        or verdict.get("detail_operation_ids")
+                        or []
+                    )[:10],
+                    "modules_operation_id": struct_ev.get("modules_operation_id")
+                    or disc_ev.get("modules_operation_id")
+                    or verdict.get("modules_operation_id")
+                    or "",
+                    "kb_grade": (
+                        (facts.get("kb_rules_assessment") or {}).get("grade")
+                        if isinstance(facts.get("kb_rules_assessment"), dict)
+                        else ""
+                    )
+                    or verdict.get("kb_grade")
+                    or "",
                     "screenshot_confirmed": int(
                         struct_ev.get("screenshot_confirmed") or 0
                     ),
@@ -1219,22 +1404,29 @@ def advance_orchestrator_on_task(
                 update_checkpoint_evidence,
             )
 
+            block_reason = (
+                "data_conflict"
+                if facts.get("data_conflict")
+                else (
+                    "detail_read_failed"
+                    if facts.get("detail_read_failed")
+                    else "list_query_failed"
+                )
+            )
             facts = update_checkpoint_evidence(
                 facts,
                 stage_id=from_id,
-                status="blocked",
+                status="blocked" if block_reason == "data_conflict" else "failed",
                 evidence={
-                    "reason": "data_conflict"
-                    if facts.get("data_conflict")
-                    else "detail_read_failed",
+                    "reason": block_reason,
                     "conflict": facts.get("data_conflict"),
-                    "summary": "归属冲突或详情失败，不得标检查点通过",
+                    "summary": "归属冲突、列表失败或详情失败，不得标检查点通过",
+                    "list_failed_operation_id": disc_hb.get(
+                        "list_failed_operation_id"
+                    )
+                    or "",
                 },
-                reason=(
-                    "data_conflict"
-                    if facts.get("data_conflict")
-                    else "detail_read_failed"
-                ),
+                reason=block_reason,
             )
             facts = sync_structured_results(facts)
         except Exception:

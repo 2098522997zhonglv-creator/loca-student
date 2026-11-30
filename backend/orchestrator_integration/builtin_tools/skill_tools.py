@@ -894,6 +894,9 @@ def _finalize_skill_result(
                                     stage_id=ctx.current_stage or "",
                                     tool_succeeded=tr.status
                                     in {"succeeded", "success", "ok"},
+                                    operation_id=str(
+                                        getattr(tr, "operation_id", "") or ""
+                                    ),
                                 )
                             except Exception:
                                 pass

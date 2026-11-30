@@ -86,6 +86,7 @@ class ConflictDoesNotPassCheckpoint(SimpleTestCase):
             "discovery_evidence": {
                 "case_ids": [603, 584],
                 "list_case_ids": [603, 584],
+                "list_query_ok": True,
                 "first_case_id": 603,
                 "detail_reads": [584],
             },
@@ -143,6 +144,7 @@ class ProgressNeverAllPassWhenBlocked(SimpleTestCase):
             "discovery_evidence": {
                 "list_case_ids": list(range(584, 604)),
                 "case_ids": list(range(584, 604)),
+                "list_query_ok": True,
                 "first_case_id": 603,
                 "module_ids": [35],
             },
@@ -150,6 +152,7 @@ class ProgressNeverAllPassWhenBlocked(SimpleTestCase):
                 "case_count": 20,
                 "case_ids": list(range(584, 604)),
                 "first_case_id": 603,
+                "list_query_ok": True,
                 "checkpoint_passed": 2,
                 "checkpoint_blocked": 1,
                 "checkpoint_total": 3,

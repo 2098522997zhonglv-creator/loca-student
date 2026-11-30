@@ -170,8 +170,17 @@ class PublicProgressEvidenceSummary(SimpleTestCase):
         task.facts = {
             "discovery_evidence": {
                 "case_ids": [901],
+                "list_case_ids": [901],
+                "list_query_ok": True,
+                "first_case_id": 901,
                 "urls": ["https://ps-local-test.example/"],
                 "has_discovery": True,
+            },
+            "structured_results": {
+                "case_ids": [901],
+                "case_count": 1,
+                "first_case_id": 901,
+                "list_query_ok": True,
             },
             "unique_blocker": {
                 "blocker_code": "no_business_progress_threshold",

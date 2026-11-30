@@ -130,6 +130,9 @@ class QueryCasesRequiresDetailReads(SimpleTestCase):
             "authorization_scope": {"readonly_verify": True},
             "discovery_evidence": {
                 "case_ids": [584, 585],
+                "list_case_ids": [584, 585],
+                "list_query_ok": True,
+                "first_case_id": 584,
                 "detail_reads": [],
                 "has_discovery": True,
             },
@@ -152,7 +155,12 @@ class QueryCasesRequiresDetailReads(SimpleTestCase):
             "authorization_scope": {"readonly_verify": True},
             "discovery_evidence": {
                 "case_ids": [584],
+                "list_case_ids": [584],
+                "list_query_ok": True,
+                "first_case_id": 584,
                 "detail_reads": [584],
+                "list_operation_id": "list-op-1",
+                "detail_operation_ids": ["detail-op-1"],
                 "has_discovery": True,
             },
             "case_ref": {"case_id": 584, "source_type": "ui_testcase"},
@@ -347,6 +355,8 @@ class PublicProgressUsesStructuredResults(SimpleTestCase):
         task.facts = {
             "discovery_evidence": {
                 "case_ids": [584, 585],
+                "list_case_ids": [584, 585],
+                "list_query_ok": True,
                 "first_case_id": 584,
                 "detail_reads": [],
                 "screenshot_paths": [{"path": "/x.png", "exists": False}],
@@ -356,6 +366,7 @@ class PublicProgressUsesStructuredResults(SimpleTestCase):
                 "case_count": 2,
                 "case_ids": [584, 585],
                 "first_case_id": 584,
+                "list_query_ok": True,
                 "detail_read_count": 0,
                 "screenshot_confirmed": 0,
                 "screenshot_unconfirmed_refs": 1,
