@@ -2536,6 +2536,7 @@ class AgentLoopStreamAPIView(View):
                             getattr(runtime_task, "pk", None),
                             _frozen,
                         )
+                        _frozen_required_skills_hint = list(_frozen or [])
                     except Exception as _req_err:
                         logger.debug(
                             "persist_stage_skill_requirements skipped: %s", _req_err
@@ -3108,6 +3109,17 @@ class AgentLoopStreamAPIView(View):
             if _planned_cart_test:
                 from orchestrator_integration.browser_test_runtime import form_execution_hint
                 effective_prompt = (effective_prompt or "") + "\n\n" + form_execution_hint(contract_for_goal(user_message))
+
+            if "_frozen_required_skills_hint" in locals() and _frozen_required_skills_hint:
+                effective_prompt = (
+                    (effective_prompt or "")
+                    + "\n\n【本任务冻结的必需 Skill】"
+                    + "、".join(_frozen_required_skills_hint)
+                    + "。备用能力（如 url-reader）非必需时禁止主动申请；"
+                    "knowledge_search / playwright 成功后勿再 read 备用 Skill 说明。"
+                    "授权被拒后立即停止工具调用，等待获批后再续跑。"
+                    "工具 succeeded ≠ 业务检查点通过；无页面状态/截图等证据不得增加进度。"
+                )
 
             # 8.0 意图驱动工具选择提示（始终注入）+ 本轮意图路由
             # 证据口径仅在执行面注入，避免纯问答被长合规提示压成「只报告不行动」
@@ -3926,6 +3938,80 @@ class AgentLoopStreamAPIView(View):
                                                     "type": "step_complete",
                                                     "step": step_count,
                                                 }
+                                            )
+                                        # 授权/无进展唯一阻塞：立即停 astream，禁止再烧模型轮次
+                                        try:
+                                            _halt_task = None
+                                            if (
+                                                agent_runtime
+                                                and agent_runtime.task is not None
+                                            ):
+                                                _halt_task = agent_runtime.task
+                                            elif runtime_task is not None:
+                                                _halt_task = runtime_task
+                                            if _halt_task is not None:
+                                                await sync_to_async(
+                                                    _halt_task.refresh_from_db
+                                                )(
+                                                    fields=[
+                                                        "status",
+                                                        "facts",
+                                                        "public_task_id",
+                                                    ]
+                                                )
+                                                _hf = dict(
+                                                    getattr(_halt_task, "facts", None)
+                                                    or {}
+                                                )
+                                                _hcode = str(
+                                                    (
+                                                        _hf.get("unique_blocker") or {}
+                                                    ).get("blocker_code")
+                                                    or ""
+                                                )
+                                                if (
+                                                    _hf.get("halt_agent_loop")
+                                                    or _hcode
+                                                    in {
+                                                        "waiting_skill_authorization",
+                                                        "no_business_progress_threshold",
+                                                        "fetch_conditions_stall",
+                                                        "identical_failure_cap",
+                                                    }
+                                                    or str(
+                                                        getattr(
+                                                            _halt_task, "status", ""
+                                                        )
+                                                        or ""
+                                                    )
+                                                    == "blocked"
+                                                ):
+                                                    logger.info(
+                                                        "AgentLoopStreamAPI: stop astream "
+                                                        "after unique block "
+                                                        "public_task_id=%s task_pk=%s "
+                                                        "session_id=%s code=%s status=%s",
+                                                        getattr(
+                                                            _halt_task,
+                                                            "public_task_id",
+                                                            "",
+                                                        ),
+                                                        getattr(_halt_task, "pk", None),
+                                                        session_id,
+                                                        _hcode
+                                                        or _hf.get(
+                                                            "halt_agent_loop_reason"
+                                                        )
+                                                        or "blocked",
+                                                        getattr(
+                                                            _halt_task, "status", ""
+                                                        ),
+                                                    )
+                                                    interrupt_detected = True
+                                        except Exception as _halt_err:
+                                            logger.debug(
+                                                "auth/progress halt check skipped: %s",
+                                                _halt_err,
                                             )
 
                         elif stream_mode == "messages":

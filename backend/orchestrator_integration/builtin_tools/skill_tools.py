@@ -2419,6 +2419,33 @@ def get_skill_tools(
                     return json.dumps({"status": "failed", "error": str(exc)}, ensure_ascii=False)
             if skill_name != "playwright-skill" or commands:
                 return json.dumps({"status": "failed", "error": "browser_plan 适用于 playwright-skill 单次执行；批次请单独执行"}, ensure_ascii=False)
+            # 只读 inspect_form：结果未变则复用，禁止续跑重复打开同一列表页
+            try:
+                from orchestrator_integration.execution_loop_control import (
+                    try_reuse_readonly_inspect,
+                )
+                from orchestrator_integration.models import AgentTask as _ATReuse
+                from orchestrator_integration.telemetry_context import (
+                    get_telemetry_context as _gtc_reuse,
+                )
+
+                _ctx_ru = _gtc_reuse()
+                _task_ru = None
+                if getattr(_ctx_ru, "runtime_task_id", None):
+                    _task_ru = _ATReuse.objects.filter(
+                        pk=_ctx_ru.runtime_task_id
+                    ).first()
+                _reused = try_reuse_readonly_inspect(_task_ru, browser_plan)
+                if _reused:
+                    logger.info(
+                        "[execute_skill_script] reuse inspect_form "
+                        "public_task_id=%s url=%s",
+                        getattr(_task_ru, "public_task_id", "") if _task_ru else "",
+                        str((browser_plan or {}).get("url") or "")[:120],
+                    )
+                    return json.dumps(_reused, ensure_ascii=False)
+            except Exception as _reuse_err:
+                logger.debug("inspect reuse skipped: %s", _reuse_err)
             # Structured plans have the same precedence as typed script. Older
             # callers often fill command='node run.js' and commands='[]'.
             # These transport aliases must not force another model round.
@@ -3171,6 +3198,33 @@ def get_skill_tools(
                 from orchestrator_integration.tool_result import adapt_mcp_tool_result
                 typed_result = adapt_mcp_tool_result(result, tool_name="execute_skill_script")
                 ok = typed_result.status == "succeeded"
+                if ok and browser_plan is not None:
+                    try:
+                        from orchestrator_integration.execution_loop_control import (
+                            remember_inspect_form_result,
+                        )
+                        from orchestrator_integration.models import AgentTask as _ATMem
+                        from orchestrator_integration.telemetry_context import (
+                            get_telemetry_context as _gtc_mem,
+                        )
+
+                        _tm = None
+                        _cm = _gtc_mem()
+                        if getattr(_cm, "runtime_task_id", None):
+                            _tm = _ATMem.objects.filter(pk=_cm.runtime_task_id).first()
+                        _data = {}
+                        if isinstance(typed_result.data, dict):
+                            _data = typed_result.data
+                        elif isinstance(result, str):
+                            try:
+                                _parsed = json.loads(result)
+                                if isinstance(_parsed, dict):
+                                    _data = _parsed.get("data") or _parsed
+                            except Exception:
+                                _data = {}
+                        remember_inspect_form_result(_tm, browser_plan, _data)
+                    except Exception:
+                        pass
                 _record_result_snippet(str(result))
                 _emit_telemetry(
                     tool_name="execute_skill_script",

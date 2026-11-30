@@ -22,6 +22,8 @@ _BROWSER_SKILLS = frozenset(
 MAX_IDENTICAL_FAILURES = 2
 # 业务进度仍为 0 时，工具调用超过该阈值 → 无进展阻塞
 NO_PROGRESS_TOOL_THRESHOLD = 12
+# 同一持久阶段无迁移时工具调用上限（含工具成功但检查点未验收）
+SAME_STAGE_NO_PROGRESS_THRESHOLD = 8
 # 长期停在 fetch_conditions 烧预算的上限
 FETCH_CONDITIONS_STALL_TOOLS = 8
 
@@ -293,16 +295,29 @@ def note_tool_outcome(
         summary=summary,
     )
 
+    stage_now = str(getattr(task, "current_stage", "") or "")
     # 业务阶段推进则清零无进展与同类失败 streak
     if advanced_stage:
         facts["identical_failure"] = {}
         facts["tools_since_business_progress"] = 0
+        facts["tools_since_stage_progress"] = 0
+        facts["stage_at_last_progress"] = stage_now
         facts.pop("pending_timeout_reconcile", None)
         _save_facts(task, facts)
         return {"ok": True, "cleared": True}
 
     tools_since = int(facts.get("tools_since_business_progress") or 0) + 1
     facts["tools_since_business_progress"] = tools_since
+    stage_at = str(facts.get("stage_at_last_progress") or stage_now)
+    if stage_at != stage_now:
+        # 阶段字段变了但未走 advanced_stage：重置同阶段计数
+        facts["tools_since_stage_progress"] = 1
+        facts["stage_at_last_progress"] = stage_now
+    else:
+        facts["tools_since_stage_progress"] = int(
+            facts.get("tools_since_stage_progress") or 0
+        ) + 1
+    stage_tools = int(facts.get("tools_since_stage_progress") or 0)
 
     budget = dict(getattr(task, "budget", None) or {})
     biz_done = int(budget.get("completed_business_steps") or 0)
@@ -381,11 +396,33 @@ def note_tool_outcome(
                 "reasons": [
                     f"工具已调用 {progress_metric} 次仍无业务检查点进展"
                     f"（阈值 {NO_PROGRESS_TOOL_THRESHOLD}）；"
-                    "反复准备/权限检查不等于业务进度。"
+                    "工具成功 ≠ 检查点验收；反复准备/权限检查不等于业务进度。"
                 ],
                 "recovery": (
                     "取得当前检查点合格证据后再继续；"
                     "若缺环境/执行器请先修复，勿在准备阶段空转烧预算。"
+                ),
+            },
+        )
+
+    # 同阶段工具成功但未迁移：暂停，避免 49 次工具仍 0/3 式空转
+    if stage_tools >= SAME_STAGE_NO_PROGRESS_THRESHOLD:
+        return promote_block_decision(
+            task,
+            {
+                "ok": False,
+                "block": True,
+                "blocker_code": "no_business_progress_threshold",
+                "wait_kind": "same_stage_no_progress",
+                "stop_condition": "same_stage_no_progress",
+                "reasons": [
+                    f"阶段「{stage or '(空)'}」内已连续 {stage_tools} 次工具调用"
+                    f"仍未迁移（阈值 {SAME_STAGE_NO_PROGRESS_THRESHOLD}）；"
+                    "页面 inspect / 工具 succeeded 不能替代检查点证据。",
+                ],
+                "recovery": (
+                    "保存可追溯的页面状态/截图/检查点证据后再「继续」；"
+                    "未变化的只读检查结果应复用，禁止原样重跑烧预算。"
                 ),
             },
         )
@@ -517,9 +554,109 @@ def mark_business_progress(task) -> None:
         return
     facts = _facts(task)
     facts["tools_since_business_progress"] = 0
+    facts["tools_since_stage_progress"] = 0
+    facts["stage_at_last_progress"] = str(
+        getattr(task, "current_stage", "") or ""
+    )
     facts["identical_failure"] = {}
     facts["progress_phase"] = "business_exec"
     facts.pop("unique_blocker", None)
+    facts.pop("halt_agent_loop", None)
+    _save_facts(task, facts)
+
+
+def try_reuse_readonly_inspect(task, browser_plan: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """同一 URL 的 inspect_form 结果未变时复用，避免续跑重复烧预算。"""
+    if task is None or not isinstance(browser_plan, dict):
+        return None
+    action = str(browser_plan.get("action") or "").strip()
+    if action != "inspect_form":
+        return None
+    url = str(browser_plan.get("url") or "").strip().rstrip("/")
+    if not url:
+        return None
+    facts = _facts(task)
+    state = dict(facts.get("browser_test") or {})
+    cached = dict(state.get("form_plan") or {})
+    cached_url = str(
+        state.get("inspect_url")
+        or state.get("target_url")
+        or facts.get("entry_url")
+        or ""
+    ).strip().rstrip("/")
+    if not cached.get("bindings") and cached.get("status") not in {
+        "ok",
+        "succeeded",
+        "needs_binding",
+    }:
+        return None
+    if cached_url and cached_url != url:
+        return None
+    # 指纹：url + bindings 键集合
+    keys = sorted(
+        str(k)
+        for k in (cached.get("bindings") or {}).keys()
+        if k
+    ) if isinstance(cached.get("bindings"), dict) else []
+    fp = hashlib.sha1(f"{url}|{','.join(keys)}".encode("utf-8")).hexdigest()[:16]
+    prev_fp = str(facts.get("last_inspect_fingerprint") or "")
+    if prev_fp and prev_fp != fp and keys:
+        # bindings 已变化 → 不复用
+        return None
+    facts["last_inspect_fingerprint"] = fp or prev_fp or hashlib.sha1(
+        url.encode("utf-8")
+    ).hexdigest()[:16]
+    state["inspect_url"] = url
+    state["form_plan"] = cached
+    facts["browser_test"] = state
+    _save_facts(task, facts)
+    return {
+        "status": "succeeded",
+        "execution_status": "succeeded",
+        "reused": True,
+        "summary": (
+            "复用未变化的只读 inspect_form 结果；"
+            "页面结构未变，不重复打开列表页烧预算。"
+        ),
+        "data": {
+            "browser_plan": cached,
+            "reused_inspect": True,
+            "inspect_url": url,
+            "fingerprint": facts["last_inspect_fingerprint"],
+        },
+    }
+
+
+def remember_inspect_form_result(task, browser_plan: Optional[Dict[str, Any]], result_data: Optional[Dict[str, Any]]) -> None:
+    """成功 inspect 后缓存 form_plan，供续跑复用。"""
+    if task is None or not isinstance(browser_plan, dict):
+        return
+    if str(browser_plan.get("action") or "").strip() != "inspect_form":
+        return
+    plan = {}
+    if isinstance(result_data, dict):
+        plan = dict(result_data.get("browser_plan") or {})
+    if not plan:
+        return
+    url = str(browser_plan.get("url") or "").strip().rstrip("/")
+    facts = _facts(task)
+    state = dict(facts.get("browser_test") or {})
+    state["form_plan"] = {
+        k: plan[k]
+        for k in ("action", "status", "bindings", "message", "snapshot", "duration_ms")
+        if k in plan
+    }
+    if url:
+        state["inspect_url"] = url
+    keys = sorted(
+        str(k)
+        for k in (state["form_plan"].get("bindings") or {}).keys()
+        if k
+    ) if isinstance(state["form_plan"].get("bindings"), dict) else []
+    facts["last_inspect_fingerprint"] = hashlib.sha1(
+        f"{url}|{','.join(keys)}".encode("utf-8")
+    ).hexdigest()[:16]
+    facts["browser_test"] = state
     _save_facts(task, facts)
 
 
@@ -901,6 +1038,21 @@ def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
         ),
         acceptance=acceptance,
     )
+    # 授权等待 / 无进展：立即停 agent 循环，禁止再烧模型轮次
+    if result.get("status") == "blocked" and code in {
+        "waiting_skill_authorization",
+        "skill_not_authorized",
+        "no_business_progress_threshold",
+        "fetch_conditions_stall",
+        "identical_failure_cap",
+    }:
+        try:
+            facts = _facts(task)
+            facts["halt_agent_loop"] = True
+            facts["halt_agent_loop_reason"] = code
+            _save_facts(task, facts)
+        except Exception:
+            pass
     # 把停止条件写入 unique_blocker，供任务卡/终答关联展示
     if stop and result.get("status") == "blocked":
         try:
@@ -1057,7 +1209,15 @@ def attempt_blocker_recovery(
             if advanced.get("advanced"):
                 facts = _facts(task)
                 facts.pop("unique_blocker", None)
+                facts.pop("halt_agent_loop", None)
+                facts.pop("halt_agent_loop_reason", None)
                 facts["tools_since_business_progress"] = 0
+                facts["tools_since_stage_progress"] = 0
+                facts["stage_at_last_progress"] = str(
+                    advanced.get("current_stage")
+                    or getattr(task, "current_stage", "")
+                    or ""
+                )
                 _save_facts(task, facts)
                 try:
                     type(task).objects.filter(pk=task.pk).update(status="running")

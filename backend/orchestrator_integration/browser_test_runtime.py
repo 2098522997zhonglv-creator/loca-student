@@ -237,16 +237,45 @@ def guard_command(state: dict, command: str) -> str:
     return directive(state)
 
 
+def _checkpoint_evidence_bound(state: dict, node_id: str) -> bool:
+    """检查点须绑定可追溯证据，工具 succeeded 本身不够。"""
+    if node_id == "fetch_conditions":
+        return bool(
+            state.get("knowledge_checked")
+            and (state.get("sources") or state.get("target_url"))
+        )
+    if node_id == "check_executable":
+        plan = state.get("form_plan") or {}
+        has_page = bool(state.get("page_checked"))
+        has_trace = bool(
+            plan.get("bindings")
+            or plan.get("snapshot")
+            or state.get("artifacts")
+            or state.get("inspect_url")
+        )
+        return has_page and has_trace
+    if node_id == "add_to_cart":
+        return all(
+            r["key"] in state.get("rows", {})
+            and not state["rows"][r["key"]].get("retryable")
+            and state["rows"][r["key"]].get("operation_id")
+            for r in state.get("expected_rows") or []
+        )
+    if node_id == "verify_deliver":
+        return bool(state.get("report_prepared") and delivery_ready(state))
+    return False
+
+
 def completed_nodes(state: dict) -> list[str]:
     nodes = []
-    if state.get("knowledge_checked"):
+    if _checkpoint_evidence_bound(state, "fetch_conditions"):
         nodes.append("fetch_conditions")
-    if state.get("page_checked"):
+    if _checkpoint_evidence_bound(state, "check_executable"):
         nodes.append("check_executable")
-    if all(r["key"] in state.get("rows", {}) and not state["rows"][r["key"]].get("retryable") for r in state["expected_rows"]):
+    if _checkpoint_evidence_bound(state, "add_to_cart"):
         if not state.get("requires_empty_check") or state.get("empty_check"):
             nodes.append("add_to_cart")
-    if state.get("report_prepared") and delivery_ready(state):
+    if _checkpoint_evidence_bound(state, "verify_deliver"):
         nodes.append("verify_deliver")
     return nodes
 
