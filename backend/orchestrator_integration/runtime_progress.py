@@ -220,6 +220,43 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
     else:
         facts.pop("last_noop_screenshot_dir_probe", None)
 
+    # 无论中间件是否已设 active_tool_call_id，工具结果必须入账检查点证据
+    try:
+        from .execute_flow_guard import absorb_discovery_into_facts
+
+        cmd_bits = []
+        if args.get("command"):
+            cmd_bits.append(str(args.get("command")))
+        if args.get("script"):
+            cmd_bits.append(str(args.get("script")))
+        for item in args.get("commands") or []:
+            if isinstance(item, dict) and item.get("command"):
+                cmd_bits.append(str(item.get("command")))
+        absorb_cmd = "\n".join(cmd_bits)[:800]
+        absorb_text = (
+            str(result.get("summary") or "")
+            + "\n"
+            + json.dumps(result.get("data") or {}, ensure_ascii=False)[:6000]
+        )
+        skill_hint = ""
+        if isinstance(args.get("commands"), list) and args.get("commands"):
+            first = args["commands"][0]
+            if isinstance(first, dict):
+                skill_hint = str(first.get("skill_name") or "")
+        facts = absorb_discovery_into_facts(
+            facts,
+            absorb_text,
+            skill_name=skill_hint or name or "",
+            command=absorb_cmd,
+            stage_id=str(getattr(task, "current_stage", "") or ""),
+            tool_succeeded=str(result.get("status") or "").lower()
+            in {"succeeded", "success", "ok"},
+            operation_id=str(result.get("operation_id") or call_id or ""),
+        )
+        task.facts = facts
+    except Exception:
+        pass
+
     state = facts.get("browser_test")
     if state:
         state = browser_tests.observe(state, tool_name=name, result=result, command=_command(args))

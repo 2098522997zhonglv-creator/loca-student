@@ -766,11 +766,34 @@ def evaluate_post_condition(
         )
 
         auth = dict(auth_scope or {})
+        fx0 = dict(facts or {})
+        plan0 = (
+            fx0.get("task_plan") if isinstance(fx0.get("task_plan"), dict) else {}
+        )
+        node_ids0 = {
+            str(n.get("node_id") or "")
+            for n in (plan0.get("nodes") or [])
+            if isinstance(n, dict)
+        }
+        readonly_nodes = bool(node_ids0) and node_ids0.issubset(
+            {
+                "kb_rules",
+                "query_modules",
+                "query_cases",
+                "verify_ui_coverage",
+                "verify_readonly",
+                "assert_and_deliver",
+                "summarize",
+            }
+        )
         readonly_verify = bool(
             auth.get("readonly_verify")
             or auth.get("forbid_case_execution")
             or "execute_testcase" in (auth.get("deny_actions") or [])
-            or (facts or {}).get("readonly_verify")
+            or fx0.get("readonly_verify")
+            or plan0.get("readonly_verify")
+            or plan0.get("mode") == "readonly"
+            or readonly_nodes
         )
         looks_like_case_flow = playbook_id == "testcase_execute" or any(
             k in joined

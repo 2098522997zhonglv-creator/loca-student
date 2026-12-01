@@ -824,7 +824,9 @@ def _finalize_skill_result(
                         commission.last_tool_results = commission.last_tool_results[
                             -20:
                         ]
-                if ctx.runtime_task_id and not ctx.active_tool_call_id:
+                # 中间件路径会设 active_tool_call_id 并由 finish_call 记 AgentStep；
+                # 无论是否已有 call_id，都必须把发现结果写入检查点证据（此前因此漏账）。
+                if ctx.runtime_task_id:
                     try:
                         from orchestrator_integration.agent_runtime import (
                             record_step_result,
@@ -842,14 +844,16 @@ def _finalize_skill_result(
                                 if isinstance(compact, str)
                                 else str(compact)[:500]
                             )
-                            record_step_result(
-                                task,
-                                tool_name=skill_name or "execute_skill_script",
-                                tool_input={"command": (command or "")[:500]},
-                                structured=tr.to_dict(),
-                                summary=step_summary,
-                                stage_id=ctx.current_stage or "",
-                            )
+                            # 避免与 RuntimeProgressMiddleware.finish_call 双重写 AgentStep
+                            if not ctx.active_tool_call_id:
+                                record_step_result(
+                                    task,
+                                    tool_name=skill_name or "execute_skill_script",
+                                    tool_input={"command": (command or "")[:500]},
+                                    structured=tr.to_dict(),
+                                    summary=step_summary,
+                                    stage_id=ctx.current_stage or "",
+                                )
                             # 绑定本次 execution_id/record_id 到 facts（禁止后续串用最新记录）
                             raw_text = (
                                 compact if isinstance(compact, str) else str(compact)
