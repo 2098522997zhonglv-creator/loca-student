@@ -4180,6 +4180,9 @@ class AgentLoopStreamAPIView(View):
                                                         "no_business_progress_threshold",
                                                         "fetch_conditions_stall",
                                                         "identical_failure_cap",
+                                                        "no_evidence_progress",
+                                                        "same_call_no_evidence",
+                                                        "no_progress_wall_clock",
                                                     }
                                                     or str(
                                                         getattr(

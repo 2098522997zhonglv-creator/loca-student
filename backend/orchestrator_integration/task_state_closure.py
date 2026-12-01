@@ -314,6 +314,15 @@ def public_progress_view(task) -> Dict[str, Any]:
     elif wait_kind == "same_stage_no_progress":
         wait_label = "同阶段无迁移已停工具"
         label = wait_label
+    elif wait_kind == "same_call_no_evidence":
+        wait_label = "相同调用无新证据（已终止）"
+        label = wait_label
+    elif wait_kind == "no_progress_wall_clock":
+        wait_label = "无证据进展超时（已终止）"
+        label = wait_label
+    elif wait_kind == "no_evidence_progress":
+        wait_label = "无证据进展看门狗（已终止）"
+        label = wait_label
     elif wait_kind in {"action_not_allowed", "action_denied"}:
         wait_label = "动作未授权（能力预检未通过）"
         label = wait_label
@@ -466,6 +475,12 @@ def public_progress_view(task) -> Dict[str, Any]:
         "runtime_instance_id": str(
             (loop_guard or {}).get("runtime_instance_id") or ""
         ),
+        "same_call_no_evidence": dict(facts.get("same_call_no_evidence") or {}),
+        "no_progress_wall_seconds": int(facts.get("no_progress_wall_seconds") or 0),
+        "last_evidence_progress_at": str(
+            facts.get("last_evidence_progress_at") or ""
+        ),
+        "last_evidence_signature": str(facts.get("last_evidence_signature") or ""),
         "no_progress_threshold": int(
             (loop_guard or {}).get("no_progress_tool_threshold") or 0
         ),
