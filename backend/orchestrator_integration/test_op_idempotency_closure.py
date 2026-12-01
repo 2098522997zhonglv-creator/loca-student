@@ -55,6 +55,8 @@ class SummarizeExcludesEmptyWhenCasesPresent(SimpleTestCase):
             ),
             command="--action get_testcases --module_id 35",
             stage_id="query_cases",
+            tool_succeeded=True,
+            operation_id="list-op-exclusive",
         )
         # UI 空查询不得抹掉列表用例口径
         facts = absorb_discovery_into_facts(
@@ -114,8 +116,12 @@ class ReadonlyThreeCheckpointPlanTests(SimpleTestCase):
             auth_scope=scope,
         )
         ids = [n.node_id for n in plan.nodes]
-        self.assertEqual(ids[:3], ["kb_rules", "query_modules", "query_cases"])
+        # 业务三步与用户步骤对齐；知识库检索不计业务验收节点
+        self.assertEqual(
+            ids[:3], ["query_modules", "query_case_list", "query_case_detail"]
+        )
         self.assertEqual(plan.estimated_nodes, 3)
+        self.assertNotIn("kb_rules", ids)
         self.assertNotIn("run_or_browser", ids)
         self.assertNotIn("verify_readonly", ids)
 
@@ -198,6 +204,7 @@ class DetailFailureKeepsCheckpointOpen(SimpleTestCase):
             command="--action get_testcases --module_id 35",
             stage_id="query_cases",
             tool_succeeded=True,
+            operation_id="list-op-detail-fail",
         )
         self.assertEqual(
             (facts.get("structured_results") or {}).get("first_case_id"),
@@ -298,11 +305,15 @@ class QueryModulesAcceptanceTests(SimpleTestCase):
             "query_modules",
             ['{"module_id":35,"module_name":"常规品"}'],
             facts={
-                "discovery_evidence": {"module_ids": [35]},
+                "discovery_evidence": {
+                    "module_ids": [35],
+                    "modules_operation_id": "mod-op-35",
+                },
                 "query_context": {"project_id": 1, "module_id": 35},
             },
         )
         self.assertTrue(v.get("ok"), msg=v)
+        self.assertEqual(v.get("modules_operation_id"), "mod-op-35")
 
 
 class ResumeHintOpLevelTests(SimpleTestCase):
@@ -357,6 +368,7 @@ class PublicProgressUsesStructuredResults(SimpleTestCase):
                 "case_ids": [584, 585],
                 "list_case_ids": [584, 585],
                 "list_query_ok": True,
+                "list_operation_id": "list-op-progress",
                 "first_case_id": 584,
                 "detail_reads": [],
                 "screenshot_paths": [{"path": "/x.png", "exists": False}],
@@ -367,14 +379,26 @@ class PublicProgressUsesStructuredResults(SimpleTestCase):
                 "case_ids": [584, 585],
                 "first_case_id": 584,
                 "list_query_ok": True,
+                "list_operation_id": "list-op-progress",
                 "detail_read_count": 0,
                 "screenshot_confirmed": 0,
                 "screenshot_unconfirmed_refs": 1,
+                "checkpoint_expected": ["query_modules", "query_cases"],
+                "checkpoint_missing_evidence": ["query_modules", "query_cases"],
+                "checkpoint_passed": 0,
+                "checkpoint_total": 2,
+                "checkpoint_all_passed": False,
             },
             "checkpoint_evidence": {
                 "kb_rules": {"status": "passed"},
                 "query_modules": {"status": "pending"},
                 "query_cases": {"status": "pending"},
+            },
+            "task_plan": {
+                "nodes": [
+                    {"node_id": "query_modules"},
+                    {"node_id": "query_cases"},
+                ]
             },
         }
         view = public_progress_view(task)

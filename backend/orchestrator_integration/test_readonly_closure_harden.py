@@ -31,6 +31,7 @@ class ParentChildAffiliationTests(SimpleTestCase):
             command="--action get_testcases --module_id 35 --project_id 1",
             stage_id="query_cases",
             tool_succeeded=True,
+            operation_id="list-op-affil",
         )
         struct = facts.get("structured_results") or {}
         self.assertEqual(struct.get("first_case_id"), 603)
@@ -54,25 +55,32 @@ class ParentChildAffiliationTests(SimpleTestCase):
             [],
         )
 
-        # 584 成功但归属 36 ≠ 查询 35 → data_conflict；列表顺序保持
+        # 584 详情 module=36 与查询 module=35 不一致，但与列表声明一致 → soft 父子口径
         facts = absorb_discovery_into_facts(
             facts,
             json.dumps(
-                {"status": "success", "case_id": 584, "module_id": 36, "steps": [1]}
+                {
+                    "status": "success",
+                    "case_id": 584,
+                    "module_id": 36,
+                    "steps": [{"n": 1}],
+                    "expected_result": "ok",
+                }
             ),
             command="--action get_testcase_detail --case_id 584",
             stage_id="query_cases",
             tool_succeeded=True,
+            operation_id="detail-op-affil",
         )
-        self.assertTrue(facts.get("data_conflict"))
+        self.assertFalse(facts.get("data_conflict"))
+        disc = facts.get("discovery_evidence") or {}
+        self.assertTrue(disc.get("scope_includes_descendants"))
         struct2 = facts.get("structured_results") or {}
         self.assertEqual(struct2.get("first_case_id"), 603)
         self.assertEqual(struct2.get("case_count"), 3)
-        self.assertFalse(struct2.get("checkpoint_all_passed"))
         summary = summarize_discovery_evidence(facts)
         self.assertIn("首条用例 ID 603", summary["text"])
         self.assertIn("用例 3 条", summary["text"])
-        self.assertIn("未全通过", summary["text"])
 
 
 class ConflictDoesNotPassCheckpoint(SimpleTestCase):
@@ -145,14 +153,17 @@ class ProgressNeverAllPassWhenBlocked(SimpleTestCase):
                 "list_case_ids": list(range(584, 604)),
                 "case_ids": list(range(584, 604)),
                 "list_query_ok": True,
+                "list_operation_id": "list-op-blocked-view",
                 "first_case_id": 603,
                 "module_ids": [35],
+                "modules_operation_id": "mod-op-blocked-view",
             },
             "structured_results": {
                 "case_count": 20,
                 "case_ids": list(range(584, 604)),
                 "first_case_id": 603,
                 "list_query_ok": True,
+                "list_operation_id": "list-op-blocked-view",
                 "checkpoint_passed": 2,
                 "checkpoint_blocked": 1,
                 "checkpoint_total": 3,
@@ -163,6 +174,12 @@ class ProgressNeverAllPassWhenBlocked(SimpleTestCase):
                 "kb_rules": {"status": "passed"},
                 "query_modules": {"status": "passed"},
                 "query_cases": {"status": "blocked"},
+            },
+            "task_plan": {
+                "nodes": [
+                    {"node_id": "query_modules"},
+                    {"node_id": "query_cases"},
+                ]
             },
         }
         view = public_progress_view(task)

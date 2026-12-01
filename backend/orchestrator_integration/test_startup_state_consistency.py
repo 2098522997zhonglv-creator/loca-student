@@ -46,8 +46,10 @@ class CheckpointEvidenceRequiredTests(SimpleTestCase):
         facts = sync_structured_results(facts)
         struct = facts["structured_results"]
         self.assertFalse(struct.get("checkpoint_all_passed"))
-        self.assertIn("kb_rules", struct.get("checkpoint_missing_evidence") or [])
+        # kb_rules 不计业务验收；业务缺证据落在 query_cases
+        self.assertNotIn("kb_rules", struct.get("checkpoint_expected") or [])
         self.assertIn("query_cases", struct.get("checkpoint_missing_evidence") or [])
+        self.assertIn("query_modules", struct.get("checkpoint_expected") or [])
 
         task = MagicMock()
         task.status = "running"

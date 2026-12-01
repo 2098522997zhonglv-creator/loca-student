@@ -147,7 +147,7 @@ class DetailFieldsAbsorbTests(SimpleTestCase):
         )
         fields = (facts.get("discovery_evidence") or {}).get("detail_fields") or {}
         self.assertFalse(fields.get("complete"))
-        ckpt = (facts.get("checkpoint_evidence") or {}).get("query_cases") or {}
+        ckpt = (facts.get("checkpoint_evidence") or {}).get("query_case_detail") or {}
         self.assertEqual(ckpt.get("status"), "pending")
 
     def test_detail_with_steps_and_expected_passes(self):
@@ -159,6 +159,7 @@ class DetailFieldsAbsorbTests(SimpleTestCase):
             "discovery_evidence": {
                 "list_query_ok": True,
                 "list_case_ids": [80],
+                "list_operation_id": "list-op-detail-fields",
             }
         }
         facts = absorb_discovery_into_facts(
@@ -174,5 +175,8 @@ class DetailFieldsAbsorbTests(SimpleTestCase):
         )
         fields = (facts.get("discovery_evidence") or {}).get("detail_fields") or {}
         self.assertTrue(fields.get("complete"))
-        ckpt = (facts.get("checkpoint_evidence") or {}).get("query_cases") or {}
+        ckpt = (facts.get("checkpoint_evidence") or {}).get("query_case_detail") or {}
         self.assertEqual(ckpt.get("status"), "passed")
+        # 旧合并节点兼容
+        ckpt_legacy = (facts.get("checkpoint_evidence") or {}).get("query_cases") or {}
+        self.assertEqual(ckpt_legacy.get("status"), "passed")

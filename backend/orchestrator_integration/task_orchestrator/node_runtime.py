@@ -350,7 +350,7 @@ def orch_node_acceptance(
             or "execute_testcase" in (auth.get("deny_actions") or [])
         ):
             return True
-        # 任务计划含 kb_rules / verify_ui_coverage 也视为只读三段
+        # 任务计划含只读业务三步 / verify_ui_coverage 也视为只读
         plan = fx.get("task_plan") if isinstance(fx.get("task_plan"), dict) else {}
         nodes = plan.get("nodes") if isinstance(plan.get("nodes"), list) else []
         nids = {
@@ -363,6 +363,9 @@ def orch_node_acceptance(
             & {
                 "kb_rules",
                 "query_modules",
+                "query_case_list",
+                "query_case_detail",
+                "query_cases",
                 "verify_ui_coverage",
                 "verify_readonly",
             }
@@ -379,6 +382,8 @@ def orch_node_acceptance(
         and sid
         not in {
             "query_cases",
+            "query_case_list",
+            "query_case_detail",
             "fetch_conditions",
             "kb_rules",
             "query_modules",
@@ -514,28 +519,161 @@ def orch_node_acceptance(
                 joined or "",
             )
         )
-        if has_mod:
+        mop = (
+            (disc or {}).get("modules_operation_id")
+            if isinstance(disc, dict)
+            else ""
+        ) or (
+            (struct or {}).get("modules_operation_id")
+            if isinstance(struct, dict)
+            else ""
+        )
+        if has_mod and mop:
             return {
                 "ok": True,
                 "reason": "modules_bound",
                 "stage_id": sid,
                 "ids": ids,
-                "modules_operation_id": (
-                    (disc or {}).get("modules_operation_id")
-                    if isinstance(disc, dict)
-                    else ""
-                )
-                or (
-                    (struct or {}).get("modules_operation_id")
-                    if isinstance(struct, dict)
-                    else ""
-                ),
+                "modules_operation_id": mop,
+            }
+        if has_mod and not mop:
+            return {
+                "ok": False,
+                "reason": "modules_missing_operation_id",
+                "stage_id": sid,
+                "ids": ids,
+                "hint": "模块数无 modules_operation_id，不得宣称完成",
             }
         return {
             "ok": False,
             "reason": "modules_incomplete",
             "stage_id": sid,
             "ids": ids,
+        }
+
+    if sid in {"query_case_list"}:
+        disc = (
+            (facts or {}).get("discovery_evidence")
+            if isinstance(facts, dict)
+            else {}
+        )
+        struct = (
+            (facts or {}).get("structured_results")
+            if isinstance(facts, dict)
+            else {}
+        )
+        list_ok = bool(
+            (
+                isinstance(disc, dict)
+                and disc.get("list_query_ok")
+                and disc.get("list_case_ids")
+                and disc.get("list_operation_id")
+            )
+            or (
+                isinstance(struct, dict)
+                and struct.get("list_query_ok")
+                and struct.get("case_ids")
+                and struct.get("list_operation_id")
+            )
+        )
+        if list_ok:
+            return {
+                "ok": True,
+                "reason": "readonly_list_ok",
+                "stage_id": sid,
+                "ids": ids,
+                "list_operation_id": (
+                    (disc or {}).get("list_operation_id")
+                    if isinstance(disc, dict)
+                    else ""
+                )
+                or (
+                    (struct or {}).get("list_operation_id")
+                    if isinstance(struct, dict)
+                    else ""
+                ),
+            }
+        if isinstance(disc, dict) and disc.get("list_query_failed"):
+            return {
+                "ok": False,
+                "reason": "list_query_failed",
+                "stage_id": sid,
+                "ids": ids,
+            }
+        return {
+            "ok": False,
+            "reason": "readonly_list_required",
+            "stage_id": sid,
+            "ids": ids,
+            "hint": "缺少成功用例列表（含 list_operation_id）",
+        }
+
+    if sid in {"query_case_detail"}:
+        disc = (
+            (facts or {}).get("discovery_evidence")
+            if isinstance(facts, dict)
+            else {}
+        )
+        struct = (
+            (facts or {}).get("structured_results")
+            if isinstance(facts, dict)
+            else {}
+        )
+        detail_reads = list((disc or {}).get("detail_reads") or []) if isinstance(disc, dict) else []
+        detail_ops = list(
+            (disc or {}).get("detail_operation_ids")
+            or (struct or {}).get("detail_operation_ids")
+            or []
+        )
+        detail_fields = (
+            (disc or {}).get("detail_fields")
+            if isinstance(disc, dict)
+            else None
+        ) or (
+            (struct or {}).get("detail_fields")
+            if isinstance(struct, dict)
+            else None
+        ) or {}
+        hard_conflict = (
+            isinstance(conflict, dict)
+            and conflict.get("conflicts")
+            and not conflict.get("soft")
+        )
+        if hard_conflict:
+            return {
+                "ok": False,
+                "reason": "readonly_list_detail_conflict",
+                "stage_id": sid,
+                "ids": ids,
+                "conflict": conflict,
+                "hint": "详情归属硬冲突，检查点未完成",
+            }
+        if not detail_reads or not detail_ops:
+            return {
+                "ok": False,
+                "reason": "readonly_detail_required",
+                "stage_id": sid,
+                "ids": ids,
+                "hint": "详情须有 operation_id 与 case 读取记录，禁止仅写「已核详情」",
+            }
+        if isinstance(detail_fields, dict) and detail_fields.get("complete") is False:
+            return {
+                "ok": False,
+                "reason": "readonly_detail_fields_incomplete",
+                "stage_id": sid,
+                "ids": ids,
+                "detail_fields": detail_fields,
+                "hint": (
+                    "详情缺字段: "
+                    + ",".join(detail_fields.get("missing") or ["步骤/预期结果"])
+                ),
+            }
+        return {
+            "ok": True,
+            "reason": "readonly_detail_ok",
+            "stage_id": sid,
+            "ids": ids,
+            "detail_operation_ids": detail_ops[:10],
         }
 
     if sid in {"query_cases"}:

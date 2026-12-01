@@ -74,18 +74,51 @@ def incomplete_checkpoints(task) -> Dict[str, Any]:
         for s in stages
         if isinstance(s, dict) and s.get("stage_id")
     ]
-    # 与编排计划节点对齐（只读三段等）
-    plan = facts.get("task_plan") if isinstance(facts.get("task_plan"), dict) else {}
-    plan_nodes = plan.get("nodes") if isinstance(plan.get("nodes"), list) else []
-    for n in plan_nodes:
-        if not isinstance(n, dict):
-            continue
-        nid = str(n.get("node_id") or "").strip()
-        if nid and nid not in stage_ids and nid not in {
-            "cleanup_data",
-            "assert_and_deliver",
-        }:
-            stage_ids.append(nid)
+    # 与编排计划业务节点对齐（KB/清理/断言不计业务验收）
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            business_checkpoint_ids_from_facts,
+            is_business_checkpoint_stage,
+            sync_structured_results,
+        )
+
+        biz_ids = business_checkpoint_ids_from_facts(facts)
+        if biz_ids:
+            stage_ids = list(biz_ids)
+        else:
+            stage_ids = [
+                sid for sid in stage_ids if is_business_checkpoint_stage(sid)
+            ]
+            plan = (
+                facts.get("task_plan")
+                if isinstance(facts.get("task_plan"), dict)
+                else {}
+            )
+            for n in plan.get("nodes") or []:
+                if not isinstance(n, dict):
+                    continue
+                nid = str(n.get("node_id") or "").strip()
+                if (
+                    nid
+                    and is_business_checkpoint_stage(nid)
+                    and nid not in stage_ids
+                ):
+                    stage_ids.append(nid)
+        # 单源台账：同步 structured_results 后再读 missing/passed
+        facts = sync_structured_results(facts)
+        setattr(task, "facts", facts)
+    except Exception:
+        plan = facts.get("task_plan") if isinstance(facts.get("task_plan"), dict) else {}
+        for n in plan.get("nodes") or []:
+            if not isinstance(n, dict):
+                continue
+            nid = str(n.get("node_id") or "").strip()
+            if nid and nid not in stage_ids and nid not in {
+                "cleanup_data",
+                "assert_and_deliver",
+                "kb_rules",
+            }:
+                stage_ids.append(nid)
     remaining_stages = [sid for sid in stage_ids if sid and sid not in done_ids]
     incomplete = False
     reasons: List[str] = []
@@ -97,7 +130,7 @@ def incomplete_checkpoints(task) -> Dict[str, Any]:
         reasons.append(
             "未完成阶段: " + ",".join(remaining_stages[:8])
         )
-    # 证据账本：缺证据或非 passed 不得算完成（禁止卡显示 3/3 通过）
+    # 证据账本：与 structured_results 同源（禁止卡显示 3/3 却 missing_evidence）
     ledger = (
         facts.get("checkpoint_evidence")
         if isinstance(facts.get("checkpoint_evidence"), dict)
@@ -108,32 +141,36 @@ def incomplete_checkpoints(task) -> Dict[str, Any]:
         if isinstance(facts.get("structured_results"), dict)
         else {}
     )
-    missing_evidence: List[str] = []
-    for sid in stage_ids:
-        if not sid:
-            continue
-        entry = ledger.get(sid) if isinstance(ledger.get(sid), dict) else None
-        if not entry or entry.get("status") != "passed":
-            missing_evidence.append(sid)
-            continue
-        ev = entry.get("evidence") if isinstance(entry.get("evidence"), dict) else {}
-        has_ref = bool(
-            ev.get("operation_id")
-            or ev.get("object_id")
-            or ev.get("list_operation_id")
-            or ev.get("modules_operation_id")
-            or ev.get("detail_operation_ids")
-            or ev.get("summary")
-            or ev.get("ids")
-        )
-        if not has_ref:
-            missing_evidence.append(sid)
+    missing_evidence: List[str] = list(
+        struct.get("checkpoint_missing_evidence") or []
+    )
+    if not missing_evidence:
+        for sid in stage_ids:
+            if not sid:
+                continue
+            entry = ledger.get(sid) if isinstance(ledger.get(sid), dict) else None
+            if not entry or entry.get("status") != "passed":
+                missing_evidence.append(sid)
+                continue
+            ev = entry.get("evidence") if isinstance(entry.get("evidence"), dict) else {}
+            has_ref = bool(
+                ev.get("operation_id")
+                or ev.get("object_id")
+                or ev.get("list_operation_id")
+                or ev.get("modules_operation_id")
+                or ev.get("detail_operation_ids")
+                or ev.get("ids")
+            )
+            if not has_ref:
+                missing_evidence.append(sid)
     if missing_evidence:
         incomplete = True
         reasons.append(
             "缺少检查点证据: " + ",".join(missing_evidence[:8])
         )
-    if struct.get("checkpoint_all_passed") is False and expected > 0:
+    if struct.get("checkpoint_all_passed") is False and (
+        expected > 0 or stage_ids
+    ):
         incomplete = True
         if "证据未全通过" not in "；".join(reasons):
             reasons.append("证据未全通过")
@@ -146,6 +183,12 @@ def incomplete_checkpoints(task) -> Dict[str, Any]:
         "remaining_stages": remaining_stages,
         "missing_evidence_stages": missing_evidence,
         "budget": snap,
+        "business_checkpoint_ids": stage_ids,
+        "checkpoint_passed": int(struct.get("checkpoint_passed") or 0),
+        "checkpoint_total": int(
+            struct.get("checkpoint_total") or len(stage_ids) or 0
+        ),
+        "checkpoint_all_passed": bool(struct.get("checkpoint_all_passed")),
     }
 
 
@@ -344,7 +387,15 @@ def public_progress_view(task) -> Dict[str, Any]:
                 else f"{snap['used_tool_actions']}/-"
             ),
             "is_prep_only": phase == "tool_prep",
-            # 口径：budget.used = 计入预算的工具动作；ledger = 分类台账条数
+            # 口径分离：业务工具调用 vs 模型/Skill 事件
+            "business_tool_call_count": int(snap["used_tool_actions"] or 0),
+            "model_skill_event_count": len(
+                [
+                    x
+                    for x in (facts.get("tool_call_ledger") or [])
+                    if isinstance(x, dict)
+                ]
+            ),
             "ledger_count": len(
                 [
                     x
@@ -353,8 +404,13 @@ def public_progress_view(task) -> Dict[str, Any]:
                 ]
             ),
             "ledger_vs_budget_note": (
-                "工具调用数=预算 used；执行记录可为 UI 事件条数，二者可不一致"
+                "业务工具调用数=预算 used；"
+                "模型/Skill 事件数=tool_call_ledger 条数（含读说明/断言等），二者可不一致"
             ),
+            "count_labels": {
+                "business_tool_calls": "业务工具调用数",
+                "model_skill_events": "模型/Skill 事件数",
+            },
         },
         "remaining_stages": chk.get("remaining_stages") or [],
         "reasons": list(chk.get("reasons") or []),
