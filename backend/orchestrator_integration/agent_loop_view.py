@@ -5156,6 +5156,25 @@ class AgentLoopStreamAPIView(View):
                             budget=_biz_snap,
                         ):
                             final_response_corrected = True
+                            # 先纠正卡片台账（去掉未确认总数等），再生成纠偏终答
+                            try:
+                                from orchestrator_integration.execute_flow_guard import (
+                                    reconcile_card_facts_for_consistency,
+                                )
+
+                                if _closure_task is not None:
+                                    _facts_corr = reconcile_card_facts_for_consistency(
+                                        _facts_corr
+                                    )
+                                    _closure_task.facts = _facts_corr
+                                    try:
+                                        type(_closure_task).objects.filter(
+                                            pk=_closure_task.pk
+                                        ).update(facts=_facts_corr)
+                                    except Exception:
+                                        pass
+                            except Exception:
+                                pass
                             final_ai_text = correction_for_ledger_conflict(
                                 conflicts=_conflicts,
                                 facts=_facts_corr,
@@ -5182,8 +5201,8 @@ class AgentLoopStreamAPIView(View):
                                             "reasons": list(_conflicts)[:5]
                                             or ["最终回复与台账冲突"],
                                             "recovery": (
-                                                "以任务卡与工具台账为准；"
-                                                "修正证据后发送「继续」。"
+                                                "以纠正后的任务卡与工具台账为准；"
+                                                "截断列表/模块可在阻塞态继续补证后发送「继续」。"
                                             ),
                                             "acceptance": {
                                                 "ok": False,

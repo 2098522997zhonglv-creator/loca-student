@@ -83,23 +83,78 @@ def _start_call_once(task_id, call_id, name, args):
         "report_task_blocked",
         "assert_task_postcondition",
     }
+    # 可恢复阻塞：允许只读发现类补证（模块/列表/详情），禁止当成终态永久拒绝
+    _READONLY_RECOVERY_BLOCKERS = {
+        "report_consistency_conflict",
+        "missing_evidence",
+        "evidence_gate_failed",
+        "list_echo_truncated",
+        "modules_echo_truncated",
+        "list_total_unverified",
+    }
     if task.status in {"completed", "failed", "cancelled", "cancelling", "blocked"}:
         if name in _CLOSURE_TOOLS:
             # 允许闭环工具写库；其它动作仍拒绝
             pass
         else:
-            reason = (
-                "任务已阻塞" if task.status == "blocked" else "任务已结束或正在取消"
-            )
-            return {
-                "reject": f"{reason}，不启动新的动作。",
-                "precharged": False,
-                "reject_code": (
-                    "task_blocked"
-                    if task.status == "blocked"
-                    else "task_terminal"
-                ),
-            }
+            allow_recovery = False
+            if task.status == "blocked":
+                try:
+                    fx = dict(getattr(task, "facts", None) or {})
+                    uniq = dict(fx.get("unique_blocker") or {})
+                    code = str(
+                        uniq.get("blocker_code")
+                        or uniq.get("wait_kind")
+                        or (getattr(task, "acceptance", None) or {}).get("root_cause")
+                        or ""
+                    )
+                    disc = dict(fx.get("discovery_evidence") or {})
+                    needs_recount = bool(
+                        disc.get("list_echo_truncated")
+                        or disc.get("modules_echo_truncated")
+                        or disc.get("list_recount_failed")
+                        or (fx.get("structured_results") or {}).get(
+                            "checkpoint_missing_evidence"
+                        )
+                    )
+                    try:
+                        cmd_blob = _command(args)
+                    except Exception:
+                        cmd_blob = json.dumps(args or {}, ensure_ascii=False)
+                    discovery_cmd = bool(
+                        re.search(
+                            r"(?i)get_modules|get_testcases|list_testcases|"
+                            r"get_testcase_detail|get_case_detail",
+                            cmd_blob,
+                        )
+                    )
+                    if (
+                        name in {"execute_skill_script", "loca-stude"}
+                        and discovery_cmd
+                        and (
+                            code in _READONLY_RECOVERY_BLOCKERS
+                            or needs_recount
+                        )
+                    ):
+                        allow_recovery = True
+                        # 恢复为 running，允许同一任务内补证
+                        task.status = "running"
+                        task.save(update_fields=["status", "updated_at"])
+                except Exception:
+                    allow_recovery = False
+            if not allow_recovery:
+                reason = (
+                    "任务已阻塞" if task.status == "blocked" else "任务已结束或正在取消"
+                )
+                return {
+                    "reject": f"{reason}，不启动新的动作。",
+                    "precharged": False,
+                    "reject_code": (
+                        "task_blocked"
+                        if task.status == "blocked"
+                        else "task_terminal"
+                    ),
+                }
     latest_step = AgentStep.objects.filter(task=task).aggregate(value=Max("step_number"))["value"] or 0
     # `current_step` can lag after an interrupted write or be advanced by
     # budget accounting. The persisted ledger is authoritative for numbering.
@@ -221,8 +276,12 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
         facts.pop("last_noop_screenshot_dir_probe", None)
 
     # 无论中间件是否已设 active_tool_call_id，工具结果必须入账检查点证据
+    # 禁止对 modules/cases 做短截断二次入账（否则 20 个模块会被盖成 5）
     try:
-        from .execute_flow_guard import absorb_discovery_into_facts
+        from .execute_flow_guard import (
+            absorb_discovery_into_facts,
+            build_absorb_text_from_tool_result,
+        )
 
         cmd_bits = []
         if args.get("command"):
@@ -233,10 +292,10 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
             if isinstance(item, dict) and item.get("command"):
                 cmd_bits.append(str(item.get("command")))
         absorb_cmd = "\n".join(cmd_bits)[:800]
-        absorb_text = (
-            str(result.get("summary") or "")
-            + "\n"
-            + json.dumps(result.get("data") or {}, ensure_ascii=False)[:6000]
+        absorb_text = build_absorb_text_from_tool_result(
+            summary=str(result.get("summary") or ""),
+            data=result.get("data"),
+            command=absorb_cmd,
         )
         skill_hint = ""
         if isinstance(args.get("commands"), list) and args.get("commands"):
