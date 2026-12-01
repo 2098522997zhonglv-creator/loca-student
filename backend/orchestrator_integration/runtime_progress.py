@@ -98,7 +98,8 @@ def _start_call_once(task_id, call_id, name, args):
             pass
         else:
             allow_recovery = False
-            if task.status == "blocked":
+            # 一致性冲突等可补救码：blocked / 误入 cancelling 都允许只读补证
+            if task.status in {"blocked", "cancelling"}:
                 try:
                     fx = dict(getattr(task, "facts", None) or {})
                     uniq = dict(fx.get("unique_blocker") or {})
@@ -137,9 +138,13 @@ def _start_call_once(task_id, call_id, name, args):
                         )
                     ):
                         allow_recovery = True
-                        # 恢复为 running，允许同一任务内补证
+                        # 恢复为 running，允许同一任务内补证（避免「任务已结束或正在取消」）
                         task.status = "running"
-                        task.save(update_fields=["status", "updated_at"])
+                        fx["halt_agent_loop"] = False
+                        if fx.get("halt_agent_loop_reason") in _READONLY_RECOVERY_BLOCKERS:
+                            fx.pop("halt_agent_loop_reason", None)
+                        task.facts = fx
+                        task.save(update_fields=["status", "facts", "updated_at"])
                 except Exception:
                     allow_recovery = False
             if not allow_recovery:
@@ -279,41 +284,78 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
     # 禁止对 modules/cases 做短截断二次入账（否则 20 个模块会被盖成 5）
     try:
         from .execute_flow_guard import (
+            absorb_batch_sub_results_into_facts,
             absorb_discovery_into_facts,
             build_absorb_text_from_tool_result,
         )
 
-        cmd_bits = []
-        if args.get("command"):
-            cmd_bits.append(str(args.get("command")))
-        if args.get("script"):
-            cmd_bits.append(str(args.get("script")))
-        for item in args.get("commands") or []:
-            if isinstance(item, dict) and item.get("command"):
-                cmd_bits.append(str(item.get("command")))
-        absorb_cmd = "\n".join(cmd_bits)[:800]
-        absorb_text = build_absorb_text_from_tool_result(
-            summary=str(result.get("summary") or ""),
-            data=result.get("data"),
-            command=absorb_cmd,
-        )
-        skill_hint = ""
-        if isinstance(args.get("commands"), list) and args.get("commands"):
-            first = args["commands"][0]
-            if isinstance(first, dict):
-                skill_hint = str(first.get("skill_name") or "")
+        batch_cmds = [
+            item
+            for item in (args.get("commands") or [])
+            if isinstance(item, dict)
+        ]
+        already_batched = bool(facts.get("batch_sub_results")) and bool(batch_cmds)
         if not facts.get("goal"):
             facts["goal"] = str(getattr(task, "goal", "") or "")
-        facts = absorb_discovery_into_facts(
-            facts,
-            absorb_text,
-            skill_name=skill_hint or name or "",
-            command=absorb_cmd,
-            stage_id=str(getattr(task, "current_stage", "") or ""),
-            tool_succeeded=str(result.get("status") or "").lower()
-            in {"succeeded", "success", "ok"},
-            operation_id=str(result.get("operation_id") or call_id or ""),
-        )
+        if already_batched:
+            # 批次已在 skill_tools 按子 operation_id 入账：禁止整包重入账改写列表证据
+            facts["finish_call_absorb_skipped"] = "batch_already_absorbed"
+        elif batch_cmds and isinstance(result.get("data"), dict) and isinstance(
+            (result.get("data") or {}).get("results"), list
+        ):
+            # 有子结果清单时按子项入账，保留各自 operation_id
+            facts = absorb_batch_sub_results_into_facts(
+                facts,
+                result.get("data"),
+                stage_id=str(getattr(task, "current_stage", "") or ""),
+            )
+        else:
+            cmd_bits = []
+            if args.get("command"):
+                cmd_bits.append(str(args.get("command")))
+            if args.get("script"):
+                cmd_bits.append(str(args.get("script")))
+            for item in batch_cmds:
+                if item.get("command"):
+                    cmd_bits.append(str(item.get("command")))
+            absorb_cmd = "\n".join(cmd_bits)[:800]
+            # 混合列表+详情命令：只取主列表命令入账列表，避免详情 op 盖写列表
+            if re.search(r"(?i)get_testcases|list_testcases", absorb_cmd) and re.search(
+                r"(?i)get_testcase_detail|get_case_detail", absorb_cmd
+            ):
+                list_only = "\n".join(
+                    c
+                    for c in cmd_bits
+                    if re.search(r"(?i)get_testcases|list_testcases", c)
+                    and not re.search(r"(?i)get_testcase_detail|get_case_detail", c)
+                )
+                detail_only = "\n".join(
+                    c
+                    for c in cmd_bits
+                    if re.search(r"(?i)get_testcase_detail|get_case_detail", c)
+                )
+                absorb_cmd = list_only or absorb_cmd
+                # 详情部分留给后续；此处若仅有混合文本仍用 list_only
+                if detail_only and not list_only:
+                    absorb_cmd = detail_only
+            absorb_text = build_absorb_text_from_tool_result(
+                summary=str(result.get("summary") or ""),
+                data=result.get("data"),
+                command=absorb_cmd,
+            )
+            skill_hint = ""
+            if batch_cmds:
+                skill_hint = str(batch_cmds[0].get("skill_name") or "")
+            facts = absorb_discovery_into_facts(
+                facts,
+                absorb_text,
+                skill_name=skill_hint or name or "",
+                command=absorb_cmd,
+                stage_id=str(getattr(task, "current_stage", "") or ""),
+                tool_succeeded=str(result.get("status") or "").lower()
+                in {"succeeded", "success", "ok"},
+                operation_id=str(result.get("operation_id") or call_id or ""),
+            )
         task.facts = facts
         # 单步只读入账后同步预算：通过数=证据数=唯一检查点
         try:

@@ -242,6 +242,10 @@ def _structured_business_status(payload: Dict[str, Any]) -> Optional[str]:
         if "ok" in node and isinstance(node.get("ok"), bool):
             return "succeeded" if node.get("ok") else "failed"
         status = str(node.get("status") or "").strip().lower()
+        exec_status = str(node.get("execution_status") or "").strip().lower()
+        err_code = str(
+            node.get("error_code") or node.get("reason") or node.get("root_cause") or ""
+        ).strip().lower()
         if status in {
             "failed",
             "error",
@@ -249,6 +253,19 @@ def _structured_business_status(payload: Dict[str, Any]) -> Optional[str]:
             "business_rejected",
         }:
             return "failed"
+        # 内层 blocked / action_denied 不得被外层当成 succeeded
+        if (
+            status in {"blocked"}
+            or exec_status in {"blocked"}
+            or err_code
+            in {
+                "action_denied",
+                "action_not_allowed",
+                "waiting_skill_authorization",
+                "browser_oneshot_login_blocked",
+            }
+        ):
+            return "blocked"
         if status in {"succeeded", "success", "ok", "completed"}:
             return "succeeded"
         if status in {"cancelled", "canceled"}:
@@ -492,9 +509,48 @@ def classify_skill_output(
 
     # R01：先尊重结构化业务字段，再走文本启发式
     statuses = [_structured_business_status(d) for d in business_documents]
-    structured_status = "failed" if "failed" in statuses else (_structured_business_status(parsed) if parsed else None)
+    if "blocked" in statuses:
+        structured_status = "blocked"
+    elif "failed" in statuses:
+        structured_status = "failed"
+    else:
+        structured_status = _structured_business_status(parsed) if parsed else None
     if structured_status:
         structured_data["business_status"] = structured_status
+        structured_data["execution_status"] = structured_status
+    if structured_status == "blocked":
+        err_code = ""
+        err_msg = ""
+        if isinstance(parsed, dict):
+            nested = parsed.get("data") if isinstance(parsed.get("data"), dict) else {}
+            err_code = str(
+                parsed.get("error_code")
+                or parsed.get("reason")
+                or nested.get("error_code")
+                or ""
+            )
+            err_msg = str(
+                parsed.get("summary")
+                or parsed.get("message")
+                or nested.get("message")
+                or err_code
+                or "动作未授权/已阻塞"
+            )
+        return _with_meta(
+            ToolResult(
+                status="blocked",
+                operation_id=op_id,
+                data=structured_data,
+                error_code=err_code or "action_denied",
+                retryable=False,
+                evidence=evidence,
+                duration_ms=duration_ms,
+                exit_code=code,
+                execution_method=method,
+                summary=err_msg[:500],
+                observed_at=observed,
+            )
+        )
     if structured_status == "failed":
         parsed = next((d for d in reversed(business_documents) if _structured_business_status(d) == "failed"), parsed)
     if structured_status == "failed":

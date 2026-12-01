@@ -56,6 +56,7 @@ _ROOT_CAUSE_PRIORITY = {
     "skill_not_authorized": 100,
     "action_not_allowed": 95,
     "action_denied": 95,
+    "lookup_mapping_required": 92,
     "data_conflict": 94,
     "degraded_draft": 93,
     "draft_human_handoff": 93,
@@ -1404,20 +1405,47 @@ def preflight_stage_capabilities(
     skill_name: str = "",
     command: str = "",
 ) -> Dict[str, Any]:
-    """阶段入口能力/授权预检：缺能力尽早 blocked，避免烧多轮工具。"""
+    """阶段入口能力/授权预检：缺能力尽早 blocked，避免烧多轮工具。
+
+    只读任务：任意阶段只要命令推断含 login/写动作，调用前即拦截。
+    """
     if task is None:
         return {"ok": True}
     stage = str(stage_id or getattr(task, "current_stage", "") or "")
-    if stage not in {"run_or_browser", "check_executable", "execute", "execute_testcase"}:
-        return {"ok": True}
     facts = _facts(task)
+    auth = dict(getattr(task, "auth_scope", None) or {})
+    readonly = bool(
+        facts.get("readonly_verify")
+        or auth.get("readonly_verify")
+        or auth.get("forbid_case_execution")
+        or "login" in {str(a) for a in (auth.get("deny_actions") or []) if a}
+    )
+    browserish = (skill_name or "") in {
+        "playwright-skill",
+        "playwright-cli",
+        "browser-use",
+        "execute_skill_script",
+    } or bool(
+        re.search(r"(?i)page\.goto|login|signIn|password", command or "")
+    )
+    stage_gated = stage in {
+        "run_or_browser",
+        "check_executable",
+        "execute",
+        "execute_testcase",
+        "fetch_conditions",
+        "deliver",
+        "verify_deliver",
+    }
+    # 只读 + 浏览器/login：全阶段预检；其它仍按原阶段门控
+    if not (stage_gated or (readonly and browserish)):
+        return {"ok": True}
     if facts.get("query_outcome") in {
         "browser_fallback",
         "temp_browser_script",
         "ad_hoc_browser",
     }:
         ensure_browser_oneshot_plan(task)
-    auth = dict(getattr(task, "auth_scope", None) or {})
     allow = {str(a) for a in (auth.get("allow_actions") or []) if a}
     deny = {str(a) for a in (auth.get("deny_actions") or []) if a}
     from orchestrator_integration.action_auth import (
@@ -1426,6 +1454,9 @@ def preflight_stage_capabilities(
     )
 
     inferred = infer_actions_from_command(command or "")
+    # 显式 login 字样也纳入推断
+    if re.search(r"(?i)\blogin\b|sign[_-]?in|密码登录", command or ""):
+        inferred = set(inferred or set()) | {"login"}
     if inferred:
         verdict = check_auth_actions(
             command=command or "",
@@ -1444,9 +1475,10 @@ def preflight_stage_capabilities(
                 "root_cause": str(verdict.get("error_code") or "action_not_allowed"),
                 "reasons": [
                     str(verdict.get("message") or "动作未授权"),
-                    f"阶段 {stage} 预检失败：所需动作 {sorted(inferred)}；"
+                    f"阶段 {stage or '(any)'} 预检失败：所需动作 {sorted(inferred)}；"
                     f"allow={sorted(allow) or '∅'} deny={sorted(deny) or '∅'}。",
-                    "请在启动浏览器核验前完成能力与授权交集检查。",
+                    "请在启动浏览器核验前完成能力与授权交集检查；"
+                    "只读任务禁止 login，应改用已授权的查询/公开前站路径。",
                 ],
                 "recovery": (
                     "扩大 allow_actions 覆盖所需动作，或改写命令为已授权的只读导航；"
@@ -1454,6 +1486,39 @@ def preflight_stage_capabilities(
                 ),
                 "auth": verdict,
             }
+    # 前站查询：未建立商品映射前，拒绝盲目枚举猜测 URL
+    try:
+        from orchestrator_integration.goal_artifacts import (
+            evaluate_lookup_artifacts,
+            is_product_frontend_lookup_goal,
+        )
+
+        if is_product_frontend_lookup_goal(str(facts.get("goal") or ""), facts):
+            arts = evaluate_lookup_artifacts(
+                goal=str(facts.get("goal") or ""), facts=facts
+            )
+            guessing = bool(
+                re.search(r"(?i)page\.goto\s*\(|location\.href\s*=", command or "")
+            ) and not arts.get("complete")
+            if guessing and not arts.get("matched_ok"):
+                return {
+                    "ok": False,
+                    "block": True,
+                    "blocker_code": "lookup_mapping_required",
+                    "wait_kind": "lookup_mapping_required",
+                    "root_cause": "lookup_mapping_required",
+                    "reasons": [
+                        "跨工具查前站地址：须先确认商品与前站路径映射，再验证一个有依据的候选 URL。",
+                        f"当前 target_url_key={arts.get('target_url_key') or '?'}；"
+                        "禁止在映射未建立时枚举猜测地址或转向 login。",
+                    ],
+                    "recovery": (
+                        "从知识库/环境配置提取域名规则与 url_key 定位方式；"
+                        "仅当规则不足时用已授权只读查询精确搜索商品，再打开一个匹配的前站 URL。"
+                    ),
+                }
+    except Exception:
+        pass
     # 浏览器技能未挂载
     if (skill_name or "") in {"playwright-skill", "playwright-cli", "browser-use"}:
         live = authorized_skill_names(task)
@@ -2054,6 +2119,7 @@ def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
         "list_query_failed",
         "action_not_allowed",
         "action_denied",
+        "lookup_mapping_required",
         "data_conflict",
         "degraded_draft",
         "draft_human_handoff",

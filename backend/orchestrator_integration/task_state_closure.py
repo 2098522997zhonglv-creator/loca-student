@@ -348,7 +348,10 @@ def public_progress_view(task) -> Dict[str, Any]:
         wait_label = "知识库规则未满足检查点"
         label = wait_label
     elif wait_kind == "report_consistency_conflict":
-        wait_label = "报告与执行台账冲突（未通过）"
+        wait_label = "报告与执行台账冲突（可补证）"
+        label = wait_label
+    elif wait_kind == "lookup_mapping_required":
+        wait_label = "须先确认商品前站映射"
         label = wait_label
     elif wait_kind == "detail_read_limit":
         wait_label = "用例详情读取已达上限"
