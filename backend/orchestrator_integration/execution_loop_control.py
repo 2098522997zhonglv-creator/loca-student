@@ -58,6 +58,10 @@ _ROOT_CAUSE_PRIORITY = {
     "executor_bind_mismatch": 90,
     "project_context_drift": 88,
     "detail_read_limit": 85,
+    "list_query_failed": 86,
+    "identical_failure_cap": 84,
+    "report_consistency_conflict": 82,
+    "kb_rules_partial_or_miss": 80,
     "fetch_conditions_stall": 40,
     "browser_oneshot_exhausted": 30,
     "evidence_gate_failed": 25,
@@ -160,16 +164,34 @@ def append_tool_call_ledger(
     status: str = "",
     category: str = "",
     summary: str = "",
+    operation_id: str = "",
+    error_code: str = "",
+    retryable: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """追加可追溯的调用分类台账，供阻塞卡展示重复名与最近有效结果。"""
     out = dict(facts or {})
     ledger = list(out.get("tool_call_ledger") or [])
+    action = ""
+    params = ""
+    try:
+        from orchestrator_integration.tool_result import command_action_param_summary
+
+        meta = command_action_param_summary(command)
+        action = meta.get("action") or ""
+        params = meta.get("params") or ""
+    except Exception:
+        pass
     entry = {
         "skill_name": (skill_name or "")[:80],
         "command": (command or "")[:160],
         "status": (status or "")[:40],
         "category": category or "other",
-        "summary": (summary or "")[:160],
+        "summary": (summary or "")[:240],
+        "operation_id": (operation_id or "")[:64],
+        "error_code": (error_code or "")[:64],
+        "action": action[:80],
+        "params": params[:120],
+        "retryable": retryable,
         "at": timezone.now().isoformat(),
     }
     ledger.append(entry)
@@ -459,6 +481,8 @@ def note_tool_outcome(
     error_code: str = "",
     summary: str = "",
     advanced_stage: bool = False,
+    operation_id: str = "",
+    retryable: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """记录工具结果指纹与无进展计数；必要时返回应阻塞原因。"""
     if task is None:
@@ -483,6 +507,9 @@ def note_tool_outcome(
         status=st,
         category=category,
         summary=summary,
+        operation_id=operation_id,
+        error_code=code,
+        retryable=retryable,
     )
     # 业务阶段推进则清零无进展与同类失败 streak
     if advanced_stage:
@@ -537,8 +564,33 @@ def note_tool_outcome(
             "skill_name": skill_name,
             "error_code": code or st,
             "summary": (summary or "")[:240],
+            "operation_id": (operation_id or "")[:64],
+            "command": (command or "")[:160],
+            "retryable": retryable,
             "updated_at": timezone.now().isoformat(),
         }
+        # 用例列表连续业务拒绝：专用阻塞码，供终态与报告对齐
+        if (
+            code == "business_rejected"
+            and re.search(r"(?i)get_testcases|list_testcases", command or "")
+        ):
+            disc = dict(facts.get("discovery_evidence") or {})
+            disc["list_query_failed"] = True
+            disc["list_query_ok"] = False
+            if operation_id:
+                disc["list_failed_operation_id"] = operation_id
+            fails = list(disc.get("list_query_failures") or [])
+            fails.append(
+                {
+                    "operation_id": operation_id,
+                    "error_code": code,
+                    "summary": (summary or "")[:240],
+                    "command": (command or "")[:160],
+                    "at": timezone.now().isoformat(),
+                }
+            )
+            disc["list_query_failures"] = fails[-10:]
+            facts["discovery_evidence"] = disc
         # 超时/未知：标记必须先核对（结果未知 ≠ 已确认失败/成功）
         if st == "unknown" or code == "timeout_unknown" or _TIMEOUT_RE.search(
             summary or ""
@@ -560,20 +612,39 @@ def note_tool_outcome(
             }
         _save_facts(task, facts)
         if streak >= MAX_IDENTICAL_FAILURES:
+            list_reject = bool(
+                code == "business_rejected"
+                and re.search(r"(?i)get_testcases|list_testcases", command or "")
+            )
+            block_code = (
+                "list_query_failed" if list_reject else "identical_failure_cap"
+            )
             return {
                 "ok": False,
                 "block": True,
-                "blocker_code": "identical_failure_cap",
+                "blocker_code": block_code,
+                "wait_kind": block_code,
                 "reasons": [
                     f"同类失败已连续 {streak} 次（上限 {MAX_IDENTICAL_FAILURES}）："
                     f"skill={skill_name or '?'} code={code or st}",
-                    (summary or "")[:200],
+                    (summary or "")[:240],
+                    (
+                        f"operation_id={operation_id}"
+                        if operation_id
+                        else "缺少可核对 operation_id"
+                    ),
                 ],
                 "recovery": (
-                    "停止当前循环并记录失败原因；恢复条件："
-                    "先核对超时/选择器/环境后更换策略或缩小目标，"
-                    "再发送「继续」。禁止对同一失败原样重试。"
+                    "停止原样重试；根据错误详情调整 action/参数或授权后再「继续」。"
+                    "禁止对同一失败指纹盲目重复。"
+                    if list_reject
+                    else (
+                        "停止当前循环并记录失败原因；恢复条件："
+                        "先核对超时/选择器/环境后更换策略或缩小目标，"
+                        "再发送「继续」。禁止对同一失败原样重试。"
+                    )
                 ),
+                "tool_call_summary": summarize_tool_call_ledger(facts),
             }
     else:
         # 成功/跳过：打断同类失败链；副作用成功才算业务进展由阶段推进负责
@@ -1615,6 +1686,7 @@ def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
         "no_business_progress_threshold",
         "fetch_conditions_stall",
         "identical_failure_cap",
+        "list_query_failed",
         "action_not_allowed",
         "action_denied",
         "data_conflict",
@@ -1627,6 +1699,8 @@ def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
         "prep_stall",
         "evidence_gate_failed",
         "missing_evidence",
+        "kb_rules_partial_or_miss",
+        "report_consistency_conflict",
     }:
         try:
             facts = _facts(task)

@@ -282,6 +282,52 @@ def extract_source_url(text: str, payload: Optional[Dict[str, Any]] = None) -> s
     return m.group(1).rstrip(".,)") if m else ""
 
 
+_ACTION_RE = re.compile(r"(?i)--action\s+(\S+)")
+_PARAM_RE = re.compile(
+    r"(?i)--(project_id|module_id|case_id|testcase_id|env_id)\s+(\S+)"
+)
+
+
+def command_action_param_summary(command: str = "") -> Dict[str, str]:
+    """脱敏后的动作与关键参数摘要，供拒绝诊断与台账。"""
+    cmd = command or ""
+    action_m = _ACTION_RE.search(cmd)
+    action = (action_m.group(1) if action_m else "").strip()
+    params = {k: v for k, v in _PARAM_RE.findall(cmd)}
+    param_bit = ",".join(f"{k}={v}" for k, v in sorted(params.items()))
+    return {
+        "action": action,
+        "params": param_bit,
+        "command_preview": " ".join(cmd.split())[:160],
+    }
+
+
+def format_business_reject_summary(
+    *,
+    command: str = "",
+    err_msg: str = "",
+    operation_id: str = "",
+    retryable: bool = False,
+    raw_excerpt: str = "",
+) -> str:
+    """业务拒绝可读摘要：含 action/参数/原始错误/op_id/retryable。"""
+    meta = command_action_param_summary(command)
+    bits = ["业务拒绝，不得记为成功"]
+    if meta.get("action"):
+        bits.append(f"action={meta['action']}")
+    if meta.get("params"):
+        bits.append(f"params={meta['params']}")
+    err = (err_msg or "").strip()
+    if not err and raw_excerpt:
+        err = " ".join(raw_excerpt.split())[:160]
+    if err and err not in {"业务拒绝，不得记为成功", "业务失败，不得记为成功"}:
+        bits.append(f"error={err[:160]}")
+    if operation_id:
+        bits.append(f"operation_id={operation_id}")
+    bits.append(f"retryable={'yes' if retryable else 'no'}")
+    return "；".join(bits)[:500]
+
+
 def classify_skill_output(
     *,
     text: str,
@@ -294,6 +340,7 @@ def classify_skill_output(
     raw = (text or "").strip()
     op_id = new_operation_id()
     observed = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    _cmd_meta = command_action_param_summary(command)
     reference_text = skill_name in {"read_skill_content", "knowledge_search"} and not raw.startswith(("{", "错误:", "错误：", "Error", "Traceback", "TimeoutError"))
     if reference_text and exit_code in (None, 0):
         # Retrieved procedures contain conditions such as “ID 不存在”, failure
@@ -424,8 +471,17 @@ def classify_skill_output(
                 or parsed.get("error")
                 or nested.get("message")
                 or nested.get("error")
+                or parsed.get("error_code")
+                or nested.get("error_code")
                 or ""
             )
+        structured_data["reject_diagnostics"] = {
+            **_cmd_meta,
+            "error_message": (err_msg or "")[:240],
+            "operation_id": op_id,
+            "retryable": False,
+            "error_code": "business_rejected",
+        }
         return _with_meta(
             ToolResult(
                 status="failed",
@@ -433,11 +489,21 @@ def classify_skill_output(
                 data=structured_data,
                 error_code="business_rejected",
                 retryable=False,
-                evidence=evidence,
+                evidence={
+                    **(evidence or {}),
+                    "action": _cmd_meta.get("action") or "",
+                    "params": _cmd_meta.get("params") or "",
+                },
                 duration_ms=duration_ms,
                 exit_code=code,
                 execution_method=method,
-                summary=(err_msg or "业务失败，不得记为成功")[:500],
+                summary=format_business_reject_summary(
+                    command=command,
+                    err_msg=err_msg,
+                    operation_id=op_id,
+                    retryable=False,
+                    raw_excerpt=raw[:200],
+                ),
                 observed_at=observed,
             )
         )
@@ -496,6 +562,13 @@ def classify_skill_output(
     # R02：明确 success 时不把「已存在」当失败；文本拒绝仅作兜底
     if structured_status != "succeeded":
         if _BUSINESS_REJECT_RE.search(raw) or _EXISTS_REJECT_RE.search(raw):
+            structured_data["reject_diagnostics"] = {
+                **_cmd_meta,
+                "error_message": "文本启发式业务拒绝",
+                "operation_id": op_id,
+                "retryable": False,
+                "error_code": "business_rejected",
+            }
             return _with_meta(
                 ToolResult(
                     status="failed",
@@ -503,11 +576,21 @@ def classify_skill_output(
                     data=structured_data,
                     error_code="business_rejected",
                     retryable=False,
-                    evidence=evidence,
+                    evidence={
+                        **(evidence or {}),
+                        "action": _cmd_meta.get("action") or "",
+                        "params": _cmd_meta.get("params") or "",
+                    },
                     duration_ms=duration_ms,
                     exit_code=code,
                     execution_method=method,
-                    summary="业务拒绝，不得记为成功",
+                    summary=format_business_reject_summary(
+                        command=command,
+                        err_msg="文本启发式业务拒绝",
+                        operation_id=op_id,
+                        retryable=False,
+                        raw_excerpt=raw[:200],
+                    ),
                     observed_at=observed,
                 )
             )

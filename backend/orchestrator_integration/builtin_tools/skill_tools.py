@@ -1095,7 +1095,48 @@ def _finalize_skill_result(
                             ),
                             summary=str(tr.summary or "")[:400],
                             advanced_stage=_adv,
+                            operation_id=str(
+                                getattr(tr, "operation_id", "") or ""
+                            ),
+                            retryable=(
+                                bool(getattr(tr, "retryable", False))
+                                if hasattr(tr, "retryable")
+                                else None
+                            ),
                         )
+                        # 列表业务拒绝入账后，若 facts 已标记失败且同类达上限 → 运行时落 blocked
+                        try:
+                            _fx_list = dict(getattr(_tloop, "facts", None) or {})
+                            _disc_list = dict(
+                                _fx_list.get("discovery_evidence") or {}
+                            )
+                            _ident = dict(_fx_list.get("identical_failure") or {})
+                            if (
+                                _disc_list.get("list_query_failed")
+                                and int(_ident.get("streak") or 0)
+                                >= 2
+                                and not _outcome.get("block")
+                            ):
+                                _outcome = {
+                                    "ok": False,
+                                    "block": True,
+                                    "blocker_code": "list_query_failed",
+                                    "wait_kind": "list_query_failed",
+                                    "reasons": [
+                                        "用例列表连续业务拒绝，检查点未完成",
+                                        str(tr.summary or "")[:240],
+                                        (
+                                            f"operation_id="
+                                            f"{getattr(tr, 'operation_id', '')}"
+                                        ),
+                                    ],
+                                    "recovery": (
+                                        "停止原样重试；依据错误详情调整参数/授权后"
+                                        "再「继续」。禁止把任务卡标成已完成。"
+                                    ),
+                                }
+                        except Exception:
+                            pass
                         # 无 UI 用例浏览器回退：一次性路径计数
                         try:
                             from orchestrator_integration.execution_loop_control import (
