@@ -62,6 +62,13 @@ _EXEC_STAGES = frozenset(
         "execute_testcase",
         "persist",
         "generate_draft",
+        # 只读三检查点：阻塞后「继续」必须续接原任务，不能当僵尸 QA 开新单
+        "query_modules",
+        "query_case_list",
+        "query_case_detail",
+        "query_cases",
+        "verify_readonly",
+        "verify_ui_coverage",
     }
 )
 # A task can be durably blocked before its first executable node starts (for
@@ -81,6 +88,12 @@ _EXECUTABLE_PLAN_STAGES = frozenset(
         "execute_testcase",
         "persist",
         "generate_draft",
+        "query_modules",
+        "query_case_list",
+        "query_case_detail",
+        "query_cases",
+        "verify_readonly",
+        "verify_ui_coverage",
     }
 )
 BROWSER_ACTIONS = frozenset(
@@ -113,10 +126,36 @@ class PriorTaskContext:
         return bool(self.allow_actions & BROWSER_ACTIONS)
 
     @property
+    def is_readonly_verify(self) -> bool:
+        auth = self.auth_scope or {}
+        scope = self.task_scope or {}
+        return bool(
+            auth.get("readonly_verify")
+            or scope.get("readonly_verify")
+            or auth.get("deny_actions")
+            and "execute_testcase" in set(auth.get("deny_actions") or [])
+            and any(
+                str(s.get("stage_id") or s.get("node_id") or "")
+                in {
+                    "query_modules",
+                    "query_case_list",
+                    "query_case_detail",
+                    "query_cases",
+                    "verify_readonly",
+                }
+                for s in (self.stage_plan or [])
+                if isinstance(s, dict)
+            )
+        )
+
+    @property
     def is_executable_stage(self) -> bool:
         if self.current_stage in _EXEC_STAGES:
             return True
         if self.allow_actions:
+            return True
+        # 只读验收任务即使停在 kb_rules/assert 也要允许「继续」续接
+        if self.is_readonly_verify and self.status in _OPEN_STATUSES:
             return True
         if self.status not in {"blocked", "paused"}:
             return False

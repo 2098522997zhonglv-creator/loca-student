@@ -93,6 +93,7 @@ def deferred_execution_actually_recovered(
 _EARLY_FINAL_CLAIM = re.compile(
     r"(?:任务(?:已)?完成|已全部完成|全部检查点|交付完成|验收通过|"
     r"只读验收已完成|验收已完成|核验已完成|检查已完成|"
+    r"查询(?:已)?成功|已成功查询|查询完成|已完成查询|"
     r"最终结果|最终回复|到此结束|无需再执行|可以结束了|"
     r"completed successfully|all (?:done|complete)|mission accomplished)",
     re.I,

@@ -83,7 +83,10 @@ def incomplete_checkpoints(task) -> Dict[str, Any]:
         )
 
         biz_ids = business_checkpoint_ids_from_facts(facts)
-        if biz_ids:
+        pinned = str(facts.get("single_step_checkpoint") or "").strip()
+        if pinned:
+            stage_ids = [pinned]
+        elif biz_ids:
             stage_ids = list(biz_ids)
         else:
             stage_ids = [
@@ -120,16 +123,6 @@ def incomplete_checkpoints(task) -> Dict[str, Any]:
             }:
                 stage_ids.append(nid)
     remaining_stages = [sid for sid in stage_ids if sid and sid not in done_ids]
-    incomplete = False
-    reasons: List[str] = []
-    if expected > 0 and completed < expected:
-        incomplete = True
-        reasons.append(f"业务检查点未完成 {completed}/{expected}")
-    if len(stage_ids) > 1 and remaining_stages:
-        incomplete = True
-        reasons.append(
-            "未完成阶段: " + ",".join(remaining_stages[:8])
-        )
     # 证据账本：与 structured_results 同源（禁止卡显示 3/3 却 missing_evidence）
     ledger = (
         facts.get("checkpoint_evidence")
@@ -163,21 +156,7 @@ def incomplete_checkpoints(task) -> Dict[str, Any]:
             )
             if not has_ref:
                 missing_evidence.append(sid)
-    if missing_evidence:
-        incomplete = True
-        reasons.append(
-            "缺少检查点证据: " + ",".join(missing_evidence[:8])
-        )
-    if struct.get("checkpoint_all_passed") is False and (
-        expected > 0 or stage_ids
-    ):
-        incomplete = True
-        if "证据未全通过" not in "；".join(reasons):
-            reasons.append("证据未全通过")
-    if facts.get("data_conflict") or struct.get("data_conflict"):
-        incomplete = True
-        reasons.append("存在数据冲突，检查点不得标通过")
-    # 业务进度与证据通过数同源：用 structured_results 回写 budget
+    # 业务进度与证据通过数同源：先用 structured_results 回写 budget，再判定 incomplete
     ledger_passed = int(struct.get("checkpoint_passed") or 0)
     ledger_total = int(
         struct.get("checkpoint_total") or len(stage_ids) or 0
@@ -193,12 +172,46 @@ def incomplete_checkpoints(task) -> Dict[str, Any]:
                 "expected_business_steps": ledger_total,
                 "completed_business_steps": min(ledger_passed, ledger_total),
             }
+            expected = snap["expected_business_steps"]
+            completed = snap["completed_business_steps"]
     except Exception:
         pass
+    incomplete = False
+    reasons: List[str] = []
+    if expected > 0 and completed < expected:
+        incomplete = True
+        reasons.append(f"业务检查点未完成 {completed}/{expected}")
+    if len(stage_ids) > 1 and remaining_stages:
+        incomplete = True
+        reasons.append(
+            "未完成阶段: " + ",".join(remaining_stages[:8])
+        )
+    if missing_evidence:
+        incomplete = True
+        reasons.append(
+            "缺少检查点证据: " + ",".join(missing_evidence[:8])
+        )
+    if struct.get("checkpoint_all_passed") is False and (
+        expected > 0 or stage_ids
+    ):
+        incomplete = True
+        if "证据未全通过" not in "；".join(reasons):
+            reasons.append("证据未全通过")
+    if facts.get("data_conflict") or struct.get("data_conflict"):
+        incomplete = True
+        reasons.append("存在数据冲突，检查点不得标通过")
+    # 台账已全通过：不得因陈旧预算残留「未完成」
+    if (
+        struct.get("checkpoint_all_passed")
+        and not missing_evidence
+        and not (facts.get("data_conflict") or struct.get("data_conflict"))
+    ):
+        incomplete = False
+        reasons = [r for r in reasons if "缺" not in r and "未完成" not in r and "冲突" not in r]
     return {
         "incomplete": incomplete,
         "reasons": reasons,
-        "remaining_stages": remaining_stages,
+        "remaining_stages": remaining_stages if incomplete else [],
         "missing_evidence_stages": missing_evidence,
         "budget": snap,
         "business_checkpoint_ids": stage_ids,

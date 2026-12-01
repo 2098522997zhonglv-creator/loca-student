@@ -779,6 +779,8 @@ def evaluate_post_condition(
             {
                 "kb_rules",
                 "query_modules",
+                "query_case_list",
+                "query_case_detail",
                 "query_cases",
                 "verify_ui_coverage",
                 "verify_readonly",
@@ -800,18 +802,72 @@ def evaluate_post_condition(
             for k in ("get_testcases", "case_id", "testcase_id", "get_testcase")
         )
         if readonly_verify:
-            # 只读查询：核验业务三步台账，禁止套用「必须跑测试」门槛
+            # 只读查询：按计划期望检查点核验，禁止单步任务硬套三步
             fx = dict(facts or {})
             try:
                 from orchestrator_integration.execute_flow_guard import (
+                    business_checkpoint_ids_from_facts,
                     sync_structured_results,
                 )
 
                 fx = sync_structured_results(fx)
+                expected_ckpts = list(business_checkpoint_ids_from_facts(fx) or [])
             except Exception:
-                pass
+                expected_ckpts = []
+            if not expected_ckpts:
+                expected_ckpts = [
+                    nid
+                    for nid in (
+                        "query_modules",
+                        "query_case_list",
+                        "query_case_detail",
+                        "query_cases",
+                    )
+                    if nid in node_ids0
+                ]
             disc = dict(fx.get("discovery_evidence") or {})
             struct = dict(fx.get("structured_results") or {})
+            if not expected_ckpts:
+                expected_ckpts = list(struct.get("checkpoint_expected") or [])
+            need_modules = "query_modules" in expected_ckpts
+            need_list = bool(
+                {"query_case_list", "query_cases"} & set(expected_ckpts)
+            )
+            need_detail = bool(
+                {"query_case_detail", "query_cases"} & set(expected_ckpts)
+            )
+            # 无计划节点时不要默认三步；按已观测结果/工具调用推断本轮实际检查点
+            if not expected_ckpts:
+                if (
+                    disc.get("modules_operation_id")
+                    or struct.get("modules_operation_id")
+                    or re.search(r"(?i)get_modules\b", joined)
+                ):
+                    need_modules = True
+                    expected_ckpts.append("query_modules")
+                if (
+                    disc.get("list_operation_id")
+                    or struct.get("list_operation_id")
+                    or disc.get("list_case_ids")
+                    or re.search(r"(?i)get_testcases|list_testcases", joined)
+                ):
+                    need_list = True
+                    if "query_case_list" not in expected_ckpts:
+                        expected_ckpts.append("query_case_list")
+                if (
+                    disc.get("detail_operation_ids")
+                    or struct.get("detail_operation_ids")
+                    or disc.get("detail_reads")
+                    or disc.get("detail_fields")
+                    or re.search(
+                        r"(?i)get_testcase_detail|get_case_detail|"
+                        r"(?:--action\s+)?get_testcase(?:\s|$)",
+                        joined,
+                    )
+                ):
+                    need_detail = True
+                    if "query_case_detail" not in expected_ckpts:
+                        expected_ckpts.append("query_case_detail")
             modules_op = (
                 disc.get("modules_operation_id")
                 or struct.get("modules_operation_id")
@@ -840,22 +896,22 @@ def evaluate_post_condition(
                 or struct.get("detail_fields")
                 or {}
             )
-            if not modules_op:
+            if need_modules and not modules_op:
                 ok = False
                 reasons.append(
                     "只读验收未通过：缺少 modules_operation_id"
                 )
-            if not list_ok:
+            if need_list and not list_ok:
                 ok = False
                 reasons.append(
                     "只读验收未通过：缺少成功用例列表（含可核对 operation_id）"
                 )
-            if not detail_reads or not detail_ops:
+            if need_detail and (not detail_reads or not detail_ops):
                 ok = False
                 reasons.append(
                     "只读验收未通过：缺少成功用例详情读取（含 detail_operation_id）"
                 )
-            elif detail_fields.get("complete") is False:
+            elif need_detail and detail_fields.get("complete") is False:
                 ok = False
                 missing = []
                 if not detail_fields.get("has_steps"):
@@ -870,7 +926,7 @@ def evaluate_post_condition(
             if fx.get("data_conflict") or struct.get("data_conflict"):
                 ok = False
                 reasons.append("只读验收未通过：列表与详情归属冲突")
-            if struct.get("checkpoint_all_passed") is not True:
+            if expected_ckpts and struct.get("checkpoint_all_passed") is not True:
                 ok = False
                 missing_ev = list(struct.get("checkpoint_missing_evidence") or [])
                 reasons.append(
@@ -881,8 +937,19 @@ def evaluate_post_condition(
                         else ""
                     )
                 )
+            if expected_ckpts and not (
+                (need_modules and modules_op)
+                or (need_list and list_ok)
+                or (need_detail and detail_ops)
+                or struct.get("checkpoint_all_passed")
+            ):
+                # 期望检查点存在但无一入账：禁止空完成
+                ok = False
+                if "真实结果未入账，不得标完成" not in reasons:
+                    reasons.append("真实结果未入账，不得标完成")
             extra["readonly_verify"] = True
             extra["readonly_checks"] = {
+                "expected_checkpoints": expected_ckpts[:10],
                 "modules_operation_id": modules_op,
                 "list_ok": list_ok,
                 "detail_reads": detail_reads[:10],
