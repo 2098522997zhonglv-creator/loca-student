@@ -193,8 +193,53 @@ def build_resume_plan(task) -> Dict[str, Any]:
                 "uncertain_steps": uncertain,
                 "remaining_stages": remaining_stages,
                 "side_effect_idempotency_keys": side_effect_keys,
+                "frozen_query_target": _frozen_query_target_from_task(task),
             }
         ),
+        "frozen_query_target": _frozen_query_target_from_task(task),
+    }
+
+
+def _frozen_query_target_from_task(task) -> Dict[str, Any]:
+    """续跑时锁定原 project/module/case 与已成功 operation_id。"""
+    facts = dict(getattr(task, "facts", None) or {})
+    ctx = dict(facts.get("query_context") or {})
+    disc = dict(facts.get("discovery_evidence") or {})
+    struct = dict(facts.get("structured_results") or {})
+    module_id = (
+        ctx.get("frozen_module_id")
+        or ctx.get("module_id")
+        or disc.get("list_module_id")
+        or struct.get("list_module_id")
+    )
+    project_id = (
+        ctx.get("frozen_project_id")
+        or ctx.get("project_id")
+        or disc.get("list_project_id")
+        or disc.get("modules_project_id")
+        or struct.get("list_project_id")
+    )
+    first_case = (
+        ctx.get("first_case_id")
+        or disc.get("first_case_id")
+        or struct.get("first_case_id")
+    )
+    return {
+        "project_id": project_id,
+        "module_id": module_id,
+        "first_case_id": first_case,
+        "modules_operation_id": disc.get("modules_operation_id")
+        or struct.get("modules_operation_id")
+        or "",
+        "list_operation_id": disc.get("list_operation_id")
+        or struct.get("list_operation_id")
+        or "",
+        "detail_operation_ids": list(
+            disc.get("detail_operation_ids")
+            or struct.get("detail_operation_ids")
+            or []
+        )[:10],
+        "public_task_id": str(getattr(task, "public_task_id", "") or ""),
     }
 
 
@@ -215,6 +260,34 @@ def format_resume_plan_hint(plan: Dict[str, Any]) -> str:
         "- 只读操作按种类幂等：列表查询 ≠ 详情查询 ≠ 截图读取；"
         "同一 case_id 出现在列表中，不能当作已完成详情/截图而跳过。"
     )
+    frozen = plan.get("frozen_query_target") or {}
+    if frozen:
+        bits = []
+        if frozen.get("project_id") is not None:
+            bits.append(f"project_id={frozen.get('project_id')}")
+        if frozen.get("module_id") is not None:
+            bits.append(f"module_id={frozen.get('module_id')}")
+        if frozen.get("first_case_id") is not None:
+            bits.append(f"first_case_id={frozen.get('first_case_id')}")
+        if bits:
+            lines.append(
+                "- 必须续接原查询目标（禁止静默改换）：" + "，".join(bits)
+            )
+        ops = []
+        if frozen.get("modules_operation_id"):
+            ops.append(f"modules_op={frozen.get('modules_operation_id')}")
+        if frozen.get("list_operation_id"):
+            ops.append(f"list_op={frozen.get('list_operation_id')}")
+        if frozen.get("detail_operation_ids"):
+            ops.append(
+                "detail_ops="
+                + ",".join(str(x) for x in (frozen.get("detail_operation_ids") or [])[:4])
+            )
+        if ops:
+            lines.append("- 已有证据 operation_id 必须沿用：" + "；".join(ops))
+        lines.append(
+            "- 「继续」= 同一 task_id / 同一检查点账本；禁止重新规划换 module。"
+        )
     uncertain = plan.get("uncertain_steps") or []
     if uncertain:
         lines.append(
