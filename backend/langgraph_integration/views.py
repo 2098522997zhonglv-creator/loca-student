@@ -58,8 +58,10 @@ def check_project_permission(user, project_id):
         # 超级用户可以访问所有项目
         if user.is_superuser:
             return project
-        # 检查用户是否是项目成员
+        # 成员或创建者（与项目列表/任务访问口径一致）
         if ProjectMember.objects.filter(project=project, user=user).exists():
+            return project
+        if getattr(project, "creator_id", None) == getattr(user, "id", None):
             return project
         return None
     except Project.DoesNotExist:

@@ -55,7 +55,8 @@ export const useProjectStore = defineStore('project', () => {
     error.value = null;
     
     try {
-      const response = await getProjectList();
+      // 下拉选择需一次拉全；默认分页 20 会导致已保存项目不可见
+      const response = await getProjectList({ page: 1, pageSize: 200 });
       
       if (response.success && response.data) {
         projectList.value = response.data;
@@ -76,13 +77,22 @@ export const useProjectStore = defineStore('project', () => {
         // 设置当前项目（如果找到了合适的项目）
         if (projectToSelect) {
           setCurrentProject(projectToSelect);
+        } else {
+          currentProject.value = null;
+          if (projectList.value.length === 0) {
+            error.value = '暂无可用项目，请先创建或加入项目后再开始会话';
+          }
         }
       } else {
         error.value = response.error || '获取项目列表失败';
+        projectList.value = [];
+        currentProject.value = null;
       }
     } catch (err) {
       console.error('获取项目列表出错:', err);
       error.value = '获取项目列表时发生错误';
+      projectList.value = [];
+      currentProject.value = null;
     } finally {
       loading.value = false;
     }

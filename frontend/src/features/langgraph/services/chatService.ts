@@ -531,16 +531,22 @@ export async function sendChatMessageStream(
       console.log('[ChatService] Stream aborted by user');
       if (sessionId && activeStreams.value[sessionId]) {
         activeStreams.value[sessionId].isComplete = true;
+        activeStreams.value[sessionId].liveGeneration = false;
         // 不设置 error，避免显示错误提示
       }
       return;
     }
 
-    // 真正的错误
+    // 真正的错误：结束生成态，避免停在「生成中 / 0%」
     console.error('Stream error:', error);
     if (sessionId && activeStreams.value[sessionId]) {
-      activeStreams.value[sessionId].error = error.message || '流式请求失败';
-      activeStreams.value[sessionId].isComplete = true;
+      const stream = activeStreams.value[sessionId];
+      stream.error = error.message || '流式请求失败';
+      stream.isComplete = true;
+      stream.liveGeneration = false;
+      if (!HARD_TASK_STATUSES.has(stream.taskStatus || '')) {
+        stream.taskStatus = 'blocked';
+      }
     }
     if (onError) {
       const err = error instanceof Error ? error : new Error(error?.message || '流式请求失败');
@@ -1037,11 +1043,27 @@ export async function sendChatMessageStream(
             const stream = activeStreams.value[streamSessionId];
             // ✅ 标记传输完成；RC09：不覆盖 cancelled/blocked 等业务终态
             stream.isComplete = true;
+            stream.liveGeneration = false;
             demoteEnglishNarrationIfNeeded(stream, formatStreamTime());
             applyBusinessTaskStatus(
               stream,
               String(parsed.task_status || parsed.status || '')
             );
+            // complete 若只带 finished/空态且业务未完成，固化为 blocked，避免卡停在执行中
+            const biz = String(parsed.task_status || parsed.status || '').trim();
+            if (
+              (!biz || biz === 'finished' || biz === 'running') &&
+              !HARD_TASK_STATUSES.has(stream.taskStatus || '')
+            ) {
+              const bp = stream.effectiveConfig?.business_progress as
+                | { completed?: number; expected?: number }
+                | undefined;
+              const done = Number(bp?.completed ?? 0);
+              const exp = Number(bp?.expected ?? 0);
+              if (exp > 0 && done < exp) {
+                stream.taskStatus = 'blocked';
+              }
+            }
             if (parsed.acceptance) {
               stream.acceptance = parsed.acceptance as Record<string, unknown>;
             }
