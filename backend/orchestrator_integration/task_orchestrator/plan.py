@@ -446,55 +446,45 @@ def _build_nodes(
         )
     )
     if readonly_verify:
-        # 三段可验证检查点（与用户要求对齐，禁止压成两项）：
-        # 1 知识库检索 → 2 项目/模块查询 → 3 用例列表 + 首条详情
+        # 业务三检查点与用户步骤对齐（禁止把知识库/读说明算进业务进度）：
+        # 1 模块列表 → 2 用例列表 → 3 首条用例详情
+        # knowledge_search / read_skill_content 仅作内部准备，不计业务验收项
         return [
-            PlanNode(
-                node_id="kb_rules",
-                goal=(
-                    "检索并固化知识库操作规则/来源；"
-                    "命中后复用，禁止同条件重复检索"
-                ),
-                primary_candidates=["knowledge_search", "read_skill_content"],
-                fallback_candidates=["report_task_blocked"],
-                output_keys=["knowledge_hits", "rule_sources"],
-                completion_checks=[
-                    "已写入规则摘要与来源；无命中则明确缺资料，不得空转重复查"
-                ],
-            ),
             PlanNode(
                 node_id="query_modules",
                 goal=(
-                    "只读查询目标项目与模块标识（project_id/module_id/模块名）；"
-                    "写入 query_context 与 module_ids，供后续列表/详情对齐；"
+                    "只读查询目标项目模块列表（project_id → module_id/模块名/总数）；"
+                    "必须写入 modules_operation_id 与 module_list_total；"
                     "禁止 execute_testcase / 打开浏览器登录"
                 ),
-                depends_on=["kb_rules"],
+                depends_on=[],
                 primary_candidates=[
                     "loca-stude",
                     "ui-automation",
                     "execute_skill_script",
                     "read_skill_content",
+                    "knowledge_search",
                 ],
                 fallback_candidates=["report_task_blocked"],
                 output_keys=[
                     "module_ids",
                     "module_names",
+                    "module_list_total",
+                    "modules_operation_id",
                     "query_context",
                     "discovery_evidence",
                 ],
                 completion_checks=[
-                    "已写入至少一个 module_id 或明确空模块结果；"
-                    "与知识库目标范围一致"
+                    "已写入 modules_operation_id 与至少一个 module_id 或明确空模块；"
+                    "无 operation_id 的模块数不得宣称完成"
                 ],
             ),
             PlanNode(
-                node_id="query_cases",
+                node_id="query_case_list",
                 goal=(
-                    "只读：按已核模块拉取用例列表，再单独 get_testcase_detail "
-                    "读取列表首条（first_case_id）详情并校验归属；"
-                    "列表命中 ≠ 详情已核；详情业务失败不得记成功、不得跳过；"
-                    "禁止 execute_testcase / 打开浏览器登录"
+                    "只读：按已核模块拉取用例列表；"
+                    "写入 list_operation_id、case 总数与 first_case_id；"
+                    "列表命中 ≠ 详情已核；禁止 execute_testcase"
                 ),
                 depends_on=["query_modules"],
                 primary_candidates=[
@@ -505,18 +495,44 @@ def _build_nodes(
                 ],
                 fallback_candidates=["report_task_blocked"],
                 output_keys=[
-                    "case_ref",
-                    "testcase_id",
+                    "list_case_ids",
                     "first_case_id",
+                    "list_operation_id",
                     "discovery_evidence",
                     "query_context",
-                    "detail_reads",
                     "structured_results",
                 ],
                 completion_checks=[
-                    "列表已入账且 first_case_id 详情成功（或显式 data_conflict/"
-                    "detail_read_failed blocked）；"
+                    "成功列表已入账（含 list_operation_id 与 first_case_id）；"
                     "空列表标明未发现记录，不得冒充零覆盖"
+                ],
+            ),
+            PlanNode(
+                node_id="query_case_detail",
+                goal=(
+                    "只读：对 first_case_id 执行 get_testcase_detail；"
+                    "校验 project_id/module_id/case_id 归属，并核验步骤与预期结果字段；"
+                    "详情业务失败或硬归属冲突不得记成功；禁止 execute_testcase"
+                ),
+                depends_on=["query_case_list"],
+                primary_candidates=[
+                    "loca-stude",
+                    "ui-automation",
+                    "execute_skill_script",
+                    "read_skill_content",
+                ],
+                fallback_candidates=["report_task_blocked"],
+                output_keys=[
+                    "detail_reads",
+                    "detail_operation_ids",
+                    "detail_fields",
+                    "detail_affiliation",
+                    "discovery_evidence",
+                    "structured_results",
+                ],
+                completion_checks=[
+                    "详情已入账（含 detail operation_id、归属字段、步骤与预期结果）；"
+                    "无详情正文/op_id 不得仅写「已核详情」"
                 ],
             ),
         ]

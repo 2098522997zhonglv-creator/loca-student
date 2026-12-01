@@ -222,6 +222,17 @@ def detect_final_reply_ledger_conflicts(
             + ",".join(detail_fields.get("missing") or [])
         )
 
+    if re.search(r"已核详情\s*\d+", text):
+        dops = list(
+            struct.get("detail_operation_ids")
+            or disc.get("detail_operation_ids")
+            or []
+        )
+        if not dops:
+            conflicts.append(
+                "回复宣称已核详情，但缺少 detail_operation_id"
+            )
+
     if re.search(r"服务端将(?:在预算内)?自动续跑|已经自动续跑", text):
         if not facts.get("resume_event") and not facts.get("auto_continued"):
             conflicts.append(

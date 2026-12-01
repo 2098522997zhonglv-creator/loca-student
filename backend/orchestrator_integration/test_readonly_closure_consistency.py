@@ -27,7 +27,10 @@ class ReadonlyPlanTests(SimpleTestCase):
             auth_scope=scope,
         )
         ids = [n.node_id for n in plan.nodes]
-        self.assertEqual(ids[:3], ["kb_rules", "query_modules", "query_cases"])
+        self.assertEqual(
+            ids[:3], ["query_modules", "query_case_list", "query_case_detail"]
+        )
+        self.assertNotIn("kb_rules", ids)
         self.assertNotIn("run_or_browser", ids)
         self.assertNotIn("assert_and_deliver", ids)
         self.assertNotIn("verify_readonly", ids)
@@ -115,13 +118,29 @@ class KeepBlockedRootCauseTests(SimpleTestCase):
 
 
 class VerifyReadonlyAcceptanceTests(SimpleTestCase):
-    def test_query_modules_accepts_module_binding_without_execution_id(self):
+    def test_query_modules_requires_modules_operation_id(self):
         from orchestrator_integration.task_orchestrator.node_runtime import (
             orch_node_acceptance,
         )
 
-        facts = {
+        facts_missing = {
             "discovery_evidence": {"module_ids": [35], "module_names": ["常规品"]},
+            "query_context": {"project_id": 1, "module_id": 35},
+        }
+        v_missing = orch_node_acceptance(
+            "query_modules",
+            ['{"status":"success","module_id":35}'],
+            facts=facts_missing,
+        )
+        self.assertFalse(v_missing.get("ok"), msg=v_missing)
+        self.assertEqual(v_missing.get("reason"), "modules_missing_operation_id")
+
+        facts = {
+            "discovery_evidence": {
+                "module_ids": [35],
+                "module_names": ["常规品"],
+                "modules_operation_id": "mod-bind-op",
+            },
             "query_context": {"project_id": 1, "module_id": 35},
         }
         v = orch_node_acceptance(
