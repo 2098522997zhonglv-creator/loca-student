@@ -1693,19 +1693,38 @@ def business_checkpoint_ids_from_facts(facts: Optional[Dict[str, Any]]) -> List[
         if nid and is_business_checkpoint_stage(nid):
             out.append(nid)
     if not out:
-        # 兼容旧只读计划：kb_rules + query_modules + query_cases
-        keys = list((facts.get("checkpoint_evidence") or {}).keys())
+        # 兼容：按已出现的检查点键推断，禁止只读标记就默认升格三步
+        keys = [
+            str(k)
+            for k in ((facts.get("checkpoint_evidence") or {}).keys())
+            if k and is_business_checkpoint_stage(str(k))
+        ]
         auth = dict(facts.get("authorization_scope") or facts.get("auth_scope") or {})
         readonly = bool(
             facts.get("readonly_verify")
             or auth.get("readonly_verify")
             or auth.get("forbid_case_execution")
         )
-        if readonly or "query_modules" in keys or "query_cases" in keys:
-            if "query_case_list" in keys or "query_case_detail" in keys:
-                out = list(READONLY_BUSINESS_STAGES)
-            else:
-                out = ["query_modules", "query_cases"]
+        stage_ids = []
+        for s in facts.get("stage_plan") or []:
+            if isinstance(s, dict):
+                sid = str(s.get("stage_id") or s.get("node_id") or "").strip()
+                if sid and is_business_checkpoint_stage(sid):
+                    stage_ids.append(sid)
+        if keys:
+            # 已有证据键：原样作为期望（单步只保留单步）
+            preferred = [
+                "query_modules",
+                "query_case_list",
+                "query_case_detail",
+                "query_cases",
+            ]
+            out = [k for k in preferred if k in keys] or keys
+        elif stage_ids:
+            out = stage_ids
+        elif readonly:
+            # 只读但无计划/无证据：不预置三步，留给调用方按实际操作补
+            out = []
     return out
 
 

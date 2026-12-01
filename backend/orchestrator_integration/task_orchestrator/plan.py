@@ -332,6 +332,232 @@ def build_task_plan(
     )
 
 
+def classify_readonly_query_scope(text: str) -> str:
+    """按用户目标判定只读查询范围：none / modules / list / detail / three_step。
+
+    单步「查询模块」不得升格为三检查点；仅明确多步/验收口径才返回 three_step。
+    """
+    t = (text or "").strip()
+    if not t:
+        return "none"
+
+    three_explicit = any(
+        k in t
+        for k in (
+            "三个检查点",
+            "三检查点",
+            "业务检查点",
+            "三步检查点",
+            "三步验收",
+        )
+    )
+    full_acceptance = any(
+        k in t for k in ("只读验收", "全面真实只读", "真实只读验收", "完整只读验收")
+    )
+
+    # 「查询模块2的用例列表」= 列表单步（模块号是过滤条件，不是独立模块检查点）
+    list_with_module_filter = bool(
+        re.search(
+            r"(?:查询|查一下|拉取)?模块\s*\d+\s*.{0,12}(?:用例列表|用例|get_testcases)",
+            t,
+        )
+        or re.search(r"查询模块\s*\d+.*(?:用例|列表)", t)
+    )
+
+    wants_modules = any(
+        k in t
+        for k in (
+            "查询模块",
+            "查模块",
+            "模块列表",
+            "get_modules",
+            "有哪些模块",
+            "模块总数",
+            "模块有哪些",
+            "列出模块",
+        )
+    ) or bool(
+        re.search(r"(?:查询|查一下|列出|统计).{0,8}模块", t)
+        and "用例" not in t
+    )
+    wants_list = any(
+        k in t
+        for k in (
+            "用例列表",
+            "查询用例",
+            "查用例",
+            "get_testcases",
+            "list_testcases",
+            "拉取用例",
+        )
+    ) or list_with_module_filter
+    wants_detail = any(
+        k in t
+        for k in (
+            "用例详情",
+            "get_testcase_detail",
+            "读取首条",
+            "读取详情",
+            "查详情",
+            "首条用例详情",
+            "详情及归属",
+            "详情归属",
+            "列表与详情",
+            "与详情",
+        )
+    ) or bool(
+        re.search(r"(?:读取|查看|查询)用例\s*\d*\s*详情", t)
+        or re.search(r"用例\s*\d+\s*详情", t)
+        or re.search(r"详情", t)
+        and re.search(r"用例|归属|列表", t)
+    )
+
+    if three_explicit:
+        return "three_step"
+    if full_acceptance and (wants_modules + wants_list + wants_detail) >= 2:
+        return "three_step"
+    if wants_modules and wants_list and wants_detail:
+        return "three_step"
+    if list_with_module_filter and not wants_detail and not three_explicit:
+        return "list"
+    if wants_modules and wants_list and not wants_detail:
+        # 「查模块」+「用例列表」若非「模块N的用例」过滤，视为多步验收
+        if not list_with_module_filter:
+            return "three_step"
+        return "list"
+    if wants_detail and not wants_modules and not (
+        wants_list and "列表" in t and "详情" not in t
+    ):
+        # 只要详情；若同时点名列表则仍可能是多步
+        if wants_list and "详情" in t:
+            return "three_step" if wants_modules else "detail"
+        return "detail"
+    if wants_list and not wants_modules:
+        return "list"
+    if wants_modules and not wants_list and not wants_detail:
+        return "modules"
+    if full_acceptance:
+        return "three_step"
+    if any(
+        k in t
+        for k in ("只读查询", "仅查询", "只要查询", "只核对", "只核验")
+    ):
+        if wants_detail:
+            return "detail"
+        if wants_list:
+            return "list"
+        if wants_modules or "模块" in t:
+            return "modules"
+        return "three_step"
+    return "none"
+
+
+def _readonly_platform_candidates() -> List[str]:
+    return [
+        "loca-stude",
+        "ui-automation",
+        "execute_skill_script",
+        "read_skill_content",
+    ]
+
+
+def _node_query_modules(*, depends_on: Optional[List[str]] = None) -> PlanNode:
+    return PlanNode(
+        node_id="query_modules",
+        goal=(
+            "只读查询目标项目模块列表（project_id → module_id/模块名/总数）；"
+            "必须写入 modules_operation_id 与 module_list_total；"
+            "禁止 execute_testcase / 打开浏览器登录"
+        ),
+        depends_on=list(depends_on or []),
+        primary_candidates=_readonly_platform_candidates() + ["knowledge_search"],
+        fallback_candidates=["report_task_blocked"],
+        output_keys=[
+            "module_ids",
+            "module_names",
+            "module_list_total",
+            "modules_operation_id",
+            "query_context",
+            "discovery_evidence",
+        ],
+        completion_checks=[
+            "已写入 modules_operation_id 与至少一个 module_id 或明确空模块；"
+            "无 operation_id 的模块数不得宣称完成"
+        ],
+    )
+
+
+def _node_query_case_list(*, depends_on: Optional[List[str]] = None) -> PlanNode:
+    deps = list(depends_on) if depends_on is not None else ["query_modules"]
+    return PlanNode(
+        node_id="query_case_list",
+        goal=(
+            "只读：按已核/给定模块拉取用例列表；"
+            "写入 list_operation_id、case 总数与 first_case_id；"
+            "列表命中 ≠ 详情已核；禁止 execute_testcase"
+        ),
+        depends_on=deps,
+        primary_candidates=_readonly_platform_candidates(),
+        fallback_candidates=["report_task_blocked"],
+        output_keys=[
+            "list_case_ids",
+            "first_case_id",
+            "list_operation_id",
+            "discovery_evidence",
+            "query_context",
+            "structured_results",
+        ],
+        completion_checks=[
+            "成功列表已入账（含 list_operation_id 与 first_case_id）；"
+            "空列表标明未发现记录，不得冒充零覆盖"
+        ],
+    )
+
+
+def _node_query_case_detail(*, depends_on: Optional[List[str]] = None) -> PlanNode:
+    deps = list(depends_on) if depends_on is not None else ["query_case_list"]
+    return PlanNode(
+        node_id="query_case_detail",
+        goal=(
+            "只读：对 first_case_id/指定 case 执行 get_testcase_detail；"
+            "校验 project_id/module_id/case_id 归属，并核验步骤与预期结果字段；"
+            "详情业务失败或硬归属冲突不得记成功；禁止 execute_testcase"
+        ),
+        depends_on=deps,
+        primary_candidates=_readonly_platform_candidates(),
+        fallback_candidates=["report_task_blocked"],
+        output_keys=[
+            "detail_reads",
+            "detail_operation_ids",
+            "detail_fields",
+            "detail_affiliation",
+            "discovery_evidence",
+            "structured_results",
+        ],
+        completion_checks=[
+            "详情已入账（含 detail operation_id、归属字段、步骤与预期结果）；"
+            "无详情正文/op_id 不得仅写「已核详情」"
+        ],
+    )
+
+
+def build_readonly_query_nodes(scope: str) -> List[PlanNode]:
+    """按范围生成只读查询计划节点（1 或 3 个），检查点与目标一致。"""
+    s = (scope or "").strip() or "three_step"
+    if s == "modules":
+        return [_node_query_modules(depends_on=[])]
+    if s == "list":
+        return [_node_query_case_list(depends_on=[])]
+    if s == "detail":
+        return [_node_query_case_detail(depends_on=[])]
+    # three_step：模块 → 列表 → 详情
+    return [
+        _node_query_modules(depends_on=[]),
+        _node_query_case_list(depends_on=["query_modules"]),
+        _node_query_case_detail(depends_on=["query_case_list"]),
+    ]
+
+
 def _build_nodes(
     text: str,
     decision: IntentDecision,
@@ -415,9 +641,11 @@ def _build_nodes(
         )
     )
 
-    # 只读核验：禁止强制 execute_testcase / 浏览器实测证据
+    # 只读核验：按实际目标生成 1～3 个匹配检查点，禁止单步查询套三检查点
+    readonly_scope = classify_readonly_query_scope(text)
     readonly_verify = (
-        "execute_testcase" in deny
+        readonly_scope != "none"
+        or "execute_testcase" in deny
         or "run_testcase" in deny
         or any(
             k in text
@@ -435,107 +663,37 @@ def _build_nodes(
                 "只核验",
                 "仅查询",
                 "只要查询",
-                "查询模块",
-                "查询用例",
-                "用例列表",
-                "用例详情",
                 "知识库规则",
-                "三个检查点",
-                "业务检查点",
             )
         )
     )
-    if readonly_verify:
-        # 业务三检查点与用户步骤对齐（禁止把知识库/读说明算进业务进度）：
-        # 1 模块列表 → 2 用例列表 → 3 首条用例详情
-        # knowledge_search / read_skill_content 仅作内部准备，不计业务验收项
-        return [
-            PlanNode(
-                node_id="query_modules",
-                goal=(
-                    "只读查询目标项目模块列表（project_id → module_id/模块名/总数）；"
-                    "必须写入 modules_operation_id 与 module_list_total；"
-                    "禁止 execute_testcase / 打开浏览器登录"
-                ),
-                depends_on=[],
-                primary_candidates=[
-                    "loca-stude",
-                    "ui-automation",
-                    "execute_skill_script",
-                    "read_skill_content",
-                    "knowledge_search",
-                ],
-                fallback_candidates=["report_task_blocked"],
-                output_keys=[
-                    "module_ids",
-                    "module_names",
-                    "module_list_total",
-                    "modules_operation_id",
-                    "query_context",
-                    "discovery_evidence",
-                ],
-                completion_checks=[
-                    "已写入 modules_operation_id 与至少一个 module_id 或明确空模块；"
-                    "无 operation_id 的模块数不得宣称完成"
-                ],
-            ),
-            PlanNode(
-                node_id="query_case_list",
-                goal=(
-                    "只读：按已核模块拉取用例列表；"
-                    "写入 list_operation_id、case 总数与 first_case_id；"
-                    "列表命中 ≠ 详情已核；禁止 execute_testcase"
-                ),
-                depends_on=["query_modules"],
-                primary_candidates=[
-                    "loca-stude",
-                    "ui-automation",
-                    "execute_skill_script",
-                    "read_skill_content",
-                ],
-                fallback_candidates=["report_task_blocked"],
-                output_keys=[
-                    "list_case_ids",
-                    "first_case_id",
-                    "list_operation_id",
-                    "discovery_evidence",
-                    "query_context",
-                    "structured_results",
-                ],
-                completion_checks=[
-                    "成功列表已入账（含 list_operation_id 与 first_case_id）；"
-                    "空列表标明未发现记录，不得冒充零覆盖"
-                ],
-            ),
-            PlanNode(
-                node_id="query_case_detail",
-                goal=(
-                    "只读：对 first_case_id 执行 get_testcase_detail；"
-                    "校验 project_id/module_id/case_id 归属，并核验步骤与预期结果字段；"
-                    "详情业务失败或硬归属冲突不得记成功；禁止 execute_testcase"
-                ),
-                depends_on=["query_case_list"],
-                primary_candidates=[
-                    "loca-stude",
-                    "ui-automation",
-                    "execute_skill_script",
-                    "read_skill_content",
-                ],
-                fallback_candidates=["report_task_blocked"],
-                output_keys=[
-                    "detail_reads",
-                    "detail_operation_ids",
-                    "detail_fields",
-                    "detail_affiliation",
-                    "discovery_evidence",
-                    "structured_results",
-                ],
-                completion_checks=[
-                    "详情已入账（含 detail operation_id、归属字段、步骤与预期结果）；"
-                    "无详情正文/op_id 不得仅写「已核详情」"
-                ],
-            ),
-        ]
+    if readonly_verify or readonly_scope != "none":
+        scope = readonly_scope if readonly_scope != "none" else (
+            "three_step"
+            if any(k in text for k in ("只读验收", "三个检查点", "业务检查点"))
+            else "modules"
+            if any(k in text for k in ("模块", "get_modules"))
+            else "list"
+            if any(k in text for k in ("用例", "get_testcase", "testcase"))
+            else "three_step"
+        )
+        # deny-only 且无查询对象：不强制三检查点，落到后面的简单单节点
+        if readonly_scope == "none" and scope == "three_step" and not any(
+            k in text
+            for k in (
+                "只读验收",
+                "三个检查点",
+                "业务检查点",
+                "模块",
+                "用例",
+                "只读查询",
+                "仅查询",
+                "只要查询",
+            )
+        ):
+            scope = "none"
+        if scope != "none":
+            return build_readonly_query_nodes(scope)
 
     # 用例执行路径优先：即使话术带「浏览器实测」，也走执行计划（浏览器在二层备用）
     # P1/R12：prepare → 标识登记 → run → assert → cleanup（主流程失败仍清理）
