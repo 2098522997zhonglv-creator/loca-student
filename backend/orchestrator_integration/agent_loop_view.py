@@ -4183,6 +4183,7 @@ class AgentLoopStreamAPIView(View):
                                                         "no_evidence_progress",
                                                         "same_call_no_evidence",
                                                         "no_progress_wall_clock",
+                                                        "orchestrator_advance_failed",
                                                     }
                                                     or str(
                                                         getattr(
