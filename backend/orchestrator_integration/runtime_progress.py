@@ -356,11 +356,84 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
         from .task_orchestrator.node_runtime import apply_remount_to_context
         apply_remount_to_context(["playwright-skill"])
     step.status = {"needs_confirmation": "awaiting_approval"}.get(result.get("status"), result.get("status") or "unknown")
-    step.operation_id = result.get("operation_id") or call_id
+    op_id = str(result.get("operation_id") or call_id or "").strip()
+    step.operation_id = op_id
+    # 结构化结果写入 operation_id，供验收台账归一化
+    if op_id and not result.get("operation_id"):
+        result["operation_id"] = op_id
     step.structured_result = result
     step.tool_output_summary = str(result.get("summary") or "")[:2000]
     step.duration_ms = duration_ms
-    step.evidence = {**(result.get("evidence") or {}), "tool_call_id": call_id, "output_ref": result.get("output_ref") or ""}
+    evidence = {
+        **(result.get("evidence") or {}),
+        "tool_call_id": call_id,
+        "operation_id": op_id,
+        "output_ref": result.get("output_ref") or "",
+    }
+    # 成功只读查询：把调用 ID + 结构化结果持久化为可追溯证据（无需截图/文件）
+    try:
+        from orchestrator_integration.evidence_store import store_tool_output_evidence
+        from orchestrator_integration.result_evidence_delivery import (
+            classify_claim_level,
+        )
+
+        claim = classify_claim_level(
+            tool_name=name or "",
+            step_status=step.status or "",
+            structured=result,
+            evidence=evidence,
+        )
+        evidence["claim_level"] = claim
+        full_text = ""
+        data_blob = result.get("data") if isinstance(result.get("data"), dict) else {}
+        if isinstance(data_blob.get("raw_text"), str) and data_blob.get("raw_text"):
+            full_text = data_blob["raw_text"]
+        else:
+            try:
+                full_text = json.dumps(result, ensure_ascii=False)[:32000]
+            except Exception:
+                full_text = str(result.get("summary") or "")
+        stored = store_tool_output_evidence(
+            task,
+            step=step,
+            tool_name=name or "",
+            summary=str(result.get("summary") or "")[:2000],
+            full_text=full_text,
+            structured={**result, "operation_id": op_id},
+            claim_type=claim,
+        )
+        if stored.get("ok"):
+            evidence["output_ref"] = stored.get("output_ref") or evidence.get("output_ref")
+            evidence["evidence_id"] = stored.get("evidence_id")
+            evidence["content_hash"] = stored.get("content_hash")
+            result = dict(result)
+            result["output_ref"] = evidence["output_ref"]
+            result["operation_id"] = op_id
+            # 入库后重新分级（此前无 ref 时 verified 会被降）
+            claim = classify_claim_level(
+                tool_name=name or "",
+                step_status=step.status or "",
+                structured=result,
+                evidence=evidence,
+            )
+            evidence["claim_level"] = claim
+            result["claim_level"] = claim
+            step.structured_result = result
+        elif op_id and not evidence.get("output_ref"):
+            # 存储失败时仍可用 operation_id 作为可追溯引用
+            evidence["output_ref"] = f"op://{op_id}"
+            result = dict(result)
+            result["output_ref"] = evidence["output_ref"]
+            result["operation_id"] = op_id
+            step.structured_result = result
+    except Exception:
+        if op_id and not evidence.get("output_ref"):
+            evidence["output_ref"] = f"op://{op_id}"
+            result = dict(result)
+            result["output_ref"] = evidence["output_ref"]
+            result["operation_id"] = op_id
+            step.structured_result = result
+    step.evidence = evidence
     step.save()
     append_event(task, "step_result", step_id=call_id, status=step.status,
                  payload={"tool_name": name, "operation_id": step.operation_id, "stage": task.current_stage})

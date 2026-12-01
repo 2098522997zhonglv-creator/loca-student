@@ -35,10 +35,81 @@ def _is_business_stage(stage_id: str) -> bool:
     return str(stage_id or "").strip() not in _NON_BUSINESS_STAGE_IDS
 
 
-def _has_traceable_evidence_ref(
+def _has_query_result_payload(
     structured: Optional[Dict[str, Any]] = None,
     evidence: Optional[Dict[str, Any]] = None,
 ) -> bool:
+    """只读查询结构化结果：modules/cases/total 等即可作为观察证据载荷。"""
+    structured = structured or {}
+    evidence = evidence or {}
+    data = structured.get("data") if isinstance(structured.get("data"), dict) else {}
+    nested = (
+        structured.get("evidence")
+        if isinstance(structured.get("evidence"), dict)
+        else {}
+    )
+    for blob in (structured, data, evidence, nested):
+        if not isinstance(blob, dict):
+            continue
+        if blob.get("modules") or blob.get("cases") or blob.get("testcases"):
+            return True
+        if blob.get("module_list_ids") or blob.get("list_case_ids"):
+            return True
+        if blob.get("total") is not None and (
+            blob.get("modules") is not None
+            or blob.get("cases") is not None
+            or blob.get("module_count") is not None
+            or blob.get("case_count") is not None
+        ):
+            return True
+        if blob.get("case_id") not in (None, "") or blob.get("module_id") not in (
+            None,
+            "",
+        ):
+            return True
+        if blob.get("first_case_id") not in (None, ""):
+            return True
+    return False
+
+
+def _has_traceable_evidence_ref(
+    structured: Optional[Dict[str, Any]] = None,
+    evidence: Optional[Dict[str, Any]] = None,
+    *,
+    operation_id: str = "",
+) -> bool:
+    """可追溯引用：output_ref / evidence_id / operation_id（只读查询调用 ID）。"""
+    structured = structured or {}
+    evidence = evidence or {}
+    nested = (
+        structured.get("evidence")
+        if isinstance(structured.get("evidence"), dict)
+        else {}
+    )
+    op = str(
+        operation_id
+        or evidence.get("operation_id")
+        or structured.get("operation_id")
+        or nested.get("operation_id")
+        or evidence.get("tool_call_id")
+        or ""
+    ).strip()
+    return bool(
+        evidence.get("output_ref")
+        or evidence.get("evidence_id")
+        or structured.get("output_ref")
+        or structured.get("evidence_id")
+        or nested.get("output_ref")
+        or nested.get("evidence_id")
+        or op
+    )
+
+
+def _has_persisted_evidence_handle(
+    structured: Optional[Dict[str, Any]] = None,
+    evidence: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """verified 所需的持久化句柄：output_ref / evidence_id（operation_id 不够）。"""
     structured = structured or {}
     evidence = evidence or {}
     nested = (
@@ -61,27 +132,35 @@ def _demote_unreferenced_verified(
     *,
     structured: Optional[Dict[str, Any]] = None,
     evidence: Optional[Dict[str, Any]] = None,
+    operation_id: str = "",
 ) -> str:
-    """verified 必须带可追溯引用；否则降为 observed/executed。"""
+    """verified 必须带持久化证据句柄；仅有 operation_id 最高降为 observed。"""
     if level != CLAIM_VERIFIED:
         return level
-    if _has_traceable_evidence_ref(structured, evidence):
+    # verified ≠ observed：调用 ID 可追溯查询，但不能单独维持 verified
+    if _has_persisted_evidence_handle(structured, evidence):
         return CLAIM_VERIFIED
     structured = structured or {}
     evidence = evidence or {}
     data = structured.get("data") if isinstance(structured.get("data"), dict) else {}
-    if any(
-        data.get(k) or structured.get(k) or evidence.get(k)
-        for k in (
-            "page_state",
-            "page_url",
-            "dom_snapshot",
-            "db_row",
-            "file_path",
-            "resource_id",
-            "source_url",
-            "side_effect_before",
-            "side_effect_after",
+    if (
+        any(
+            data.get(k) or structured.get(k) or evidence.get(k)
+            for k in (
+                "page_state",
+                "page_url",
+                "dom_snapshot",
+                "db_row",
+                "file_path",
+                "resource_id",
+                "source_url",
+                "side_effect_before",
+                "side_effect_after",
+            )
+        )
+        or _has_query_result_payload(structured, evidence)
+        or _has_traceable_evidence_ref(
+            structured, evidence, operation_id=operation_id
         )
     ):
         return CLAIM_OBSERVED
@@ -158,8 +237,9 @@ def classify_claim_level(
                     "resource_id",
                     "source_url",
                 )
-            ):
+            ) or _has_query_result_payload(structured, evidence):
                 if status in {"succeeded", "ok", "passed", "skipped"}:
+                    # 只读查询成功 → observed（已观察 ≠ verified）
                     level = CLAIM_OBSERVED
                 else:
                     level = CLAIM_EXECUTED
@@ -170,8 +250,16 @@ def classify_claim_level(
             else:
                 level = CLAIM_EXECUTED
 
+    op_id = str(
+        evidence.get("operation_id")
+        or structured.get("operation_id")
+        or ""
+    ).strip()
     return _demote_unreferenced_verified(
-        level, structured=structured, evidence=evidence
+        level,
+        structured=structured,
+        evidence=evidence,
+        operation_id=op_id,
     )
 
 
@@ -300,6 +388,23 @@ def _step_rows(task) -> List[Dict[str, Any]]:
     for r in rows:
         ev = r.get("evidence") if isinstance(r.get("evidence"), dict) else {}
         st = r.get("structured_result") if isinstance(r.get("structured_result"), dict) else {}
+        # 仅使用显式 operation_id / tool_call_id，禁止用 step_id 冒充证据引用
+        op_id = str(
+            r.get("operation_id")
+            or ev.get("operation_id")
+            or st.get("operation_id")
+            or ev.get("tool_call_id")
+            or ""
+        ).strip()
+        # 把 operation_id 归一进 evidence，供分级与绑定共用
+        if op_id and not ev.get("operation_id"):
+            ev = dict(ev)
+            ev["operation_id"] = op_id
+            r["evidence"] = ev
+        if op_id and not st.get("operation_id"):
+            st = dict(st)
+            st["operation_id"] = op_id
+            r["structured_result"] = st
         level = classify_claim_level(
             tool_name=r.get("tool_name") or "",
             step_status=r.get("status") or "",
@@ -307,8 +412,17 @@ def _step_rows(task) -> List[Dict[str, Any]]:
             evidence=ev,
         )
         r["claim_level"] = level
-        r["output_ref"] = ev.get("output_ref") or st.get("output_ref") or ""
+        # 可追溯引用：优先 output_ref/evidence_id；否则用 op://operation_id
+        ref = (
+            ev.get("output_ref")
+            or st.get("output_ref")
+            or ""
+        )
+        if not ref and op_id:
+            ref = f"op://{op_id}"
+        r["output_ref"] = ref
         r["evidence_id"] = ev.get("evidence_id") or st.get("evidence_id")
+        r["operation_id"] = op_id
         r["side_effect_before"] = ev.get("side_effect_before")
         r["side_effect_after"] = ev.get("side_effect_after")
     return rows
@@ -346,7 +460,31 @@ def bind_criteria_to_evidence(
         claim = (best or {}).get("claim_level") or ""
         required = c.get("required_claim") or CLAIM_OBSERVED
         rank_ok = CLAIM_RANK.get(claim, 0) >= CLAIM_RANK.get(required, 2)
-        has_ref = bool((best or {}).get("output_ref") or (best or {}).get("evidence_id"))
+        best_ev = (
+            (best or {}).get("evidence")
+            if isinstance((best or {}).get("evidence"), dict)
+            else {}
+        )
+        best_st = (
+            (best or {}).get("structured_result")
+            if isinstance((best or {}).get("structured_result"), dict)
+            else {}
+        )
+        best_op = str(
+            (best or {}).get("operation_id")
+            or best_ev.get("operation_id")
+            or best_st.get("operation_id")
+            or ""
+        ).strip()
+        has_ref = _has_traceable_evidence_ref(
+            best_st, best_ev, operation_id=best_op
+        ) or bool((best or {}).get("output_ref") or (best or {}).get("evidence_id"))
+        # 成功只读查询：结构化结果本身也可绑定（无需截图/文件）
+        if not has_ref and best is not None:
+            has_ref = _has_query_result_payload(best_st, best_ev)
+        out_ref = (best or {}).get("output_ref") or ""
+        if not out_ref and best_op:
+            out_ref = f"op://{best_op}"
         bindings.append(
             {
                 **c,
@@ -356,8 +494,9 @@ def bind_criteria_to_evidence(
                 "step_id": (best or {}).get("step_id"),
                 "step_status": (best or {}).get("status"),
                 "tool_name": (best or {}).get("tool_name"),
-                "output_ref": (best or {}).get("output_ref") or "",
+                "output_ref": out_ref,
                 "evidence_id": (best or {}).get("evidence_id"),
+                "operation_id": best_op,
                 "summary": ((best or {}).get("tool_output_summary") or "")[:500],
             }
         )
@@ -432,7 +571,12 @@ def detect_evidence_contradictions(
         assert_claimed_ok = bool(
             isinstance(st, dict) and st.get("ok") is True
         )
-        has_ref = bool(s.get("output_ref") or s.get("evidence_id"))
+        ev = s.get("evidence") if isinstance(s.get("evidence"), dict) else {}
+        has_ref = _has_traceable_evidence_ref(
+            st,
+            ev,
+            operation_id=str(s.get("operation_id") or ""),
+        ) or bool(s.get("output_ref") or s.get("evidence_id"))
         if (
             st_claim == CLAIM_VERIFIED or (is_assert and assert_claimed_ok)
         ) and not has_ref:

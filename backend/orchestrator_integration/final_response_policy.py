@@ -361,6 +361,45 @@ def correction_for_ledger_conflict(
     return "".join(lines)
 
 
+def acceptance_delivery_ready(
+    *,
+    acceptance: Optional[Dict[str, Any]] = None,
+    task_status: str = "",
+) -> bool:
+    """验收已确定且任务已完成时，才允许最终交付。"""
+    status = str(task_status or "").strip().lower()
+    if status and status not in {"completed", "succeeded", "ok"}:
+        return False
+    acc = acceptance if isinstance(acceptance, dict) else {}
+    if not acc:
+        # 无验收对象时：仅当任务已 completed 才算就绪
+        return status in {"completed", "succeeded", "ok"}
+    if acc.get("ok") is False:
+        return False
+    gate = acc.get("evidence_gate") if isinstance(acc.get("evidence_gate"), dict) else {}
+    if gate and gate.get("ok") is False:
+        return False
+    return True
+
+
+def mark_interim_result_reply(text: str, *, reason: str = "") -> str:
+    """验收未完成时，将回复明确标为阶段性结果（非最终交付）。"""
+    body = (text or "").strip()
+    if not body:
+        body = "查询已产出中间结果，验收尚未完成。"
+    prefix = "【阶段性结果】"
+    if body.startswith(prefix):
+        out = body
+    else:
+        out = f"{prefix}{body}"
+    note = "验收尚未结束；任务卡进度与最终结论以验收完成后的统一结果为准。"
+    if reason:
+        note = f"{note}（{reason}）"
+    if note not in out:
+        out = f"{out}\n\n{note}"
+    return out
+
+
 def claims_unverified_business_completion(text: str) -> bool:
     """终态答复含未绑定本轮证据的验证性/完成性表述。"""
     text = (text or "").strip()

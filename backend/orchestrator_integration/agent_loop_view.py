@@ -4293,12 +4293,20 @@ class AgentLoopStreamAPIView(View):
                                             for c in content
                                         )
                                     if content:
-                                        # RC11：流式正文带 message_kind；逐 token 不在此降级旁白
+                                        # 有任务委托时：流式正文仅为进度预览，最终交付在验收后发出
+                                        _stream_kind = (
+                                            "progress"
+                                            if (
+                                                "task_commission" in locals()
+                                                and task_commission is not None
+                                            )
+                                            else "final"
+                                        )
                                         yield create_sse_data(
                                             {
                                                 "type": "stream",
                                                 "data": content,
-                                                "message_kind": "final",
+                                                "message_kind": _stream_kind,
                                                 "response_locale": (
                                                     _response_locale
                                                     if "_response_locale" in locals()
@@ -4309,11 +4317,19 @@ class AgentLoopStreamAPIView(View):
                             elif hasattr(chunk, "content") and chunk.content:
                                 chunk_type = type(chunk).__name__
                                 if "ToolMessage" not in chunk_type:
+                                    _stream_kind = (
+                                        "progress"
+                                        if (
+                                            "task_commission" in locals()
+                                            and task_commission is not None
+                                        )
+                                        else "final"
+                                    )
                                     yield create_sse_data(
                                         {
                                             "type": "stream",
                                             "data": chunk.content,
-                                            "message_kind": "final",
+                                            "message_kind": _stream_kind,
                                             "response_locale": (
                                                 _response_locale
                                                 if "_response_locale" in locals()
@@ -5293,6 +5309,98 @@ class AgentLoopStreamAPIView(View):
                         logger.debug(
                             "unverified delivery correction skipped: %s",
                             _ev_corr_err,
+                        )
+
+                # 有任务时：验收/闭环确定后再发权威 final_answer（与任务卡同源）
+                # 流式 token 仅为 progress 预览；未验收完成则标阶段性结果
+                if (
+                    not user_stopped
+                    and not interrupt_detected
+                    and not final_response_corrected
+                    and "task_commission" in locals()
+                    and task_commission is not None
+                    and final_ai_text
+                ):
+                    try:
+                        from orchestrator_integration.final_response_policy import (
+                            acceptance_delivery_ready,
+                            mark_interim_result_reply,
+                        )
+
+                        _deliv_status = ""
+                        if closure_result and isinstance(closure_result, dict):
+                            _deliv_status = str(closure_result.get("status") or "")
+                        if not _deliv_status and _closure_task is not None:
+                            _deliv_status = str(
+                                getattr(_closure_task, "status", "") or ""
+                            )
+                        _acc_for_deliv = (
+                            acceptance if isinstance(acceptance, dict) else {}
+                        )
+                        _ready = acceptance_delivery_ready(
+                            acceptance=_acc_for_deliv,
+                            task_status=_deliv_status,
+                        )
+                        _delivery_text = final_ai_text
+                        _delivery_kind = "final"
+                        if not _ready:
+                            _delivery_text = mark_interim_result_reply(
+                                final_ai_text,
+                                reason=str(
+                                    _acc_for_deliv.get("unique_blocker_code")
+                                    or _acc_for_deliv.get("root_cause")
+                                    or _deliv_status
+                                    or "acceptance_pending"
+                                ),
+                            )
+                            _delivery_kind = "progress"
+                            final_ai_text = _delivery_text
+                        # 附带结构化摘要，便于任务卡与终答对齐
+                        _struct_payload = {}
+                        try:
+                            if _closure_task is not None:
+                                _facts_d = dict(
+                                    getattr(_closure_task, "facts", None) or {}
+                                )
+                                _sr = _facts_d.get("structured_results") or {}
+                                if isinstance(_sr, dict) and _sr:
+                                    _struct_payload = {
+                                        k: _sr.get(k)
+                                        for k in (
+                                            "total",
+                                            "case_count",
+                                            "module_count",
+                                            "checkpoint_total",
+                                            "checkpoint_passed",
+                                            "modules_operation_id",
+                                            "list_operation_id",
+                                            "target_module_id",
+                                            "target_module_name",
+                                        )
+                                        if _sr.get(k) is not None
+                                    }
+                        except Exception:
+                            _struct_payload = {}
+                        yield create_sse_data(
+                            {
+                                "type": "final_answer",
+                                "content": _delivery_text,
+                                "response_locale": (
+                                    _response_locale
+                                    if "_response_locale" in locals()
+                                    else "zh-CN"
+                                ),
+                                "message_kind": _delivery_kind,
+                                "delivery_ready": bool(_ready),
+                                "task_status": _deliv_status,
+                                "acceptance": _acc_for_deliv or None,
+                                "structured_results": _struct_payload or None,
+                            }
+                        )
+                    except Exception as _deliv_err:
+                        logger.warning(
+                            "AgentLoopStreamAPI: post-acceptance delivery failed: %s",
+                            _deliv_err,
                         )
 
                 if user_stopped:
