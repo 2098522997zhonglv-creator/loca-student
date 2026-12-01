@@ -1010,6 +1010,7 @@ def update_checkpoint_evidence(
             reason = reason or "screenshot_unconfirmed"
             ev["trace_note"] = "截图引用未落盘，不计本轮验收证据"
     # 硬失败/阻塞可覆盖已通过（列表拒绝、详情失败、归属冲突）
+    # 注意：data_conflict / detail_* 不得覆盖已通过的列表检查点
     hard_override = status in {"failed", "blocked"} and reason in {
         "list_query_failed",
         "detail_read_failed",
@@ -1017,6 +1018,27 @@ def update_checkpoint_evidence(
         "detail_read_limit",
         "readonly_list_detail_conflict",
     }
+    if (
+        hard_override
+        and reason in {
+            "data_conflict",
+            "detail_read_failed",
+            "detail_read_limit",
+            "readonly_list_detail_conflict",
+        }
+        and str(sid) in {"query_case_list", "query_modules"}
+        and str(prev.get("status") or "") == "passed"
+    ):
+        # 列表/模块已通过：冲突记到旁路，不回退 2/2→1/2 的列表侧
+        entry = dict(prev)
+        entry["related_detail_block"] = {
+            "reason": reason,
+            "evidence": ev,
+            "at": _utcnow_iso(),
+        }
+        ledger[sid] = entry
+        out["checkpoint_evidence"] = ledger
+        return out
     # 列表已失败时，禁止同阶段被后续详情/旁路步骤改回 passed
     prev_failed_list = (
         str(sid) in {"query_case_list", "query_cases"}
@@ -1150,17 +1172,20 @@ def absorb_batch_sub_results_into_facts(
                 entry["status"] = "data_conflict"
                 entry["conflict"] = conflict
                 out["data_conflict"] = conflict
+                # 冲突只挡详情检查点，禁止改写/回退已通过的列表检查点
                 out = update_checkpoint_evidence(
                     out,
-                    stage_id=stage_id or "query_case_list",
+                    stage_id="query_case_detail",
                     status="blocked",
                     evidence={
                         "conflict": conflict,
                         "command": cmd[:200],
                         "operation_id": conflict.get("detail_operation_id") or sub_op_id,
-                        "list_operation_id": conflict.get("list_operation_id") or "",
+                        "list_operation_id": conflict.get("list_operation_id")
+                        or (out.get("discovery_evidence") or {}).get("list_operation_id")
+                        or "",
                         "summary": (
-                            "详情归属冲突（列表/详情成功证据已保留）："
+                            "详情归属冲突（列表成功证据已保留）："
                             + "；".join(conflict.get("conflicts") or [])[:200]
                         ),
                     },
@@ -2228,13 +2253,34 @@ def absorb_discovery_into_facts(
     ctx = dict(out.get("query_context") or {})
     op_kind = classify_readonly_operation(command, skill_name)
     # 命令缺失时按载荷识别，避免 get_modules 结果无法入账
+    # 但：已有成功列表时，cases 形详情/混合载荷不得再升格为 list_cases
+    _prior_list_frozen = bool(
+        (out.get("discovery_evidence") or {}).get("list_query_ok")
+        and (out.get("discovery_evidence") or {}).get("list_operation_id")
+    )
+    _cmd_is_detail = bool(
+        re.search(
+            r"(?i)get_testcase_detail|get_case_detail|"
+            r"(?:--action\s+)?get_testcase(?:\s|$)",
+            command or "",
+        )
+    ) and not re.search(r"(?i)get_testcases|list_testcases", command or "")
+    _cmd_has_primary_list = bool(
+        re.search(r"(?i)--action\s+get_testcases\b|list_testcases", command or "")
+    )
     if op_kind in {"other", "readonly_other", ""}:
         if re.search(r'(?i)"modules"\s*:\s*\[', blob) and not re.search(
             r'(?i)"(?:cases|testcases)"\s*:\s*\[', blob
         ):
             op_kind = "list_modules"
         elif re.search(r'(?i)"(?:cases|testcases)"\s*:\s*\[', blob):
-            op_kind = "list_cases"
+            # 详情命令 / 已冻结列表 / 混合命令含详情 → 禁止升格列表
+            if _cmd_is_detail or _prior_list_frozen or (
+                re.search(r"(?i)get_testcase_detail|get_case_detail", command or "")
+            ):
+                op_kind = "detail_case" if _cmd_is_detail else "readonly_other"
+            else:
+                op_kind = "list_cases"
     # 规范检查点：模块→query_modules，列表→query_case_list，详情→query_case_detail
     stage_id = canonical_checkpoint_stage(
         command=command,
@@ -2819,120 +2865,152 @@ def absorb_discovery_into_facts(
                 )
                 changed = True
         elif is_list_cases and not biz_failed and list_cases:
-            cmap = dict(ctx.get("case_module_map") or {})
-            descendant_hits = 0
-            for cid in list_cases:
-                key = str(cid)
-                if key in pairs:
-                    cmap[key] = int(pairs[key])
-                    if mid is not None and int(pairs[key]) != int(mid):
-                        descendant_hits += 1
-                elif mid is not None and key not in cmap:
-                    cmap[key] = int(mid)
-            ctx["case_module_map"] = cmap
-            if descendant_hits:
-                ctx["scope_includes_descendants"] = True
-                disc["scope_includes_descendants"] = True
-                disc["descendant_case_count"] = descendant_hits
-            first = list_cases[0]
-            disc["list_case_ids"] = list_cases[:50]
-            disc["first_case_id"] = first
-            ctx["first_case_id"] = first
-            disc["case_ids"] = list_cases[:50]
-            disc["list_query_ok"] = True
-            disc["list_query_failed"] = False
-            # 平台 total（若有）与本轮解析条数分开；截断回显不得冒充精确复核
-            platform_total = None
-            tm = re.search(
-                r'(?i)"(?:total|count|total_count|case_count)"\s*:\s*(\d+)',
-                blob,
+            # 列表证据冻结：已成功入账后，非主列表调用不得改写 list_operation_id / 首条 ID
+            primary_list_cmd = bool(
+                re.search(r"(?i)--action\s+get_testcases\b|list_testcases", command or "")
+            ) and not re.search(
+                r"(?i)get_testcase_detail|get_case_detail|"
+                r"(?:--action\s+)?get_testcase(?:\s|$)",
+                command or "",
             )
-            if tm:
-                try:
-                    platform_total = int(tm.group(1))
-                except (TypeError, ValueError):
-                    platform_total = None
-            parsed_n = len(list_cases)
-            disc["list_case_count_parsed"] = parsed_n
-            if platform_total is not None:
-                disc["list_case_count_platform"] = platform_total
-            truncated_list = _looks_like_truncated_json(blob) or (
-                platform_total is not None and parsed_n < int(platform_total)
+            list_frozen = bool(
+                disc.get("list_query_ok") and disc.get("list_operation_id")
             )
-            disc["list_echo_truncated"] = bool(truncated_list)
-            # 未复核总数不得作为卡片主口径：只用已解析条数
-            disc["list_case_count_source"] = "parsed_ids"
-            if platform_total is not None:
-                disc["list_case_count_platform"] = platform_total
-                disc["list_case_count_platform_unverified"] = True
-            if op_id:
-                disc["list_operation_id"] = op_id
-            if mid is not None:
-                disc["list_module_id"] = mid
-            if ctx.get("project_id") is not None:
-                disc["list_project_id"] = ctx.get("project_id")
-            count_for_card = parsed_n
-            list_status = (
-                "passed"
-                if op_id and not truncated_list
-                else ("pending" if op_id else "pending")
-            )
-            list_ev = {
-                "op_kind": "list_cases",
-                "operation_id": op_id,
-                "list_operation_id": op_id,
-                "object_id": str(first),
-                "ids": list_cases[:20],
-                "case_count": count_for_card,
-                "case_count_parsed": parsed_n,
-                "case_count_platform": platform_total,
-                "case_count_source": "parsed_ids",
-                "echo_truncated": bool(truncated_list),
-                "module_id": mid,
-                "project_id": ctx.get("project_id"),
-                "first_case_id": first,
-                "summary": (
-                    f"用例列表成功，回显解析 {parsed_n} 条，首条={first}"
-                    + (
-                        f"；平台声明 {platform_total} 条未复核"
-                        if platform_total is not None and truncated_list
-                        else ""
-                    )
-                    + (
-                        "；回显截断，总数待补证"
-                        if truncated_list and platform_total is None
-                        else ""
-                    )
-                    + (f"（op={op_id}）" if op_id else "（缺 list_operation_id）")
-                ),
-            }
-            out = update_checkpoint_evidence(
-                out,
-                stage_id=stage_id or "query_case_list",
-                status=list_status,
-                evidence=list_ev,
-                reason=(
-                    "list_query_ok"
-                    if list_status == "passed"
-                    else (
-                        "list_echo_truncated"
-                        if truncated_list
-                        else "list_missing_operation_id"
-                    )
-                ),
-            )
-            # 旧合并节点兼容：仅列表时 query_cases 仍 pending
-            if stage_id == "query_cases" or "query_cases" in (
-                out.get("checkpoint_evidence") or {}
-            ):
+            if list_frozen and not primary_list_cmd:
+                # 仅允许补充 module map，禁止改写列表台账
+                cmap = dict(ctx.get("case_module_map") or {})
+                for cid in list_cases:
+                    key = str(cid)
+                    if key in pairs:
+                        cmap[key] = int(pairs[key])
+                    elif mid is not None and key not in cmap:
+                        cmap[key] = int(mid)
+                ctx["case_module_map"] = cmap
+                disc["list_rewrite_rejected"] = {
+                    "attempted_operation_id": op_id,
+                    "kept_list_operation_id": disc.get("list_operation_id"),
+                    "kept_first_case_id": disc.get("first_case_id"),
+                    "reason": "detail_or_mixed_must_not_rewrite_list",
+                    "at": _utcnow_iso(),
+                }
+                out["discovery_evidence"] = disc
+                out["query_context"] = ctx
+                changed = True
+            else:
+                cmap = dict(ctx.get("case_module_map") or {})
+                descendant_hits = 0
+                for cid in list_cases:
+                    key = str(cid)
+                    if key in pairs:
+                        cmap[key] = int(pairs[key])
+                        if mid is not None and int(pairs[key]) != int(mid):
+                            descendant_hits += 1
+                    elif mid is not None and key not in cmap:
+                        cmap[key] = int(mid)
+                ctx["case_module_map"] = cmap
+                if descendant_hits:
+                    ctx["scope_includes_descendants"] = True
+                    disc["scope_includes_descendants"] = True
+                    disc["descendant_case_count"] = descendant_hits
+                first = list_cases[0]
+                disc["list_case_ids"] = list_cases[:50]
+                disc["first_case_id"] = first
+                ctx["first_case_id"] = first
+                disc["case_ids"] = list_cases[:50]
+                disc["list_query_ok"] = True
+                disc["list_query_failed"] = False
+                # 平台 total（若有）与本轮解析条数分开；截断回显不得冒充精确复核
+                platform_total = None
+                tm = re.search(
+                    r'(?i)"(?:total|count|total_count|case_count)"\s*:\s*(\d+)',
+                    blob,
+                )
+                if tm:
+                    try:
+                        platform_total = int(tm.group(1))
+                    except (TypeError, ValueError):
+                        platform_total = None
+                parsed_n = len(list_cases)
+                disc["list_case_count_parsed"] = parsed_n
+                if platform_total is not None:
+                    disc["list_case_count_platform"] = platform_total
+                truncated_list = _looks_like_truncated_json(blob) or (
+                    platform_total is not None and parsed_n < int(platform_total)
+                )
+                disc["list_echo_truncated"] = bool(truncated_list)
+                # 未复核总数不得作为卡片主口径：只用已解析条数
+                disc["list_case_count_source"] = "parsed_ids"
+                if platform_total is not None:
+                    disc["list_case_count_platform"] = platform_total
+                    disc["list_case_count_platform_unverified"] = True
+                if op_id:
+                    disc["list_operation_id"] = op_id
+                if mid is not None:
+                    disc["list_module_id"] = mid
+                if ctx.get("project_id") is not None:
+                    disc["list_project_id"] = ctx.get("project_id")
+                count_for_card = parsed_n
+                list_status = (
+                    "passed"
+                    if op_id and not truncated_list
+                    else ("pending" if op_id else "pending")
+                )
+                list_ev = {
+                    "op_kind": "list_cases",
+                    "operation_id": op_id,
+                    "list_operation_id": op_id,
+                    "object_id": str(first),
+                    "ids": list_cases[:20],
+                    "case_count": count_for_card,
+                    "case_count_parsed": parsed_n,
+                    "case_count_platform": platform_total,
+                    "case_count_source": "parsed_ids",
+                    "echo_truncated": bool(truncated_list),
+                    "module_id": mid,
+                    "project_id": ctx.get("project_id"),
+                    "first_case_id": first,
+                    "summary": (
+                        f"用例列表成功，回显解析 {parsed_n} 条，首条={first}"
+                        + (
+                            f"；平台声明 {platform_total} 条未复核"
+                            if platform_total is not None and truncated_list
+                            else ""
+                        )
+                        + (
+                            "；回显截断，总数待补证"
+                            if truncated_list and platform_total is None
+                            else ""
+                        )
+                        + (f"（op={op_id}）" if op_id else "（缺 list_operation_id）")
+                    ),
+                }
                 out = update_checkpoint_evidence(
                     out,
-                    stage_id="query_cases",
-                    status="pending",
-                    evidence={**list_ev, "summary": "列表已入账，详情待核验"},
-                    reason="readonly_detail_required",
+                    stage_id=stage_id or "query_case_list",
+                    status=list_status,
+                    evidence=list_ev,
+                    reason=(
+                        "list_query_ok"
+                        if list_status == "passed"
+                        else (
+                            "list_echo_truncated"
+                            if truncated_list
+                            else "list_missing_operation_id"
+                        )
+                    ),
                 )
-            changed = True
+                # 旧合并节点兼容：仅列表时 query_cases 仍 pending
+                if stage_id == "query_cases" or "query_cases" in (
+                    out.get("checkpoint_evidence") or {}
+                ):
+                    out = update_checkpoint_evidence(
+                        out,
+                        stage_id="query_cases",
+                        status="pending",
+                        evidence={**list_ev, "summary": "列表已入账，详情待核验"},
+                        reason="readonly_detail_required",
+                    )
+                changed = True
         out["query_context"] = ctx
 
     # 非列表：允许补充 case_ids，但不得在无成功列表时冒充 list_case_ids
