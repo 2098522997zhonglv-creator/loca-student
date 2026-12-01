@@ -347,7 +347,42 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
         _sync_test_progress(task, state)
     elif not loop_guard_blocked:
         # Existing UI/API plans still use the existing acceptance predicates.
-        advance_task_stage(task, tool_results=[json.dumps(result, ensure_ascii=False)])
+        adv = advance_task_stage(
+            task, tool_results=[json.dumps(result, ensure_ascii=False)]
+        )
+        if isinstance(adv, dict) and adv.get("reason") == "orchestrator_advance_failed":
+            # 阶段写入失败：明确记录并阻止假装正常续跑
+            err = str(adv.get("error") or "orchestrator advance failed")[:400]
+            data["next_action"] = (
+                "编排状态推进失败并已回滚；勿继续假装阶段已推进。"
+                "请「继续」前核对数据库锁/事务，再重试推进。"
+            )
+            data["orchestrator_advance_error"] = err
+            result["data"] = data
+            facts = dict(task.facts or {})
+            from django.utils import timezone as _tz
+
+            facts["orchestrator_advance_error"] = {
+                "error": err,
+                "at": _tz.now().isoformat(),
+                "step_id": call_id,
+            }
+            facts["halt_agent_loop"] = True
+            facts["halt_agent_loop_reason"] = "orchestrator_advance_failed"
+            facts["unique_blocker"] = {
+                "blocker_code": "orchestrator_advance_failed",
+                "wait_kind": "orchestrator_advance_failed",
+                "role": "root_cause",
+                "reasons": [err],
+                "recovery": (
+                    "编排推进已回滚；核对 SQLite 锁/并发写后发送「继续」。"
+                    "禁止在状态未写入时假装进入下一阶段。"
+                ),
+            }
+            task.facts = facts
+            if str(getattr(task, "status", "") or "") == "running":
+                task.status = "blocked"
+                task.error_message = f"orchestrator_advance_failed: {err}"[:500]
     if loop_guard_blocked:
         task.status = "blocked"
         task.error_message = "no_progress_loop: repeated SCREENSHOT_DIR probe"
@@ -498,6 +533,7 @@ def progress_event(task_id):
             "no_progress_wall_seconds": view.get("no_progress_wall_seconds") or 0,
             "last_evidence_progress_at": view.get("last_evidence_progress_at") or "",
             "last_evidence_signature": view.get("last_evidence_signature") or "",
+            "business_artifacts": view.get("business_artifacts") or {},
             "retry_state": view.get("retry_state") or "",
         },
         "effective_config": {
@@ -526,6 +562,7 @@ def progress_event(task_id):
             "no_progress_wall_seconds": view.get("no_progress_wall_seconds") or 0,
             "last_evidence_progress_at": view.get("last_evidence_progress_at") or "",
             "last_evidence_signature": view.get("last_evidence_signature") or "",
+            "business_artifacts": view.get("business_artifacts") or {},
             "no_progress_threshold": view.get("no_progress_threshold") or 0,
             "retry_state": view.get("retry_state") or "",
         },

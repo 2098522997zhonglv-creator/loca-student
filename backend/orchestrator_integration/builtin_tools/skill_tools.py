@@ -1124,9 +1124,20 @@ def _finalize_skill_result(
                                         getattr(commission, "last_tool_results", None)
                                         or []
                                     ) or [raw_text]
-                                    orch = advance_orchestrator_on_task(
-                                        task, tool_results=_results
-                                    )
+                                    from django.db import transaction as _tx
+
+                                    _sp = _tx.savepoint()
+                                    try:
+                                        orch = advance_orchestrator_on_task(
+                                            task, tool_results=_results
+                                        )
+                                        _tx.savepoint_commit(_sp)
+                                    except Exception:
+                                        try:
+                                            _tx.savepoint_rollback(_sp)
+                                        except Exception:
+                                            pass
+                                        raise
                                     if orch.get("remount_skills"):
                                         apply_remount_to_context(
                                             orch.get("remount_skills") or []
@@ -1138,9 +1149,23 @@ def _finalize_skill_result(
                                             or ctx.current_stage
                                         )
                             except Exception as orch_adv_err:
-                                logger.debug(
-                                    "orch mid-turn advance skipped: %s", orch_adv_err
+                                # 不得静默跳过：阶段写入失败要暴露，禁止假装续跑
+                                logger.warning(
+                                    "orch mid-turn advance failed: %s",
+                                    orch_adv_err,
+                                    exc_info=True,
                                 )
+                                setattr(
+                                    tr,
+                                    "_orch_advance_failed",
+                                    str(orch_adv_err)[:400],
+                                )
+                                try:
+                                    from django.db import close_old_connections
+
+                                    close_old_connections()
+                                except Exception:
+                                    pass
                             # 冲突 / 详情上限：保留已推进检查点，登记唯一阻塞
                             _block_payload = None
                             if isinstance(conflict, dict) and conflict:
