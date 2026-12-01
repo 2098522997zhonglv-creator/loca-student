@@ -1,0 +1,178 @@
+"""只读后置条件、列表误判、详情字段与检查点规范 stage。"""
+
+from __future__ import annotations
+
+from django.test import SimpleTestCase
+
+
+class ReadonlyPostconditionTests(SimpleTestCase):
+    def test_readonly_does_not_require_execute_testcase(self):
+        from orchestrator_integration.execution_policy import evaluate_post_condition
+
+        facts = {
+            "readonly_verify": True,
+            "discovery_evidence": {
+                "list_query_ok": True,
+                "list_case_ids": [80, 81],
+                "list_operation_id": "a787c623fa7c43c3",
+                "detail_reads": [80],
+                "detail_operation_ids": ["ded4b3fcd2794134"],
+                "detail_fields": {
+                    "has_steps": True,
+                    "has_expected": True,
+                    "complete": True,
+                },
+            },
+            "structured_results": {
+                "list_query_ok": True,
+                "case_ids": [80],
+                "detail_reads": [80],
+            },
+        }
+        # 工具结果里只有查询，没有 execute
+        verdict = evaluate_post_condition(
+            post_condition="readonly",
+            tool_results=[
+                "get_modules ok",
+                "get_testcases case_id=80",
+                "get_testcase_detail case_id=80",
+            ],
+            playbook_id="task_orchestrator",
+            auth_scope={"readonly_verify": True, "forbid_case_execution": True},
+            facts=facts,
+        )
+        self.assertTrue(verdict.get("ok"), verdict)
+        self.assertFalse(
+            any("execute_testcase" in str(r) for r in (verdict.get("reasons") or []))
+        )
+
+    def test_readonly_fails_without_detail_fields(self):
+        from orchestrator_integration.execution_policy import evaluate_post_condition
+
+        facts = {
+            "discovery_evidence": {
+                "list_query_ok": True,
+                "list_case_ids": [80],
+                "detail_reads": [80],
+                "detail_fields": {
+                    "has_steps": False,
+                    "has_expected": False,
+                    "complete": False,
+                    "missing": ["steps", "expected_result"],
+                },
+            }
+        }
+        verdict = evaluate_post_condition(
+            post_condition="readonly",
+            tool_results=["get_testcases", "get_testcase_detail"],
+            playbook_id="task_orchestrator",
+            auth_scope={"readonly_verify": True},
+            facts=facts,
+        )
+        self.assertFalse(verdict.get("ok"))
+        self.assertTrue(
+            any("缺" in str(r) or "步骤" in str(r) for r in verdict.get("reasons") or [])
+        )
+
+
+class DiscoveryFalseRejectTests(SimpleTestCase):
+    def test_list_payload_with_bu_cunzai_not_rejected(self):
+        from orchestrator_integration.tool_result import classify_skill_output
+
+        # 用例名/描述里含「不存在」不应触发文本启发式业务拒绝
+        text = (
+            '{"status":"ok","total":45,"data":['
+            '{"case_id":80,"name":"ID不存在时的提示"},'
+            '{"case_id":81,"name":"正常列表"}]}'
+        )
+        tr = classify_skill_output(
+            text=text,
+            exit_code=0,
+            skill_name="loca-stude",
+            command="--action get_testcases --project_id 1 --module_id 2",
+        )
+        self.assertEqual(tr.status, "succeeded")
+        self.assertNotEqual(tr.error_code, "business_rejected")
+
+
+class CanonicalCheckpointStageTests(SimpleTestCase):
+    def test_modules_evidence_binds_query_modules_not_current_stage(self):
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+        )
+
+        facts = absorb_discovery_into_facts(
+            {},
+            '{"modules":[{"module_id":2,"name":"ai模型加价提醒"},'
+            '{"module_id":3,"name":"x"}]}',
+            skill_name="loca-stude",
+            command="--action get_modules --project_id 1",
+            stage_id="kb_rules",  # 当前对话阶段
+            tool_succeeded=True,
+            operation_id="264adca03b4c46cc",
+        )
+        ckpt = facts.get("checkpoint_evidence") or {}
+        self.assertIn("query_modules", ckpt)
+        self.assertEqual(ckpt["query_modules"].get("status"), "passed")
+        self.assertEqual(
+            (ckpt["query_modules"].get("evidence") or {}).get("operation_id"),
+            "264adca03b4c46cc",
+        )
+        # 不应把模块成功写到 kb_rules
+        kb = ckpt.get("kb_rules") or {}
+        self.assertNotEqual(kb.get("status"), "passed")
+
+
+class DetailFieldsAbsorbTests(SimpleTestCase):
+    def test_detail_without_steps_stays_pending(self):
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+        )
+
+        facts = {
+            "discovery_evidence": {
+                "list_query_ok": True,
+                "list_case_ids": [80],
+                "first_case_id": 80,
+            }
+        }
+        facts = absorb_discovery_into_facts(
+            facts,
+            '{"case_id":80,"name":"MC站点专员-AI模型价格列表-数据隔离"}',
+            skill_name="loca-stude",
+            command="--action get_testcase_detail --project_id 1 --case_id 80",
+            stage_id="query_cases",
+            tool_succeeded=True,
+            operation_id="ded4b3fcd2794134",
+        )
+        fields = (facts.get("discovery_evidence") or {}).get("detail_fields") or {}
+        self.assertFalse(fields.get("complete"))
+        ckpt = (facts.get("checkpoint_evidence") or {}).get("query_cases") or {}
+        self.assertEqual(ckpt.get("status"), "pending")
+
+    def test_detail_with_steps_and_expected_passes(self):
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+        )
+
+        facts = {
+            "discovery_evidence": {
+                "list_query_ok": True,
+                "list_case_ids": [80],
+            }
+        }
+        facts = absorb_discovery_into_facts(
+            facts,
+            (
+                '{"case_id":80,"name":"x","steps":[{"n":1,"action":"打开"}],'
+                '"expected_result":"列表按权限过滤"}'
+            ),
+            skill_name="loca-stude",
+            command="--action get_testcase_detail --case_id 80",
+            tool_succeeded=True,
+            operation_id="ded4b3fcd2794134",
+        )
+        fields = (facts.get("discovery_evidence") or {}).get("detail_fields") or {}
+        self.assertTrue(fields.get("complete"))
+        ckpt = (facts.get("checkpoint_evidence") or {}).get("query_cases") or {}
+        self.assertEqual(ckpt.get("status"), "passed")

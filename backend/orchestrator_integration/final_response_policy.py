@@ -206,10 +206,27 @@ def detect_final_reply_ledger_conflicts(
         pass  # aligned mention ok
     # 检查点全通过口吻但 structured 未全通过
     if (
-        re.search(r"(?:检查点|验收).{0,12}(?:3/3|全部通过|全通过)", text)
+        re.search(r"(?:检查点|验收).{0,12}(?:3/3|全部通过|全通过|全部完成)", text)
         and not struct.get("checkpoint_all_passed")
     ):
         conflicts.append("回复宣称检查点全通过，但 structured_results 未全通过")
+
+    detail_fields = dict(
+        disc.get("detail_fields") or struct.get("detail_fields") or {}
+    )
+    if detail_fields.get("complete") is False and re.search(
+        r"(?:详情(?:已)?(?:完整|齐全)|步骤与预期|完整步骤)", text
+    ):
+        conflicts.append(
+            "回复宣称详情完整，但缺字段: "
+            + ",".join(detail_fields.get("missing") or [])
+        )
+
+    if re.search(r"服务端将(?:在预算内)?自动续跑|已经自动续跑", text):
+        if not facts.get("resume_event") and not facts.get("auto_continued"):
+            conflicts.append(
+                "回复宣称服务端将自动续跑，但无恢复事件登记"
+            )
 
     return conflicts
 
@@ -358,9 +375,23 @@ def correction_for_unverified_delivery(
         if expected_business_steps
         else f"{completed_business_steps}/—"
     )
-    if executor_mounted and budget_remaining:
+    root = str(
+        acc.get("root_cause")
+        or acc.get("unique_blocker_code")
+        or ""
+    )
+    incomplete = expected_business_steps > completed_business_steps
+    if incomplete or root:
         next_step = (
-            "服务端将在预算内自动续跑采集本轮页面/截图/工具证据；"
+            f"当前停滞：业务检查点 {biz}"
+            + (f"，阻塞码 {root}" if root else "")
+            + "；界面以任务卡「未完全完成」为准。"
+            "可验证恢复条件：补齐缺失检查点证据（含详情步骤与预期结果）后发送「继续」。"
+            "禁止把计划中的自动续跑说成已经发生。"
+        )
+    elif executor_mounted and budget_remaining:
+        next_step = (
+            "若服务端已登记恢复事件，才会自动续跑采集本轮证据；"
             "禁止要求用户代为提供执行证据或手动重挂工具。"
             "最终结论必须以任务卡持久化状态为准，聊天回复不得先行宣告完成。"
         )
@@ -371,7 +402,7 @@ def correction_for_unverified_delivery(
         )
     else:
         next_step = (
-            "工具预算已耗尽且仍缺本轮证据；缩小目标或提高预算后由服务端续跑，"
+            "工具预算已耗尽且仍缺本轮证据；缩小目标或提高预算后再发送「继续」，"
             "禁止要求用户代为提供执行证据。"
         )
     conflict_hint = ""

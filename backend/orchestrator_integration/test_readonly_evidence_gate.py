@@ -164,7 +164,13 @@ class ListBusinessRejectedCannotPassTests(SimpleTestCase):
         facts = absorb_discovery_into_facts(
             facts,
             json.dumps(
-                {"status": "success", "case_id": 80, "module_id": 2, "steps": []}
+                {
+                    "status": "success",
+                    "case_id": 80,
+                    "module_id": 2,
+                    "steps": [{"n": 1, "action": "打开列表"}],
+                    "expected_result": "按权限过滤可见数据",
+                }
             ),
             command="--action get_testcase_detail --case_id 80",
             stage_id="query_cases",

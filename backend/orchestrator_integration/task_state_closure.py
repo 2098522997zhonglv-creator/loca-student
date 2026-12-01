@@ -344,6 +344,17 @@ def public_progress_view(task) -> Dict[str, Any]:
                 else f"{snap['used_tool_actions']}/-"
             ),
             "is_prep_only": phase == "tool_prep",
+            # 口径：budget.used = 计入预算的工具动作；ledger = 分类台账条数
+            "ledger_count": len(
+                [
+                    x
+                    for x in (facts.get("tool_call_ledger") or [])
+                    if isinstance(x, dict)
+                ]
+            ),
+            "ledger_vs_budget_note": (
+                "工具调用数=预算 used；执行记录可为 UI 事件条数，二者可不一致"
+            ),
         },
         "remaining_stages": chk.get("remaining_stages") or [],
         "reasons": list(chk.get("reasons") or []),

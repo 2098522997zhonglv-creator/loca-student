@@ -91,8 +91,28 @@ _BUSINESS_REJECT_RE = re.compile(
     r"validation failed|invalid payload",
     re.I,
 )
+# 发现类查询：裸「不存在」常出现在用例名/步骤描述，不能单独当业务拒绝
+_DISCOVERY_HARD_REJECT_RE = re.compile(
+    r"余额不足|库存不足|权限不足|无权限|状态不允许|业务校验|"
+    r"business[_ ]?error|rejected by policy|permission denied|"
+    r"validation failed|invalid payload|"
+    r"业务拒绝，不得记为成功|业务失败，不得记为成功",
+    re.I,
+)
 # 「已存在」仅在缺少明确成功字段时作为拒绝兜底（R02）
 _EXISTS_REJECT_RE = re.compile(r"已存在|already exists", re.I)
+_DISCOVERY_ACTION_RE = re.compile(
+    r"(?i)(?:--action\s+)?(?:"
+    r"get_modules|get_testcases|list_testcases|get_testcase_detail|"
+    r"get_case_detail|get_testcase(?:\s|$)|get_env)"
+)
+_DISCOVERY_PAYLOAD_RE = re.compile(
+    r"(?i)\"(?:total|count|total_count)\"\s*:\s*\d+"
+    r"|\"(?:case_id|testcase_id|module_id)\"\s*:\s*\d+"
+    r"|\"(?:modules|testcases|cases|list)\"\s*:\s*\["
+    r"|共\s*\d+\s*(?:条用例|个模块|条|个)"
+    r"|返回\s*\d+\s*(?:条|个)"
+)
 _SOURCE_URL_RE = re.compile(
     r"(?:source_url|product_url|url)\s*[:=]\s*['\"]?(https?://\S+|/[^\s'\"]+)",
     re.I,
@@ -300,6 +320,21 @@ def command_action_param_summary(command: str = "") -> Dict[str, str]:
         "params": param_bit,
         "command_preview": " ".join(cmd.split())[:160],
     }
+
+
+def is_discovery_command(command: str = "", skill_name: str = "") -> bool:
+    blob = f"{command or ''}\n{skill_name or ''}"
+    return bool(_DISCOVERY_ACTION_RE.search(blob))
+
+
+def looks_like_discovery_success_payload(text: str = "", command: str = "") -> bool:
+    """列表/详情有效载荷：不得被「不存在」等启发式误杀。"""
+    raw = text or ""
+    if not raw.strip():
+        return False
+    if not is_discovery_command(command) and not _DISCOVERY_PAYLOAD_RE.search(raw):
+        return False
+    return bool(_DISCOVERY_PAYLOAD_RE.search(raw))
 
 
 def format_business_reject_summary(
@@ -559,15 +594,43 @@ def classify_skill_output(
             )
         )
 
+    # 发现类有效载荷优先于文本启发式：避免用例名含「不存在」被误判
+    if (
+        structured_status != "failed"
+        and looks_like_discovery_success_payload(raw, command)
+    ):
+        structured_data["discovery_payload"] = True
+        return _with_meta(
+            ToolResult(
+                status="succeeded",
+                operation_id=op_id,
+                data=structured_data,
+                evidence=evidence,
+                duration_ms=duration_ms,
+                exit_code=0 if code is None else code,
+                execution_method=method,
+                summary=(raw[:280] + ("…" if len(raw) > 280 else "")),
+                observed_at=observed,
+            )
+        )
+
     # R02：明确 success 时不把「已存在」当失败；文本拒绝仅作兜底
     if structured_status != "succeeded":
-        if _BUSINESS_REJECT_RE.search(raw) or _EXISTS_REJECT_RE.search(raw):
+        reject_hit = False
+        if is_discovery_command(command):
+            reject_hit = bool(_DISCOVERY_HARD_REJECT_RE.search(raw))
+        else:
+            reject_hit = bool(
+                _BUSINESS_REJECT_RE.search(raw) or _EXISTS_REJECT_RE.search(raw)
+            )
+        if reject_hit:
             structured_data["reject_diagnostics"] = {
                 **_cmd_meta,
                 "error_message": "文本启发式业务拒绝",
                 "operation_id": op_id,
                 "retryable": False,
                 "error_code": "business_rejected",
+                "error_class": "business_rejected",
             }
             return _with_meta(
                 ToolResult(
