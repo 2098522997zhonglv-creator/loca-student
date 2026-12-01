@@ -118,6 +118,10 @@ class ReadonlyNodesInferTests(SimpleTestCase):
                 ]
             },
             "discovery_evidence": {
+                # 计划含 query_modules + query_cases：模块/列表/详情须分别入账
+                "modules_operation_id": "op-mod",
+                "module_list_total": 2,
+                "module_list_ids": [1, 2],
                 "list_query_ok": True,
                 "list_case_ids": [80],
                 "detail_reads": [80],
@@ -129,10 +133,30 @@ class ReadonlyNodesInferTests(SimpleTestCase):
                 "list_operation_id": "op-list",
                 "detail_operation_ids": ["op-detail"],
             },
+            "checkpoint_evidence": {
+                "query_modules": {
+                    "status": "passed",
+                    "reason": "modules_list_ok",
+                    "evidence": {
+                        "modules_operation_id": "op-mod",
+                        "operation_id": "op-mod",
+                    },
+                },
+                "query_cases": {
+                    "status": "passed",
+                    "reason": "list_detail_ok",
+                    "evidence": {
+                        "list_operation_id": "op-list",
+                        "operation_id": "op-list",
+                        "detail_operation_ids": ["op-detail"],
+                        "ids": [80],
+                    },
+                },
+            },
         }
         verdict = evaluate_post_condition(
             post_condition="x",
-            tool_results=["get_testcases", "get_testcase_detail"],
+            tool_results=["get_modules", "get_testcases", "get_testcase_detail"],
             playbook_id="testcase_execute",
             auth_scope={},  # 故意不带 readonly 标记，靠节点推断
             facts=facts,
