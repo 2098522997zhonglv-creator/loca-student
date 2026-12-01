@@ -364,6 +364,144 @@ def _parse_case_module_pairs(blob: str) -> Dict[str, int]:
     return out
 
 
+def reconcile_card_facts_for_consistency(
+    facts: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """冲突降级时纠正卡片数据：去掉未确认总数，重算同源检查点通过数。"""
+    out = dict(facts or {})
+    disc = dict(out.get("discovery_evidence") or {})
+    changed = False
+    if disc.get("list_case_count_platform") is not None and (
+        disc.get("list_echo_truncated")
+        or disc.get("list_case_count_platform_unverified")
+    ):
+        # 平台声明保留在旁路字段，主口径只用解析数
+        disc["list_case_count_source"] = "parsed_ids"
+        changed = True
+    if disc.get("modules_echo_truncated"):
+        sampled = int(
+            disc.get("module_list_sampled")
+            or len(disc.get("module_list_ids") or [])
+            or 0
+        )
+        if sampled and int(disc.get("module_list_total") or 0) != sampled:
+            # 截断场景：卡片总数退回已解析数，避免虚报
+            disc["module_list_total"] = sampled
+            disc["module_list_count"] = sampled
+            changed = True
+    if changed:
+        out["discovery_evidence"] = disc
+    out = sync_structured_results(out)
+    # 截断检查点强制 pending
+    ckpt = dict(out.get("checkpoint_evidence") or {})
+    if disc.get("list_echo_truncated") and isinstance(ckpt.get("query_case_list"), dict):
+        if ckpt["query_case_list"].get("status") == "passed":
+            ckpt["query_case_list"] = {
+                **ckpt["query_case_list"],
+                "status": "pending",
+            }
+            out["checkpoint_evidence"] = ckpt
+            out = sync_structured_results(out)
+    if disc.get("modules_echo_truncated") and isinstance(
+        ckpt.get("query_modules"), dict
+    ):
+        if ckpt["query_modules"].get("status") == "passed":
+            ckpt["query_modules"] = {
+                **ckpt["query_modules"],
+                "status": "pending",
+            }
+            out["checkpoint_evidence"] = ckpt
+            out = sync_structured_results(out)
+    return out
+
+
+def build_absorb_text_from_tool_result(
+    *,
+    summary: str = "",
+    data: Any = None,
+    command: str = "",
+) -> str:
+    """构造入账文本：发现类结果优先保留完整 modules/cases，禁止短截断盖写。"""
+    cmd = command or ""
+    summary = str(summary or "")
+    discovery = bool(
+        re.search(
+            r"(?i)get_modules|get_testcases|list_testcases|get_testcase_detail|"
+            r"get_case_detail|(?:--action\s+)?get_testcase(?:\s|$)",
+            cmd,
+        )
+    )
+    payload = data
+    if isinstance(data, dict):
+        # 若 data 内嵌 modules/cases，直接序列化完整结构
+        compact = data
+        if discovery:
+            try:
+                # 尽量抽出列表字段，避免无关大字段挤占
+                keys = set(data.keys())
+                prefer = [
+                    k
+                    for k in (
+                        "modules",
+                        "cases",
+                        "data",
+                        "items",
+                        "list",
+                        "total",
+                        "count",
+                        "total_count",
+                        "module_count",
+                        "case_count",
+                        "case_id",
+                        "module_id",
+                        "project_id",
+                        "steps",
+                        "expected_result",
+                        "name",
+                        "status",
+                    )
+                    if k in keys
+                ]
+                if prefer:
+                    compact = {k: data.get(k) for k in prefer}
+                    # data 嵌套再展开一层常用列表
+                    nested = data.get("data")
+                    if isinstance(nested, dict):
+                        for k in ("modules", "cases", "items", "list", "total"):
+                            if k in nested and k not in compact:
+                                compact[k] = nested.get(k)
+            except Exception:
+                compact = data
+        try:
+            dump = json.dumps(compact, ensure_ascii=False)
+        except Exception:
+            dump = str(compact)
+        # 发现类给足空间；其它仍限幅
+        limit = 200000 if discovery else 8000
+        if len(dump) > limit:
+            dump = dump[:limit] + "\n/* truncated_absorb_dump */"
+        return (summary + "\n" + dump).strip()
+    if payload not in (None, ""):
+        blob = str(payload)
+        limit = 200000 if discovery else 8000
+        if len(blob) > limit:
+            blob = blob[:limit] + "\n/* truncated_absorb_dump */"
+        return (summary + "\n" + blob).strip()
+    return summary
+
+
+def _looks_like_truncated_json(blob: str) -> bool:
+    text = (blob or "").strip()
+    if not text:
+        return False
+    if "/* truncated_absorb_dump */" in text or text.endswith("…"):
+        return True
+    # 明显截断：开了对象/数组却不能完整闭合
+    if text.count("{") > text.count("}") or text.count("[") > text.count("]"):
+        return True
+    return False
+
+
 def _extract_modules_from_blob(blob: str) -> Dict[str, Any]:
     """从 get_modules 原始回显提取模块 ID 与总数。
 
@@ -1229,9 +1367,9 @@ def sync_structured_results(
     )
     list_case_count = 0
     if list_ok:
+        # 未复核的平台 total 不得作为卡片/终报主口径
         list_case_count = int(
-            d.get("list_case_count_platform")
-            or d.get("list_case_count_parsed")
+            d.get("list_case_count_parsed")
             or len(
                 [c for c in case_ids_now if str(c) != "browser_fallback"]
             )
@@ -1315,10 +1453,15 @@ def sync_structured_results(
         ):
             missing_ev.append(sid)
     # 分步硬要求：模块须 op；列表须成功+op；详情须 reads+ops+字段
-    if "query_modules" in expected_ids and not modules_op:
+    # 截断回显 → 对应检查点不得计入通过（待补证）
+    if "query_modules" in expected_ids and (
+        not modules_op or d.get("modules_echo_truncated")
+    ):
         if "query_modules" not in missing_ev:
             missing_ev.append("query_modules")
-    if "query_case_list" in expected_ids and not list_ok:
+    if "query_case_list" in expected_ids and (
+        not list_ok or d.get("list_echo_truncated")
+    ):
         if "query_case_list" not in missing_ev:
             missing_ev.append("query_case_list")
     if "query_case_detail" in expected_ids and not detail_ok:
@@ -1366,6 +1509,7 @@ def sync_structured_results(
         if list_ok
         else "",
         "list_echo_truncated": bool(d.get("list_echo_truncated")) if list_ok else False,
+        "modules_echo_truncated": bool(d.get("modules_echo_truncated")),
         "case_ids": case_ids_now[:50] if list_ok else [],
         "first_case_id": first_case if list_ok else None,
         "module_ids": module_ids_now[:50] if modules_op else [],
@@ -1600,12 +1744,10 @@ def backfill_discovery_from_agent_steps(task) -> Dict[str, Any]:
                 cmd,
             ):
                 continue
-        text = (
-            str(getattr(step, "tool_output_summary", "") or "")
-            + "\n"
-            + json.dumps(structured.get("data") or structured, ensure_ascii=False)[
-                :6000
-            ]
+        text = build_absorb_text_from_tool_result(
+            summary=str(getattr(step, "tool_output_summary", "") or ""),
+            data=structured.get("data") or structured,
+            command=cmd,
         )
         before = json.dumps(
             {
@@ -1981,43 +2123,89 @@ def absorb_discovery_into_facts(
         if is_list_modules and not biz_failed:
             parsed_mods = _extract_modules_from_blob(blob)
             mod_ids = list(parsed_mods.get("module_ids") or [])
-            if mod_ids:
-                total_m = int(parsed_mods.get("module_list_total") or len(mod_ids))
-                sampled_m = int(
-                    parsed_mods.get("module_list_sampled") or len(mod_ids)
+            truncated_mods = _looks_like_truncated_json(blob)
+            prior_ids = list(disc.get("module_list_ids") or [])
+            prior_total = int(disc.get("module_list_total") or 0)
+            # 截断二次入账不得把更大的已入账模块列表盖小
+            if truncated_mods and prior_ids and len(mod_ids) < len(prior_ids):
+                mod_ids = prior_ids
+                total_m = max(
+                    prior_total,
+                    int(parsed_mods.get("module_list_total") or 0),
+                    len(mod_ids),
                 )
+                disc["modules_echo_truncated"] = True
+            elif mod_ids:
+                total_m = int(parsed_mods.get("module_list_total") or len(mod_ids))
+                if truncated_mods and total_m <= len(mod_ids):
+                    # 截断且无平台 total：总数未确认
+                    disc["modules_echo_truncated"] = True
+                elif truncated_mods:
+                    disc["modules_echo_truncated"] = True
+                else:
+                    disc["modules_echo_truncated"] = False
+            else:
+                total_m = 0
+            if mod_ids:
+                sampled_m = len(mod_ids)
+                # 截断且无更大权威总数时，卡片只报已解析数，不把截断样本当全量
+                reportable_total = int(total_m)
+                if disc.get("modules_echo_truncated") and not (
+                    int(parsed_mods.get("module_list_total") or 0) > sampled_m
+                    and not truncated_mods
+                ):
+                    # 若 total 仅来自 len(mod_ids) 的截断样本，标记未确认
+                    if int(parsed_mods.get("module_list_total") or sampled_m) <= sampled_m:
+                        reportable_total = sampled_m
                 disc["module_list_ids"] = mod_ids[:200]
                 disc["module_list_sampled"] = sampled_m
-                disc["module_list_total"] = int(total_m)
-                disc["module_list_count"] = int(total_m)  # 卡片主口径=总数
+                disc["module_list_total"] = int(reportable_total)
+                disc["module_list_count"] = int(reportable_total)
                 disc["module_ids"] = mod_ids[:50]
                 if cmd_ctx.get("project_id") is not None:
                     disc["modules_project_id"] = cmd_ctx.get("project_id")
                 if op_id:
                     disc["modules_operation_id"] = op_id
+                modules_status = "passed" if op_id and not disc.get(
+                    "modules_echo_truncated"
+                ) else ("pending" if op_id else "pending")
+                # 有 op 且未截断才通过；截断则 pending 待补证
+                if op_id and not disc.get("modules_echo_truncated"):
+                    modules_status = "passed"
+                elif op_id:
+                    modules_status = "pending"
                 out = update_checkpoint_evidence(
                     out,
                     stage_id=stage_id or "query_modules",
-                    status="passed" if op_id else "pending",
+                    status=modules_status,
                     evidence={
                         "op_kind": "list_modules",
                         "operation_id": op_id,
                         "modules_operation_id": op_id,
                         "project_id": cmd_ctx.get("project_id"),
-                        "module_count": int(total_m),
-                        "module_list_total": int(total_m),
+                        "module_count": int(reportable_total),
+                        "module_list_total": int(reportable_total),
                         "module_list_sampled": sampled_m,
                         "module_ids": mod_ids[:20],
+                        "echo_truncated": bool(disc.get("modules_echo_truncated")),
                         "summary": (
-                            f"模块列表成功，共 {total_m} 个"
-                            + (
-                                f"（回显解析 {sampled_m} 个 ID）"
-                                if sampled_m < int(total_m)
-                                else ""
+                            f"模块列表成功，共 {reportable_total} 个"
+                            if not disc.get("modules_echo_truncated")
+                            else (
+                                f"模块回显截断，已解析 {sampled_m} 个 ID，"
+                                f"总数待补证（op={op_id or '-'}）"
                             )
                         ),
                     },
-                    reason="modules_list_ok" if op_id else "modules_missing_operation_id",
+                    reason=(
+                        "modules_list_ok"
+                        if modules_status == "passed"
+                        else (
+                            "modules_echo_truncated"
+                            if disc.get("modules_echo_truncated")
+                            else "modules_missing_operation_id"
+                        )
+                    ),
                 )
                 changed = True
 
@@ -2123,24 +2311,26 @@ def absorb_discovery_into_facts(
             disc["list_case_count_parsed"] = parsed_n
             if platform_total is not None:
                 disc["list_case_count_platform"] = platform_total
-            disc["list_case_count_source"] = (
-                "platform_total"
-                if platform_total is not None
-                else "parsed_ids"
-            )
-            disc["list_echo_truncated"] = bool(
+            truncated_list = _looks_like_truncated_json(blob) or (
                 platform_total is not None and parsed_n < int(platform_total)
             )
+            disc["list_echo_truncated"] = bool(truncated_list)
+            # 未复核总数不得作为卡片主口径：只用已解析条数
+            disc["list_case_count_source"] = "parsed_ids"
+            if platform_total is not None:
+                disc["list_case_count_platform"] = platform_total
+                disc["list_case_count_platform_unverified"] = True
             if op_id:
                 disc["list_operation_id"] = op_id
             if mid is not None:
                 disc["list_module_id"] = mid
             if ctx.get("project_id") is not None:
                 disc["list_project_id"] = ctx.get("project_id")
-            count_for_card = (
-                int(platform_total)
-                if platform_total is not None
-                else parsed_n
+            count_for_card = parsed_n
+            list_status = (
+                "passed"
+                if op_id and not truncated_list
+                else ("pending" if op_id else "pending")
             )
             list_ev = {
                 "op_kind": "list_cases",
@@ -2151,16 +2341,21 @@ def absorb_discovery_into_facts(
                 "case_count": count_for_card,
                 "case_count_parsed": parsed_n,
                 "case_count_platform": platform_total,
-                "case_count_source": disc.get("list_case_count_source"),
-                "echo_truncated": disc.get("list_echo_truncated"),
+                "case_count_source": "parsed_ids",
+                "echo_truncated": bool(truncated_list),
                 "module_id": mid,
                 "project_id": ctx.get("project_id"),
                 "first_case_id": first,
                 "summary": (
-                    f"用例列表成功 {count_for_card} 条，首条={first}"
+                    f"用例列表成功，回显解析 {parsed_n} 条，首条={first}"
                     + (
-                        f"（回显解析 {parsed_n} 条，未独立复核）"
-                        if disc.get("list_echo_truncated")
+                        f"；平台声明 {platform_total} 条未复核"
+                        if platform_total is not None and truncated_list
+                        else ""
+                    )
+                    + (
+                        "；回显截断，总数待补证"
+                        if truncated_list and platform_total is None
                         else ""
                     )
                     + (f"（op={op_id}）" if op_id else "（缺 list_operation_id）")
@@ -2169,9 +2364,17 @@ def absorb_discovery_into_facts(
             out = update_checkpoint_evidence(
                 out,
                 stage_id=stage_id or "query_case_list",
-                status="passed" if op_id else "pending",
+                status=list_status,
                 evidence=list_ev,
-                reason="list_query_ok" if op_id else "list_missing_operation_id",
+                reason=(
+                    "list_query_ok"
+                    if list_status == "passed"
+                    else (
+                        "list_echo_truncated"
+                        if truncated_list
+                        else "list_missing_operation_id"
+                    )
+                ),
             )
             # 旧合并节点兼容：仅列表时 query_cases 仍 pending
             if stage_id == "query_cases" or "query_cases" in (
@@ -2597,7 +2800,12 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
     mop = struct.get("modules_operation_id") or disc.get(
         "modules_operation_id"
     )
-    if module_n and mop:
+    if mop and disc.get("modules_echo_truncated"):
+        parts.append(
+            f"模块回显截断，已解析 {module_sampled or module_n} 个，总数待补证"
+        )
+        parts.append(f"模块查询 op={mop}")
+    elif module_n and mop:
         if module_sampled and module_sampled < module_n:
             parts.append(
                 f"模块共 {module_n} 个（已采样展示 {module_sampled} 个）"
@@ -2631,21 +2839,29 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
         )
     # 仅成功列表可展示用例数/首条；禁止与失败记录矛盾
     if list_ok and real_cases:
-        n_cases = int(struct.get("case_count") or len(real_cases))
         parsed_n = int(
             struct.get("case_count_parsed")
             or disc.get("list_case_count_parsed")
+            or struct.get("case_count")
             or len(real_cases)
         )
+        platform_n = struct.get("case_count_platform")
+        if platform_n in (None, "", 0):
+            platform_n = disc.get("list_case_count_platform")
         id_preview = ", ".join(str(x) for x in real_cases[:5])
-        parts.append(
-            f"用例 {n_cases} 条（ID {id_preview}"
-            + ("…" if n_cases > 5 else "")
-            + "）"
-        )
         if struct.get("list_echo_truncated") or disc.get("list_echo_truncated"):
             parts.append(
-                f"列表回显截断（解析 {parsed_n} 条），总数未独立复核"
+                f"用例回显解析 {parsed_n} 条（ID {id_preview}"
+                + ("…" if parsed_n > 5 else "")
+                + "），总数待复核"
+            )
+            if platform_n not in (None, ""):
+                parts.append(f"平台声明 {int(platform_n)} 条（未确认，不上卡）")
+        else:
+            parts.append(
+                f"用例 {parsed_n} 条（ID {id_preview}"
+                + ("…" if parsed_n > 5 else "")
+                + "）"
             )
         if disc.get("list_recount_failed"):
             parts.append("独立计数/复核失败（不反写已成功列表）")

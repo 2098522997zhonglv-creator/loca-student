@@ -177,6 +177,24 @@ def incomplete_checkpoints(task) -> Dict[str, Any]:
     if facts.get("data_conflict") or struct.get("data_conflict"):
         incomplete = True
         reasons.append("存在数据冲突，检查点不得标通过")
+    # 业务进度与证据通过数同源：用 structured_results 回写 budget
+    ledger_passed = int(struct.get("checkpoint_passed") or 0)
+    ledger_total = int(
+        struct.get("checkpoint_total") or len(stage_ids) or 0
+    )
+    try:
+        budget = dict(getattr(task, "budget", None) or {})
+        if ledger_total > 0:
+            budget["expected_business_steps"] = ledger_total
+            budget["completed_business_steps"] = min(ledger_passed, ledger_total)
+            setattr(task, "budget", budget)
+            snap = {
+                **snap,
+                "expected_business_steps": ledger_total,
+                "completed_business_steps": min(ledger_passed, ledger_total),
+            }
+    except Exception:
+        pass
     return {
         "incomplete": incomplete,
         "reasons": reasons,
@@ -184,10 +202,8 @@ def incomplete_checkpoints(task) -> Dict[str, Any]:
         "missing_evidence_stages": missing_evidence,
         "budget": snap,
         "business_checkpoint_ids": stage_ids,
-        "checkpoint_passed": int(struct.get("checkpoint_passed") or 0),
-        "checkpoint_total": int(
-            struct.get("checkpoint_total") or len(stage_ids) or 0
-        ),
+        "checkpoint_passed": ledger_passed,
+        "checkpoint_total": ledger_total,
         "checkpoint_all_passed": bool(struct.get("checkpoint_all_passed")),
     }
 
@@ -370,13 +386,28 @@ def public_progress_view(task) -> Dict[str, Any]:
         "incomplete": bool(chk["incomplete"]),
         "success_visible": success_visible,
         "business_progress": {
-            "completed": snap["completed_business_steps"],
-            "expected": snap["expected_business_steps"],
+            # 与 evidence 检查点通过数同源（禁止 2/3 进度 vs 通过3 并存）
+            "completed": int(
+                chk.get("checkpoint_passed")
+                if chk.get("checkpoint_total")
+                else snap["completed_business_steps"]
+            ),
+            "expected": int(
+                chk.get("checkpoint_total")
+                or snap["expected_business_steps"]
+                or 0
+            ),
             "text": (
-                f"{snap['completed_business_steps']}/{snap['expected_business_steps']}"
-                if snap["expected_business_steps"]
+                f"{int(chk.get('checkpoint_passed') if chk.get('checkpoint_total') else snap['completed_business_steps'])}"
+                f"/"
+                f"{int(chk.get('checkpoint_total') or snap['expected_business_steps'] or 0)}"
+                if (
+                    chk.get("checkpoint_total")
+                    or snap["expected_business_steps"]
+                )
                 else f"{snap['completed_business_steps']}/-"
             ),
+            "source": "structured_results_checkpoint",
         },
         "tool_budget": {
             "used": snap["used_tool_actions"],
