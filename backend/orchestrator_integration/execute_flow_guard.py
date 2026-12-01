@@ -384,8 +384,13 @@ def reconcile_card_facts_for_consistency(
             or len(disc.get("module_list_ids") or [])
             or 0
         )
-        if sampled and int(disc.get("module_list_total") or 0) != sampled:
-            # 截断场景：卡片总数退回已解析数，避免虚报
+        declared = int(disc.get("module_list_total") or 0)
+        if sampled and declared > sampled:
+            # 权威 total 已入账：清除虚截断，任务卡与终答同源用声明总数
+            disc["modules_echo_truncated"] = False
+            changed = True
+        elif sampled and declared != sampled:
+            # 无更大权威总数：卡片退回已解析数，避免虚报
             disc["module_list_total"] = sampled
             disc["module_list_count"] = sampled
             changed = True
@@ -540,13 +545,38 @@ def _extract_modules_from_blob(blob: str) -> Dict[str, Any]:
     text = blob or ""
     ids: List[int] = []
     total: Optional[int] = None
-    # 优先结构化 JSON
+    # 优先结构化 JSON（对象或裸数组）
     try:
-        start = text.find("{")
-        end = text.rfind("}")
-        raw = text[start : end + 1] if start >= 0 and end > start else ""
-        data = json.loads(raw) if raw else None
-        if isinstance(data, dict):
+        data = None
+        # 裸数组：get_modules 完整 stdout
+        a0 = text.find("[")
+        o0 = text.find("{")
+        if a0 >= 0 and (o0 < 0 or a0 < o0):
+            try:
+                decoder = json.JSONDecoder()
+                data, _ = decoder.raw_decode(text[a0:])
+            except Exception:
+                data = None
+        if data is None and o0 >= 0:
+            end = text.rfind("}")
+            raw = text[o0 : end + 1] if end > o0 else ""
+            data = json.loads(raw) if raw else None
+        if isinstance(data, list):
+            for row in data:
+                if not isinstance(row, dict):
+                    continue
+                mid = row.get("module_id")
+                if mid is None:
+                    mid = row.get("moduleId")
+                if mid is None:
+                    mid = row.get("id")
+                try:
+                    ids.append(int(mid))
+                except (TypeError, ValueError):
+                    continue
+            if ids:
+                total = len(ids)
+        elif isinstance(data, dict):
             for key in ("total", "count", "total_count", "module_count"):
                 if data.get(key) is not None:
                     try:
@@ -576,6 +606,14 @@ def _extract_modules_from_blob(blob: str) -> Dict[str, Any]:
                         ids.append(int(mid))
                     except (TypeError, ValueError):
                         continue
+            # compact 预览：total 大于采样数时保留权威总数
+            if (
+                total is not None
+                and ids
+                and int(total) > len(ids)
+                and data.get("_compacted")
+            ):
+                pass  # total 已取自字段，勿被采样盖掉
     except Exception:
         pass
     # 正则兜底：id / module_id 都收
@@ -611,7 +649,10 @@ def _extract_modules_from_blob(blob: str) -> Dict[str, Any]:
         tm2 = re.search(r"共\s*(\d+)\s*个(?:模块)?", text)
         if tm2:
             total = int(tm2.group(1))
-    if total is None or total < len(ids):
+    if total is None:
+        total = len(ids)
+    elif total < len(ids):
+        # 权威 total 不应小于已解析 ID；上调到采样数
         total = len(ids)
     return {
         "module_ids": ids,
@@ -976,6 +1017,36 @@ def update_checkpoint_evidence(
         "detail_read_limit",
         "readonly_list_detail_conflict",
     }
+    # 列表已失败时，禁止同阶段被后续详情/旁路步骤改回 passed
+    prev_failed_list = (
+        str(sid) in {"query_case_list", "query_cases"}
+        and str(prev.get("status") or "") == "failed"
+        and str(prev.get("reason") or "") == "list_query_failed"
+        and status == "passed"
+    )
+    disc_now = out.get("discovery_evidence") if isinstance(out.get("discovery_evidence"), dict) else {}
+    if prev_failed_list or (
+        status == "passed"
+        and str(sid) in {"query_case_list", "query_cases"}
+        and disc_now.get("list_query_failed")
+        and not disc_now.get("list_query_ok")
+    ):
+        entry = dict(prev) if prev else {
+            "status": "failed",
+            "reason": "list_query_failed",
+            "evidence": dict(prev.get("evidence") or {}) if prev else {},
+            "updated_at": _utcnow_iso(),
+        }
+        entry["status"] = "failed"
+        entry["reason"] = "list_query_failed"
+        entry["last_rejected_pass"] = {
+            "reason": reason,
+            "evidence": ev,
+            "at": _utcnow_iso(),
+        }
+        ledger[sid] = entry
+        out["checkpoint_evidence"] = ledger
+        return out
     # 已通过的不被普通失败/pending 静默覆盖（批量部分失败场景）
     if (
         prev.get("status") == "passed"
@@ -1409,9 +1480,14 @@ def sync_structured_results(
         )
     detail_fields_now = dict(d.get("detail_fields") or {})
     detail_ops_now = list(d.get("detail_operation_ids") or [])
+    required_details = required_detail_count_from_goal(
+        _goal_text_from_facts(target)
+    )
     detail_ok = (
         bool(detail_reads_now)
         and bool(detail_ops_now)
+        and len(detail_reads_now) >= required_details
+        and len(detail_ops_now) >= min(required_details, len(detail_reads_now))
         and not (target.get("detail_read_failed") and not detail_reads_now)
         and detail_fields_now.get("complete", True) is not False
     )
@@ -1492,7 +1568,9 @@ def sync_structured_results(
         if "query_modules" not in missing_ev:
             missing_ev.append("query_modules")
     if "query_case_list" in expected_ids and (
-        not list_ok or d.get("list_echo_truncated")
+        not list_ok
+        or d.get("list_echo_truncated")
+        or d.get("list_query_failed")
     ):
         if "query_case_list" not in missing_ev:
             missing_ev.append("query_case_list")
@@ -1558,6 +1636,7 @@ def sync_structured_results(
         "module_list_ids": module_list_ids[:50] if modules_op else [],
         "detail_reads": detail_reads_now[:20],
         "detail_read_count": len(detail_reads_now) if detail_ops_now else 0,
+        "required_detail_count": int(required_details),
         "detail_fields": detail_fields_now,
         "detail_fields_ok": bool(detail_fields_now.get("complete", True)),
         "detail_failed": bool(target.get("detail_read_failed") or detail_fails),
@@ -1681,6 +1760,37 @@ def is_business_checkpoint_stage(stage_id: str = "") -> bool:
     return True
 
 
+_CN_NUM = {
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+    "十": 10,
+}
+
+
+def required_detail_count_from_goal(goal: str = "") -> int:
+    """从目标解析需核验的详情条数；默认 1（首条），「前三条」→ 3。"""
+    t = (goal or "").strip()
+    if not t:
+        return 1
+    m = re.search(r"前\s*([一二两三四五六七八九十]|\d+)\s*条", t)
+    if m:
+        tok = m.group(1)
+        if tok.isdigit():
+            return max(1, min(20, int(tok)))
+        return max(1, min(20, int(_CN_NUM.get(tok, 1))))
+    if any(k in t for k in ("核对前", "核验前", "前三条", "前三详")):
+        return 3
+    return 1
+
+
 def business_checkpoint_ids_from_facts(facts: Optional[Dict[str, Any]]) -> List[str]:
     """从任务计划提取业务检查点 id（排除 KB/清理/断言等内部节点）。"""
     facts = dict(facts or {})
@@ -1778,7 +1888,7 @@ def resolve_single_step_checkpoint(facts: Optional[Dict[str, Any]]) -> str:
         if isinstance(n, dict)
         and is_business_checkpoint_stage(str(n.get("node_id") or ""))
     ]
-    if scope == "three_step":
+    if scope in {"three_step", "list_detail"}:
         return ""
     # 单步目标：即使错误计划带了 query_cases 等多余节点也强制收敛
     if scope == "modules":
@@ -2547,20 +2657,30 @@ def absorb_discovery_into_facts(
             parsed_mods = _extract_modules_from_blob(blob)
             mod_ids = list(parsed_mods.get("module_ids") or [])
             truncated_mods = _looks_like_truncated_json(blob)
+            # compact 预览但带权威 total：不算「总数未确认」截断
+            authoritative_total = int(parsed_mods.get("module_list_total") or 0)
+            compact_with_total = bool(
+                re.search(r'"_compacted"\s*:\s*true', blob or "", re.I)
+                and authoritative_total > len(mod_ids)
+            )
             prior_ids = list(disc.get("module_list_ids") or [])
             prior_total = int(disc.get("module_list_total") or 0)
             # 截断二次入账不得把更大的已入账模块列表盖小
-            if truncated_mods and prior_ids and len(mod_ids) < len(prior_ids):
+            if truncated_mods and prior_ids and len(mod_ids) < len(prior_ids) and not compact_with_total:
                 mod_ids = prior_ids
                 total_m = max(
                     prior_total,
-                    int(parsed_mods.get("module_list_total") or 0),
+                    authoritative_total,
                     len(mod_ids),
                 )
                 disc["modules_echo_truncated"] = True
             elif mod_ids:
-                total_m = int(parsed_mods.get("module_list_total") or len(mod_ids))
-                if truncated_mods and total_m <= len(mod_ids):
+                total_m = max(authoritative_total, len(mod_ids))
+                if compact_with_total:
+                    # 预览截断但 total 权威 → 卡片用 total，检查点可通过
+                    disc["modules_echo_truncated"] = False
+                    total_m = authoritative_total
+                elif truncated_mods and total_m <= len(mod_ids):
                     # 截断且无平台 total：总数未确认
                     disc["modules_echo_truncated"] = True
                 elif truncated_mods:
@@ -2574,12 +2694,14 @@ def absorb_discovery_into_facts(
                 # 截断且无更大权威总数时，卡片只报已解析数，不把截断样本当全量
                 reportable_total = int(total_m)
                 if disc.get("modules_echo_truncated") and not (
-                    int(parsed_mods.get("module_list_total") or 0) > sampled_m
-                    and not truncated_mods
+                    authoritative_total > sampled_m
                 ):
                     # 若 total 仅来自 len(mod_ids) 的截断样本，标记未确认
-                    if int(parsed_mods.get("module_list_total") or sampled_m) <= sampled_m:
+                    if authoritative_total <= sampled_m:
                         reportable_total = sampled_m
+                elif authoritative_total > sampled_m:
+                    reportable_total = authoritative_total
+                    disc["modules_echo_truncated"] = False
                 disc["module_list_ids"] = mod_ids[:200]
                 disc["module_list_sampled"] = sampled_m
                 disc["module_list_total"] = int(reportable_total)

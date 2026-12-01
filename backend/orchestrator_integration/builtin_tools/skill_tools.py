@@ -412,6 +412,87 @@ def prefer_url_reader_instead(
     return None
 
 
+def _enrich_discovery_structured_data(full_text: str) -> dict:
+    """从完整工具 stdout 抽出 modules/cases/total，供台账与任务卡同源引用。
+
+    模型侧仍看 compact 文本；入账必须用完整结构化字段，禁止把截断样本当总数。
+    """
+    raw = full_text if isinstance(full_text, str) else str(full_text or "")
+    out: dict = {}
+    if not raw.strip():
+        return out
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return out
+
+    def _as_module_rows(rows):
+        return [
+            r
+            for r in rows
+            if isinstance(r, dict)
+            and (
+                r.get("module_id") is not None
+                or r.get("id") is not None
+                or r.get("module_name")
+                or r.get("name")
+            )
+        ]
+
+    def _as_case_rows(rows):
+        return [
+            r
+            for r in rows
+            if isinstance(r, dict)
+            and (r.get("case_id") is not None or r.get("testcase_id") is not None)
+        ]
+
+    if isinstance(data, list):
+        mods = _as_module_rows(data)
+        cases = _as_case_rows(data)
+        if mods and not cases:
+            out["modules"] = mods
+            out["total"] = len(mods)
+            out["module_count"] = len(mods)
+        elif cases:
+            out["cases"] = cases
+            out["total"] = len(cases)
+            out["case_count"] = len(cases)
+        return out
+
+    if not isinstance(data, dict):
+        return out
+    nested = data.get("data") if isinstance(data.get("data"), dict) else {}
+    modules = data.get("modules")
+    if modules is None:
+        modules = nested.get("modules")
+    cases = data.get("cases") or data.get("testcases")
+    if cases is None:
+        cases = nested.get("cases") or nested.get("testcases")
+    total = data.get("total")
+    if total is None:
+        total = data.get("count")
+    if total is None:
+        total = data.get("total_count")
+    if total is None and isinstance(nested, dict):
+        total = nested.get("total") or nested.get("count") or nested.get("total_count")
+    if isinstance(modules, list) and modules:
+        out["modules"] = modules
+        out["module_count"] = int(total) if total is not None else len(modules)
+        out["total"] = int(total) if total is not None else len(modules)
+    if isinstance(cases, list) and cases:
+        out["cases"] = cases
+        out["case_count"] = int(total) if total is not None else len(cases)
+        if "total" not in out:
+            out["total"] = int(total) if total is not None else len(cases)
+    elif total is not None and "total" not in out:
+        out["total"] = int(total)
+    for k in ("case_id", "module_id", "project_id", "name", "steps", "expected_result"):
+        if data.get(k) is not None and k not in out:
+            out[k] = data.get(k)
+    return out
+
+
 def compact_skill_tool_output(text: str, max_chars: int = 2500) -> str:
     """压缩过长 skill 输出，保留决策信息，避免撑爆上下文。"""
     raw = text if isinstance(text, str) else str(text or "")
@@ -442,6 +523,41 @@ def compact_skill_tool_output(text: str, max_chars: int = 2500) -> str:
             data["results"] = trimmed_results
             data["_compacted"] = True
             return json.dumps(data, ensure_ascii=False, indent=2)
+        # 模块/用例列表：压缩预览但保留权威 total，避免台账把截断样本当全量
+        if isinstance(data, list) and data:
+            enriched = _enrich_discovery_structured_data(raw)
+            if enriched.get("modules") or enriched.get("cases"):
+                key = "modules" if enriched.get("modules") else "cases"
+                rows = list(enriched.get(key) or [])
+                preview_n = min(8, len(rows))
+                payload = {
+                    key: rows[:preview_n],
+                    "total": int(enriched.get("total") or len(rows)),
+                    "_compacted": True,
+                    "_preview_count": preview_n,
+                    "_full_count": len(rows),
+                }
+                if key == "modules":
+                    payload["module_count"] = payload["total"]
+                else:
+                    payload["case_count"] = payload["total"]
+                return json.dumps(payload, ensure_ascii=False, indent=2)
+        if isinstance(data, dict) and (
+            data.get("modules")
+            or data.get("cases")
+            or data.get("testcases")
+            or data.get("total") is not None
+        ):
+            enriched = _enrich_discovery_structured_data(raw)
+            payload = dict(enriched)
+            if isinstance(payload.get("modules"), list) and len(payload["modules"]) > 8:
+                payload["modules"] = payload["modules"][:8]
+                payload["_preview_count"] = 8
+            if isinstance(payload.get("cases"), list) and len(payload["cases"]) > 8:
+                payload["cases"] = payload["cases"][:8]
+                payload["_preview_count"] = 8
+            payload["_compacted"] = True
+            return json.dumps(payload, ensure_ascii=False, indent=2)
     except (json.JSONDecodeError, TypeError, ValueError):
         pass
 
@@ -791,6 +907,19 @@ def _finalize_skill_result(
                 skill_name=skill_name,
                 command=command or "",
             )
+            # 台账用完整结构化结果；raw_text 仅给模型看 compact
+            try:
+                enriched = _enrich_discovery_structured_data(result_output)
+                if enriched:
+                    tr.data = dict(tr.data or {})
+                    for k, v in enriched.items():
+                        if v is not None and (
+                            k not in tr.data
+                            or tr.data.get(k) in (None, "", [], {})
+                        ):
+                            tr.data[k] = v
+            except Exception:
+                pass
             tr.data["raw_text"] = compact
             for screenshot in (tr.data.get("browser_observation") or {}).get("screenshots", []):
                 payload = _build_artifact_payload(screenshot)
@@ -855,10 +984,38 @@ def _finalize_skill_result(
                                     stage_id=ctx.current_stage or "",
                                 )
                             # 绑定本次 execution_id/record_id 到 facts（禁止后续串用最新记录）
-                            raw_text = (
+                            # 发现入账必须用完整 stdout；compact 仅作模型预览
+                            absorb_blob = result_output or (
                                 compact if isinstance(compact, str) else str(compact)
                             )
-                            ids = extract_execution_ids(raw_text)
+                            # 若已抽出 modules/cases，优先用结构化 JSON 入账，避免散文截断
+                            try:
+                                structured_for_absorb = {
+                                    k: (tr.data or {}).get(k)
+                                    for k in (
+                                        "modules",
+                                        "cases",
+                                        "total",
+                                        "module_count",
+                                        "case_count",
+                                        "case_id",
+                                        "module_id",
+                                        "project_id",
+                                        "steps",
+                                        "expected_result",
+                                        "name",
+                                    )
+                                    if (tr.data or {}).get(k) is not None
+                                }
+                                if structured_for_absorb.get("modules") or structured_for_absorb.get(
+                                    "cases"
+                                ):
+                                    absorb_blob = json.dumps(
+                                        structured_for_absorb, ensure_ascii=False
+                                    )
+                            except Exception:
+                                pass
+                            ids = extract_execution_ids(absorb_blob)
                             facts = dict(task.facts or {})
                             note = ""
                             if ids:
@@ -876,7 +1033,7 @@ def _finalize_skill_result(
                                     )
 
                                     cross_err = assert_cross_tool_object_ids(
-                                        dict(task.facts or {}), raw_text
+                                        dict(task.facts or {}), absorb_blob
                                     )
                                     if cross_err:
                                         note = (note + "；" if note else "") + cross_err
@@ -896,7 +1053,7 @@ def _finalize_skill_result(
                                     )
                                 facts = absorb_discovery_into_facts(
                                     facts,
-                                    raw_text,
+                                    absorb_blob,
                                     skill_name=skill_name or "",
                                     command=command or "",
                                     stage_id=ctx.current_stage or "",
