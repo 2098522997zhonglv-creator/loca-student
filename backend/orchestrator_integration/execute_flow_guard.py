@@ -10,6 +10,7 @@ report_task_blocked(degraded_draft)，全程无 execute_testcase / 有效浏览�
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from datetime import datetime, timezone
@@ -1044,6 +1045,120 @@ def canonical_checkpoint_stage(
     if sid in {"kb_rules", "query_modules", "query_cases", "verify_ui_coverage"}:
         return sid
     return sid or "query_cases"
+
+
+def backfill_discovery_from_agent_steps(task) -> Dict[str, Any]:
+    """从已落库 AgentStep 回填检查点证据：结果已返回但未入账时复用，禁止为此反复查询。"""
+    out = dict(getattr(task, "facts", None) or {})
+    try:
+        from orchestrator_integration.models import AgentStep
+    except Exception:
+        return out
+    try:
+        steps = list(
+            AgentStep.objects.filter(task_id=getattr(task, "pk", None)).order_by(
+                "-id"
+            )[:40]
+        )
+    except Exception:
+        return out
+    changed = False
+    for step in reversed(steps):
+        st = str(getattr(step, "status", "") or "").lower()
+        if st not in {"succeeded", "success", "ok", "passed"}:
+            continue
+        structured = (
+            dict(getattr(step, "structured_result", None) or {})
+            if isinstance(getattr(step, "structured_result", None), dict)
+            else {}
+        )
+        tool_input = (
+            dict(getattr(step, "tool_input", None) or {})
+            if isinstance(getattr(step, "tool_input", None), dict)
+            else {}
+        )
+        cmd = str(tool_input.get("command") or "")
+        args_obj = tool_input.get("args")
+        if not cmd and isinstance(args_obj, dict):
+            cmd = str(args_obj.get("command") or args_obj.get("script") or "")
+        if not cmd and isinstance(tool_input.get("commands"), list):
+            for c in tool_input.get("commands") or []:
+                if isinstance(c, dict) and c.get("command"):
+                    cmd = str(c.get("command"))
+                    break
+        if not cmd and isinstance(args_obj, dict) and isinstance(
+            args_obj.get("commands"), list
+        ):
+            for c in args_obj.get("commands") or []:
+                if isinstance(c, dict) and c.get("command"):
+                    cmd = str(c.get("command"))
+                    break
+        if not re.search(
+            r"(?i)get_modules|get_testcases|list_testcases|get_testcase_detail|"
+            r"get_case_detail|(?:--action\s+)?get_testcase(?:\s|$)",
+            cmd or str(getattr(step, "tool_output_summary", "") or ""),
+        ):
+            # 从 summary 兜底
+            cmd = str(getattr(step, "tool_output_summary", "") or "")[:240]
+            if not re.search(
+                r"(?i)get_modules|get_testcases|get_testcase_detail|case_id|module_id",
+                cmd,
+            ):
+                continue
+        text = (
+            str(getattr(step, "tool_output_summary", "") or "")
+            + "\n"
+            + json.dumps(structured.get("data") or structured, ensure_ascii=False)[
+                :6000
+            ]
+        )
+        before = json.dumps(
+            {
+                "list": (out.get("discovery_evidence") or {}).get("list_operation_id"),
+                "detail": (out.get("discovery_evidence") or {}).get(
+                    "detail_operation_ids"
+                ),
+                "modules": (out.get("discovery_evidence") or {}).get(
+                    "modules_operation_id"
+                ),
+            },
+            ensure_ascii=False,
+        )
+        out = absorb_discovery_into_facts(
+            out,
+            text,
+            skill_name=str(getattr(step, "tool_name", "") or ""),
+            command=cmd,
+            stage_id=str(getattr(task, "current_stage", "") or ""),
+            tool_succeeded=True,
+            operation_id=str(
+                getattr(step, "operation_id", "")
+                or structured.get("operation_id")
+                or ""
+            ),
+        )
+        after = json.dumps(
+            {
+                "list": (out.get("discovery_evidence") or {}).get("list_operation_id"),
+                "detail": (out.get("discovery_evidence") or {}).get(
+                    "detail_operation_ids"
+                ),
+                "modules": (out.get("discovery_evidence") or {}).get(
+                    "modules_operation_id"
+                ),
+            },
+            ensure_ascii=False,
+        )
+        if after != before:
+            changed = True
+    if changed:
+        out["discovery_backfilled_from_steps"] = True
+        try:
+            type(task).objects.filter(pk=task.pk).update(facts=out)
+            task.facts = out
+        except Exception:
+            pass
+    return out
 
 
 def absorb_discovery_into_facts(

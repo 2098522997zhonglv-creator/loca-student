@@ -673,6 +673,17 @@ def close_task_after_stream(
     except Exception:
         pass
 
+    # 流结束前回填：工具台账已有成功结果但检查点未登记时复用，避免误判缺证据
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            backfill_discovery_from_agent_steps,
+        )
+
+        backfill_discovery_from_agent_steps(task)
+        task.refresh_from_db()
+    except Exception:
+        pass
+
     st = str(getattr(task, "status", "") or "")
     if st in TERMINAL_STATUSES:
         return {

@@ -1236,10 +1236,65 @@ def advance_orchestrator_on_task(
         )
 
         joined_for_absorb = "\n".join(str(x) for x in (tool_results or []) if x)
+        absorb_cmd = ""
+        absorb_op = ""
+        absorb_skill = ""
+        absorb_ok: Optional[bool] = None
+        for raw in tool_results or []:
+            try:
+                payload = json.loads(str(raw)) if isinstance(raw, str) else raw
+            except Exception:
+                payload = None
+            if not isinstance(payload, dict):
+                continue
+            absorb_op = str(
+                payload.get("operation_id") or absorb_op or ""
+            )
+            st = str(payload.get("status") or "").lower()
+            if st in {"succeeded", "success", "ok"}:
+                absorb_ok = True
+            elif st in {"failed", "error", "blocked"} and absorb_ok is None:
+                absorb_ok = False
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+            ev = (
+                payload.get("evidence")
+                if isinstance(payload.get("evidence"), dict)
+                else {}
+            )
+            absorb_cmd = str(
+                data.get("command")
+                or ev.get("command")
+                or payload.get("command")
+                or absorb_cmd
+                or ""
+            )
+            absorb_skill = str(
+                data.get("skill_name")
+                or ev.get("skill_name")
+                or payload.get("skill_name")
+                or absorb_skill
+                or ""
+            )
+            # ToolResult summary 常含 --action …
+            if not absorb_cmd and payload.get("summary"):
+                absorb_cmd = str(payload.get("summary") or "")[:240]
+        # 正文里兜底提取 action
+        if not absorb_cmd:
+            m = re.search(
+                r"(?i)(?:--action\s+)?(get_modules|get_testcases|get_testcase_detail"
+                r"|list_testcases|get_testcase)\b[^\n]{0,120}",
+                joined_for_absorb,
+            )
+            if m:
+                absorb_cmd = m.group(0)
         facts = absorb_discovery_into_facts(
             facts,
             joined_for_absorb,
+            skill_name=absorb_skill,
+            command=absorb_cmd,
             stage_id=str(cur.node_id or ""),
+            tool_succeeded=absorb_ok,
+            operation_id=absorb_op,
         )
     except Exception:
         pass

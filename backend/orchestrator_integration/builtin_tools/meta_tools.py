@@ -329,6 +329,19 @@ def get_meta_tools() -> list:
             except Exception:
                 task = None
         if task is not None:
+            # 断言前先从 AgentStep 回填：工具已返回但检查点未入账时复用，禁止为此重查
+            try:
+                from orchestrator_integration.execute_flow_guard import (
+                    backfill_discovery_from_agent_steps,
+                )
+
+                backfill_discovery_from_agent_steps(task)
+                try:
+                    task.refresh_from_db()
+                except Exception:
+                    pass
+            except Exception:
+                pass
             facts = dict(getattr(task, "facts", None) or {})
             stage_plan = list(getattr(task, "stage_plan", None) or [])
             auth_scope = dict(getattr(task, "auth_scope", None) or {})
@@ -341,15 +354,49 @@ def get_meta_tools() -> list:
                 if isinstance(facts.get("task_plan"), dict)
                 else {}
             )
+            node_ids = {
+                str(n.get("node_id") or "")
+                for n in (plan.get("nodes") or [])
+                if isinstance(n, dict)
+            }
+            readonly_nodes = node_ids and node_ids.issubset(
+                {
+                    "kb_rules",
+                    "query_modules",
+                    "query_cases",
+                    "verify_ui_coverage",
+                    "verify_readonly",
+                    "assert_and_deliver",
+                    "summarize",
+                }
+            )
             if (
                 plan.get("readonly_verify")
                 or plan.get("mode") == "readonly"
                 or auth_scope.get("readonly_verify")
                 or auth_scope.get("forbid_case_execution")
                 or "execute_testcase" in (auth_scope.get("deny_actions") or [])
+                or readonly_nodes
             ):
                 auth_scope["readonly_verify"] = True
                 facts.setdefault("readonly_verify", True)
+                # 持久化，避免后续轮次再次套用执行门槛
+                try:
+                    merged_auth = dict(auth_scope)
+                    merged_auth["readonly_verify"] = True
+                    merged_auth["forbid_case_execution"] = True
+                    deny = list(merged_auth.get("deny_actions") or [])
+                    for a in ("execute_testcase", "run_testcase"):
+                        if a not in deny:
+                            deny.append(a)
+                    merged_auth["deny_actions"] = deny
+                    type(task).objects.filter(pk=task.pk).update(
+                        auth_scope=merged_auth
+                    )
+                    task.auth_scope = merged_auth
+                    auth_scope = merged_auth
+                except Exception:
+                    pass
         verdict = evaluate_post_condition(
             post_condition=commission.post_condition,
             tool_results=list(commission.last_tool_results),
