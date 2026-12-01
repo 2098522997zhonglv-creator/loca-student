@@ -2,6 +2,9 @@ import time
 import json
 import logging
 import re
+from typing import Optional
+
+from django.db import OperationalError, close_old_connections
 from django.utils.deprecation import MiddlewareMixin
 from django.contrib.auth import get_user_model
 from django.urls import resolve
@@ -9,6 +12,15 @@ from .models import OperationLog
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
+
+# SQLite 写锁重试：操作日志失败不得拖垮主请求
+_LOG_WRITE_RETRIES = 4
+_LOG_WRITE_BACKOFF_SEC = 0.05
+
+
+def _is_sqlite_lock_error(exc: BaseException) -> bool:
+    text = str(exc or "").lower()
+    return "database is locked" in text or "database is busy" in text
 
 # 敏感字段掩码列表
 SENSITIVE_EXACT_KEYS = {
@@ -511,11 +523,38 @@ class OperationLogMiddleware(MiddlewareMixin):
         if not should_log_request(request):
             return response
 
-        try:
-            self._save_log(request, response)
-        except Exception as e:
-            # 捕获一切异常，防止操作日志报错导致主业务流阻断
-            logger.error(f"[OperationLogMiddleware] 记录日志失败: {str(e)}", exc_info=True)
+        last_exc: Optional[BaseException] = None
+        for attempt in range(_LOG_WRITE_RETRIES):
+            try:
+                self._save_log(request, response)
+                return response
+            except OperationalError as exc:
+                last_exc = exc
+                if not _is_sqlite_lock_error(exc) or attempt >= _LOG_WRITE_RETRIES - 1:
+                    break
+                # 连接可能仍持有失败事务；关闭旧连接后短暂退避再写
+                try:
+                    close_old_connections()
+                except Exception:
+                    pass
+                time.sleep(_LOG_WRITE_BACKOFF_SEC * (attempt + 1))
+            except Exception as exc:
+                last_exc = exc
+                break
+
+        if last_exc is not None:
+            if _is_sqlite_lock_error(last_exc):
+                # 主请求已成功；锁库只降级为 warning，避免刷 ERROR 堆栈
+                logger.warning(
+                    "[OperationLogMiddleware] SQLite 忙，操作日志跳过: %s",
+                    last_exc,
+                )
+            else:
+                logger.error(
+                    "[OperationLogMiddleware] 记录日志失败: %s",
+                    last_exc,
+                    exc_info=True,
+                )
 
         return response
 
