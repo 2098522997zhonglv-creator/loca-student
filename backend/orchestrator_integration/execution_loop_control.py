@@ -442,7 +442,10 @@ def failure_fingerprint(
 
 
 def call_identity_fingerprint(*, skill_name: str = "", command: str = "") -> str:
-    """相同工具调用身份：skill + action + 关键参数（不含易变时间戳）。"""
+    """相同工具调用身份：skill + action + 关键参数（不含易变时间戳）。
+
+    浏览器探索脚本微差归并为动作桶，避免换一段相似脚本重置 streak。
+    """
     action = ""
     params = ""
     try:
@@ -453,9 +456,22 @@ def call_identity_fingerprint(*, skill_name: str = "", command: str = "") -> str
         params = str(meta.get("params") or "")
     except Exception:
         pass
+    explore_bucket = ""
+    try:
+        from orchestrator_integration.goal_artifacts import explore_action_identity
+
+        explore_bucket = explore_action_identity(
+            skill_name=skill_name, command=command
+        )
+    except Exception:
+        explore_bucket = ""
     cmd = " ".join((command or "").split())[:160]
     cmd = re.sub(r"\b\d{10,}\b", "<n>", cmd)
-    raw = f"{(skill_name or '').strip()}|{action}|{params}|{cmd}"
+    if explore_bucket:
+        # 探索类：用动作桶代替全文脚本，实现动作级收敛
+        raw = f"{(skill_name or '').strip()}|explore|{explore_bucket}"
+    else:
+        raw = f"{(skill_name or '').strip()}|{action}|{params}|{cmd}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
@@ -487,6 +503,11 @@ def evidence_progress_signature(facts: Optional[Dict[str, Any]]) -> str:
         for k, v in ckpt.items()
         if isinstance(v, dict)
     }
+    biz = (
+        facts.get("business_artifacts")
+        if isinstance(facts.get("business_artifacts"), dict)
+        else {}
+    )
     payload = {
         "checkpoint_passed": struct.get("checkpoint_passed"),
         "checkpoint_total": struct.get("checkpoint_total"),
@@ -509,6 +530,15 @@ def evidence_progress_signature(facts: Optional[Dict[str, Any]]) -> str:
         "module_count": struct.get("module_count") or disc.get("module_list_total"),
         "case_count": struct.get("case_count") or disc.get("list_case_count_parsed"),
         "ckpt_status": ckpt_status,
+        # 商品前台地址等目标产物：与工具 ok 分列
+        "frontend_url": biz.get("frontend_url")
+        or disc.get("frontend_url")
+        or facts.get("frontend_url")
+        or facts.get("product_url")
+        or "",
+        "matched_product": biz.get("matched_product") or {},
+        "target_url_key": biz.get("target_url_key") or facts.get("target_url_key") or "",
+        "entry_url": disc.get("entry_url") or facts.get("entry_url") or "",
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]

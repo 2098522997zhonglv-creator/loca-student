@@ -245,6 +245,14 @@ def build_orchestrator_hint(mount: OrchestratorMount) -> str:
             "- 旧分区/主辅扩权已由本编排替代；request_tool_expansion 映射为二层自动启用。",
         ]
     )
+    try:
+        from orchestrator_integration.goal_artifacts import shortest_path_hint_for_goal
+
+        sp = shortest_path_hint_for_goal(plan.goal or "", {"goal": plan.goal})
+        if sp:
+            lines.append(sp)
+    except Exception:
+        pass
     return "\n".join(lines)
 
 

@@ -21,6 +21,7 @@
     </ol>
     <p v-if="waitLabel" class="task-stage-bar__wait">{{ waitLabel }}</p>
     <p v-if="evidenceText" class="task-stage-bar__evidence">已采集：{{ evidenceText }}</p>
+    <p v-if="businessArtifactText" class="task-stage-bar__artifacts">{{ businessArtifactText }}</p>
     <p v-if="toolCallText" class="task-stage-bar__tools">调用：{{ toolCallText }}</p>
     <p v-if="runtimeMeta" class="task-stage-bar__runtime">{{ runtimeMeta }}</p>
     <p v-if="retryState" class="task-stage-bar__retry">重试：{{ retryStateLabel }}</p>
@@ -169,6 +170,10 @@ const statusLabel = computed(() => {
       'identical_failure_cap',
       'evidence_gate_failed',
       'missing_evidence',
+      'no_evidence_progress',
+      'same_call_no_evidence',
+      'no_progress_wall_clock',
+      'orchestrator_advance_failed',
     ].includes(waitKind)
   ) {
     return wait;
@@ -206,6 +211,29 @@ const toolCallText = computed(() => {
     return String((fromAcc as { text?: string }).text || '').trim();
   }
   return '';
+});
+
+const businessArtifactText = computed(() => {
+  const raw = (props.effectiveConfig as { business_artifacts?: Record<string, unknown> } | null)
+    ?.business_artifacts
+    || (props.acceptance as { business_artifacts?: Record<string, unknown> } | null)
+      ?.business_artifacts
+    || null;
+  if (!raw || typeof raw !== 'object') return '';
+  const url = String(raw.frontend_url || '').trim();
+  const key = String(raw.target_url_key || '').trim();
+  const status = String(raw.status || '').trim();
+  const matched = raw.matched_product && typeof raw.matched_product === 'object'
+    ? raw.matched_product as Record<string, unknown>
+    : {};
+  const pid = String(matched.product_id || matched.url_key || matched.name || '').trim();
+  const bits: string[] = [];
+  if (key) bits.push(`url_key=${key}`);
+  if (pid) bits.push(`匹配商品=${pid}`);
+  if (url) bits.push(`前台URL=${url}`);
+  if (status) bits.push(`产物=${status}`);
+  if (!bits.length) return '';
+  return `业务产物 ${bits.join(' · ')}（工具成功≠产物完成）`;
 });
 
 const runtimeMeta = computed(() => {

@@ -278,6 +278,15 @@ def format_stage_plan_hint(
     lines.append(
         "- 当前阶段未完成前不要跳到后续写入/执行；依赖失败则跳过依赖方并说明。"
     )
+    try:
+        from orchestrator_integration.goal_artifacts import shortest_path_hint_for_goal
+
+        goal_blob = " ".join(str(s.goal or "") for s in stages)
+        sp = shortest_path_hint_for_goal(goal_blob)
+        if sp:
+            lines.append(sp)
+    except Exception:
+        pass
     return "\n".join(lines)
 
 

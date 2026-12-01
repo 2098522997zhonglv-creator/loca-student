@@ -1161,6 +1161,28 @@ def orch_node_acceptance(
             }
         all_blob = "\n".join(attempts) if attempts else joined
         if sid == "fetch_conditions":
+            # 商品前台地址查询：禁止「任意 https / 后台页」冒充条件已齐
+            try:
+                from orchestrator_integration.goal_artifacts import lookup_node_gate
+
+                gate = lookup_node_gate(
+                    sid,
+                    goal=str((facts or {}).get("goal") or ""),
+                    facts=facts if isinstance(facts, dict) else {},
+                    ids=ids,
+                    blob=all_blob,
+                )
+                if gate is not None:
+                    ok_gate, reason_gate = gate
+                    return {
+                        "ok": ok_gate,
+                        "reason": reason_gate,
+                        "stage_id": sid,
+                        "ids": ids,
+                        "next_hint": "check_executable" if ok_gate else "",
+                    }
+            except Exception:
+                pass
             # 必须有入口/规则证据才算完成；纯 knowledge 旁白不得长期占住本阶段
             # 证据可来自本阶段历史工具输出或已入账 facts（非仅最新一条）
             if (
@@ -1183,18 +1205,39 @@ def orch_node_acceptance(
                 "stage_id": sid,
                 "ids": ids,
             }
-        if sid == "check_executable" and (
-            _truthy_flag(ids.get("page_ok"))
-            or ids.get("product_url")
-            or "page_ok" in all_blob
-            or "page_ok" in all_blob.lower()
-        ):
-            return {
-                "ok": True,
-                "reason": "check_executable_ok",
-                "stage_id": sid,
-                "ids": ids,
-            }
+        if sid == "check_executable":
+            try:
+                from orchestrator_integration.goal_artifacts import lookup_node_gate
+
+                gate = lookup_node_gate(
+                    sid,
+                    goal=str((facts or {}).get("goal") or ""),
+                    facts=facts if isinstance(facts, dict) else {},
+                    ids=ids,
+                    blob=all_blob,
+                )
+                if gate is not None:
+                    ok_gate, reason_gate = gate
+                    return {
+                        "ok": ok_gate,
+                        "reason": reason_gate,
+                        "stage_id": sid,
+                        "ids": ids,
+                    }
+            except Exception:
+                pass
+            if (
+                _truthy_flag(ids.get("page_ok"))
+                or ids.get("product_url")
+                or "page_ok" in all_blob
+                or "page_ok" in all_blob.lower()
+            ):
+                return {
+                    "ok": True,
+                    "reason": "check_executable_ok",
+                    "stage_id": sid,
+                    "ids": ids,
+                }
         if sid in {"deliver"} and all_blob.strip():
             return {
                 "ok": True,
@@ -1353,6 +1396,8 @@ def advance_orchestrator_on_task(
     from orchestrator_integration.agent_runtime import append_event
 
     facts = dict(task.facts or {})
+    if not facts.get("goal"):
+        facts["goal"] = str(getattr(task, "goal", "") or "")
     raw_plan = facts.get("task_plan")
     if not isinstance(raw_plan, dict):
         return {
@@ -1678,17 +1723,52 @@ def advance_orchestrator_on_task(
     new_version = int(task.plan_version or 1) + 1
     budget = dict(task.budget or {})
     if plan.status == TASK_RUNNING and plan.current_node != from_id:
-        done = int(budget.get("completed_business_steps") or 0) + 1
-        expected = int(budget.get("expected_business_steps") or plan.estimated_nodes or 0)
-        budget["completed_business_steps"] = min(done, expected) if expected else done
+        # 查询前台地址：未拿到匹配商品+前台 URL 时禁止灌业务进度
+        allow_biz = True
         try:
-            from orchestrator_integration.execution_loop_control import (
-                mark_business_progress,
+            from orchestrator_integration.goal_artifacts import (
+                evaluate_lookup_artifacts,
+                is_product_frontend_lookup_goal,
             )
 
-            mark_business_progress(task)
+            if is_product_frontend_lookup_goal(str(facts.get("goal") or ""), facts):
+                arts = evaluate_lookup_artifacts(
+                    goal=str(facts.get("goal") or ""), facts=facts, ids=ids
+                )
+                facts["business_artifacts"] = {
+                    "matched_product": arts.get("matched_product") or {},
+                    "frontend_url": arts.get("frontend_url") or "",
+                    "target_url_key": arts.get("target_url_key") or "",
+                    "status": arts.get("status") or "missing",
+                    "note": "工具 succeeded ≠ 业务产物完成",
+                }
+                if from_id in {"check_executable", "deliver", "verify_deliver"} and not arts.get(
+                    "complete"
+                ):
+                    allow_biz = False
         except Exception:
-            pass
+            allow_biz = True
+        if allow_biz:
+            done = int(budget.get("completed_business_steps") or 0) + 1
+            expected = int(
+                budget.get("expected_business_steps") or plan.estimated_nodes or 0
+            )
+            budget["completed_business_steps"] = (
+                min(done, expected) if expected else done
+            )
+            try:
+                from orchestrator_integration.execution_loop_control import (
+                    mark_business_progress,
+                )
+
+                mark_business_progress(task)
+            except Exception:
+                pass
+        else:
+            facts["business_progress_blocked"] = (
+                "lookup_frontend_url_incomplete: 未匹配目标商品/前台 URL，"
+                "不增加 completed_business_steps"
+            )
 
     auth = dict(task.auth_scope or {})
     auth.update(mount.to_auth_scope_patch())

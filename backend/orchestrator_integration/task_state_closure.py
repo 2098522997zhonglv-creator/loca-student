@@ -323,6 +323,9 @@ def public_progress_view(task) -> Dict[str, Any]:
     elif wait_kind == "no_evidence_progress":
         wait_label = "无证据进展看门狗（已终止）"
         label = wait_label
+    elif wait_kind == "orchestrator_advance_failed":
+        wait_label = "编排状态推进失败（已回滚）"
+        label = wait_label
     elif wait_kind in {"action_not_allowed", "action_denied"}:
         wait_label = "动作未授权（能力预检未通过）"
         label = wait_label
@@ -481,6 +484,11 @@ def public_progress_view(task) -> Dict[str, Any]:
             facts.get("last_evidence_progress_at") or ""
         ),
         "last_evidence_signature": str(facts.get("last_evidence_signature") or ""),
+        "business_artifacts": (
+            dict(facts.get("business_artifacts") or {})
+            if isinstance(facts.get("business_artifacts"), dict)
+            else {}
+        ),
         "no_progress_threshold": int(
             (loop_guard or {}).get("no_progress_tool_threshold") or 0
         ),
