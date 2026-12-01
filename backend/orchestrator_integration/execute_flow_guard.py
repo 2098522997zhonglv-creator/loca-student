@@ -364,6 +364,69 @@ def _parse_case_module_pairs(blob: str) -> Dict[str, int]:
     return out
 
 
+def extract_case_affiliation(text: str, case_id: Any = None) -> Dict[str, Any]:
+    """从详情正文提取指定 case 的权威 project/module，避免整篇误抓零星 id。"""
+    blob = text or ""
+    pairs = _parse_case_module_pairs(blob)
+    cid = None
+    try:
+        if case_id not in (None, ""):
+            cid = int(case_id)
+    except (TypeError, ValueError):
+        cid = None
+    if cid is None:
+        found = _uniq_ints(
+            [g for m in _CASE_ID_RE.finditer(blob) for g in m.groups() if g]
+        )
+        cid = found[0] if found else None
+    module_id = None
+    if cid is not None and str(cid) in pairs:
+        module_id = int(pairs[str(cid)])
+    elif cid is not None:
+        # 仅取该 case 邻近窗口内的 module_id
+        m = re.search(
+            rf'(?is)"(?:case_id|testcase_id)"\s*:\s*{cid}\b.{{0,400}}?'
+            rf'"(?:module_id|moduleId)"\s*:\s*(\d+)',
+            blob,
+        )
+        if not m:
+            m = re.search(
+                rf'(?is)"(?:module_id|moduleId)"\s*:\s*(\d+).{{0,400}}?'
+                rf'"(?:case_id|testcase_id)"\s*:\s*{cid}\b',
+                blob,
+            )
+        if m:
+            module_id = int(m.group(1))
+    project_id = None
+    if cid is not None:
+        pm = re.search(
+            rf'(?is)"(?:case_id|testcase_id)"\s*:\s*{cid}\b.{{0,400}}?'
+            rf'"(?:project_id|projectId)"\s*:\s*(\d+)',
+            blob,
+        )
+        if not pm:
+            pm = re.search(
+                rf'(?is)"(?:project_id|projectId)"\s*:\s*(\d+).{{0,400}}?'
+                rf'"(?:case_id|testcase_id)"\s*:\s*{cid}\b',
+                blob,
+            )
+        if pm:
+            project_id = int(pm.group(1))
+    if project_id is None:
+        # 详情常见顶层 project_id（非列表噪声）
+        tops = _uniq_ints(
+            [g for m in _PROJECT_ID_RE.finditer(blob) for g in m.groups() if g],
+            limit=3,
+        )
+        if len(tops) == 1:
+            project_id = tops[0]
+    return {
+        "case_id": cid,
+        "module_id": module_id,
+        "project_id": project_id,
+    }
+
+
 def detect_affiliation_conflict(
     facts: Optional[Dict[str, Any]],
     text: str,
@@ -374,11 +437,10 @@ def detect_affiliation_conflict(
 
     归属规则（只读验收）：
     1) 查询 module_id=N 的列表可能包含子模块用例（平台父子口径）；
-    2) 详情返回的 module_id 为权威归属；
-    3) 若详情归属 ≠ 查询上下文 module_id，且也不等于该 case 在列表项中声明的
-       module_id，则记 data_conflict；列表项声明与查询上下文不同时，记
-       scope_includes_descendants，详情仍须与声明一致。
-    例：get_testcases --module_id 35 列表含 603，详情返回 module_id=41 → 冲突。
+    2) 详情返回的 module_id 为该 case 的权威归属（就近提取，禁止整篇误抓）；
+    3) 若列表项声明了 module_id，详情必须与声明一致，否则硬冲突；
+    4) 若无列表声明、仅与查询父模块不同：记 scope_includes_descendants，**不**硬冲突
+       （父模块列表含子孙用例是合法平台口径）。
     """
     facts = dict(facts or {})
     blob = text if isinstance(text, str) else str(text or "")
@@ -387,6 +449,7 @@ def detect_affiliation_conflict(
     if re.search(r"(?i)get_testcases|list_testcases|get_modules\b", cmd):
         return None
     ctx = dict(facts.get("query_context") or {})
+    disc = dict(facts.get("discovery_evidence") or {})
     cmd_ctx = _extract_cmd_context(cmd)
     expected_module = cmd_ctx.get("module_id") or ctx.get("module_id")
     expected_project = cmd_ctx.get("project_id") or ctx.get("project_id")
@@ -399,80 +462,124 @@ def detect_affiliation_conflict(
             cmd,
         )
     )
-    detail_modules = _uniq_ints(
-        [g for m in _MODULE_ID_RE.finditer(blob) for g in m.groups() if g]
-    )
-    detail_projects = _uniq_ints(
-        [g for m in _PROJECT_ID_RE.finditer(blob) for g in m.groups() if g]
-    )
-    detail_cases = _uniq_ints(
-        [g for m in _CASE_ID_RE.finditer(blob) for g in m.groups() if g]
-    )
-    # 命令指定的 case 优先
-    if cmd_ctx.get("case_id") is not None:
-        detail_cases = _uniq_ints([cmd_ctx.get("case_id")] + detail_cases)
-    case_map = dict(ctx.get("case_module_map") or {})
-    # 无详情信号且无 case→module 映射可对时，跳过
-    if not is_detail and not (case_map and detail_cases and detail_modules):
+    if not is_detail:
         return None
+    case_id = cmd_ctx.get("case_id")
+    aff = extract_case_affiliation(blob, case_id)
+    detail_module = aff.get("module_id")
+    detail_project = aff.get("project_id")
+    detail_case = aff.get("case_id") or case_id
+    case_map = dict(ctx.get("case_module_map") or {})
+    list_ids = {
+        str(x)
+        for x in (
+            disc.get("list_case_ids")
+            or disc.get("case_ids")
+            or []
+        )
+    }
+    in_list = detail_case is not None and str(detail_case) in list_ids
+    declared = (
+        case_map.get(str(detail_case)) if detail_case is not None else None
+    )
     conflicts: List[str] = []
+    soft_notes: List[str] = []
     policy = {
-        "rule": "detail_module_is_authoritative",
+        "rule": "detail_module_authoritative_per_case",
         "parent_list_may_include_descendants": True,
         "requested_module_id": expected_module,
+        "requested_project_id": expected_project,
         "note": (
-            "父模块列表可含子孙模块用例；详情 module_id 为权威归属，"
-            "与查询上下文或列表项声明不一致即 data_conflict"
+            "父模块列表可含子孙模块用例；仅当详情与列表项声明不一致，"
+            "或详情 case 不在成功列表中时记硬冲突。"
         ),
     }
-    # 详情权威归属 vs 查询上下文
-    if expected_module not in (None, "") and detail_modules:
-        bad = [m for m in detail_modules if int(m) != int(expected_module)]
-        if bad:
-            # 若列表项声明了不同 module，冲突文案标明父子口径
-            declared = None
-            if detail_cases:
-                declared = case_map.get(str(detail_cases[0]))
-            if declared is not None and int(declared) != int(expected_module):
-                conflicts.append(
-                    f"module_id 冲突：查询父模块 module_id={expected_module}，"
-                    f"列表项声明 module_id={declared}，详情返回 {bad}"
-                    f"（父子口径：详情权威，不得记查询模块通过）"
-                )
-            else:
-                conflicts.append(
-                    f"module_id 冲突：查询上下文 module_id={expected_module}，"
-                    f"详情返回 {bad}"
-                )
-    if expected_project not in (None, "") and detail_projects:
-        bad_p = [p for p in detail_projects if int(p) != int(expected_project)]
-        if bad_p:
-            conflicts.append(
-                f"project_id 冲突：查询上下文 project_id={expected_project}，"
-                f"详情返回 {bad_p}"
+    # 硬冲突：列表项声明与详情不一致
+    if (
+        declared is not None
+        and detail_module is not None
+        and int(declared) != int(detail_module)
+    ):
+        conflicts.append(
+            f"case_id={detail_case} 列表声明 module_id={declared}，"
+            f"详情返回 module_id={detail_module}"
+        )
+    # 父子口径：查询父模块 ≠ 详情归属，但 case 在成功列表内 → 记 descendants，不硬冲突
+    elif (
+        expected_module not in (None, "")
+        and detail_module is not None
+        and int(detail_module) != int(expected_module)
+    ):
+        if in_list or declared is not None:
+            soft_notes.append(
+                f"父子口径：查询 module_id={expected_module}，"
+                f"case_id={detail_case} 详情归属 module_id={detail_module}"
+                f"（列表可含子孙模块，不记硬冲突）"
             )
-    # 列表项声明归属与详情不一致（比查询上下文更贴近单条）
-    if case_map and detail_cases and detail_modules:
-        for cid in detail_cases:
-            exp = case_map.get(str(cid))
-            if exp is None:
-                continue
-            for mid in detail_modules:
-                if int(mid) != int(exp):
-                    conflicts.append(
-                        f"case_id={cid} 列表声明 module_id={exp}，"
-                        f"详情返回 module_id={mid}"
-                    )
+            soft_notes.append("scope_includes_descendants=true")
+        else:
+            conflicts.append(
+                f"module_id 冲突：查询上下文 module_id={expected_module}，"
+                f"详情 case_id={detail_case} 返回 module_id={detail_module}，"
+                f"且该 case 不在成功列表中"
+            )
+    if (
+        expected_project not in (None, "")
+        and detail_project is not None
+        and int(detail_project) != int(expected_project)
+    ):
+        conflicts.append(
+            f"project_id 冲突：查询上下文 project_id={expected_project}，"
+            f"详情返回 project_id={detail_project}"
+        )
+    detail_affiliation = {
+        "case_id": detail_case,
+        "module_id": detail_module,
+        "project_id": detail_project,
+        "query_module_id": expected_module,
+        "query_project_id": expected_project,
+        "list_declared_module_id": declared,
+        "in_successful_list": in_list,
+        "detail_operation_id": (
+            (disc.get("detail_operation_ids") or [None])[-1]
+            if disc.get("detail_operation_ids")
+            else None
+        ),
+        "list_operation_id": disc.get("list_operation_id") or "",
+        "modules_operation_id": disc.get("modules_operation_id") or "",
+        "detail_command": (cmd or "")[:240],
+    }
+    # 父子口径软提示：不硬阻塞，由调用方写入 discovery_evidence
+    if soft_notes and not conflicts:
+        return {
+            "soft": True,
+            "blocker_code": "",
+            "affiliation_notes": soft_notes[:4],
+            "detail_affiliation": detail_affiliation,
+            "scope_includes_descendants": True,
+            "affiliation_policy": policy,
+        }
     if not conflicts:
         return None
     return {
+        "soft": False,
         "blocker_code": "data_conflict",
         "wait_kind": "data_conflict",
         "conflicts": conflicts[:8],
         "expected_module_id": expected_module,
-        "detail_module_ids": detail_modules[:10],
-        "detail_case_ids": detail_cases[:10],
+        "expected_project_id": expected_project,
+        "detail_module_id": detail_module,
+        "detail_project_id": detail_project,
+        "detail_case_id": detail_case,
+        "list_declared_module_id": declared,
+        "in_successful_list": in_list,
+        "list_operation_id": disc.get("list_operation_id") or "",
+        "detail_operation_id": detail_affiliation.get("detail_operation_id") or "",
+        "modules_operation_id": disc.get("modules_operation_id") or "",
+        "detail_command": (cmd or "")[:240],
+        "detail_affiliation": detail_affiliation,
         "affiliation_policy": policy,
+        "affiliation_notes": soft_notes[:4],
         "raw_excerpt": (blob or "")[:500],
     }
 
@@ -544,9 +651,18 @@ def update_checkpoint_evidence(
     sid = str(stage_id or "").strip() or "unknown"
     prev = dict(ledger.get(sid) or {})
     ev = dict(evidence or {})
-    # 截图：引用 ≠ 落盘；未确认不得记为通过
-    if status == "passed" and ev.get("screenshot_refs") and not ev.get(
-        "screenshot_confirmed"
+    # 截图：引用 ≠ 落盘；未确认不得记为通过（只读查询不因截图降级检查点）
+    readonly_ckpt = bool(
+        out.get("readonly_verify")
+        or (out.get("authorization_scope") or {}).get("readonly_verify")
+        or (out.get("auth_scope") or {}).get("readonly_verify")
+        or (out.get("auth_scope") or {}).get("forbid_case_execution")
+    )
+    if (
+        status == "passed"
+        and ev.get("screenshot_refs")
+        and not ev.get("screenshot_confirmed")
+        and not readonly_ckpt
     ):
         if not ev.get("file_path") and not ev.get("exists"):
             status = "pending"
@@ -656,9 +772,9 @@ def absorb_batch_sub_results_into_facts(
                 tool_succeeded=True,
                 operation_id=sub_op_id,
             )
-            # 冲突检测
+            # 冲突检测（soft 父子口径不计入失败）
             conflict = detect_affiliation_conflict(out, text, command=cmd)
-            if conflict:
+            if isinstance(conflict, dict) and conflict.get("conflicts") and not conflict.get("soft"):
                 fail_n += 1
                 entry["status"] = "data_conflict"
                 entry["conflict"] = conflict
@@ -667,11 +783,22 @@ def absorb_batch_sub_results_into_facts(
                     out,
                     stage_id=stage_id or "query_cases",
                     status="blocked",
-                    evidence={"conflict": conflict, "command": cmd[:200]},
+                    evidence={
+                        "conflict": conflict,
+                        "command": cmd[:200],
+                        "operation_id": conflict.get("detail_operation_id") or sub_op_id,
+                        "list_operation_id": conflict.get("list_operation_id") or "",
+                        "summary": (
+                            "详情归属冲突（列表/详情成功证据已保留）："
+                            + "；".join(conflict.get("conflicts") or [])[:200]
+                        ),
+                    },
                     reason="data_conflict",
                 )
             else:
                 entry["absorbed"] = True
+                if isinstance(conflict, dict) and conflict.get("soft"):
+                    entry["affiliation"] = conflict.get("detail_affiliation")
         elif status in {"failed", "error", "unknown"}:
             fail_n += 1
             entry["error"] = str(r.get("error") or text)[:240]
@@ -951,7 +1078,19 @@ def sync_structured_results(
         "first_case_id": first_case if list_ok else None,
         "module_ids": module_ids_now[:50],
         "module_count": int(
-            d.get("module_list_count") or len(module_ids_now) or 0
+            d.get("module_list_total")
+            or d.get("module_list_count")
+            or len(module_ids_now)
+            or 0
+        ),
+        "module_list_total": int(
+            d.get("module_list_total")
+            or d.get("module_list_count")
+            or len(module_list_ids)
+            or 0
+        ),
+        "module_list_sampled": int(
+            d.get("module_list_sampled") or len(module_list_ids) or 0
         ),
         "module_list_ids": module_list_ids[:50],
         "detail_reads": detail_reads_now[:20],
@@ -1433,7 +1572,23 @@ def absorb_discovery_into_facts(
                 )
             if mod_ids:
                 disc["module_list_ids"] = mod_ids[:200]
-                disc["module_list_count"] = len(mod_ids)
+                disc["module_list_sampled"] = len(mod_ids)
+                # 总模块数：优先平台 total/count /「共 N 个」，与采样展示数分开
+                total_m = None
+                tm = re.search(
+                    r'(?i)"(?:total|count|total_count|module_count)"\s*:\s*(\d+)',
+                    blob,
+                )
+                if tm:
+                    total_m = int(tm.group(1))
+                if total_m is None:
+                    tm2 = re.search(r"共\s*(\d+)\s*个(?:模块)?", blob)
+                    if tm2:
+                        total_m = int(tm2.group(1))
+                if total_m is None or total_m < len(mod_ids):
+                    total_m = len(mod_ids)
+                disc["module_list_total"] = int(total_m)
+                disc["module_list_count"] = int(total_m)  # 卡片主口径=总数
                 disc["module_ids"] = mod_ids[:50]
                 if op_id:
                     disc["modules_operation_id"] = op_id
@@ -1444,9 +1599,18 @@ def absorb_discovery_into_facts(
                     evidence={
                         "op_kind": "list_modules",
                         "operation_id": op_id,
-                        "module_count": len(mod_ids),
+                        "module_count": int(total_m),
+                        "module_list_total": int(total_m),
+                        "module_list_sampled": len(mod_ids),
                         "module_ids": mod_ids[:20],
-                        "summary": f"模块列表成功，共 {len(mod_ids)} 个",
+                        "summary": (
+                            f"模块列表成功，共 {total_m} 个"
+                            + (
+                                f"（已采样展示 {len(mod_ids)} 个）"
+                                if len(mod_ids) < int(total_m)
+                                else ""
+                            )
+                        ),
                     },
                     reason="modules_list_ok",
                 )
@@ -1553,11 +1717,76 @@ def absorb_discovery_into_facts(
                 disc["module_ids"] = module_ids
             changed = True
 
-    # 详情归属冲突：不得入账为合格证据
+    # 先回写 disc，供归属检测读取本轮已登记的 list/detail operation_id
+    out["discovery_evidence"] = disc
+    out["query_context"] = ctx
+
+    # 详情归属：硬冲突阻塞；父子口径仅记备注并保留列表/详情成功证据
     conflict = detect_affiliation_conflict(out, blob, command=command)
-    if conflict:
+    if isinstance(conflict, dict) and conflict.get("soft"):
+        if conflict.get("scope_includes_descendants"):
+            disc["scope_includes_descendants"] = True
+            ctx["scope_includes_descendants"] = True
+            out["query_context"] = ctx
+        if conflict.get("affiliation_notes"):
+            disc["affiliation_notes"] = list(conflict.get("affiliation_notes") or [])[
+                :4
+            ]
+        if conflict.get("detail_affiliation"):
+            disc["detail_affiliation"] = conflict.get("detail_affiliation")
+        # 清除历史误报硬冲突，避免父模块合法子孙仍卡等待确认
+        old = (
+            out.get("data_conflict")
+            if isinstance(out.get("data_conflict"), dict)
+            else {}
+        )
+        if old and not old.get("soft"):
+            old_bits = "；".join(str(x) for x in (old.get("conflicts") or []))
+            if "列表声明" not in old_bits and "不在成功列表" not in old_bits:
+                out.pop("data_conflict", None)
+                disc.pop("last_conflict", None)
+        changed = True
+    elif is_detail_cmd and not biz_failed and not (
+        isinstance(conflict, dict) and conflict.get("conflicts")
+    ):
+        # 无硬冲突时也登记详情归属字段，供任务卡核对
+        aff = extract_case_affiliation(blob, cmd_ctx.get("case_id"))
+        if aff.get("case_id") is not None or aff.get("module_id") is not None:
+            disc["detail_affiliation"] = {
+                **aff,
+                "query_module_id": ctx.get("module_id"),
+                "query_project_id": ctx.get("project_id"),
+                "list_declared_module_id": (
+                    (ctx.get("case_module_map") or {}).get(str(aff.get("case_id")))
+                    if aff.get("case_id") is not None
+                    else None
+                ),
+                "in_successful_list": (
+                    str(aff.get("case_id"))
+                    in {str(x) for x in (disc.get("list_case_ids") or [])}
+                ),
+                "detail_operation_id": op_id or (
+                    (disc.get("detail_operation_ids") or [None])[-1]
+                    if disc.get("detail_operation_ids")
+                    else None
+                ),
+                "list_operation_id": disc.get("list_operation_id") or "",
+                "modules_operation_id": disc.get("modules_operation_id") or "",
+                "detail_command": (command or "")[:240],
+            }
+            changed = True
+    if isinstance(conflict, dict) and conflict.get("conflicts") and not conflict.get("soft"):
+        # 硬冲突：保留 list_query_ok / detail_reads / operation_id，只阻塞 query_cases
+        if not conflict.get("detail_operation_id") and op_id:
+            conflict["detail_operation_id"] = op_id
+            if isinstance(conflict.get("detail_affiliation"), dict):
+                conflict["detail_affiliation"]["detail_operation_id"] = op_id
         out["data_conflict"] = conflict
         disc["last_conflict"] = conflict
+        if conflict.get("detail_affiliation"):
+            disc["detail_affiliation"] = conflict.get("detail_affiliation")
+        # 禁止把成功列表改写成失败
+        disc["list_query_failed"] = False
         changed = True
         out["discovery_evidence"] = disc
         out = update_checkpoint_evidence(
@@ -1567,7 +1796,14 @@ def absorb_discovery_into_facts(
             evidence={
                 "conflict": conflict,
                 "op_kind": "detail_case",
-                "summary": "；".join(conflict.get("conflicts") or [])[:240],
+                "operation_id": conflict.get("detail_operation_id") or op_id,
+                "list_operation_id": conflict.get("list_operation_id") or "",
+                "object_id": str(conflict.get("detail_case_id") or ""),
+                "summary": (
+                    "详情归属冲突（列表/详情成功证据已保留）："
+                    + "；".join(conflict.get("conflicts") or [])[:200]
+                ),
+                "detail_affiliation": conflict.get("detail_affiliation") or {},
             },
             reason="data_conflict",
         )
@@ -1815,14 +2051,27 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
         or []
     )
     module_n = int(
-        struct.get("module_count")
+        struct.get("module_list_total")
+        or struct.get("module_count")
+        or disc.get("module_list_total")
         or disc.get("module_list_count")
         or len(module_ids)
         or len(disc.get("module_names") or [])
         or 0
     )
+    module_sampled = int(
+        struct.get("module_list_sampled")
+        or disc.get("module_list_sampled")
+        or len(disc.get("module_list_ids") or [])
+        or 0
+    )
     if module_n:
-        parts.append(f"模块 {module_n} 个")
+        if module_sampled and module_sampled < module_n:
+            parts.append(
+                f"模块共 {module_n} 个（已采样展示 {module_sampled} 个）"
+            )
+        else:
+            parts.append(f"模块共 {module_n} 个")
         mop = struct.get("modules_operation_id") or disc.get(
             "modules_operation_id"
         )
@@ -1889,7 +2138,13 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
         parts.append("已确认无结构化 UI 用例→可转浏览器实测")
     if urls:
         parts.append(f"入口/环境 URL {len(urls)} 个")
-    # 仅落盘确认的截图计入验收证据；未落盘引用单独标注
+    # 只读查询：截图不是检查点条件，未落盘引用不展示为阻塞
+    readonlyish = bool(
+        facts.get("readonly_verify")
+        or (facts.get("authorization_scope") or {}).get("readonly_verify")
+        or (facts.get("auth_scope") or {}).get("readonly_verify")
+        or (facts.get("auth_scope") or {}).get("forbid_case_execution")
+    )
     shot_confirmed = int(struct.get("screenshot_confirmed") or shots_exist or 0)
     shot_unref = int(
         struct.get("screenshot_unconfirmed_refs")
@@ -1897,8 +2152,35 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
     )
     if shot_confirmed:
         parts.append(f"截图落盘确认 {shot_confirmed}")
-    elif shot_unref:
+    elif shot_unref and not readonlyish:
         parts.append(f"截图引用 {shot_unref}（均未落盘，不计本轮证据）")
+    aff = disc.get("detail_affiliation") if isinstance(disc.get("detail_affiliation"), dict) else {}
+    if aff:
+        parts.append(
+            "详情归属 "
+            f"case={aff.get('case_id')} module={aff.get('module_id')} "
+            f"project={aff.get('project_id')} "
+            f"（查询 module={aff.get('query_module_id')} "
+            f"list_op={aff.get('list_operation_id') or '-'} "
+            f"detail_op={aff.get('detail_operation_id') or '-'}）"
+        )
+    conflict = facts.get("data_conflict")
+    if isinstance(conflict, dict) and conflict.get("conflicts") and not conflict.get("soft"):
+        bits = list(conflict.get("conflicts") or [])[:2]
+        parts.append(
+            "数据冲突：第三检查点归属冲突（列表/详情成功证据已保留）："
+            + ("；".join(bits) if bits else "列表与详情归属不一致")
+        )
+        if conflict.get("detail_operation_id") or conflict.get("list_operation_id"):
+            parts.append(
+                f"核对字段 op list={conflict.get('list_operation_id') or '-'} "
+                f"detail={conflict.get('detail_operation_id') or '-'}"
+            )
+    elif disc.get("affiliation_notes"):
+        parts.append(
+            "归属说明："
+            + "；".join(str(x) for x in (disc.get("affiliation_notes") or [])[:2])
+        )
     if observations:
         last = observations[-1] if isinstance(observations[-1], dict) else {}
         bit = str(last.get("url") or last.get("title") or "已观测")
@@ -1906,12 +2188,6 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
     pending = facts.get("pending_timeout_reconcile")
     if isinstance(pending, dict) and pending:
         parts.append("有未核超时（结果未知）")
-    conflict = facts.get("data_conflict")
-    if isinstance(conflict, dict) and conflict:
-        bits = list(conflict.get("conflicts") or [])[:2]
-        parts.append(
-            "数据冲突：" + ("；".join(bits) if bits else "列表与详情归属不一致")
-        )
     empty_ops = (
         disc.get("empty_queries")
         if isinstance(disc.get("empty_queries"), dict)

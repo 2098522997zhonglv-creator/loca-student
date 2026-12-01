@@ -370,14 +370,20 @@ def orch_node_acceptance(
 
     readonly_plan = _is_readonly_plan(facts if isinstance(facts, dict) else None)
 
-    # 详情归属冲突：除列表采集阶段外否决推进
+    # 详情归属硬冲突：除列表采集阶段外否决推进（父子口径 soft 不拦截）
     conflict = (facts or {}).get("data_conflict") if isinstance(facts, dict) else None
-    if conflict and sid not in {
-        "query_cases",
-        "fetch_conditions",
-        "kb_rules",
-        "query_modules",
-    }:
+    if (
+        isinstance(conflict, dict)
+        and conflict.get("conflicts")
+        and not conflict.get("soft")
+        and sid
+        not in {
+            "query_cases",
+            "fetch_conditions",
+            "kb_rules",
+            "query_modules",
+        }
+    ):
         return {
             "ok": False,
             "reason": "data_conflict",
@@ -653,14 +659,22 @@ def orch_node_acceptance(
                 or (struct or {}).get("detail_operation_ids")
                 or []
             )
-            if conflict:
+            if isinstance(conflict, dict) and conflict.get("conflicts") and not conflict.get("soft"):
                 return {
                     "ok": False,
                     "reason": "readonly_list_detail_conflict",
                     "stage_id": sid,
                     "ids": ids,
                     "conflict": conflict,
-                    "hint": "详情归属与查询/列表声明不一致，检查点保持未完成",
+                    "hint": (
+                        "详情归属与列表声明不一致，第三检查点冲突；"
+                        "列表/详情成功证据已保留。"
+                        f" list_op={conflict.get('list_operation_id') or '-'} "
+                        f"detail_op={conflict.get('detail_operation_id') or '-'} "
+                        f"case={conflict.get('detail_case_id')} "
+                        f"query_module={conflict.get('expected_module_id')} "
+                        f"detail_module={conflict.get('detail_module_id')}"
+                    ),
                 }
             if detail_fails or detail_failed_flag:
                 if not detail_reads:
@@ -817,7 +831,11 @@ def orch_node_acceptance(
         )
         if isinstance(struct, dict) and struct.get("coverage_claim"):
             coverage = str(struct.get("coverage_claim") or coverage)
-        if conflict:
+        if (
+            isinstance(conflict, dict)
+            and conflict.get("conflicts")
+            and not conflict.get("soft")
+        ):
             return {
                 "ok": False,
                 "reason": "readonly_conflict_reported",
