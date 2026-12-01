@@ -13,9 +13,11 @@
         <span class="project-label">当前项目</span>
         <a-select
           v-model="selectedProject"
-          placeholder="选择项目"
+          :placeholder="projectSelectPlaceholder"
           allow-search
           class="project-select"
+          :loading="projectStore.loading"
+          :disabled="projectStore.loading"
           @change="changeProject"
         >
           <a-option
@@ -26,6 +28,12 @@
             {{ item.label }}
           </a-option>
         </a-select>
+        <span
+          v-if="!projectStore.loading && (projectStore.error || !projectStore.projectOptions.length)"
+          class="project-hint"
+        >
+          {{ projectStore.error || '暂无可用项目，请先到项目管理创建或加入项目' }}
+        </span>
       </div>
 
       <div v-if="isTestCaseManagementPage" class="view-switch">
@@ -92,6 +100,12 @@ const selectedProject = ref<number | undefined>(projectStore.currentProject?.id)
 const testCaseActiveView = ref<'list' | 'mindmap'>('list')
 provide('testCaseActiveView', testCaseActiveView)
 const isTestCaseManagementPage = computed(() => route.name === 'TestCaseManagement')
+const projectSelectPlaceholder = computed(() => {
+  if (projectStore.loading) return '加载项目中…'
+  if (projectStore.error) return '无法加载项目'
+  if (!projectStore.projectOptions.length) return '暂无可用项目'
+  return '选择项目'
+})
 
 const menuGroups = [
   {
@@ -234,7 +248,16 @@ async function logout() {
 .project-wrap {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+  max-width: min(520px, 46vw);
+}
+
+.project-hint {
+  font-size: 12px;
+  color: #b45309;
+  line-height: 1.3;
+  max-width: 280px;
 }
 
 .view-switch {

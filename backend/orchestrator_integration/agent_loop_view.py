@@ -2917,7 +2917,77 @@ class AgentLoopStreamAPIView(View):
                         logger.warning(
                             "AgentLoopStreamAPI: env readiness check failed: %s",
                             _env_err,
+                            exc_info=True,
                         )
+                        # 启动探测异常不得继续假「生成中」：立即 blocked + 可见终态
+                        try:
+                            from orchestrator_integration.task_orchestrator.env_readiness import (
+                                block_task_for_missing_env,
+                            )
+
+                            _probe_fail = {
+                                "ok": False,
+                                "blocker_code": "env_readiness_probe_error",
+                                "message": (
+                                    "启动环境检查失败，任务未开始执行："
+                                    f"{type(_env_err).__name__}: {_env_err}"
+                                ),
+                                "missing": [
+                                    {
+                                        "capability": "env_readiness",
+                                        "kind": "probe",
+                                        "reason": "probe_exception",
+                                    }
+                                ],
+                                "recovery": [
+                                    "修复环境/配置后发送「继续」；"
+                                    "若项目未选中请先选择项目再新建会话。"
+                                ],
+                            }
+                            _blk = await sync_to_async(block_task_for_missing_env)(
+                                runtime_task, _probe_fail
+                            )
+                            _msg_text = str(_probe_fail.get("message") or "")
+                            _rec = "；".join(_probe_fail.get("recovery") or [])
+                            if _rec:
+                                _msg_text = f"{_msg_text}\n恢复：{_rec}"
+                            yield create_sse_data(
+                                {
+                                    "type": "task_blocked",
+                                    "task_id": getattr(
+                                        runtime_task, "public_task_id", ""
+                                    )
+                                    or str(getattr(runtime_task, "id", "")),
+                                    "status": "blocked",
+                                    "acceptance": _blk.get("acceptance"),
+                                    "message_kind": "final",
+                                }
+                            )
+                            yield create_sse_data(
+                                {
+                                    "type": "stream",
+                                    "data": _msg_text,
+                                    "message_kind": "final",
+                                }
+                            )
+                            yield create_sse_data(
+                                {
+                                    "type": "complete",
+                                    "status": "blocked",
+                                    "task_status": "blocked",
+                                    "message_kind": "final",
+                                    "closure": _blk,
+                                }
+                            )
+                            yield "data: [DONE]\n\n"
+                            return
+                        except Exception as _blk_err:
+                            logger.error(
+                                "AgentLoopStreamAPI: failed to block after "
+                                "env probe error: %s",
+                                _blk_err,
+                                exc_info=True,
+                            )
                 # create_or_resume 仍可能因旧逻辑返回消歧任务：必须可见，禁止静默 lease_held
                 if runtime_task is not None and (
                     getattr(runtime_task, "task_scope", None) or {}
@@ -4992,6 +5062,51 @@ class AgentLoopStreamAPIView(View):
                             closure_err,
                             exc_info=True,
                         )
+                        # 闭环失败仍强制 blocked，避免对话结束任务卡悬挂
+                        try:
+                            from orchestrator_integration.task_state_closure import (
+                                close_task_after_stream as _close_retry,
+                            )
+
+                            if _closure_task is not None:
+                                closure_result = await sync_to_async(_close_retry)(
+                                    _closure_task,
+                                    tool_error=True,
+                                    acceptance={
+                                        "ok": False,
+                                        "reasons": [
+                                            f"流结束闭环异常: {closure_err}"
+                                        ],
+                                        "root_cause": "stream_ended_without_terminal",
+                                        "recovery": (
+                                            "发送「继续」完成剩余检查点；"
+                                            "系统将保留原任务进度与授权。"
+                                        ),
+                                    },
+                                )
+                                if str(
+                                    (closure_result or {}).get("status") or ""
+                                ) == "blocked":
+                                    yield create_sse_data(
+                                        {
+                                            "type": "task_blocked",
+                                            "task_id": getattr(
+                                                _closure_task, "public_task_id", ""
+                                            )
+                                            or str(
+                                                getattr(_closure_task, "id", "")
+                                            ),
+                                            "status": "blocked",
+                                            "closure": closure_result,
+                                            "message_kind": "final",
+                                        }
+                                    )
+                        except Exception as _retry_err:
+                            logger.error(
+                                "AgentLoopStreamAPI: closure retry failed: %s",
+                                _retry_err,
+                                exc_info=True,
+                            )
 
                 # 证据门禁失败 / 未验证交付：纠偏终答（blocked 已在闭环处强制纠偏）
                 if (
@@ -5120,7 +5235,8 @@ class AgentLoopStreamAPIView(View):
                     )
                 else:
                     # RC09：complete 只表示传输结束；业务态取闭环后的持久化状态
-                    _biz = "finished"
+                    # 禁止默认 finished：前端忽略 finished 会导致卡仍显示执行中
+                    _biz = "blocked"
                     if closure_result and closure_result.get("status"):
                         _biz = str(closure_result["status"])
                     elif acceptance is not None:
@@ -5135,17 +5251,25 @@ class AgentLoopStreamAPIView(View):
                             )
                             _live = str(getattr(_live_task, "status", "") or "")
                             from orchestrator_integration.task_state_closure import (
+                                incomplete_checkpoints,
                                 normalize_status,
                             )
 
                             if _live:
                                 _biz = normalize_status(_live)
+                            # 库仍 running 但检查点未完成 → 对外 blocked
+                            if _biz in {"running", "finished", ""}:
+                                _chk = incomplete_checkpoints(_live_task)
+                                if _chk.get("incomplete"):
+                                    _biz = "blocked"
                     except Exception:
                         pass
                     # 未完成不得显示成功
                     if _biz in {"completed", "finished"} and acceptance is not None:
                         if not acceptance.get("ok"):
                             _biz = "blocked"
+                    if _biz == "finished":
+                        _biz = "blocked"
                     complete_data = {
                         "type": "complete",
                         "total_steps": step_count,
@@ -5199,6 +5323,65 @@ class AgentLoopStreamAPIView(View):
                 )
                 yield create_sse_data(
                     {"type": "error", "message": f"执行错误: {str(e)}"}
+                )
+            # 异常退出也必须收口任务态，禁止页面停在「生成中 / 0%」
+            try:
+                from orchestrator_integration.task_state_closure import (
+                    close_task_after_stream,
+                )
+
+                _err_task = None
+                if "agent_runtime" in locals() and agent_runtime is not None:
+                    _err_task = getattr(agent_runtime, "task", None)
+                if _err_task is None and "runtime_task" in locals():
+                    _err_task = runtime_task
+                if _err_task is not None:
+                    _err_closure = await sync_to_async(close_task_after_stream)(
+                        _err_task,
+                        tool_error=True,
+                        acceptance={
+                            "ok": False,
+                            "reasons": [f"流式执行异常: {type(e).__name__}: {e}"],
+                            "root_cause": "stream_exception",
+                            "recovery": (
+                                "发送「继续」保留原任务；若启动条件不满足"
+                                "请先选择项目并确认环境就绪。"
+                            ),
+                        },
+                    )
+                    _err_status = str(
+                        (_err_closure or {}).get("status")
+                        or getattr(_err_task, "status", "")
+                        or "blocked"
+                    )
+                    yield create_sse_data(
+                        {
+                            "type": "task_blocked"
+                            if _err_status == "blocked"
+                            else "task_status",
+                            "task_id": getattr(_err_task, "public_task_id", "")
+                            or str(getattr(_err_task, "id", "")),
+                            "status": _err_status,
+                            "acceptance": (_err_closure or {}).get("acceptance"),
+                            "closure": _err_closure,
+                            "message_kind": "final",
+                        }
+                    )
+                    yield create_sse_data(
+                        {
+                            "type": "complete",
+                            "status": _err_status,
+                            "task_status": _err_status,
+                            "message_kind": "final",
+                            "closure": _err_closure,
+                        }
+                    )
+                    yield "data: [DONE]\n\n"
+            except Exception as _close_err:
+                logger.warning(
+                    "AgentLoopStreamAPI: exception-path closure failed: %s",
+                    _close_err,
+                    exc_info=True,
                 )
         finally:
             if chat_activity_task is not None:

@@ -43,8 +43,11 @@ class ProjectViewSet(BaseModelViewSet):
         if user.is_superuser:
             return Project.objects.all()
 
-        # 非超级用户仅可查看自己参与的项目，避免越权枚举其他项目。
-        return Project.objects.filter(members__user=user).distinct()
+        # 成员或创建者均可列表（与 MCP get_project_list / 任务访问口径对齐），
+        # 避免「创建了项目但未写入成员行」时前端下拉「暂无数据」。
+        return Project.objects.filter(
+            Q(members__user=user) | Q(creator=user)
+        ).distinct()
 
     def get_serializer_class(self):
         """

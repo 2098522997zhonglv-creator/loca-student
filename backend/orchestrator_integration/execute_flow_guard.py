@@ -888,15 +888,54 @@ def sync_structured_results(
     detail_ok = bool(detail_reads_now) and not (
         target.get("detail_read_failed") and not detail_reads_now
     )
-    # 有阻塞/失败/列表失败/KB 未满足时禁止全通过
+    # 期望检查点：编排节点 / 已有账本键；缺证据阶段不得计入全通过
+    expected_ids: List[str] = []
+    plan = target.get("task_plan") if isinstance(target.get("task_plan"), dict) else {}
+    for n in plan.get("nodes") or []:
+        if not isinstance(n, dict):
+            continue
+        nid = str(n.get("node_id") or "").strip()
+        if nid and nid not in {
+            "cleanup_data",
+            "assert_and_deliver",
+        }:
+            expected_ids.append(nid)
+    if not expected_ids:
+        expected_ids = [str(k) for k in ckpt.keys() if k]
+    missing_ev = []
+    for sid in expected_ids:
+        entry = ckpt.get(sid) if isinstance(ckpt.get(sid), dict) else None
+        if not entry or entry.get("status") != "passed":
+            missing_ev.append(sid)
+            continue
+        ev = entry.get("evidence") if isinstance(entry.get("evidence"), dict) else {}
+        if not (
+            ev.get("operation_id")
+            or ev.get("object_id")
+            or ev.get("list_operation_id")
+            or ev.get("modules_operation_id")
+            or ev.get("detail_operation_ids")
+            or ev.get("summary")
+            or ev.get("ids")
+        ):
+            missing_ev.append(sid)
+    # query_cases 额外要求成功列表+详情
+    if "query_cases" in expected_ids and (not list_ok or not detail_ok):
+        if "query_cases" not in missing_ev:
+            missing_ev.append("query_cases")
+    # kb_rules 必须内容满足
+    if "kb_rules" in expected_ids and kb.get("satisfies_checkpoint") is not True:
+        if "kb_rules" not in missing_ev:
+            missing_ev.append("kb_rules")
+    # 有阻塞/失败/缺证据/列表失败时禁止全通过
     evidence_all_passed = (
-        bool(ckpt)
-        and passed_n == len(ckpt)
+        bool(expected_ids)
+        and not missing_ev
         and not blocked_n
         and not failed_n
         and not target.get("data_conflict")
         and not d.get("list_query_failed")
-        and kb.get("satisfies_checkpoint", True) is not False
+        and passed_n >= len(expected_ids)
     )
     target["structured_results"] = {
         "case_count": len(
@@ -937,7 +976,9 @@ def sync_structured_results(
         "checkpoint_passed": passed_n,
         "checkpoint_blocked": blocked_n,
         "checkpoint_failed": failed_n,
-        "checkpoint_total": len(ckpt),
+        "checkpoint_total": max(len(ckpt), len(expected_ids)),
+        "checkpoint_expected": expected_ids[:20],
+        "checkpoint_missing_evidence": missing_ev[:20],
         "checkpoint_all_passed": evidence_all_passed,
         "op_kind_last": op_kind or "",
         "updated_at": _utcnow_iso(),
@@ -1667,12 +1708,13 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
     elif empty_q and empty_q.get("label") and not real_cases:
         parts.append(str(empty_q.get("label")))
     ckpt = dict(facts.get("checkpoint_evidence") or {})
-    if ckpt or struct.get("checkpoint_total"):
+    if ckpt or struct.get("checkpoint_total") or struct.get("checkpoint_expected"):
         passed = int(struct.get("checkpoint_passed") or 0)
         blocked = int(struct.get("checkpoint_blocked") or 0)
         failed_n = int(struct.get("checkpoint_failed") or 0)
-        total = int(struct.get("checkpoint_total") or len(ckpt))
-        if not struct.get("checkpoint_total"):
+        expected_n = len(list(struct.get("checkpoint_expected") or []))
+        total = int(struct.get("checkpoint_total") or expected_n or len(ckpt))
+        if not struct.get("checkpoint_total") and not expected_n:
             passed = sum(
                 1
                 for v in ckpt.values()
@@ -1689,13 +1731,27 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
                 if isinstance(v, dict) and v.get("status") == "failed"
             )
             total = len(ckpt)
+        missing_ev = list(struct.get("checkpoint_missing_evidence") or [])
+        # 缺证据阶段从「通过」中扣除，避免卡显示 3/3 通过
+        if missing_ev:
+            passed = min(passed, max(0, total - len(missing_ev)))
         pending_n = max(0, total - passed - blocked - failed_n)
-        # 有阻塞时禁止显示「通过 total/total」
-        if blocked or failed_n or facts.get("data_conflict"):
-            parts.append(
+        all_ok = bool(struct.get("checkpoint_all_passed")) and not missing_ev
+        # 有阻塞/缺证据时禁止显示「通过 total/total」
+        if (
+            blocked
+            or failed_n
+            or facts.get("data_conflict")
+            or missing_ev
+            or not all_ok
+        ):
+            bit = (
                 f"检查点证据 通过{passed}/阻塞{blocked}/失败{failed_n}/未完成{pending_n}/共{total}"
                 f"（未全通过）"
             )
+            if missing_ev:
+                bit += "；缺证据 " + ",".join(str(x) for x in missing_ev[:5])
+            parts.append(bit)
         else:
             parts.append(
                 f"检查点证据 通过{passed}/阻塞{blocked}/未完成{pending_n}/共{total}"

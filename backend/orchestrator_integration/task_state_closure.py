@@ -54,7 +54,7 @@ def budget_snapshot(task) -> Dict[str, int]:
 
 
 def incomplete_checkpoints(task) -> Dict[str, Any]:
-    """未完成的业务检查点（阶段 / 预算计数）。"""
+    """未完成的业务检查点（阶段 / 预算计数 / 证据账本）。"""
     snap = budget_snapshot(task)
     expected = snap["expected_business_steps"]
     completed = snap["completed_business_steps"]
@@ -74,6 +74,18 @@ def incomplete_checkpoints(task) -> Dict[str, Any]:
         for s in stages
         if isinstance(s, dict) and s.get("stage_id")
     ]
+    # 与编排计划节点对齐（只读三段等）
+    plan = facts.get("task_plan") if isinstance(facts.get("task_plan"), dict) else {}
+    plan_nodes = plan.get("nodes") if isinstance(plan.get("nodes"), list) else []
+    for n in plan_nodes:
+        if not isinstance(n, dict):
+            continue
+        nid = str(n.get("node_id") or "").strip()
+        if nid and nid not in stage_ids and nid not in {
+            "cleanup_data",
+            "assert_and_deliver",
+        }:
+            stage_ids.append(nid)
     remaining_stages = [sid for sid in stage_ids if sid and sid not in done_ids]
     incomplete = False
     reasons: List[str] = []
@@ -85,10 +97,54 @@ def incomplete_checkpoints(task) -> Dict[str, Any]:
         reasons.append(
             "未完成阶段: " + ",".join(remaining_stages[:8])
         )
+    # 证据账本：缺证据或非 passed 不得算完成（禁止卡显示 3/3 通过）
+    ledger = (
+        facts.get("checkpoint_evidence")
+        if isinstance(facts.get("checkpoint_evidence"), dict)
+        else {}
+    )
+    struct = (
+        facts.get("structured_results")
+        if isinstance(facts.get("structured_results"), dict)
+        else {}
+    )
+    missing_evidence: List[str] = []
+    for sid in stage_ids:
+        if not sid:
+            continue
+        entry = ledger.get(sid) if isinstance(ledger.get(sid), dict) else None
+        if not entry or entry.get("status") != "passed":
+            missing_evidence.append(sid)
+            continue
+        ev = entry.get("evidence") if isinstance(entry.get("evidence"), dict) else {}
+        has_ref = bool(
+            ev.get("operation_id")
+            or ev.get("object_id")
+            or ev.get("list_operation_id")
+            or ev.get("modules_operation_id")
+            or ev.get("detail_operation_ids")
+            or ev.get("summary")
+            or ev.get("ids")
+        )
+        if not has_ref:
+            missing_evidence.append(sid)
+    if missing_evidence:
+        incomplete = True
+        reasons.append(
+            "缺少检查点证据: " + ",".join(missing_evidence[:8])
+        )
+    if struct.get("checkpoint_all_passed") is False and expected > 0:
+        incomplete = True
+        if "证据未全通过" not in "；".join(reasons):
+            reasons.append("证据未全通过")
+    if facts.get("data_conflict") or struct.get("data_conflict"):
+        incomplete = True
+        reasons.append("存在数据冲突，检查点不得标通过")
     return {
         "incomplete": incomplete,
         "reasons": reasons,
         "remaining_stages": remaining_stages,
+        "missing_evidence_stages": missing_evidence,
         "budget": snap,
     }
 
@@ -107,14 +163,18 @@ def public_progress_view(task) -> Dict[str, Any]:
         # 未完成不得显示成功
         if st == "completed":
             display_status = "blocked"
+    # 缺 key 默认 False：禁止无证据时成功可见
     success_visible = (
         st == "completed"
         and not chk["incomplete"]
         and not facts.get("data_conflict")
         and not (facts.get("structured_results") or {}).get("data_conflict")
         and bool(
-            (facts.get("structured_results") or {}).get("checkpoint_all_passed", True)
+            (facts.get("structured_results") or {}).get("checkpoint_all_passed", False)
         )
+        and snap["expected_business_steps"] > 0
+        and snap["completed_business_steps"]
+        >= snap["expected_business_steps"]
     )
     # 工具准备：业务 0 且仅在门禁/扩权/阻塞，或显式标记
     phase = str(facts.get("progress_phase") or "").strip()

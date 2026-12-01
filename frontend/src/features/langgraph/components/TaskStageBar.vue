@@ -314,8 +314,12 @@ function isDone(stageId: string): boolean {
   const curIdx = ids.indexOf(cur);
   const idx = ids.indexOf(stageId);
   if (curIdx < 0 || idx < 0) return false;
+  // 仅 completed 且业务进度已满时才全亮；缺证据不得伪装全通过
   if (props.taskStatus === 'completed' || props.taskStatus === 'task_completed') {
-    return true;
+    const cfg = props.effectiveConfig;
+    const done = Number(cfg?.completed_business_steps ?? -1);
+    const exp = Number(cfg?.expected_business_steps ?? -1);
+    if (exp > 0 && done >= exp) return true;
   }
   return idx < curIdx;
 }
