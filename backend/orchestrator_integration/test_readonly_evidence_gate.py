@@ -230,6 +230,6 @@ class ModuleListCountNotPollutedTests(SimpleTestCase):
         struct2 = facts.get("structured_results") or {}
         self.assertEqual(struct2.get("module_count"), 20)
         summary = summarize_discovery_evidence(facts)
-        self.assertIn("模块 20 个", summary["text"])
+        self.assertIn("模块共 20 个", summary["text"])
         self.assertIn("417a5b1ad3844066", summary["text"])
         self.assertNotIn("模块 2 个", summary["text"])
