@@ -493,6 +493,12 @@ def progress_event(task_id):
             "wait_label": view.get("wait_label"),
             "root_cause": view.get("root_cause"),
             "stop_condition": view.get("stop_condition"),
+            "tool_call_summary": view.get("tool_call_summary") or {},
+            "same_call_no_evidence": view.get("same_call_no_evidence") or {},
+            "no_progress_wall_seconds": view.get("no_progress_wall_seconds") or 0,
+            "last_evidence_progress_at": view.get("last_evidence_progress_at") or "",
+            "last_evidence_signature": view.get("last_evidence_signature") or "",
+            "retry_state": view.get("retry_state") or "",
         },
         "effective_config": {
             **{
@@ -516,6 +522,10 @@ def progress_event(task_id):
             "loop_guard": view.get("loop_guard") or {},
             "runtime_git": view.get("runtime_git") or "",
             "runtime_instance_id": view.get("runtime_instance_id") or "",
+            "same_call_no_evidence": view.get("same_call_no_evidence") or {},
+            "no_progress_wall_seconds": view.get("no_progress_wall_seconds") or 0,
+            "last_evidence_progress_at": view.get("last_evidence_progress_at") or "",
+            "last_evidence_signature": view.get("last_evidence_signature") or "",
             "no_progress_threshold": view.get("no_progress_threshold") or 0,
             "retry_state": view.get("retry_state") or "",
         },

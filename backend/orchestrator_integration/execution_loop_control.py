@@ -29,6 +29,12 @@ SAME_STAGE_NO_PROGRESS_THRESHOLD = 8
 FETCH_CONDITIONS_STALL_TOOLS = 8
 # 准备/读说明/扩权空转上限（不与业务无进展阈值混用）
 PREP_STALL_TOOL_THRESHOLD = 8
+# 相同工具调用反复执行且证据签名未变 → 终止本轮（不计预算加码）
+SAME_CALL_NO_EVIDENCE_LIMIT = 3
+# 自上次证据进展起的墙钟秒数；超时且仍无新证据 → 看门狗终止
+NO_PROGRESS_WALL_SECONDS = 90
+# 墙钟看门狗至少再经过若干非准备类调用，避免首轮刚启动误杀
+NO_PROGRESS_WALL_MIN_TOOLS = 2
 # 工具调用台账保留条数
 TOOL_CALL_LEDGER_LIMIT = 24
 
@@ -60,6 +66,7 @@ _ROOT_CAUSE_PRIORITY = {
     "detail_read_limit": 85,
     "list_query_failed": 86,
     "identical_failure_cap": 84,
+    "no_evidence_progress": 83,
     "report_consistency_conflict": 82,
     "kb_rules_partial_or_miss": 80,
     "fetch_conditions_stall": 40,
@@ -75,9 +82,12 @@ _STOP_CONDITION_CODES = frozenset(
         "no_business_progress_threshold",
         "fetch_conditions_stall",
         "identical_failure_cap",
+        "no_evidence_progress",
         "browser_oneshot_exhausted",
         "browser_oneshot_login_blocked",
         "same_stage_no_progress",
+        "same_call_no_evidence",
+        "no_progress_wall_clock",
         "prep_stall",
     }
 )
@@ -103,6 +113,9 @@ def loop_guard_config_snapshot() -> Dict[str, Any]:
         "fetch_conditions_stall_tools": FETCH_CONDITIONS_STALL_TOOLS,
         "prep_stall_tool_threshold": PREP_STALL_TOOL_THRESHOLD,
         "max_identical_failures": MAX_IDENTICAL_FAILURES,
+        "same_call_no_evidence_limit": SAME_CALL_NO_EVIDENCE_LIMIT,
+        "no_progress_wall_seconds": NO_PROGRESS_WALL_SECONDS,
+        "no_progress_wall_min_tools": NO_PROGRESS_WALL_MIN_TOOLS,
         "threshold_source": "execution_loop_control.NO_PROGRESS_TOOL_THRESHOLD",
         "runtime_git": git_sha,
         "runtime_instance_id": runtime_id,
@@ -428,6 +441,258 @@ def failure_fingerprint(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
+def call_identity_fingerprint(*, skill_name: str = "", command: str = "") -> str:
+    """相同工具调用身份：skill + action + 关键参数（不含易变时间戳）。"""
+    action = ""
+    params = ""
+    try:
+        from orchestrator_integration.tool_result import command_action_param_summary
+
+        meta = command_action_param_summary(command or "")
+        action = str(meta.get("action") or "")
+        params = str(meta.get("params") or "")
+    except Exception:
+        pass
+    cmd = " ".join((command or "").split())[:160]
+    cmd = re.sub(r"\b\d{10,}\b", "<n>", cmd)
+    raw = f"{(skill_name or '').strip()}|{action}|{params}|{cmd}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def evidence_progress_signature(facts: Optional[Dict[str, Any]]) -> str:
+    """证据进展签名：检查点通过数、关键 operation_id、详情读取集合。
+
+    签名不变 = 本轮无新增可验收证据（工具成功 ≠ 进展）。
+    """
+    import json
+
+    facts = dict(facts or {})
+    struct = (
+        facts.get("structured_results")
+        if isinstance(facts.get("structured_results"), dict)
+        else {}
+    )
+    disc = (
+        facts.get("discovery_evidence")
+        if isinstance(facts.get("discovery_evidence"), dict)
+        else {}
+    )
+    ckpt = (
+        facts.get("checkpoint_evidence")
+        if isinstance(facts.get("checkpoint_evidence"), dict)
+        else {}
+    )
+    ckpt_status = {
+        str(k): str((v or {}).get("status") or "")
+        for k, v in ckpt.items()
+        if isinstance(v, dict)
+    }
+    payload = {
+        "checkpoint_passed": struct.get("checkpoint_passed"),
+        "checkpoint_total": struct.get("checkpoint_total"),
+        "modules_operation_id": disc.get("modules_operation_id")
+        or struct.get("modules_operation_id")
+        or "",
+        "list_operation_id": disc.get("list_operation_id")
+        or struct.get("list_operation_id")
+        or "",
+        "detail_operation_ids": list(
+            disc.get("detail_operation_ids")
+            or struct.get("detail_operation_ids")
+            or []
+        )[:20],
+        "detail_reads": list(disc.get("detail_reads") or [])[:20],
+        "list_query_ok": bool(disc.get("list_query_ok") or struct.get("list_query_ok")),
+        "list_query_failed": bool(
+            disc.get("list_query_failed") or struct.get("list_query_failed")
+        ),
+        "module_count": struct.get("module_count") or disc.get("module_list_total"),
+        "case_count": struct.get("case_count") or disc.get("list_case_count_parsed"),
+        "ckpt_status": ckpt_status,
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _parse_iso_ts(value: str = ""):
+    from datetime import datetime as _dt
+
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        # Django/ISO：允许 Z
+        return _dt.fromisoformat(text.replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def evaluate_no_evidence_progress_watchdog(
+    facts: Dict[str, Any],
+    *,
+    skill_name: str = "",
+    command: str = "",
+    category: str = "",
+) -> Dict[str, Any]:
+    """按实际无进展判定：同调用无新证据 / 墙钟无进展 → 终止本轮。
+
+    不增加预算或授权限制；只根据证据签名与墙钟时间。
+    """
+    out = dict(facts or {})
+    now = timezone.now()
+    sig = evidence_progress_signature(out)
+    call_fp = call_identity_fingerprint(skill_name=skill_name, command=command)
+    prev_sig = str(out.get("last_evidence_signature") or "")
+    last_at = _parse_iso_ts(str(out.get("last_evidence_progress_at") or ""))
+    tools_since_ev = int(out.get("tools_since_evidence_progress") or 0)
+
+    progressed = bool(sig) and sig != prev_sig
+    if not prev_sig:
+        # 首次建立基线：记签名与时间，不记为「进展突破」
+        out["last_evidence_signature"] = sig
+        out["last_evidence_progress_at"] = now.isoformat()
+        out["tools_since_evidence_progress"] = 0
+        out["same_call_no_evidence"] = {
+            "fingerprint": call_fp,
+            "streak": 1 if category != "tool_prep" else 0,
+            "skill_name": skill_name,
+            "command": (command or "")[:160],
+            "evidence_signature": sig,
+            "updated_at": now.isoformat(),
+        }
+        return {
+            "facts": out,
+            "block": False,
+            "progressed": False,
+            "baseline": True,
+            "evidence_signature": sig,
+        }
+
+    if progressed:
+        out["last_evidence_signature"] = sig
+        out["last_evidence_progress_at"] = now.isoformat()
+        out["tools_since_evidence_progress"] = 0
+        out["same_call_no_evidence"] = {
+            "fingerprint": call_fp,
+            "streak": 0,
+            "skill_name": skill_name,
+            "command": (command or "")[:160],
+            "evidence_signature": sig,
+            "updated_at": now.isoformat(),
+        }
+        return {
+            "facts": out,
+            "block": False,
+            "progressed": True,
+            "evidence_signature": sig,
+        }
+
+    # 无新证据
+    if category != "tool_prep":
+        tools_since_ev += 1
+    out["tools_since_evidence_progress"] = tools_since_ev
+
+    same = dict(out.get("same_call_no_evidence") or {})
+    if category == "tool_prep":
+        # 准备类不累计同调用 streak，但仍走墙钟
+        pass
+    elif same.get("fingerprint") == call_fp and same.get("evidence_signature") == sig:
+        streak = int(same.get("streak") or 0) + 1
+        same.update(
+            {
+                "streak": streak,
+                "skill_name": skill_name,
+                "command": (command or "")[:160],
+                "updated_at": now.isoformat(),
+            }
+        )
+    else:
+        streak = 1
+        same = {
+            "fingerprint": call_fp,
+            "streak": streak,
+            "skill_name": skill_name,
+            "command": (command or "")[:160],
+            "evidence_signature": sig,
+            "updated_at": now.isoformat(),
+        }
+    out["same_call_no_evidence"] = same
+    streak = int(same.get("streak") or 0)
+
+    wall_seconds = 0.0
+    if last_at is not None:
+        try:
+            if timezone.is_naive(last_at):
+                last_at = timezone.make_aware(last_at, timezone.get_current_timezone())
+            wall_seconds = max(0.0, (now - last_at).total_seconds())
+        except Exception:
+            wall_seconds = 0.0
+    out["no_progress_wall_seconds"] = int(wall_seconds)
+
+    ledger_sum = summarize_tool_call_ledger(out)
+    if streak >= SAME_CALL_NO_EVIDENCE_LIMIT:
+        return {
+            "facts": out,
+            "block": True,
+            "blocker_code": "no_evidence_progress",
+            "wait_kind": "same_call_no_evidence",
+            "stop_condition": "same_call_no_evidence",
+            "reasons": [
+                f"相同工具调用已连续 {streak} 次且未新增检查点证据"
+                f"（上限 {SAME_CALL_NO_EVIDENCE_LIMIT}）；工具成功 ≠ 证据进展。",
+                f"skill={skill_name or '?'} call_fp={call_fp} evidence_sig={sig}",
+                f"调用台账：{ledger_sum.get('text') or '无'}",
+            ],
+            "recovery": (
+                "停止原样重复该工具调用；更换 action/参数或补齐缺失检查点证据后发送「继续」。"
+                "任务卡与对话以本阻塞终态为准。"
+            ),
+            "tool_call_summary": ledger_sum,
+            "loop_guard": loop_guard_config_snapshot(),
+            "evidence_signature": sig,
+            "same_call_streak": streak,
+            "wall_seconds": int(wall_seconds),
+        }
+
+    if (
+        wall_seconds >= NO_PROGRESS_WALL_SECONDS
+        and tools_since_ev >= NO_PROGRESS_WALL_MIN_TOOLS
+    ):
+        return {
+            "facts": out,
+            "block": True,
+            "blocker_code": "no_evidence_progress",
+            "wait_kind": "no_progress_wall_clock",
+            "stop_condition": "no_progress_wall_clock",
+            "reasons": [
+                f"自上次证据进展起已过 {int(wall_seconds)} 秒"
+                f"（阈值 {NO_PROGRESS_WALL_SECONDS}s），期间非准备类调用 "
+                f"{tools_since_ev} 次仍无新增可验收证据。",
+                f"evidence_sig={sig}；最近调用 skill={skill_name or '?'}",
+                f"调用台账：{ledger_sum.get('text') or '无'}",
+            ],
+            "recovery": (
+                "本轮已由无进展看门狗终止；核对任务卡证据台账后更换策略再「继续」。"
+                "禁止在无新证据时重复同一调用烧时间。"
+            ),
+            "tool_call_summary": ledger_sum,
+            "loop_guard": loop_guard_config_snapshot(),
+            "evidence_signature": sig,
+            "same_call_streak": streak,
+            "wall_seconds": int(wall_seconds),
+        }
+
+    return {
+        "facts": out,
+        "block": False,
+        "progressed": False,
+        "evidence_signature": sig,
+        "same_call_streak": streak,
+        "wall_seconds": int(wall_seconds),
+        "tools_since_evidence_progress": tools_since_ev,
+    }
+
+
 def _facts(task) -> Dict[str, Any]:
     return dict(getattr(task, "facts", None) or {})
 
@@ -533,6 +798,10 @@ def note_tool_outcome(
         facts["tools_since_stage_progress"] = 0
         facts["prep_tool_calls"] = 0
         facts["stage_at_last_progress"] = stage_now
+        facts["tools_since_evidence_progress"] = 0
+        facts["last_evidence_signature"] = evidence_progress_signature(facts)
+        facts["last_evidence_progress_at"] = timezone.now().isoformat()
+        facts["same_call_no_evidence"] = {}
         facts.pop("pending_timeout_reconcile", None)
         _save_facts(task, facts)
         return {"ok": True, "cleared": True, "category": category}
@@ -677,6 +946,57 @@ def note_tool_outcome(
             "tools_since_business_progress": tools_since,
             "fingerprint": fp,
         }
+
+    # 无进展看门狗：墙钟 + 同调用无新证据（优先于纯调用次数阈值）
+    try:
+        # 入账后刷新 structured_results，保证证据签名与任务卡同源
+        from orchestrator_integration.execute_flow_guard import (
+            sync_structured_results,
+        )
+
+        facts = sync_structured_results(facts)
+    except Exception:
+        pass
+    wd = evaluate_no_evidence_progress_watchdog(
+        facts,
+        skill_name=skill_name,
+        command=command,
+        category=category,
+    )
+    facts = dict(wd.get("facts") or facts)
+    _save_facts(task, facts)
+    if wd.get("block"):
+        return promote_block_decision(
+            task,
+            {
+                "ok": False,
+                "block": True,
+                "blocker_code": wd.get("blocker_code") or "no_evidence_progress",
+                "wait_kind": wd.get("wait_kind") or "no_evidence_progress",
+                "stop_condition": wd.get("stop_condition") or "no_evidence_progress",
+                "reasons": list(wd.get("reasons") or []),
+                "recovery": wd.get("recovery") or "",
+                "loop_guard": wd.get("loop_guard") or loop_guard_config_snapshot(),
+                "tool_call_summary": wd.get("tool_call_summary")
+                or summarize_tool_call_ledger(facts),
+                "acceptance": {
+                    "ok": False,
+                    "root_cause": "no_evidence_progress",
+                    "stop_condition": wd.get("wait_kind") or "no_evidence_progress",
+                    "structured_results": dict(
+                        facts.get("structured_results") or {}
+                    ),
+                    "tool_call_summary": wd.get("tool_call_summary")
+                    or summarize_tool_call_ledger(facts),
+                    "same_call_no_evidence": dict(
+                        facts.get("same_call_no_evidence") or {}
+                    ),
+                    "no_progress_wall_seconds": int(
+                        facts.get("no_progress_wall_seconds") or 0
+                    ),
+                },
+            },
+        )
 
     stage = str(getattr(task, "current_stage", "") or "")
     ledger_sum = summarize_tool_call_ledger(facts)
@@ -1711,6 +2031,9 @@ def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
         "detail_read_failed",
         "project_context_drift",
         "same_stage_no_progress",
+        "same_call_no_evidence",
+        "no_progress_wall_clock",
+        "no_evidence_progress",
         "prep_stall",
         "evidence_gate_failed",
         "missing_evidence",
@@ -1730,6 +2053,32 @@ def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
             facts["loop_guard"] = acceptance.get("loop_guard") or loop_guard_config_snapshot()
             if acceptance.get("tool_call_summary"):
                 facts["last_tool_call_summary"] = acceptance.get("tool_call_summary")
+            # 无进展看门狗字段：任务卡 / 对话 / 终态同源
+            if acceptance.get("same_call_no_evidence") is not None:
+                facts["same_call_no_evidence"] = dict(
+                    acceptance.get("same_call_no_evidence") or {}
+                )
+            if acceptance.get("no_progress_wall_seconds") is not None:
+                facts["no_progress_wall_seconds"] = int(
+                    acceptance.get("no_progress_wall_seconds") or 0
+                )
+            try:
+                unique = dict(facts.get("unique_blocker") or {})
+                if decision.get("wait_kind"):
+                    unique["wait_kind"] = decision.get("wait_kind")
+                if acceptance.get("same_call_no_evidence"):
+                    unique["same_call_no_evidence"] = acceptance.get(
+                        "same_call_no_evidence"
+                    )
+                if acceptance.get("tool_call_summary"):
+                    unique["tool_call_summary"] = acceptance.get("tool_call_summary")
+                if acceptance.get("no_progress_wall_seconds") is not None:
+                    unique["no_progress_wall_seconds"] = int(
+                        acceptance.get("no_progress_wall_seconds") or 0
+                    )
+                facts["unique_blocker"] = unique
+            except Exception:
+                pass
             # 同步 structured_results 到任务卡口径
             try:
                 from orchestrator_integration.execute_flow_guard import (
