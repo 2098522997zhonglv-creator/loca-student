@@ -488,22 +488,47 @@ def get_meta_tools() -> list:
         progress = analyze_execute_progress(
             prior + [summary or "", missing_capability or ""]
         )
-        # 只读核验：允许在已有发现/冲突证据后降级，不强迫 execute_testcase
+        # 只读核验 / 已有列表失败或同类封顶：允许落 blocked，不强迫 execute_testcase
         readonly_verify = False
+        _existing_fail_code = ""
+        _tro = None
         try:
             from orchestrator_integration.models import AgentTask as _ATRO
 
-            _tro = None
             if getattr(ctx, "runtime_task_id", None):
                 _tro = _ATRO.objects.filter(pk=ctx.runtime_task_id).first()
             if _tro is not None:
                 _auth = dict(_tro.auth_scope or {})
                 _facts_ro = dict(_tro.facts or {})
+                _disc_ro = dict(_facts_ro.get("discovery_evidence") or {})
+                _uniq_ro = dict(_facts_ro.get("unique_blocker") or {})
+                _existing_fail_code = str(
+                    _uniq_ro.get("blocker_code")
+                    or (
+                        "list_query_failed"
+                        if _disc_ro.get("list_query_failed")
+                        else ""
+                    )
+                    or (
+                        "identical_failure_cap"
+                        if int(
+                            (_facts_ro.get("identical_failure") or {}).get(
+                                "streak"
+                            )
+                            or 0
+                        )
+                        >= 2
+                        else ""
+                    )
+                    or ""
+                )
                 readonly_verify = bool(
                     _auth.get("readonly_verify")
                     or _auth.get("forbid_case_execution")
                     or "execute_testcase" in (_auth.get("deny_actions") or [])
                     or _facts_ro.get("data_conflict")
+                    or _disc_ro.get("list_query_failed")
+                    or _existing_fail_code
                 )
         except Exception:
             readonly_verify = False
@@ -581,27 +606,79 @@ def get_meta_tools() -> list:
                         task.status = "blocked"
                     except Exception:
                         task.status = "blocked"
-                # 已有更高优先级根因（如 data_conflict）时挂接，不覆盖
+                # 优先沿用已有业务失败根因；勿把 list_query_failed 盖成 degraded_draft
+                _facts_blk = dict(getattr(task, "facts", None) or {})
+                _disc_blk = dict(_facts_blk.get("discovery_evidence") or {})
+                _uniq_blk = dict(_facts_blk.get("unique_blocker") or {})
+                _ident_blk = dict(_facts_blk.get("identical_failure") or {})
+                prefer_code = str(
+                    _uniq_blk.get("blocker_code")
+                    or (
+                        "list_query_failed"
+                        if _disc_blk.get("list_query_failed")
+                        else ""
+                    )
+                    or (
+                        "identical_failure_cap"
+                        if int(_ident_blk.get("streak") or 0) >= 2
+                        else ""
+                    )
+                    or _existing_fail_code
+                    or ""
+                )
+                if prefer_code in {
+                    "list_query_failed",
+                    "identical_failure_cap",
+                    "detail_read_failed",
+                    "data_conflict",
+                    "kb_rules_partial_or_miss",
+                }:
+                    block_code = prefer_code
+                    wait_kind = prefer_code
+                    root = prefer_code
+                    mode = "runtime_blocked"
+                else:
+                    block_code = "degraded_draft"
+                    wait_kind = "degraded_draft"
+                    root = "degraded_draft"
+                    mode = "draft_human_handoff"
                 applied = apply_loop_block(
                     task,
                     {
                         "block": True,
-                        "blocker_code": "degraded_draft",
-                        "wait_kind": "degraded_draft",
-                        "message": summary_s or "任务降级为人工托管草稿",
+                        "blocker_code": block_code,
+                        "wait_kind": wait_kind,
+                        "message": summary_s
+                        or (
+                            "用例列表业务拒绝，任务已阻塞"
+                            if block_code == "list_query_failed"
+                            else "任务降级为人工托管草稿"
+                        ),
                         "reasons": [
                             x
                             for x in (
                                 summary_s[:240] if summary_s else "",
                                 f"missing_capability: {missing_s}" if missing_s else "",
+                                (
+                                    f"identical_streak="
+                                    f"{_ident_blk.get('streak')}"
+                                    if _ident_blk.get("streak")
+                                    else ""
+                                ),
+                                (
+                                    f"list_failed_op="
+                                    f"{_disc_blk.get('list_failed_operation_id')}"
+                                    if _disc_blk.get("list_failed_operation_id")
+                                    else ""
+                                ),
                             )
                             if x
                         ]
-                        or ["draft_human_handoff"],
+                        or [root],
                         "acceptance": {
                             "ok": False,
-                            "root_cause": "degraded_draft",
-                            "mode": "draft_human_handoff",
+                            "root_cause": root,
+                            "mode": mode,
                         },
                     },
                 )
@@ -629,22 +706,36 @@ def get_meta_tools() -> list:
                     "task_status": str(getattr(task, "status", "") or ""),
                     "apply_action": (applied or {}).get("action"),
                     "blocker_code": (applied or {}).get("blocker_code")
-                    or "degraded_draft",
+                    or block_code,
                 }
         except Exception:
             logger.debug("report_task_blocked persist skipped", exc_info=True)
             persist_meta = {"persisted": False}
+        _final_code = str(
+            persist_meta.get("blocker_code") or "degraded_draft"
+        )
         payload = {
             "status": "blocked",
-            "mode": "draft_human_handoff",
-            "blocker_code": "degraded_draft",
-            "wait_kind": "degraded_draft",
+            "mode": (
+                "runtime_blocked"
+                if _final_code
+                in {
+                    "list_query_failed",
+                    "identical_failure_cap",
+                    "detail_read_failed",
+                    "data_conflict",
+                }
+                else "draft_human_handoff"
+            ),
+            "blocker_code": _final_code,
+            "wait_kind": _final_code,
             "summary": summary_s,
             "missing_capability": missing_s,
             "persist": persist_meta,
             "message": (
-                "任务已登记为 blocked（degraded_draft / draft_human_handoff）。"
-                "任务卡与持久化状态必须同步为未完成/阻塞，禁止仍显示「执行中」。"
+                f"任务已登记为 blocked（{_final_code}）。"
+                "任务卡与持久化状态必须同步为未完成/阻塞，禁止仍显示「执行中」"
+                "或「等待确认」。"
                 "把下列进展与技术阻塞原样告知用户，不要再调用执行工具。"
                 "禁止要求用户重写指令、说「执行」、点名 Skill，或二选一确认目标。"
             ),

@@ -254,6 +254,18 @@ def public_progress_view(task) -> Dict[str, Any]:
     elif wait_kind in {"degraded_draft", "draft_human_handoff"}:
         wait_label = "已降级（人工托管草稿）"
         label = wait_label
+    elif wait_kind == "identical_failure_cap":
+        wait_label = "同类失败已达上限（已阻塞）"
+        label = wait_label
+    elif wait_kind == "list_query_failed":
+        wait_label = "用例列表业务拒绝（已阻塞）"
+        label = wait_label
+    elif wait_kind == "kb_rules_partial_or_miss":
+        wait_label = "知识库规则未满足检查点"
+        label = wait_label
+    elif wait_kind == "report_consistency_conflict":
+        wait_label = "报告与执行台账冲突（未通过）"
+        label = wait_label
     elif wait_kind == "detail_read_limit":
         wait_label = "用例详情读取已达上限"
         label = wait_label
@@ -268,6 +280,7 @@ def public_progress_view(task) -> Dict[str, Any]:
         label = wait_label
     elif st == "blocked" and unique.get("blocker_code"):
         wait_label = str(unique.get("blocker_code"))
+        label = wait_label
     evidence_summary: Dict[str, Any] = {}
     try:
         from orchestrator_integration.execute_flow_guard import (

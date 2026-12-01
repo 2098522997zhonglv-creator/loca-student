@@ -5108,16 +5108,19 @@ class AgentLoopStreamAPIView(View):
                                 exc_info=True,
                             )
 
-                # 证据门禁失败 / 未验证交付：纠偏终答（blocked 已在闭环处强制纠偏）
+                # 证据门禁失败 / 未验证交付 / 台账冲突：纠偏终答
                 if (
                     not user_stopped
                     and not interrupt_detected
                     and not final_response_corrected
-                    and acceptance is not None
                 ):
                     try:
                         from orchestrator_integration.final_response_policy import (
+                            correction_for_ledger_conflict,
                             correction_for_unverified_delivery,
+                            detect_final_reply_ledger_conflicts,
+                            factual_blocked_reply_from_task,
+                            should_correct_ledger_conflict,
                             should_correct_unverified_delivery,
                         )
                         from orchestrator_integration.task_state_closure import (
@@ -5137,7 +5140,90 @@ class AgentLoopStreamAPIView(View):
                         _acc_dict = (
                             acceptance if isinstance(acceptance, dict) else {}
                         )
-                        if should_correct_unverified_delivery(
+                        _facts_corr = (
+                            dict(getattr(_closure_task, "facts", None) or {})
+                            if _closure_task is not None
+                            else {}
+                        )
+                        _conflicts = detect_final_reply_ledger_conflicts(
+                            final_ai_text or "",
+                            facts=_facts_corr,
+                            budget=_biz_snap,
+                        )
+                        if _conflicts or should_correct_ledger_conflict(
+                            final_ai_text or "",
+                            facts=_facts_corr,
+                            budget=_biz_snap,
+                        ):
+                            final_response_corrected = True
+                            final_ai_text = correction_for_ledger_conflict(
+                                conflicts=_conflicts,
+                                facts=_facts_corr,
+                                budget=_biz_snap,
+                                current_stage=str(
+                                    getattr(_closure_task, "current_stage", "")
+                                    if _closure_task is not None
+                                    else ""
+                                ),
+                            )
+                            # 冲突时强制未通过 blocked，避免「等待确认」假象
+                            try:
+                                from orchestrator_integration.execution_loop_control import (
+                                    apply_loop_block as _alb_conflict,
+                                )
+
+                                if _closure_task is not None:
+                                    _alb_conflict(
+                                        _closure_task,
+                                        {
+                                            "block": True,
+                                            "blocker_code": "report_consistency_conflict",
+                                            "wait_kind": "report_consistency_conflict",
+                                            "reasons": list(_conflicts)[:5]
+                                            or ["最终回复与台账冲突"],
+                                            "recovery": (
+                                                "以任务卡与工具台账为准；"
+                                                "修正证据后发送「继续」。"
+                                            ),
+                                            "acceptance": {
+                                                "ok": False,
+                                                "root_cause": (
+                                                    "report_consistency_conflict"
+                                                ),
+                                                "reasons": list(_conflicts)[:5],
+                                            },
+                                        },
+                                    )
+                                    acceptance = dict(
+                                        getattr(_closure_task, "acceptance", None)
+                                        or acceptance
+                                        or {}
+                                    )
+                                    acceptance["ok"] = False
+                            except Exception:
+                                pass
+                            await _persist_corrected_final_message(
+                                agent,
+                                invoke_config,
+                                original_final_ai_text,
+                                final_ai_text,
+                                "AgentLoopStreamAPI",
+                            )
+                        elif _closure_task is not None and str(
+                            getattr(_closure_task, "status", "") or ""
+                        ) == "blocked":
+                            final_response_corrected = True
+                            final_ai_text = factual_blocked_reply_from_task(
+                                _closure_task
+                            )
+                            await _persist_corrected_final_message(
+                                agent,
+                                invoke_config,
+                                original_final_ai_text,
+                                final_ai_text,
+                                "AgentLoopStreamAPI",
+                            )
+                        elif acceptance is not None and should_correct_unverified_delivery(
                             response_text=final_ai_text,
                             acceptance=_acc_dict,
                             completed_business_steps=int(
@@ -5166,6 +5252,7 @@ class AgentLoopStreamAPIView(View):
                                 final_ai_text,
                                 "AgentLoopStreamAPI",
                             )
+                        if final_response_corrected and final_ai_text:
                             yield create_sse_data(
                                 {
                                     "type": "final_answer",
@@ -5175,11 +5262,12 @@ class AgentLoopStreamAPIView(View):
                                         if "_response_locale" in locals()
                                         else "zh-CN"
                                     ),
+                                    "message_kind": "final",
                                 }
                             )
                             logger.warning(
-                                "AgentLoopStreamAPI: corrected unverified delivery "
-                                "claims session=%s",
+                                "AgentLoopStreamAPI: corrected final reply "
+                                "session=%s",
                                 session_id,
                             )
                     except Exception as _ev_corr_err:

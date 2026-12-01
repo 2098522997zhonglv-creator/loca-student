@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 
 _EXECUTOR_REMOUNT_REQUEST = re.compile(
@@ -98,6 +98,25 @@ _EARLY_FINAL_CLAIM = re.compile(
     re.I,
 )
 
+_KB_DONE_CLAIM = re.compile(
+    r"(?:知识库(?:规则)?(?:已)?(?:检索)?完成|规则(?:已)?(?:齐全|满足|命中)|"
+    r"查询规则(?:已)?找到|检索完成(?:即可|已)|kb_rules\s*(?:通过|完成|passed))",
+    re.I,
+)
+_CASE_COUNT_CLAIM = re.compile(
+    r"(?:用例(?:列表)?(?:共|有|返回)?\s*(\d+)\s*条|共\s*(\d+)\s*条用例)",
+    re.I,
+)
+_MODULE_COUNT_CLAIM = re.compile(
+    r"(?:模块(?:列表)?(?:共|有|返回)?\s*(\d+)\s*个|共\s*(\d+)\s*个模块)",
+    re.I,
+)
+_TESTCASES_ONCE_CLAIM = re.compile(
+    r"(?:get_testcases.{0,24}(?:只|仅)(?:调用|执行)?\s*一\s*次|"
+    r"(?:只|仅)(?:调用|执行)\s*一\s*次.{0,24}get_testcases)",
+    re.I,
+)
+
 
 def looks_like_early_final_answer(text: str) -> bool:
     """模型在业务未完成时给出终答/交付口吻。"""
@@ -107,6 +126,159 @@ def looks_like_early_final_answer(text: str) -> bool:
     if requests_user_to_remount_executor(text):
         return False
     return bool(_EARLY_FINAL_CLAIM.search(text))
+
+
+def detect_final_reply_ledger_conflicts(
+    text: str,
+    *,
+    facts: Optional[Dict[str, Any]] = None,
+    budget: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    """最终回复与持久化台账/检查点冲突检测。"""
+    text = (text or "").strip()
+    facts = dict(facts or {})
+    budget = dict(budget or {})
+    conflicts: List[str] = []
+    if not text:
+        return conflicts
+    disc = dict(facts.get("discovery_evidence") or {})
+    struct = dict(facts.get("structured_results") or {})
+    kb = dict(
+        facts.get("kb_rules_assessment")
+        or disc.get("kb_rules_assessment")
+        or {}
+    )
+    ledger = [
+        x
+        for x in (facts.get("tool_call_ledger") or [])
+        if isinstance(x, dict)
+    ]
+
+    if _KB_DONE_CLAIM.search(text) and kb.get("satisfies_checkpoint") is not True:
+        conflicts.append(
+            f"回复宣称知识库规则完成，但评估为 {kb.get('grade') or 'miss'}/未满足"
+        )
+
+    m_cases = _CASE_COUNT_CLAIM.search(text)
+    if m_cases:
+        claimed = int(next(g for g in m_cases.groups() if g))
+        actual = int(struct.get("case_count") or 0)
+        if not struct.get("list_query_ok") or disc.get("list_query_failed"):
+            conflicts.append(
+                f"回复宣称用例 {claimed} 条，但列表未成功"
+                f"（list_query_ok={bool(struct.get('list_query_ok'))}）"
+            )
+        elif claimed != actual:
+            conflicts.append(
+                f"回复宣称用例 {claimed} 条，台账为 {actual} 条"
+            )
+
+    m_mods = _MODULE_COUNT_CLAIM.search(text)
+    if m_mods:
+        claimed_m = int(next(g for g in m_mods.groups() if g))
+        actual_m = int(struct.get("module_count") or disc.get("module_list_count") or 0)
+        mop = struct.get("modules_operation_id") or disc.get("modules_operation_id")
+        if claimed_m and not mop:
+            conflicts.append(
+                f"回复宣称模块 {claimed_m} 个，但缺少 modules_operation_id"
+            )
+        elif claimed_m and actual_m and claimed_m != actual_m:
+            conflicts.append(
+                f"回复宣称模块 {claimed_m} 个，台账为 {actual_m} 个"
+            )
+
+    if _TESTCASES_ONCE_CLAIM.search(text):
+        n_list = sum(
+            1
+            for x in ledger
+            if re.search(
+                r"(?i)get_testcases|list_testcases",
+                str(x.get("command") or x.get("action") or ""),
+            )
+        )
+        if n_list >= 2:
+            conflicts.append(
+                f"回复称 get_testcases 只调用一次，台账实际 {n_list} 次"
+            )
+
+    used = int(budget.get("used_tool_actions") or 0)
+    if used and re.search(rf"(?:工具|调用).{{0,8}}{used}\s*/\s*\d+", text):
+        pass  # aligned mention ok
+    # 检查点全通过口吻但 structured 未全通过
+    if (
+        re.search(r"(?:检查点|验收).{0,12}(?:3/3|全部通过|全通过)", text)
+        and not struct.get("checkpoint_all_passed")
+    ):
+        conflicts.append("回复宣称检查点全通过，但 structured_results 未全通过")
+
+    return conflicts
+
+
+def should_correct_ledger_conflict(
+    text: str,
+    *,
+    facts: Optional[Dict[str, Any]] = None,
+    budget: Optional[Dict[str, Any]] = None,
+) -> bool:
+    return bool(
+        detect_final_reply_ledger_conflicts(text, facts=facts, budget=budget)
+    )
+
+
+def correction_for_ledger_conflict(
+    *,
+    conflicts: Sequence[str],
+    facts: Optional[Dict[str, Any]] = None,
+    budget: Optional[Dict[str, Any]] = None,
+    current_stage: str = "",
+) -> str:
+    facts = dict(facts or {})
+    budget = dict(budget or {})
+    unique = dict(facts.get("unique_blocker") or {})
+    code = str(
+        unique.get("blocker_code")
+        or (
+            "list_query_failed"
+            if (facts.get("discovery_evidence") or {}).get("list_query_failed")
+            else "report_consistency_conflict"
+        )
+    )
+    biz = (
+        f"{int(budget.get('completed_business_steps') or 0)}/"
+        f"{int(budget.get('expected_business_steps') or 0)}"
+        if budget.get("expected_business_steps")
+        else f"{int(budget.get('completed_business_steps') or 0)}/—"
+    )
+    tools = (
+        f"{int(budget.get('used_tool_actions') or 0)}/"
+        f"{int(budget.get('max_tool_actions') or 0)}"
+        if budget.get("max_tool_actions")
+        else f"{int(budget.get('used_tool_actions') or 0)}/—"
+    )
+    conflict_line = "；".join(str(c) for c in list(conflicts)[:4] if c)
+    evidence = ""
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            summarize_discovery_evidence,
+        )
+
+        evidence = str(
+            (summarize_discovery_evidence(facts) or {}).get("text") or ""
+        )
+    except Exception:
+        evidence = ""
+    lines = [
+        f"当前事实是：任务卡为 {code or 'report_consistency_conflict'}，"
+        f"阶段仍在 {current_stage or '(未知)'}，进度 {biz}，工具 {tools}。",
+        f"报告与执行台账冲突：{conflict_line or '最终回复与持久化结果不一致'}。",
+    ]
+    if evidence:
+        lines.append(f"已入账发现（不等于检查点通过）：{evidence}。")
+    lines.append(
+        "以任务卡与工具台账为准，本轮未通过；"
+        "禁止把自然语言总结覆盖失败调用或缺失证据。"
+    )
+    return "".join(lines)
 
 
 def claims_unverified_business_completion(text: str) -> bool:
