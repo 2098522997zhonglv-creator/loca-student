@@ -318,20 +318,38 @@ def get_meta_tools() -> list:
         target_url = ""
         auth_scope = {}
         task = getattr(ctx, "task", None)
-        if task is None and getattr(ctx, "task_id", None):
+        if task is None:
             try:
                 from orchestrator_integration.models import AgentTask
 
-                task = AgentTask.objects.filter(task_id=ctx.task_id).first()
+                if getattr(ctx, "runtime_task_id", None):
+                    task = AgentTask.objects.filter(pk=ctx.runtime_task_id).first()
+                if task is None and getattr(ctx, "task_id", None):
+                    task = AgentTask.objects.filter(task_id=ctx.task_id).first()
             except Exception:
                 task = None
         if task is not None:
             facts = dict(getattr(task, "facts", None) or {})
             stage_plan = list(getattr(task, "stage_plan", None) or [])
-            auth_scope = getattr(task, "auth_scope", None) or {}
+            auth_scope = dict(getattr(task, "auth_scope", None) or {})
             target_url = str(
                 (getattr(task, "task_scope", None) or {}).get("target_url") or ""
             )
+            # 只读计划：从任务计划/否认动作推断，避免后置条件误套「必须跑测试」
+            plan = (
+                facts.get("task_plan")
+                if isinstance(facts.get("task_plan"), dict)
+                else {}
+            )
+            if (
+                plan.get("readonly_verify")
+                or plan.get("mode") == "readonly"
+                or auth_scope.get("readonly_verify")
+                or auth_scope.get("forbid_case_execution")
+                or "execute_testcase" in (auth_scope.get("deny_actions") or [])
+            ):
+                auth_scope["readonly_verify"] = True
+                facts.setdefault("readonly_verify", True)
         verdict = evaluate_post_condition(
             post_condition=commission.post_condition,
             tool_results=list(commission.last_tool_results),

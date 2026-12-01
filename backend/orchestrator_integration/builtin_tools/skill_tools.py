@@ -2789,7 +2789,24 @@ def get_skill_tools(
             try:
                 commands = normalize_commands_arg(commands)
             except ValueError as exc:
-                return json.dumps({"error": str(exc)}, ensure_ascii=False)
+                return json.dumps(
+                    {
+                        "status": "failed",
+                        "error_code": "param_json_error",
+                        "error_class": "param_construct",
+                        "retryable": True,
+                        "error": str(exc),
+                        "message": (
+                            "参数 JSON 解析失败，请修复 commands 数组后重试；"
+                            "不得记为业务拒绝。"
+                        ),
+                        "hint": (
+                            '正确示例: commands=[{"skill_name":"loca-stude",'
+                            '"command":"--action get_testcases --project_id 1"}]'
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
 
         from orchestrator_integration.execution_policy import plan_batch_execution
         from orchestrator_integration.skill_catalog import (

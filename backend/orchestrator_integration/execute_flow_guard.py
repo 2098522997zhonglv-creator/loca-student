@@ -885,8 +885,11 @@ def sync_structured_results(
         if isinstance(v, dict) and v.get("status") == "failed"
     )
     list_ok = bool(d.get("list_query_ok") and d.get("list_case_ids"))
-    detail_ok = bool(detail_reads_now) and not (
-        target.get("detail_read_failed") and not detail_reads_now
+    detail_fields_now = dict(d.get("detail_fields") or {})
+    detail_ok = (
+        bool(detail_reads_now)
+        and not (target.get("detail_read_failed") and not detail_reads_now)
+        and detail_fields_now.get("complete", True) is not False
     )
     # 期望检查点：编排节点 / 已有账本键；缺证据阶段不得计入全通过
     expected_ids: List[str] = []
@@ -952,6 +955,8 @@ def sync_structured_results(
         "module_list_ids": module_list_ids[:50],
         "detail_reads": detail_reads_now[:20],
         "detail_read_count": len(detail_reads_now),
+        "detail_fields": detail_fields_now,
+        "detail_fields_ok": bool(detail_fields_now.get("complete", True)),
         "detail_failed": bool(target.get("detail_read_failed") or detail_fails),
         "detail_read_failures": detail_fails[-5:],
         "list_query_ok": list_ok,
@@ -986,6 +991,61 @@ def sync_structured_results(
     return target
 
 
+def assess_detail_required_fields(text: str) -> Dict[str, Any]:
+    """详情是否含步骤与预期结果等交付要求字段。"""
+    blob = text or ""
+    has_steps = bool(
+        re.search(
+            r"(?i)\"(?:steps|step_list|case_steps|test_steps|操作步骤|步骤)\"\s*:"
+            r"|操作步骤|步骤\s*[：:1-9]|step\s*\d+",
+            blob,
+        )
+    )
+    has_expected = bool(
+        re.search(
+            r"(?i)\"(?:expected(?:_result|_results)?|expect|预期结果|期望结果)\"\s*:"
+            r"|预期结果|期望结果|expected\s*result",
+            blob,
+        )
+    )
+    return {
+        "has_steps": has_steps,
+        "has_expected": has_expected,
+        "complete": bool(has_steps and has_expected),
+        "missing": [
+            x
+            for x, ok in (("steps", has_steps), ("expected_result", has_expected))
+            if not ok
+        ],
+    }
+
+
+def canonical_checkpoint_stage(
+    *,
+    command: str = "",
+    skill_name: str = "",
+    stage_id: str = "",
+    op_kind: str = "",
+) -> str:
+    """证据写入用规范检查点 id，避免当前对话阶段把模块证据写到 kb_rules。"""
+    cmd = command or ""
+    kind = op_kind or classify_readonly_operation(command, skill_name)
+    if kind == "knowledge_search" or "knowledge_search" in (skill_name or "").lower():
+        return "kb_rules"
+    if re.search(r"(?i)get_modules\b", cmd):
+        return "query_modules"
+    if re.search(
+        r"(?i)get_testcases|list_testcases|get_testcase_detail|get_case_detail|"
+        r"(?:--action\s+)?get_testcase(?:\s|$)",
+        cmd,
+    ):
+        return "query_cases"
+    sid = str(stage_id or "").strip()
+    if sid in {"kb_rules", "query_modules", "query_cases", "verify_ui_coverage"}:
+        return sid
+    return sid or "query_cases"
+
+
 def absorb_discovery_into_facts(
     facts: Optional[Dict[str, Any]],
     text: str,
@@ -1011,11 +1071,39 @@ def absorb_discovery_into_facts(
     cmd_ctx = _extract_cmd_context(command)
     ctx = dict(out.get("query_context") or {})
     op_kind = classify_readonly_operation(command, skill_name)
+    # 规范检查点：模块→query_modules，列表/详情→query_cases，KB→kb_rules
+    stage_id = canonical_checkpoint_stage(
+        command=command,
+        skill_name=skill_name,
+        stage_id=stage_id,
+        op_kind=op_kind,
+    )
     op_id = str(operation_id or "").strip()
     biz_failed = (
         tool_succeeded is False
         or (tool_succeeded is None and _blob_looks_like_business_failure(blob))
     )
+    # 发现类有效载荷：即使上游曾启发式判失败，也按内容入账成功列表
+    # 明确业务失败标记优先，避免「无权查询用例列表」被短语误判为成功
+    if (
+        tool_succeeded is False
+        and re.search(r"(?i)get_testcases|list_testcases|get_modules", command or "")
+        and not re.search(
+            r"(?i)business_rejected|业务拒绝|无权|permission denied|"
+            r"status\s*=\s*failed|\"status\"\s*:\s*\"failed\"",
+            blob,
+        )
+    ):
+        try:
+            from orchestrator_integration.tool_result import (
+                looks_like_discovery_success_payload,
+            )
+
+            if looks_like_discovery_success_payload(blob, command):
+                biz_failed = False
+                tool_succeeded = True
+        except Exception:
+            pass
 
     # 知识库：命中 ≠ 满足检查点
     if op_kind == "knowledge_search" or "knowledge_search" in (
@@ -1169,18 +1257,37 @@ def absorb_discovery_into_facts(
                 if op_id not in dop:
                     dop.append(op_id)
                 disc["detail_operation_ids"] = dop[-10:]
+            fields = assess_detail_required_fields(blob)
+            disc["detail_fields"] = {
+                **fields,
+                "case_id": cid,
+                "operation_id": op_id,
+            }
+            detail_status = "passed" if fields.get("complete") else "pending"
             out = update_checkpoint_evidence(
                 out,
                 stage_id=stage_id or "query_cases",
-                status="pending",
+                status=detail_status,
                 evidence={
                     "op_kind": "detail_case",
                     "object_id": str(cid),
                     "operation_id": op_id,
-                    "summary": f"已核详情 case_id={cid}",
+                    "summary": (
+                        f"已核详情 case_id={cid}"
+                        if fields.get("complete")
+                        else (
+                            f"详情已返回但缺字段: "
+                            f"{','.join(fields.get('missing') or [])}"
+                        )
+                    ),
                     "detail_reads": detail_ids[:10],
+                    "detail_fields": fields,
                 },
-                reason="detail_read_ok",
+                reason=(
+                    "detail_read_ok"
+                    if fields.get("complete")
+                    else "detail_fields_incomplete"
+                ),
             )
             changed = True
 

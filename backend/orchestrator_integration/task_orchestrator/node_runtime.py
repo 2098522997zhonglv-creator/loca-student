@@ -682,6 +682,30 @@ def orch_node_acceptance(
                     "ids": ids,
                     "hint": "列表已观察 ≠ 详情已核；请读取 first_case_id 详情",
                 }
+            detail_fields = (
+                (disc or {}).get("detail_fields")
+                if isinstance(disc, dict)
+                else None
+            ) or (
+                (struct or {}).get("detail_fields")
+                if isinstance(struct, dict)
+                else None
+            ) or {}
+            if isinstance(detail_fields, dict) and detail_fields.get(
+                "complete"
+            ) is False:
+                return {
+                    "ok": False,
+                    "reason": "readonly_detail_fields_incomplete",
+                    "stage_id": sid,
+                    "ids": ids,
+                    "detail_fields": detail_fields,
+                    "hint": (
+                        "详情已返回但缺要求字段: "
+                        + ",".join(detail_fields.get("missing") or ["步骤/预期结果"])
+                        + "；检查点保持未完成"
+                    ),
+                }
             return {
                 "ok": True,
                 "reason": "readonly_list_and_detail",

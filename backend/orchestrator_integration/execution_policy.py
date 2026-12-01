@@ -765,16 +765,76 @@ def evaluate_post_condition(
             has_execute_run_evidence,
         )
 
+        auth = dict(auth_scope or {})
+        readonly_verify = bool(
+            auth.get("readonly_verify")
+            or auth.get("forbid_case_execution")
+            or "execute_testcase" in (auth.get("deny_actions") or [])
+            or (facts or {}).get("readonly_verify")
+        )
         looks_like_case_flow = playbook_id == "testcase_execute" or any(
             k in joined
             for k in ("get_testcases", "case_id", "testcase_id", "get_testcase")
         )
-        # 仅查询/空转不得宣称执行完成（app.log 多次只查后 assert/blocked）
-        if (
+        if readonly_verify:
+            # 只读查询：核验列表/详情检查点，禁止套用「必须跑测试」门槛
+            fx = dict(facts or {})
+            disc = dict(fx.get("discovery_evidence") or {})
+            struct = dict(fx.get("structured_results") or {})
+            list_ok = bool(
+                (disc.get("list_query_ok") and disc.get("list_case_ids"))
+                or (struct.get("list_query_ok") and struct.get("case_ids"))
+            )
+            detail_reads = list(disc.get("detail_reads") or [])
+            detail_fields = dict(
+                disc.get("detail_fields")
+                or struct.get("detail_fields")
+                or {}
+            )
+            if not list_ok:
+                ok = False
+                reasons.append(
+                    "只读验收未通过：缺少成功用例列表（含可核对 operation_id）"
+                )
+            if not detail_reads:
+                ok = False
+                reasons.append(
+                    "只读验收未通过：缺少成功用例详情读取"
+                )
+            elif detail_fields.get("complete") is False:
+                ok = False
+                missing = []
+                if not detail_fields.get("has_steps"):
+                    missing.append("步骤")
+                if not detail_fields.get("has_expected"):
+                    missing.append("预期结果")
+                reasons.append(
+                    "只读验收未通过：详情缺少要求字段（"
+                    + "、".join(missing or ["步骤/预期结果"])
+                    + "）"
+                )
+            if fx.get("data_conflict") or struct.get("data_conflict"):
+                ok = False
+                reasons.append("只读验收未通过：列表与详情归属冲突")
+            extra["readonly_verify"] = True
+            extra["readonly_checks"] = {
+                "list_ok": list_ok,
+                "detail_reads": detail_reads[:10],
+                "detail_fields": detail_fields,
+                "list_operation_id": disc.get("list_operation_id")
+                or struct.get("list_operation_id"),
+                "detail_operation_ids": list(
+                    disc.get("detail_operation_ids")
+                    or struct.get("detail_operation_ids")
+                    or []
+                ),
+            }
+        elif (
             looks_like_case_flow
             and joined.strip()
             and not has_execute_run_evidence(tool_results)
         ):
+            # 仅查询/空转不得宣称执行完成（执行型任务）
             ok = False
             reasons.append(
                 "未执行用例：缺少 execute_testcase / run_testcase / 浏览器实测证据"
@@ -784,14 +844,22 @@ def evaluate_post_condition(
             reasons.append("执行区门禁拒绝")
         if "needs_confirmation" in joined and "create_ui" in joined.lower():
             pass
-        # 超时且无执行记录不得通过
-        if re.search(r"timeout|超时", joined, re.I) and not re.search(
-            r"execution_id|终态|get_execution_records", joined, re.I
+        # 超时且无执行记录不得通过（只读不套用执行超时门槛）
+        if (
+            not readonly_verify
+            and re.search(r"timeout|超时", joined, re.I)
+            and not re.search(
+                r"execution_id|终态|get_execution_records", joined, re.I
+            )
         ):
             ok = False
             reasons.append("用例执行超时且无执行记录，验收不通过")
-        if _BUSINESS_RE.search(joined) and not re.search(
-            r'"status"\s*:\s*"succeeded"|终态.*passed', joined, re.I
+        if (
+            not readonly_verify
+            and _BUSINESS_RE.search(joined)
+            and not re.search(
+                r'"status"\s*:\s*"succeeded"|终态.*passed', joined, re.I
+            )
         ):
             ok = False
             reasons.append("业务拒绝不得记为成功")
@@ -889,8 +957,32 @@ def evaluate_post_condition(
             reasons.append("工具结果含 failed/unknown 且无成功证据")
 
     # 业务拒绝一律不得标成功（任意剧本）
-    if _BUSINESS_RE.search(joined) and not re.search(
-        r'"status"\s*:\s*"succeeded"|业务成功|验收通过', joined, re.I
+    # 只读：若最终已有成功列表+详情，不因历史误判「业务拒绝」文案否决
+    _auth_end = dict(auth_scope or {})
+    _readonly_end = bool(
+        _auth_end.get("readonly_verify")
+        or _auth_end.get("forbid_case_execution")
+        or "execute_testcase" in (_auth_end.get("deny_actions") or [])
+        or (facts or {}).get("readonly_verify")
+    )
+    _fx_end = dict(facts or {})
+    _disc_end = dict(_fx_end.get("discovery_evidence") or {})
+    _struct_end = dict(_fx_end.get("structured_results") or {})
+    _readonly_ok_now = bool(
+        _readonly_end
+        and (
+            (_disc_end.get("list_query_ok") and _disc_end.get("list_case_ids"))
+            or (_struct_end.get("list_query_ok") and _struct_end.get("case_ids"))
+        )
+        and (_disc_end.get("detail_reads") or _struct_end.get("detail_reads"))
+        and (_disc_end.get("detail_fields") or {}).get("complete", True) is not False
+    )
+    if (
+        _BUSINESS_RE.search(joined)
+        and not re.search(
+            r'"status"\s*:\s*"succeeded"|业务成功|验收通过', joined, re.I
+        )
+        and not _readonly_ok_now
     ):
         ok = False
         if "业务拒绝不得记为成功" not in reasons:
