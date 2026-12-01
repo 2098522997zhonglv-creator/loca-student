@@ -47,7 +47,8 @@ INSTALLED_APPS = [
     "drf_spectacular", "accounts.apps.AccountsConfig", "projects", "api_keys",
     "prompts", "file_management.apps.FileManagementConfig",
     "knowledge.apps.KnowledgeConfig", "requirements", "mcp_tools.apps.McpToolsConfig",
-    "skills", "langgraph_integration", "orchestrator_integration", "operation_logs",
+    "skills", "langgraph_integration", "orchestrator_integration",
+    "operation_logs.apps.OperationLogsConfig",
     "testcases",
     "testcase_templates",
     "ui_automation",
@@ -95,6 +96,7 @@ CHANNEL_LAYERS = {
 DATABASES = {"default": {
     "ENGINE": "django.db.backends.sqlite3",
     "NAME": Path(os.environ.get("DATABASE_PATH", DATA_DIR / "knowledge_center.sqlite3")),
+    # timeout：单次等待锁的秒数；WAL/busy_timeout 由 sqlite_runtime 在连接建立时启用
     "OPTIONS": {"timeout": 30},
 }}
 
