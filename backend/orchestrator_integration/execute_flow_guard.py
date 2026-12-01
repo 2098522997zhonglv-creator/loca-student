@@ -364,6 +364,116 @@ def _parse_case_module_pairs(blob: str) -> Dict[str, int]:
     return out
 
 
+def _extract_modules_from_blob(blob: str) -> Dict[str, Any]:
+    """从 get_modules 原始回显提取模块 ID 与总数。
+
+    同时识别 modules[].id 与 module_id，避免「部分带 module_id」时只入账 5 条。
+    """
+    text = blob or ""
+    ids: List[int] = []
+    total: Optional[int] = None
+    # 优先结构化 JSON
+    try:
+        start = text.find("{")
+        end = text.rfind("}")
+        raw = text[start : end + 1] if start >= 0 and end > start else ""
+        data = json.loads(raw) if raw else None
+        if isinstance(data, dict):
+            for key in ("total", "count", "total_count", "module_count"):
+                if data.get(key) is not None:
+                    try:
+                        total = int(data.get(key))
+                        break
+                    except (TypeError, ValueError):
+                        pass
+            rows = (
+                data.get("modules")
+                or data.get("data")
+                or data.get("items")
+                or data.get("list")
+                or []
+            )
+            if isinstance(rows, dict):
+                rows = rows.get("modules") or rows.get("items") or []
+            if isinstance(rows, list):
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    mid = row.get("module_id")
+                    if mid is None:
+                        mid = row.get("moduleId")
+                    if mid is None:
+                        mid = row.get("id")
+                    try:
+                        ids.append(int(mid))
+                    except (TypeError, ValueError):
+                        continue
+    except Exception:
+        pass
+    # 正则兜底：id / module_id 都收
+    if len(ids) < 2:
+        ids = _uniq_ints(
+            re.findall(
+                r'(?i)"(?:module_id|moduleId|id)"\s*:\s*(\d+)',
+                text,
+            ),
+            limit=200,
+        )
+    else:
+        extra = _uniq_ints(
+            [g for m in _MODULE_ID_RE.finditer(text) for g in m.groups() if g]
+            + re.findall(r'(?i)"(?:id)"\s*:\s*(\d+)', text),
+            limit=200,
+        )
+        # 合并：以 JSON 列表为主，补充正则漏网
+        seen = set(ids)
+        for n in extra:
+            if n not in seen:
+                ids.append(n)
+                seen.add(n)
+    ids = _uniq_ints(ids, limit=200)
+    if total is None:
+        tm = re.search(
+            r'(?i)"(?:total|count|total_count|module_count)"\s*:\s*(\d+)',
+            text,
+        )
+        if tm:
+            total = int(tm.group(1))
+    if total is None:
+        tm2 = re.search(r"共\s*(\d+)\s*个(?:模块)?", text)
+        if tm2:
+            total = int(tm2.group(1))
+    if total is None or total < len(ids):
+        total = len(ids)
+    return {
+        "module_ids": ids,
+        "module_list_total": int(total or 0),
+        "module_list_sampled": len(ids),
+    }
+
+
+def _is_list_recount_or_verify_command(command: str = "", blob: str = "") -> bool:
+    """独立计数/复核命令：失败不得反写已成功的 get_testcases 列表。"""
+    cmd = command or ""
+    text = f"{cmd}\n{blob or ''}"
+    if re.search(
+        r"(?i)\blen\s*\(|\.count\s*\(|\bwc\b|独立计数|复核(?:总数|条数)|"
+        r"case_count\s*=|print\s*\(\s*len|exit_code\s*=\s*255",
+        text,
+    ):
+        # 纯 get_testcases 主查询不算复核
+        if re.search(r"(?i)--action\s+get_testcases\b", cmd) and not re.search(
+            r"(?i)python|len\s*\(|wc\b|count\s*\(", cmd
+        ):
+            return False
+        return True
+    if re.search(r"(?i)python(?:3)?\b", cmd) and not re.search(
+        r"(?i)--action\s+get_testcases\b", cmd
+    ):
+        return True
+    return False
+
+
 def extract_case_affiliation(text: str, case_id: Any = None) -> Dict[str, Any]:
     """从详情正文提取指定 case 的权威 project/module，避免整篇误抓零星 id。"""
     blob = text or ""
@@ -397,6 +507,21 @@ def extract_case_affiliation(text: str, case_id: Any = None) -> Dict[str, Any]:
             )
         if m:
             module_id = int(m.group(1))
+    if module_id is None:
+        # 非严格 JSON：module_id=2 / module=2 / 归属 module=2
+        m2 = re.search(
+            rf"(?i)(?:module_id|moduleId|module)\s*[=:：]\s*(\d+)",
+            blob,
+        )
+        if m2:
+            module_id = int(m2.group(1))
+        else:
+            tops_m = _uniq_ints(
+                [g for m in _MODULE_ID_RE.finditer(blob) for g in m.groups() if g],
+                limit=3,
+            )
+            if len(tops_m) == 1:
+                module_id = tops_m[0]
     project_id = None
     if cid is not None:
         pm = re.search(
@@ -420,6 +545,13 @@ def extract_case_affiliation(text: str, case_id: Any = None) -> Dict[str, Any]:
         )
         if len(tops) == 1:
             project_id = tops[0]
+        else:
+            p2 = re.search(
+                r"(?i)(?:project_id|projectId|project)\s*[=:：]\s*(\d+)",
+                blob,
+            )
+            if p2:
+                project_id = int(p2.group(1))
     return {
         "case_id": cid,
         "module_id": module_id,
@@ -1095,6 +1227,16 @@ def sync_structured_results(
         and d.get("list_case_ids")
         and d.get("list_operation_id")
     )
+    list_case_count = 0
+    if list_ok:
+        list_case_count = int(
+            d.get("list_case_count_platform")
+            or d.get("list_case_count_parsed")
+            or len(
+                [c for c in case_ids_now if str(c) != "browser_fallback"]
+            )
+            or 0
+        )
     detail_fields_now = dict(d.get("detail_fields") or {})
     detail_ops_now = list(d.get("detail_operation_ids") or [])
     detail_ok = (
@@ -1211,11 +1353,19 @@ def sync_structured_results(
         # 若 entry 标 passed 但仍缺证据引用，按缺证据扣减
         reportable_passed = max(0, len(expected_ids) - len(set(missing_ev)))
     target["structured_results"] = {
-        "case_count": len(
-            [c for c in case_ids_now if str(c) != "browser_fallback"]
-        )
+        "case_count": list_case_count if list_ok else 0,
+        "case_count_parsed": int(d.get("list_case_count_parsed") or 0)
         if list_ok
         else 0,
+        "case_count_platform": int(d.get("list_case_count_platform") or 0)
+        if list_ok and d.get("list_case_count_platform") is not None
+        else None,
+        "case_count_source": (
+            d.get("list_case_count_source") or ""
+        )
+        if list_ok
+        else "",
+        "list_echo_truncated": bool(d.get("list_echo_truncated")) if list_ok else False,
         "case_ids": case_ids_now[:50] if list_ok else [],
         "first_case_id": first_case if list_ok else None,
         "module_ids": module_ids_now[:50] if modules_op else [],
@@ -1791,6 +1941,34 @@ def absorb_discovery_into_facts(
         re.search(r"(?i)get_testcases|list_testcases", command or "")
     )
     is_list_modules = bool(re.search(r"(?i)get_modules\b", command or ""))
+
+    # 独立计数/复核失败（python/len/wc 等）不得反写已成功列表
+    if (
+        biz_failed
+        and disc.get("list_query_ok")
+        and disc.get("list_operation_id")
+        and _is_list_recount_or_verify_command(command, blob)
+        and not (
+            is_list_cases
+            and re.search(r"(?i)--action\s+get_testcases\b", command or "")
+            and not re.search(r"(?i)python|len\s*\(|wc\b", command or "")
+        )
+    ):
+        fails = list(disc.get("list_recount_failures") or [])
+        fails.append(
+            {
+                "operation_id": op_id,
+                "summary": "独立计数/复核失败，不反写已成功列表",
+                "at": _utcnow_iso(),
+                "exit_hint": "exit_code=255" if "255" in (blob or "") else "",
+            }
+        )
+        disc["list_recount_failures"] = fails[-10:]
+        disc["list_recount_failed"] = True
+        disc["list_query_failed"] = False
+        out["discovery_evidence"] = disc
+        changed = True
+
     if is_list_cases or is_list_modules:
         if cmd_ctx.get("module_id") is not None:
             ctx["module_id"] = cmd_ctx["module_id"]
@@ -1801,36 +1979,20 @@ def absorb_discovery_into_facts(
 
         # get_modules 成功：单独记账 module_list_*，供「模块 N 个」展示
         if is_list_modules and not biz_failed:
-            mod_ids = _uniq_ints(
-                [g for m in _MODULE_ID_RE.finditer(blob) for g in m.groups() if g],
-                limit=200,
-            )
-            # 兼容 {"id": N, "name": ...} 模块树
-            if len(mod_ids) < 2:
-                mod_ids = _uniq_ints(
-                    re.findall(r'(?i)"(?:id|module_id|moduleId)"\s*:\s*(\d+)', blob),
-                    limit=200,
-                )
+            parsed_mods = _extract_modules_from_blob(blob)
+            mod_ids = list(parsed_mods.get("module_ids") or [])
             if mod_ids:
-                disc["module_list_ids"] = mod_ids[:200]
-                disc["module_list_sampled"] = len(mod_ids)
-                # 总模块数：优先平台 total/count /「共 N 个」，与采样展示数分开
-                total_m = None
-                tm = re.search(
-                    r'(?i)"(?:total|count|total_count|module_count)"\s*:\s*(\d+)',
-                    blob,
+                total_m = int(parsed_mods.get("module_list_total") or len(mod_ids))
+                sampled_m = int(
+                    parsed_mods.get("module_list_sampled") or len(mod_ids)
                 )
-                if tm:
-                    total_m = int(tm.group(1))
-                if total_m is None:
-                    tm2 = re.search(r"共\s*(\d+)\s*个(?:模块)?", blob)
-                    if tm2:
-                        total_m = int(tm2.group(1))
-                if total_m is None or total_m < len(mod_ids):
-                    total_m = len(mod_ids)
+                disc["module_list_ids"] = mod_ids[:200]
+                disc["module_list_sampled"] = sampled_m
                 disc["module_list_total"] = int(total_m)
                 disc["module_list_count"] = int(total_m)  # 卡片主口径=总数
                 disc["module_ids"] = mod_ids[:50]
+                if cmd_ctx.get("project_id") is not None:
+                    disc["modules_project_id"] = cmd_ctx.get("project_id")
                 if op_id:
                     disc["modules_operation_id"] = op_id
                 out = update_checkpoint_evidence(
@@ -1841,15 +2003,16 @@ def absorb_discovery_into_facts(
                         "op_kind": "list_modules",
                         "operation_id": op_id,
                         "modules_operation_id": op_id,
+                        "project_id": cmd_ctx.get("project_id"),
                         "module_count": int(total_m),
                         "module_list_total": int(total_m),
-                        "module_list_sampled": len(mod_ids),
+                        "module_list_sampled": sampled_m,
                         "module_ids": mod_ids[:20],
                         "summary": (
                             f"模块列表成功，共 {total_m} 个"
                             + (
-                                f"（已采样展示 {len(mod_ids)} 个）"
-                                if len(mod_ids) < int(total_m)
+                                f"（回显解析 {sampled_m} 个 ID）"
+                                if sampled_m < int(total_m)
                                 else ""
                             )
                         ),
@@ -1866,41 +2029,62 @@ def absorb_discovery_into_facts(
 
         # 用例列表业务失败：明确失败，禁止后续用失败正文冒充成功列表
         if is_list_cases and biz_failed:
-            disc["list_query_failed"] = True
-            disc["list_query_ok"] = False
-            if op_id:
-                disc["list_failed_operation_id"] = op_id
-            fails = list(disc.get("list_query_failures") or [])
-            fails.append(
-                {
+            prior_list_ok = bool(
+                disc.get("list_query_ok") and disc.get("list_operation_id")
+            )
+            primary_list_cmd = bool(
+                re.search(r"(?i)--action\s+get_testcases\b", command or "")
+            ) and not _is_list_recount_or_verify_command(command, blob)
+            # 已有成功列表时：非主查询失败（计数/夹带 get_testcases 的脚本）不得反写
+            if prior_list_ok and not primary_list_cmd:
+                fails = list(disc.get("list_recount_failures") or [])
+                fails.append(
+                    {
+                        "operation_id": op_id,
+                        "summary": "非主列表查询失败，保留已成功列表证据",
+                        "at": _utcnow_iso(),
+                    }
+                )
+                disc["list_recount_failures"] = fails[-10:]
+                disc["list_recount_failed"] = True
+                disc["list_query_failed"] = False
+                changed = True
+            else:
+                disc["list_query_failed"] = True
+                disc["list_query_ok"] = False
+                if op_id:
+                    disc["list_failed_operation_id"] = op_id
+                fails = list(disc.get("list_query_failures") or [])
+                fails.append(
+                    {
+                        "operation_id": op_id,
+                        "summary": "业务失败，不得记为成功",
+                        "at": _utcnow_iso(),
+                    }
+                )
+                disc["list_query_failures"] = fails[-10:]
+                fail_ev = {
+                    "op_kind": "list_cases",
                     "operation_id": op_id,
-                    "summary": "业务失败，不得记为成功",
-                    "at": _utcnow_iso(),
+                    "list_operation_id": op_id,
+                    "summary": "用例列表业务拒绝，不得标通过",
                 }
-            )
-            disc["list_query_failures"] = fails[-10:]
-            fail_ev = {
-                "op_kind": "list_cases",
-                "operation_id": op_id,
-                "list_operation_id": op_id,
-                "summary": "用例列表业务拒绝，不得标通过",
-            }
-            out = update_checkpoint_evidence(
-                out,
-                stage_id=stage_id or "query_case_list",
-                status="failed",
-                evidence=fail_ev,
-                reason="list_query_failed",
-            )
-            # 旧合并节点同步失败态
-            out = update_checkpoint_evidence(
-                out,
-                stage_id="query_cases",
-                status="failed",
-                evidence=fail_ev,
-                reason="list_query_failed",
-            )
-            changed = True
+                out = update_checkpoint_evidence(
+                    out,
+                    stage_id=stage_id or "query_case_list",
+                    status="failed",
+                    evidence=fail_ev,
+                    reason="list_query_failed",
+                )
+                # 旧合并节点同步失败态
+                out = update_checkpoint_evidence(
+                    out,
+                    stage_id="query_cases",
+                    status="failed",
+                    evidence=fail_ev,
+                    reason="list_query_failed",
+                )
+                changed = True
         elif is_list_cases and not biz_failed and list_cases:
             cmap = dict(ctx.get("case_module_map") or {})
             descendant_hits = 0
@@ -1924,18 +2108,61 @@ def absorb_discovery_into_facts(
             disc["case_ids"] = list_cases[:50]
             disc["list_query_ok"] = True
             disc["list_query_failed"] = False
+            # 平台 total（若有）与本轮解析条数分开；截断回显不得冒充精确复核
+            platform_total = None
+            tm = re.search(
+                r'(?i)"(?:total|count|total_count|case_count)"\s*:\s*(\d+)',
+                blob,
+            )
+            if tm:
+                try:
+                    platform_total = int(tm.group(1))
+                except (TypeError, ValueError):
+                    platform_total = None
+            parsed_n = len(list_cases)
+            disc["list_case_count_parsed"] = parsed_n
+            if platform_total is not None:
+                disc["list_case_count_platform"] = platform_total
+            disc["list_case_count_source"] = (
+                "platform_total"
+                if platform_total is not None
+                else "parsed_ids"
+            )
+            disc["list_echo_truncated"] = bool(
+                platform_total is not None and parsed_n < int(platform_total)
+            )
             if op_id:
                 disc["list_operation_id"] = op_id
+            if mid is not None:
+                disc["list_module_id"] = mid
+            if ctx.get("project_id") is not None:
+                disc["list_project_id"] = ctx.get("project_id")
+            count_for_card = (
+                int(platform_total)
+                if platform_total is not None
+                else parsed_n
+            )
             list_ev = {
                 "op_kind": "list_cases",
                 "operation_id": op_id,
                 "list_operation_id": op_id,
                 "object_id": str(first),
                 "ids": list_cases[:20],
-                "case_count": len(list_cases),
+                "case_count": count_for_card,
+                "case_count_parsed": parsed_n,
+                "case_count_platform": platform_total,
+                "case_count_source": disc.get("list_case_count_source"),
+                "echo_truncated": disc.get("list_echo_truncated"),
+                "module_id": mid,
+                "project_id": ctx.get("project_id"),
                 "first_case_id": first,
                 "summary": (
-                    f"用例列表成功 {len(list_cases)} 条，首条={first}"
+                    f"用例列表成功 {count_for_card} 条，首条={first}"
+                    + (
+                        f"（回显解析 {parsed_n} 条，未独立复核）"
+                        if disc.get("list_echo_truncated")
+                        else ""
+                    )
                     + (f"（op={op_id}）" if op_id else "（缺 list_operation_id）")
                 ),
             }
@@ -2035,8 +2262,24 @@ def absorb_discovery_into_facts(
         # 无硬冲突时也登记详情归属字段，供任务卡核对
         aff = extract_case_affiliation(blob, cmd_ctx.get("case_id"))
         if aff.get("case_id") is not None or aff.get("module_id") is not None:
+            filled_module = aff.get("module_id")
+            if filled_module in (None, ""):
+                filled_module = (
+                    disc.get("list_module_id")
+                    or ctx.get("module_id")
+                    or cmd_ctx.get("module_id")
+                )
+            filled_project = aff.get("project_id")
+            if filled_project in (None, ""):
+                filled_project = (
+                    disc.get("list_project_id")
+                    or ctx.get("project_id")
+                    or cmd_ctx.get("project_id")
+                )
             disc["detail_affiliation"] = {
                 **aff,
+                "module_id": filled_module,
+                "project_id": filled_project,
                 "query_module_id": ctx.get("module_id"),
                 "query_project_id": ctx.get("project_id"),
                 "list_declared_module_id": (
@@ -2389,12 +2632,23 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
     # 仅成功列表可展示用例数/首条；禁止与失败记录矛盾
     if list_ok and real_cases:
         n_cases = int(struct.get("case_count") or len(real_cases))
+        parsed_n = int(
+            struct.get("case_count_parsed")
+            or disc.get("list_case_count_parsed")
+            or len(real_cases)
+        )
         id_preview = ", ".join(str(x) for x in real_cases[:5])
         parts.append(
             f"用例 {n_cases} 条（ID {id_preview}"
             + ("…" if n_cases > 5 else "")
             + "）"
         )
+        if struct.get("list_echo_truncated") or disc.get("list_echo_truncated"):
+            parts.append(
+                f"列表回显截断（解析 {parsed_n} 条），总数未独立复核"
+            )
+        if disc.get("list_recount_failed"):
+            parts.append("独立计数/复核失败（不反写已成功列表）")
         lop = struct.get("list_operation_id") or disc.get("list_operation_id")
         if lop:
             parts.append(f"列表 op={lop}")
@@ -2446,11 +2700,18 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
         struct.get("screenshot_unconfirmed_refs")
         or max(0, shot_refs - shots_exist)
     )
-    # 引用数与落盘确认数分开展示；只读任务未落盘引用不计入证据摘要
+    # 引用数与落盘确认数分开展示；只读任务完全隐藏未落盘引用
+    if readonlyish:
+        shot_unref = 0
+        shot_refs = shot_confirmed
     if shot_confirmed:
         parts.append(
             f"截图落盘确认 {shot_confirmed}"
-            + (f"（引用 {shot_refs}）" if shot_refs > shot_confirmed else "")
+            + (
+                f"（引用 {shot_refs}）"
+                if shot_refs > shot_confirmed and not readonlyish
+                else ""
+            )
         )
     elif shot_unref and not readonlyish:
         parts.append(
@@ -2458,11 +2719,26 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
         )
     aff = disc.get("detail_affiliation") if isinstance(disc.get("detail_affiliation"), dict) else {}
     if aff:
+        qctx = dict(facts.get("query_context") or {})
+        aff_module = aff.get("module_id")
+        if aff_module in (None, ""):
+            aff_module = (
+                disc.get("list_module_id")
+                or qctx.get("module_id")
+                or aff.get("query_module_id")
+            )
+        aff_project = aff.get("project_id")
+        if aff_project in (None, ""):
+            aff_project = (
+                disc.get("list_project_id")
+                or qctx.get("project_id")
+                or aff.get("query_project_id")
+            )
         parts.append(
             "详情归属 "
-            f"case={aff.get('case_id')} module={aff.get('module_id')} "
-            f"project={aff.get('project_id')} "
-            f"（查询 module={aff.get('query_module_id')} "
+            f"case={aff.get('case_id')} module={aff_module} "
+            f"project={aff_project} "
+            f"（查询 module={aff.get('query_module_id') or qctx.get('module_id')} "
             f"list_op={aff.get('list_operation_id') or '-'} "
             f"detail_op={aff.get('detail_operation_id') or '-'}）"
         )
@@ -2582,9 +2858,9 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
         "kb_grade": kb.get("grade") or "",
         "kb_satisfies_checkpoint": bool(kb.get("satisfies_checkpoint")),
         "urls": urls[:10],
-        "screenshot_paths": shots[:10],
+        "screenshot_paths": (shots[:10] if not readonlyish else []),
         "screenshot_confirmed": shot_confirmed,
-        "screenshot_unconfirmed_refs": shot_unref,
+        "screenshot_unconfirmed_refs": 0 if readonlyish else shot_unref,
         "page_observations": observations[-5:],
         "has_discovery": bool(disc.get("has_discovery") or parts),
         "ui_cases_empty": bool(disc.get("ui_cases_empty")),

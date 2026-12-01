@@ -364,6 +364,8 @@ def get_meta_tools() -> list:
                     "kb_rules",
                     "query_modules",
                     "query_cases",
+                    "query_case_list",
+                    "query_case_detail",
                     "verify_ui_coverage",
                     "verify_readonly",
                     "assert_and_deliver",

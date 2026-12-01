@@ -204,12 +204,63 @@ def detect_final_reply_ledger_conflicts(
     used = int(budget.get("used_tool_actions") or 0)
     if used and re.search(rf"(?:工具|调用).{{0,8}}{used}\s*/\s*\d+", text):
         pass  # aligned mention ok
+    missing_ev = list(struct.get("checkpoint_missing_evidence") or [])
+    expected_n = len(list(struct.get("checkpoint_expected") or []))
+    passed_n = int(struct.get("checkpoint_passed") or 0)
+    incomplete_ledger = bool(
+        missing_ev
+        or struct.get("checkpoint_all_passed") is False
+        or (
+            expected_n > 0
+            and passed_n < expected_n
+        )
+        or (
+            int(budget.get("expected_business_steps") or 0) > 0
+            and int(budget.get("completed_business_steps") or 0)
+            < int(budget.get("expected_business_steps") or 0)
+        )
+    )
+
     # 检查点全通过口吻但 structured 未全通过
     if (
-        re.search(r"(?:检查点|验收).{0,12}(?:3/3|全部通过|全通过|全部完成)", text)
-        and not struct.get("checkpoint_all_passed")
-    ):
-        conflicts.append("回复宣称检查点全通过，但 structured_results 未全通过")
+        re.search(
+            r"(?:检查点|验收|业务).{0,16}(?:3/3|全部通过|全通过|全部完成|100\s*%)",
+            text,
+        )
+        or re.search(r"\b3\s*/\s*3\b", text)
+        or re.search(r"100\s*%", text)
+    ) and incomplete_ledger:
+        conflicts.append(
+            "回复宣称检查点全通过/完成，但台账未全通过"
+            + (
+                f"（缺证据 {','.join(str(x) for x in missing_ev[:5])}）"
+                if missing_ev
+                else ""
+            )
+        )
+
+    # 任何「只读验收完成」类终答，只要台账未全通过就必须纠偏
+    if looks_like_early_final_answer(text) and incomplete_ledger:
+        conflicts.append(
+            "回复宣称任务/验收完成，但持久化检查点未全通过"
+        )
+
+    if re.search(r"有效业务证据\s*\d+", text):
+        ledger = [
+            x
+            for x in (facts.get("tool_call_ledger") or [])
+            if isinstance(x, dict)
+        ]
+        prep_n = sum(
+            1
+            for x in ledger
+            if str(x.get("category") or "") == "tool_prep"
+            or str(x.get("skill_name") or "") == "read_skill_content"
+        )
+        if prep_n:
+            conflicts.append(
+                "回复把 Skill 说明/准备类调用计入有效业务证据"
+            )
 
     detail_fields = dict(
         disc.get("detail_fields") or struct.get("detail_fields") or {}

@@ -309,7 +309,7 @@ class ReadonlyThreeStepPlanTests(SimpleTestCase):
         self.assertEqual(struct.get("screenshot_confirmed"), 0)
         self.assertEqual(struct.get("screenshot_ref_count"), 2)
         summary = summarize_discovery_evidence(facts)
-        # 只读：未落盘引用不进入交付摘要
-        self.assertNotIn("截图引用", summary["text"])
+        # 只读：未落盘引用不进入交付摘要，也不计入返回字段
+        self.assertNotIn("截图", summary["text"])
         self.assertEqual(summary.get("screenshot_confirmed"), 0)
-        self.assertEqual(summary.get("screenshot_unconfirmed_refs"), 2)
+        self.assertEqual(summary.get("screenshot_unconfirmed_refs"), 0)
