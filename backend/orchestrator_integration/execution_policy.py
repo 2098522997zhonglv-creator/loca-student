@@ -906,10 +906,28 @@ def evaluate_post_condition(
                 reasons.append(
                     "只读验收未通过：缺少成功用例列表（含可核对 operation_id）"
                 )
-            if need_detail and (not detail_reads or not detail_ops):
+            try:
+                from orchestrator_integration.execute_flow_guard import (
+                    required_detail_count_from_goal as _req_detail_n,
+                )
+
+                req_details = int(
+                    struct.get("required_detail_count")
+                    or _req_detail_n(str(fx.get("goal") or ""))
+                    or 1
+                )
+            except Exception:
+                req_details = 1
+            if disc.get("list_query_failed"):
+                list_ok = False
+            if need_detail and (
+                len(detail_reads) < req_details or len(detail_ops) < req_details
+            ):
                 ok = False
                 reasons.append(
-                    "只读验收未通过：缺少成功用例详情读取（含 detail_operation_id）"
+                    "只读验收未通过：详情核验不足"
+                    f"（需 {req_details} 条，已读 {len(detail_reads)}，"
+                    f"op {len(detail_ops)}）"
                 )
             elif need_detail and detail_fields.get("complete") is False:
                 ok = False
@@ -999,53 +1017,169 @@ def evaluate_post_condition(
             ok = False
             reasons.append("业务拒绝不得记为成功")
     elif playbook_id == "platform_write":
-        # 字段名 error_code 不是失败；仅真实写入失败态才拒绝。
-        # 禁止用裸词 error 误杀（旁白/检索/冷却文案里常出现），否则会出现
-        # 「写入路径异常且无确认草稿」却无法对应任何写入工具结果。
-        has_draft_confirm = "needs_confirmation" in joined and (
-            "draft" in joined.lower() or "create_ui" in joined.lower()
+        # 只读查询任务被误标 platform_write 时：走只读核验，禁止「写入草稿」文案
+        auth_w = dict(auth_scope or {})
+        fx_w = dict(facts or {})
+        plan_w = (
+            fx_w.get("task_plan") if isinstance(fx_w.get("task_plan"), dict) else {}
         )
-        scrubbed = re.sub(
-            r"error[_-]?code\s*[\"']?\s*[:=]\s*[\"']?[^,\"'\s}\]]*",
-            "",
-            joined,
-            flags=re.I,
+        node_ids_w = {
+            str(n.get("node_id") or "")
+            for n in (plan_w.get("nodes") or [])
+            if isinstance(n, dict)
+        }
+        readonly_nodes_w = bool(node_ids_w) and node_ids_w.issubset(
+            {
+                "kb_rules",
+                "query_modules",
+                "query_case_list",
+                "query_case_detail",
+                "query_cases",
+                "verify_ui_coverage",
+                "verify_readonly",
+                "assert_and_deliver",
+                "summarize",
+            }
         )
-        scrubbed = re.sub(r'"error_code"\s*:\s*[^,}\]]+', "", scrubbed, flags=re.I)
-        structured_fail = bool(
-            re.search(
-                r'"status"\s*:\s*"(failed|error)"|"ok"\s*:\s*false|"success"\s*:\s*false',
+        readonly_as_write = bool(
+            auth_w.get("readonly_verify")
+            or auth_w.get("forbid_case_execution")
+            or fx_w.get("readonly_verify")
+            or plan_w.get("readonly_verify")
+            or plan_w.get("mode") == "readonly"
+            or readonly_nodes_w
+        )
+        if readonly_as_write:
+            # 复用只读分支：临时改写 playbook 语义（不发写入草稿原因）
+            playbook_id = "task_orchestrator"
+            # 落入下方只读核验：通过递归式内联不现实，改为设置标记后跳到只读逻辑
+            # 这里直接调用只读同款检查
+            from orchestrator_integration.execute_flow_guard import (
+                business_checkpoint_ids_from_facts,
+                required_detail_count_from_goal,
+                sync_structured_results,
+            )
+
+            fx = sync_structured_results(fx_w)
+            expected_ckpts = list(business_checkpoint_ids_from_facts(fx) or [])
+            disc = dict(fx.get("discovery_evidence") or {})
+            struct = dict(fx.get("structured_results") or {})
+            need_modules = "query_modules" in expected_ckpts
+            need_list = bool(
+                {"query_case_list", "query_cases"} & set(expected_ckpts)
+            )
+            need_detail = bool(
+                {"query_case_detail", "query_cases"} & set(expected_ckpts)
+            )
+            modules_op = (
+                disc.get("modules_operation_id")
+                or struct.get("modules_operation_id")
+                or ""
+            )
+            list_ok = bool(
+                (
+                    disc.get("list_query_ok")
+                    and disc.get("list_case_ids")
+                    and disc.get("list_operation_id")
+                )
+                or (
+                    struct.get("list_query_ok")
+                    and struct.get("case_ids")
+                    and struct.get("list_operation_id")
+                )
+            )
+            if disc.get("list_query_failed"):
+                list_ok = False
+            detail_reads = list(disc.get("detail_reads") or [])
+            detail_ops = list(
+                disc.get("detail_operation_ids")
+                or struct.get("detail_operation_ids")
+                or []
+            )
+            detail_fields = dict(
+                disc.get("detail_fields")
+                or struct.get("detail_fields")
+                or {}
+            )
+            req_details = int(
+                struct.get("required_detail_count")
+                or required_detail_count_from_goal(
+                    str(fx.get("goal") or plan_w.get("goal") or "")
+                )
+                or 1
+            )
+            if need_modules and not modules_op:
+                ok = False
+                reasons.append("只读验收未通过：缺少 modules_operation_id")
+            if need_list and not list_ok:
+                ok = False
+                reasons.append(
+                    "只读验收未通过：缺少成功用例列表（含可核对 operation_id）"
+                )
+            if need_detail and (
+                len(detail_reads) < req_details or len(detail_ops) < req_details
+            ):
+                ok = False
+                reasons.append(
+                    f"只读验收未通过：详情核验不足（需 {req_details} 条，"
+                    f"已读 {len(detail_reads)}，op {len(detail_ops)}）"
+                )
+            elif need_detail and detail_fields.get("complete") is False:
+                ok = False
+                reasons.append("只读验收未通过：详情缺少要求字段（步骤/预期结果）")
+            if expected_ckpts and struct.get("checkpoint_all_passed") is not True:
+                ok = False
+                reasons.append("只读验收未通过：检查点台账未全通过")
+            extra["readonly_verify"] = True
+            extra["readonly_misrouted_from"] = "platform_write"
+        else:
+            # 字段名 error_code 不是失败；仅真实写入失败态才拒绝。
+            # 禁止用裸词 error 误杀（旁白/检索/冷却文案里常出现），否则会出现
+            # 「写入路径异常且无确认草稿」却无法对应任何写入工具结果。
+            has_draft_confirm = "needs_confirmation" in joined and (
+                "draft" in joined.lower() or "create_ui" in joined.lower()
+            )
+            scrubbed = re.sub(
+                r"error[_-]?code\s*[\"']?\s*[:=]\s*[\"']?[^,\"'\s}\]]*",
+                "",
                 joined,
-                re.I,
+                flags=re.I,
             )
-        )
-        write_attempt = bool(
-            re.search(
-                r"(platform_write|add_testcase|update_testcase|create_testcase|"
-                r"persist|落库|写入|"
-                r"execute_skill_script[^\n]{0,160}"
-                r"(?:--action\s+)?(?:write|create|save|add_|update_|upsert))",
-                joined,
-                re.I,
+            scrubbed = re.sub(r'"error_code"\s*:\s*[^,}\]]+', "", scrubbed, flags=re.I)
+            structured_fail = bool(
+                re.search(
+                    r'"status"\s*:\s*"(failed|error)"|"ok"\s*:\s*false|"success"\s*:\s*false',
+                    joined,
+                    re.I,
+                )
             )
-        )
-        prose_write_fail = bool(
-            write_attempt
-            and not has_draft_confirm
-            and re.search(
-                r"(写入失败|落库失败|保存失败|permission\s*denied|"
-                r"(?<![_\w])(?:error|exception|traceback)(?![_\w]))",
-                scrubbed,
-                re.I,
+            write_attempt = bool(
+                re.search(
+                    r"(platform_write|add_testcase|update_testcase|create_testcase|"
+                    r"persist|落库|写入|"
+                    r"execute_skill_script[^\n]{0,160}"
+                    r"(?:--action\s+)?(?:write|create|save|add_|update_|upsert))",
+                    joined,
+                    re.I,
+                )
             )
-        )
-        if not has_draft_confirm and (structured_fail or prose_write_fail):
-            ok = False
-            if write_attempt:
-                reasons.append("写入路径异常且无确认草稿")
-            else:
-                # 有结构化失败信号但未见写入尝试：勿冒充「写入路径」结论
-                reasons.append("工具返回失败且未产生可确认的写入草稿")
+            prose_write_fail = bool(
+                write_attempt
+                and not has_draft_confirm
+                and re.search(
+                    r"(写入失败|落库失败|保存失败|permission\s*denied|"
+                    r"(?<![_\w])(?:error|exception|traceback)(?![_\w]))",
+                    scrubbed,
+                    re.I,
+                )
+            )
+            if not has_draft_confirm and (structured_fail or prose_write_fail):
+                ok = False
+                if write_attempt:
+                    reasons.append("写入路径异常且无确认草稿")
+                else:
+                    # 有结构化失败信号但未见写入尝试：勿冒充「写入路径」结论
+                    reasons.append("工具返回失败且未产生可确认的写入草稿")
     elif playbook_id == "browser_act":
         browser = evaluate_browser_checkpoints(joined, auth_scope=auth_scope)
         extra["browser_checks"] = browser.get("checks")

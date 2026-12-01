@@ -380,6 +380,23 @@ def classify_readonly_query_scope(text: str) -> str:
         re.search(r"(?:查询|查一下|列出|统计).{0,8}模块", t)
         and "用例" not in t
     )
+    # 「查询模块2的用例…」：模块号是列表过滤，不算独立 get_modules 检查点
+    if list_with_module_filter and not any(
+        k in t
+        for k in (
+            "模块列表",
+            "get_modules",
+            "有哪些模块",
+            "模块总数",
+            "模块有哪些",
+            "列出模块",
+            "当前项目模块",
+            "全部模块",
+        )
+    ):
+        # 仅「查询模块N…用例」话术时关掉 wants_modules
+        if re.search(r"查询模块\s*\d+", t) and "用例" in t:
+            wants_modules = False
     wants_list = any(
         k in t
         for k in (
@@ -404,12 +421,19 @@ def classify_readonly_query_scope(text: str) -> str:
             "详情归属",
             "列表与详情",
             "与详情",
+            "核对前",
+            "核验前",
+            "前三条",
+            "前三详",
         )
     ) or bool(
         re.search(r"(?:读取|查看|查询)用例\s*\d*\s*详情", t)
         or re.search(r"用例\s*\d+\s*详情", t)
-        or re.search(r"详情", t)
-        and re.search(r"用例|归属|列表", t)
+        or re.search(r"前\s*[一二三四五六七八九十\d]+\s*条", t)
+        or (
+            re.search(r"详情", t)
+            and re.search(r"用例|归属|列表", t)
+        )
     )
 
     if three_explicit:
@@ -418,6 +442,11 @@ def classify_readonly_query_scope(text: str) -> str:
         return "three_step"
     if wants_modules and wants_list and wants_detail:
         return "three_step"
+    # 列表+详情（模块号仅为过滤）：两检查点，禁止收成 1/1
+    if list_with_module_filter and wants_detail and not wants_modules:
+        return "list_detail"
+    if wants_list and wants_detail and not wants_modules:
+        return "list_detail"
     if list_with_module_filter and not wants_detail and not three_explicit:
         return "list"
     if wants_modules and wants_list and not wants_detail:
@@ -430,7 +459,7 @@ def classify_readonly_query_scope(text: str) -> str:
     ):
         # 只要详情；若同时点名列表则仍可能是多步
         if wants_list and "详情" in t:
-            return "three_step" if wants_modules else "detail"
+            return "list_detail"
         return "detail"
     if wants_list and not wants_modules:
         return "list"
@@ -542,7 +571,7 @@ def _node_query_case_detail(*, depends_on: Optional[List[str]] = None) -> PlanNo
 
 
 def build_readonly_query_nodes(scope: str) -> List[PlanNode]:
-    """按范围生成只读查询计划节点（1 或 3 个），检查点与目标一致。"""
+    """按范围生成只读查询计划节点（1～3 个），检查点与目标一致。"""
     s = (scope or "").strip() or "three_step"
     if s == "modules":
         return [_node_query_modules(depends_on=[])]
@@ -550,6 +579,11 @@ def build_readonly_query_nodes(scope: str) -> List[PlanNode]:
         return [_node_query_case_list(depends_on=[])]
     if s == "detail":
         return [_node_query_case_detail(depends_on=[])]
+    if s == "list_detail":
+        return [
+            _node_query_case_list(depends_on=[]),
+            _node_query_case_detail(depends_on=["query_case_list"]),
+        ]
     # three_step：模块 → 列表 → 详情
     return [
         _node_query_modules(depends_on=[]),

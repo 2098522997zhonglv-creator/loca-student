@@ -878,9 +878,32 @@ def close_task_after_stream(
             "recovery": "任务已取消；需要结果请新开任务或明确续跑指令。",
         }
 
-    # 列表成功 + 详情失败：优先于通用 acceptance_failed，明确 blocked
+    # 列表业务失败：优先于通用 acceptance_failed / 写入草稿文案
     facts_early = dict(getattr(task, "facts", None) or {})
+    disc_early = dict(facts_early.get("discovery_evidence") or {})
     chk_early = incomplete_checkpoints(task)
+    if disc_early.get("list_query_failed") and not disc_early.get("list_query_ok"):
+        return _block_task(
+            task,
+            blocker_code="list_query_failed",
+            reasons=list(chk_early.get("reasons") or [])
+            + [
+                "用例列表查询失败，检查点未完成；详情入账不能代替列表验收",
+            ],
+            recovery=(
+                "发送「继续」按原 module_id 重试 get_testcases；"
+                "列表成功后再核验约定条数的详情；禁止把任务卡标成已完成。"
+            ),
+            acceptance=acceptance
+            or {
+                "ok": False,
+                "root_cause": "list_query_failed",
+                "structured_results": dict(
+                    facts_early.get("structured_results") or {}
+                ),
+            },
+        )
+    # 列表成功 + 详情失败：优先于通用 acceptance_failed，明确 blocked
     if chk_early["incomplete"] and (
         facts_early.get("detail_read_failed")
         or (facts_early.get("discovery_evidence") or {}).get("detail_read_failures")
