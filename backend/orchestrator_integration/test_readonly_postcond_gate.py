@@ -11,7 +11,17 @@ class ReadonlyPostconditionTests(SimpleTestCase):
 
         facts = {
             "readonly_verify": True,
+            "task_plan": {
+                "nodes": [
+                    {"node_id": "query_modules"},
+                    {"node_id": "query_case_list"},
+                    {"node_id": "query_case_detail"},
+                ]
+            },
             "discovery_evidence": {
+                "modules_operation_id": "mod-ro-1",
+                "module_list_ids": [2],
+                "module_list_total": 1,
                 "list_query_ok": True,
                 "list_case_ids": [80, 81],
                 "list_operation_id": "a787c623fa7c43c3",
@@ -23,10 +33,39 @@ class ReadonlyPostconditionTests(SimpleTestCase):
                     "complete": True,
                 },
             },
+            "checkpoint_evidence": {
+                "query_modules": {
+                    "status": "passed",
+                    "evidence": {"modules_operation_id": "mod-ro-1"},
+                },
+                "query_case_list": {
+                    "status": "passed",
+                    "evidence": {"list_operation_id": "a787c623fa7c43c3"},
+                },
+                "query_case_detail": {
+                    "status": "passed",
+                    "evidence": {
+                        "operation_id": "ded4b3fcd2794134",
+                        "detail_operation_ids": ["ded4b3fcd2794134"],
+                    },
+                },
+            },
             "structured_results": {
                 "list_query_ok": True,
                 "case_ids": [80],
                 "detail_reads": [80],
+                "modules_operation_id": "mod-ro-1",
+                "list_operation_id": "a787c623fa7c43c3",
+                "detail_operation_ids": ["ded4b3fcd2794134"],
+                "checkpoint_all_passed": True,
+                "checkpoint_expected": [
+                    "query_modules",
+                    "query_case_list",
+                    "query_case_detail",
+                ],
+                "checkpoint_missing_evidence": [],
+                "checkpoint_passed": 3,
+                "checkpoint_total": 3,
             },
         }
         # 工具结果里只有查询，没有 execute

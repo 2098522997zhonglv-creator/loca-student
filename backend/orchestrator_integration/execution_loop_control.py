@@ -240,9 +240,24 @@ def summarize_tool_call_ledger(facts: Optional[Dict[str, Any]]) -> Dict[str, Any
             f"{last_valid.get('category')}/{last_valid.get('skill_name')}: "
             f"{(last_valid.get('summary') or last_valid.get('command') or '')[:80]}"
         )
+    prep_n = int(counts.get("tool_prep") or 0) + sum(
+        1
+        for x in ledger
+        if str(x.get("skill_name") or "") == "read_skill_content"
+        and str(x.get("category") or "") != "tool_prep"
+    )
+    business_n = int(counts.get("business") or 0) + int(
+        counts.get("discovery") or 0
+    )
+    if prep_n or business_n:
+        parts.append(
+            f"业务/发现证据 {business_n}；准备类（Skill说明等）{prep_n}（不计业务检查点）"
+        )
     return {
         "text": "；".join(parts) if parts else "尚无调用分类台账",
         "category_counts": counts,
+        "business_or_discovery_count": business_n,
+        "prep_count": prep_n,
         "repeats": repeats,
         "last_valid": last_valid,
         "ledger_tail": ledger[-8:],

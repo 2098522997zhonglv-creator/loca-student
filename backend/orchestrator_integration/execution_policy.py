@@ -800,29 +800,60 @@ def evaluate_post_condition(
             for k in ("get_testcases", "case_id", "testcase_id", "get_testcase")
         )
         if readonly_verify:
-            # 只读查询：核验列表/详情检查点，禁止套用「必须跑测试」门槛
+            # 只读查询：核验业务三步台账，禁止套用「必须跑测试」门槛
             fx = dict(facts or {})
+            try:
+                from orchestrator_integration.execute_flow_guard import (
+                    sync_structured_results,
+                )
+
+                fx = sync_structured_results(fx)
+            except Exception:
+                pass
             disc = dict(fx.get("discovery_evidence") or {})
             struct = dict(fx.get("structured_results") or {})
+            modules_op = (
+                disc.get("modules_operation_id")
+                or struct.get("modules_operation_id")
+                or ""
+            )
             list_ok = bool(
-                (disc.get("list_query_ok") and disc.get("list_case_ids"))
-                or (struct.get("list_query_ok") and struct.get("case_ids"))
+                (
+                    disc.get("list_query_ok")
+                    and disc.get("list_case_ids")
+                    and disc.get("list_operation_id")
+                )
+                or (
+                    struct.get("list_query_ok")
+                    and struct.get("case_ids")
+                    and struct.get("list_operation_id")
+                )
             )
             detail_reads = list(disc.get("detail_reads") or [])
+            detail_ops = list(
+                disc.get("detail_operation_ids")
+                or struct.get("detail_operation_ids")
+                or []
+            )
             detail_fields = dict(
                 disc.get("detail_fields")
                 or struct.get("detail_fields")
                 or {}
             )
+            if not modules_op:
+                ok = False
+                reasons.append(
+                    "只读验收未通过：缺少 modules_operation_id"
+                )
             if not list_ok:
                 ok = False
                 reasons.append(
                     "只读验收未通过：缺少成功用例列表（含可核对 operation_id）"
                 )
-            if not detail_reads:
+            if not detail_reads or not detail_ops:
                 ok = False
                 reasons.append(
-                    "只读验收未通过：缺少成功用例详情读取"
+                    "只读验收未通过：缺少成功用例详情读取（含 detail_operation_id）"
                 )
             elif detail_fields.get("complete") is False:
                 ok = False
@@ -839,18 +870,32 @@ def evaluate_post_condition(
             if fx.get("data_conflict") or struct.get("data_conflict"):
                 ok = False
                 reasons.append("只读验收未通过：列表与详情归属冲突")
+            if struct.get("checkpoint_all_passed") is not True:
+                ok = False
+                missing_ev = list(struct.get("checkpoint_missing_evidence") or [])
+                reasons.append(
+                    "只读验收未通过：检查点台账未全通过"
+                    + (
+                        f"（缺证据 {','.join(str(x) for x in missing_ev[:5])}）"
+                        if missing_ev
+                        else ""
+                    )
+                )
             extra["readonly_verify"] = True
             extra["readonly_checks"] = {
+                "modules_operation_id": modules_op,
                 "list_ok": list_ok,
                 "detail_reads": detail_reads[:10],
                 "detail_fields": detail_fields,
                 "list_operation_id": disc.get("list_operation_id")
                 or struct.get("list_operation_id"),
-                "detail_operation_ids": list(
-                    disc.get("detail_operation_ids")
-                    or struct.get("detail_operation_ids")
-                    or []
+                "detail_operation_ids": detail_ops[:10],
+                "checkpoint_all_passed": bool(
+                    struct.get("checkpoint_all_passed")
                 ),
+                "checkpoint_missing_evidence": list(
+                    struct.get("checkpoint_missing_evidence") or []
+                )[:10],
             }
         elif (
             looks_like_case_flow
