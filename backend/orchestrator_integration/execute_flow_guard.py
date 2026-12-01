@@ -1684,6 +1684,12 @@ def is_business_checkpoint_stage(stage_id: str = "") -> bool:
 def business_checkpoint_ids_from_facts(facts: Optional[Dict[str, Any]]) -> List[str]:
     """从任务计划提取业务检查点 id（排除 KB/清理/断言等内部节点）。"""
     facts = dict(facts or {})
+    # 单步只读已按实际调用收敛时，以收敛结果为准
+    pinned = facts.get("single_step_checkpoint")
+    if isinstance(pinned, str) and pinned.strip() and is_business_checkpoint_stage(
+        pinned.strip()
+    ):
+        return [pinned.strip()]
     plan = facts.get("task_plan") if isinstance(facts.get("task_plan"), dict) else {}
     out: List[str] = []
     for n in plan.get("nodes") or []:
@@ -1728,6 +1734,206 @@ def business_checkpoint_ids_from_facts(facts: Optional[Dict[str, Any]]) -> List[
     return out
 
 
+def _goal_text_from_facts(facts: Dict[str, Any]) -> str:
+    plan = facts.get("task_plan") if isinstance(facts.get("task_plan"), dict) else {}
+    return str(
+        facts.get("goal")
+        or facts.get("raw_goal")
+        or plan.get("goal")
+        or (facts.get("task_scope") or {}).get("raw_goal")
+        or ""
+    )
+
+
+def resolve_single_step_checkpoint(facts: Optional[Dict[str, Any]]) -> str:
+    """单步只读应使用的唯一检查点；多步验收返回空串。"""
+    facts = dict(facts or {})
+    pinned = str(facts.get("single_step_checkpoint") or "").strip()
+    goal = _goal_text_from_facts(facts)
+    scope = "none"
+    try:
+        from orchestrator_integration.task_orchestrator.plan import (
+            classify_readonly_query_scope,
+        )
+
+        scope = classify_readonly_query_scope(goal) or "none"
+    except Exception:
+        scope = "none"
+    # 已按单步目标钉住，且目标仍是单步：保持
+    if (
+        pinned
+        and is_business_checkpoint_stage(pinned)
+        and scope in {"modules", "list", "detail", "none"}
+    ):
+        if scope == "none" or {
+            "modules": "query_modules",
+            "list": "query_case_list",
+            "detail": "query_case_detail",
+        }.get(scope) == pinned:
+            return pinned
+    plan = facts.get("task_plan") if isinstance(facts.get("task_plan"), dict) else {}
+    biz = [
+        str(n.get("node_id") or "").strip()
+        for n in (plan.get("nodes") or [])
+        if isinstance(n, dict)
+        and is_business_checkpoint_stage(str(n.get("node_id") or ""))
+    ]
+    if scope == "three_step":
+        return ""
+    # 单步目标：即使错误计划带了 query_cases 等多余节点也强制收敛
+    if scope == "modules":
+        return "query_modules"
+    if scope == "list":
+        return "query_case_list"
+    if scope == "detail":
+        return "query_case_detail"
+    # 无单步话术：尊重已有多步计划，避免三步中途被收成一步
+    if len(biz) >= 2:
+        return ""
+    if len(biz) == 1:
+        return biz[0]
+    disc = dict(facts.get("discovery_evidence") or {})
+    kinds = []
+    if disc.get("modules_operation_id"):
+        kinds.append("query_modules")
+    if disc.get("list_operation_id"):
+        kinds.append("query_case_list")
+    if disc.get("detail_operation_ids"):
+        kinds.append("query_case_detail")
+    if len(kinds) == 1:
+        return kinds[0]
+    return ""
+
+
+def align_single_step_readonly_ledger(
+    facts: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """单步只读：按实际调用收敛唯一检查点，去掉无关 query_cases 等，对齐卡片口径。
+
+    成功入账后同时更新：检查点状态、证据数、structured_results（任务卡摘要同源）。
+    """
+    out = dict(facts or {})
+    target = resolve_single_step_checkpoint(out)
+    if not target:
+        return out
+    out["single_step_checkpoint"] = target
+    out["readonly_query_scope"] = {
+        "query_modules": "modules",
+        "query_case_list": "list",
+        "query_case_detail": "detail",
+    }.get(target, "single")
+
+    # 计划节点收敛为唯一业务检查点
+    plan = dict(out.get("task_plan") or {})
+    nodes = list(plan.get("nodes") or [])
+    kept: List[Dict[str, Any]] = []
+    saw_target = False
+    for n in nodes:
+        if not isinstance(n, dict):
+            continue
+        nid = str(n.get("node_id") or "").strip()
+        if not nid:
+            continue
+        if is_business_checkpoint_stage(nid):
+            if nid == target and not saw_target:
+                kept.append({**n, "node_id": target, "status": n.get("status") or "pending"})
+                saw_target = True
+            # 丢弃其它业务检查点（含无关 query_cases）
+            continue
+        kept.append(n)
+    if not saw_target:
+        kept.insert(
+            0,
+            {
+                "node_id": target,
+                "goal": f"单步只读：{target}",
+                "status": "pending",
+                "depends_on": [],
+            },
+        )
+    plan["nodes"] = kept
+    plan["current_node"] = target
+    plan["estimated_nodes"] = len(kept)
+    out["task_plan"] = plan
+
+    # 证据账本：只保留目标检查点（业务类）
+    ckpt = dict(out.get("checkpoint_evidence") or {})
+    pruned = {
+        k: v
+        for k, v in ckpt.items()
+        if not is_business_checkpoint_stage(str(k)) or str(k) == target
+    }
+    out["checkpoint_evidence"] = pruned
+
+    disc = dict(out.get("discovery_evidence") or {})
+    # 若目标已有成功 op，确保检查点为 passed 并带上数量证据
+    if target == "query_modules" and disc.get("modules_operation_id") and not disc.get(
+        "modules_echo_truncated"
+    ):
+        total = int(
+            disc.get("module_list_total")
+            or disc.get("module_list_count")
+            or len(disc.get("module_list_ids") or [])
+            or 0
+        )
+        out = update_checkpoint_evidence(
+            out,
+            stage_id="query_modules",
+            status="passed",
+            evidence={
+                "op_kind": "list_modules",
+                "operation_id": disc.get("modules_operation_id"),
+                "modules_operation_id": disc.get("modules_operation_id"),
+                "module_count": total,
+                "module_list_total": total,
+                "module_ids": list(disc.get("module_list_ids") or [])[:20],
+                "summary": f"模块列表成功，共 {total} 个",
+            },
+            reason="single_step_modules_aligned",
+        )
+    elif target == "query_case_list" and disc.get("list_operation_id") and disc.get(
+        "list_query_ok"
+    ) and not disc.get("list_echo_truncated"):
+        parsed = int(
+            disc.get("list_case_count_parsed")
+            or len(disc.get("list_case_ids") or [])
+            or 0
+        )
+        out = update_checkpoint_evidence(
+            out,
+            stage_id="query_case_list",
+            status="passed",
+            evidence={
+                "op_kind": "list_cases",
+                "operation_id": disc.get("list_operation_id"),
+                "list_operation_id": disc.get("list_operation_id"),
+                "case_count": parsed,
+                "ids": list(disc.get("list_case_ids") or [])[:20],
+                "first_case_id": disc.get("first_case_id"),
+                "summary": f"用例列表成功，回显解析 {parsed} 条",
+            },
+            reason="single_step_list_aligned",
+        )
+    elif target == "query_case_detail" and disc.get("detail_operation_ids") and (
+        disc.get("detail_fields") or {}
+    ).get("complete"):
+        dop = list(disc.get("detail_operation_ids") or [])
+        out = update_checkpoint_evidence(
+            out,
+            stage_id="query_case_detail",
+            status="passed",
+            evidence={
+                "op_kind": "detail_case",
+                "operation_id": dop[-1] if dop else "",
+                "detail_operation_ids": dop[:10],
+                "detail_fields": disc.get("detail_fields") or {},
+                "summary": f"已核详情（op={dop[-1] if dop else '-'}）",
+            },
+            reason="single_step_detail_aligned",
+        )
+    return out
+
+
 def canonical_checkpoint_stage(
     *,
     command: str = "",
@@ -1740,18 +1946,26 @@ def canonical_checkpoint_stage(
     kind = op_kind or classify_readonly_operation(command, skill_name)
     if kind == "knowledge_search" or "knowledge_search" in (skill_name or "").lower():
         return "kb_rules"
-    if re.search(r"(?i)get_modules\b", cmd):
+    if kind == "list_modules" or re.search(
+        r"(?i)get_modules\b|get_module_tree|list_modules", cmd
+    ):
         return "query_modules"
-    if re.search(r"(?i)get_testcases|list_testcases", cmd) and not re.search(
-        r"(?i)get_testcase_detail|get_case_detail|(?:--action\s+)?get_testcase(?:\s|$)",
-        cmd,
+    if kind == "list_cases" or (
+        re.search(r"(?i)get_testcases|list_testcases", cmd)
+        and not re.search(
+            r"(?i)get_testcase_detail|get_case_detail|(?:--action\s+)?get_testcase(?:\s|$)",
+            cmd,
+        )
     ):
         return "query_case_list"
-    if re.search(
-        r"(?i)get_testcase_detail|get_case_detail|"
-        r"(?:--action\s+)?get_testcase(?:\s|$)",
-        cmd,
-    ) and not re.search(r"(?i)get_testcases|list_testcases", cmd):
+    if kind == "detail_case" or (
+        re.search(
+            r"(?i)get_testcase_detail|get_case_detail|"
+            r"(?:--action\s+)?get_testcase(?:\s|$)",
+            cmd,
+        )
+        and not re.search(r"(?i)get_testcases|list_testcases", cmd)
+    ):
         return "query_case_detail"
     sid = str(stage_id or "").strip()
     if sid in {
@@ -1903,7 +2117,15 @@ def absorb_discovery_into_facts(
     cmd_ctx = _extract_cmd_context(command)
     ctx = dict(out.get("query_context") or {})
     op_kind = classify_readonly_operation(command, skill_name)
-    # 规范检查点：模块→query_modules，列表/详情→query_cases，KB→kb_rules
+    # 命令缺失时按载荷识别，避免 get_modules 结果无法入账
+    if op_kind in {"other", "readonly_other", ""}:
+        if re.search(r'(?i)"modules"\s*:\s*\[', blob) and not re.search(
+            r'(?i)"(?:cases|testcases)"\s*:\s*\[', blob
+        ):
+            op_kind = "list_modules"
+        elif re.search(r'(?i)"(?:cases|testcases)"\s*:\s*\[', blob):
+            op_kind = "list_cases"
+    # 规范检查点：模块→query_modules，列表→query_case_list，详情→query_case_detail
     stage_id = canonical_checkpoint_stage(
         command=command,
         skill_name=skill_name,
@@ -2194,8 +2416,16 @@ def absorb_discovery_into_facts(
     # 列表/模块查询：冻结查询上下文（project/module）
     is_list_cases = bool(
         re.search(r"(?i)get_testcases|list_testcases", command or "")
+    ) or op_kind == "list_cases"
+    is_list_modules = bool(
+        re.search(r"(?i)get_modules\b|get_module_tree|list_modules", command or "")
+        or op_kind == "list_modules"
+        or (
+            not is_list_cases
+            and re.search(r'(?i)"modules"\s*:\s*\[', blob)
+            and re.search(r'(?i)"(?:total|count|module_count)"\s*:\s*\d+', blob)
+        )
     )
-    is_list_modules = bool(re.search(r"(?i)get_modules\b", command or ""))
 
     # 独立计数/复核失败（python/len/wc 等）不得反写已成功列表
     if (
@@ -2915,6 +3145,8 @@ def absorb_discovery_into_facts(
     # 统一结构化结果：任务卡与最终报告共用
     if changed:
         out["discovery_evidence"] = disc
+    # 单步只读：按实际成功调用收敛唯一检查点（禁止无关 query_cases）
+    out = align_single_step_readonly_ledger(out)
     return sync_structured_results(out, op_kind=op_kind)
 
 

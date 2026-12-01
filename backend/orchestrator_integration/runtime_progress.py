@@ -302,6 +302,8 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
             first = args["commands"][0]
             if isinstance(first, dict):
                 skill_hint = str(first.get("skill_name") or "")
+        if not facts.get("goal"):
+            facts["goal"] = str(getattr(task, "goal", "") or "")
         facts = absorb_discovery_into_facts(
             facts,
             absorb_text,
@@ -313,6 +315,26 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
             operation_id=str(result.get("operation_id") or call_id or ""),
         )
         task.facts = facts
+        # 单步只读入账后同步预算：通过数=证据数=唯一检查点
+        try:
+            struct = dict((facts.get("structured_results") or {}))
+            total = int(struct.get("checkpoint_total") or 0)
+            passed = int(struct.get("checkpoint_passed") or 0)
+            if total > 0:
+                budget = dict(getattr(task, "budget", None) or {})
+                budget["expected_business_steps"] = total
+                budget["completed_business_steps"] = min(passed, total)
+                task.budget = budget
+                if (
+                    struct.get("checkpoint_all_passed")
+                    and str(getattr(task, "status", "") or "")
+                    in {"running", "blocked", "paused"}
+                ):
+                    # 唯一检查点已入账通过：允许收口为可完成态（由 closure 最终裁定）
+                    facts["single_step_ready_to_complete"] = True
+                    task.facts = facts
+        except Exception:
+            pass
     except Exception:
         pass
 

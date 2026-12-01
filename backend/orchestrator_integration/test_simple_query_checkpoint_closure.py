@@ -163,3 +163,109 @@ class SimpleQueryLedgerClosureTests(SimpleTestCase):
             }
         )
         self.assertEqual(ids2, ["query_modules"])
+
+    def test_module_total_query_aligns_card_and_drops_query_cases(self):
+        """验收：查询模块总数 → 工具/答复/卡片都是 20；无无关 query_cases。"""
+        from unittest.mock import MagicMock
+
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+            build_absorb_text_from_tool_result,
+            summarize_discovery_evidence,
+        )
+        from orchestrator_integration.execution_policy import evaluate_post_condition
+        from orchestrator_integration.task_state_closure import (
+            incomplete_checkpoints,
+            public_progress_view,
+        )
+
+        payload = {
+            "modules": [{"id": i, "name": f"m{i}"} for i in range(1, 21)],
+            "total": 20,
+        }
+        # 模拟错误计划曾带上无关 query_cases
+        facts = absorb_discovery_into_facts(
+            {
+                "goal": "查询模块总数",
+                "readonly_verify": True,
+                "task_plan": {
+                    "goal": "查询模块总数",
+                    "nodes": [
+                        {"node_id": "query_modules"},
+                        {"node_id": "query_cases"},
+                    ],
+                },
+                "checkpoint_evidence": {
+                    "query_modules": {"status": "pending"},
+                    "query_cases": {"status": "pending"},
+                },
+            },
+            build_absorb_text_from_tool_result(
+                summary="get_modules ok",
+                data=payload,
+                command="--action get_modules --project_id 1",
+            ),
+            command="--action get_modules --project_id 1",
+            tool_succeeded=True,
+            operation_id="mod-20",
+            stage_id="query_cases",
+        )
+        struct = facts["structured_results"]
+        self.assertEqual(struct.get("checkpoint_expected"), ["query_modules"])
+        self.assertNotIn("query_cases", struct.get("checkpoint_expected") or [])
+        self.assertEqual(struct.get("checkpoint_missing_evidence"), [])
+        self.assertTrue(struct.get("checkpoint_all_passed"))
+        self.assertEqual(
+            (facts.get("discovery_evidence") or {}).get("module_list_total"), 20
+        )
+        self.assertEqual(struct.get("module_list_total"), 20)
+        summary = summarize_discovery_evidence(facts)
+        self.assertIn("模块共 20 个", summary["text"])
+        self.assertNotIn("query_cases", summary["text"])
+
+        plan_ids = [
+            n.get("node_id")
+            for n in ((facts.get("task_plan") or {}).get("nodes") or [])
+            if isinstance(n, dict)
+        ]
+        self.assertIn("query_modules", plan_ids)
+        self.assertNotIn("query_cases", plan_ids)
+
+        verdict = evaluate_post_condition(
+            post_condition="readonly",
+            tool_results=["get_modules ok total=20"],
+            playbook_id="task_orchestrator",
+            auth_scope={"readonly_verify": True},
+            facts=facts,
+        )
+        self.assertTrue(verdict.get("ok"), verdict)
+
+        task = MagicMock()
+        task.pk = 1
+        task.public_task_id = "t-mod-20"
+        task.status = "running"
+        task.goal = "查询模块总数"
+        task.current_stage = "query_modules"
+        task.stage_plan = [
+            {"stage_id": "query_modules"},
+            {"stage_id": "query_cases"},
+        ]
+        task.budget = {
+            "completed_business_steps": 0,
+            "expected_business_steps": 2,
+            "used_tool_actions": 1,
+            "max_tool_actions": 28,
+        }
+        task.acceptance = {}
+        task.facts = facts
+        chk = incomplete_checkpoints(task)
+        self.assertFalse(chk.get("incomplete"), chk)
+        self.assertEqual(chk.get("business_checkpoint_ids"), ["query_modules"])
+        self.assertEqual(chk.get("checkpoint_passed"), 1)
+        self.assertEqual(chk.get("checkpoint_total"), 1)
+        view = public_progress_view(task)
+        self.assertIn("20", (view.get("evidence_summary") or {}).get("text") or "")
+        self.assertNotIn(
+            "query_cases",
+            (view.get("evidence_summary") or {}).get("text") or "",
+        )

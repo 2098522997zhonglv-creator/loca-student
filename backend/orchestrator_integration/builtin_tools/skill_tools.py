@@ -890,6 +890,10 @@ def _finalize_skill_result(
                                     absorb_discovery_into_facts,
                                 )
 
+                                if isinstance(facts, dict) and not facts.get("goal"):
+                                    facts["goal"] = str(
+                                        getattr(task, "goal", "") or ""
+                                    )
                                 facts = absorb_discovery_into_facts(
                                     facts,
                                     raw_text,
