@@ -187,6 +187,69 @@ class ExecutionLoopControlAcceptance(TestCase):
             f"biz={view.get('business_progress')} phase={view.get('phase')}",
         )
 
+    def test_v3b_timeout_reconcile_not_killed_by_progress_threshold(self):
+        """登录超时后，只读核对不得被 no_business_progress 预检掐死。"""
+        from orchestrator_integration.execution_loop_control import (
+            NO_PROGRESS_TOOL_THRESHOLD,
+            effective_tools_without_business_progress,
+            note_tool_outcome,
+            preflight_side_effect_after_timeout,
+        )
+
+        task = self._task(
+            current_stage="query_cases",
+            budget={
+                "max_tool_actions": 76,
+                "used_tool_actions": NO_PROGRESS_TOOL_THRESHOLD + 2,
+                "expected_business_steps": 3,
+                "completed_business_steps": 0,
+            },
+            facts={
+                "discovery_evidence": {
+                    "list_query_ok": True,
+                    "list_case_ids": [603, 602],
+                },
+                "tools_since_business_progress": NO_PROGRESS_TOOL_THRESHOLD,
+                "pending_timeout_reconcile": {
+                    "skill_name": "playwright-skill",
+                    "side_effect_unknown": True,
+                    "hint": "先核对 page.url/title",
+                },
+            },
+        )
+        # 有 pending 时，effective 可能仍 ≥ 阈值；预检副作用应允许只读核对
+        allowed = preflight_side_effect_after_timeout(
+            task,
+            skill_name="playwright-skill",
+            command=(
+                "console.log('FINAL_URL:', page.url()); "
+                "console.log('TITLE:', await page.title()); "
+                "await page.screenshot({path: 'x.png'});"
+            ),
+        )
+        out = note_tool_outcome(
+            task,
+            skill_name="playwright-skill",
+            command=(
+                "console.log('FINAL_URL:', page.url()); "
+                "console.log('TITLE:', await page.title());"
+            ),
+            status="succeeded",
+            summary="reconcile ok",
+        )
+        task.refresh_from_db()
+        self._record(
+            "ELC-V3b-reconcile-survives-threshold",
+            allowed.get("ok") is True
+            and allowed.get("reconcile_read_allowed") is True
+            and out.get("block") is not True
+            and effective_tools_without_business_progress(task)
+            <= NO_PROGRESS_TOOL_THRESHOLD,
+            f"preflight={allowed} note_block={out.get('block')} "
+            f"np={effective_tools_without_business_progress(task)} "
+            f"since={(task.facts or {}).get('tools_since_business_progress')}",
+        )
+
     def test_v5_same_stage_no_progress_and_inspect_reuse(self):
         """同阶段工具成功但不迁阶段 → 暂停；inspect_form 未变可复用。"""
         from orchestrator_integration.execution_loop_control import (
