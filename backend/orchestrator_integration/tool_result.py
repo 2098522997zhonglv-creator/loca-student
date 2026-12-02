@@ -566,6 +566,11 @@ def classify_skill_output(
                 or nested.get("error_code")
                 or ""
             )
+            if parsed.get("url") and parsed.get("http_status") is not None:
+                err_msg = (
+                    f"{parsed.get('method') or ''} {parsed.get('url')} "
+                    f"http={parsed.get('http_status')} {err_msg}"
+                ).strip()
         structured_data["reject_diagnostics"] = {
             **_cmd_meta,
             "error_message": (err_msg or "")[:240],
