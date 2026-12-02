@@ -2550,8 +2550,53 @@ def get_skill_tools(
                                             },
                                             ensure_ascii=False,
                                         )
+                                    if _forced.get("candidate_ready") or _forced.get(
+                                        "reason"
+                                    ) == "lookup_unverified":
+                                        _fxs["lookup_phase"] = "verify_candidate"
+                                        _fxs["lookup_candidate_ready"] = True
+                                        _fxs["proposed_storefront_url"] = _cand_url
+                                        _sf_soft(_task, _fxs)
+                                        return _json.dumps(
+                                            {
+                                                "status": "rejected",
+                                                "execution_status": "rejected",
+                                                "reason": "lookup_verify_required",
+                                                "root_cause": "lookup_unverified",
+                                                "ok": False,
+                                                "retryable": True,
+                                                "frontend_url": _cand_url,
+                                                "summary": _forced.get("message")
+                                                or (
+                                                    "候选前台已入账，须核验后交付，"
+                                                    "禁止再枚举/开首页"
+                                                ),
+                                                "recovery": _forced.get("recovery")
+                                                or (
+                                                    f"仅打开 {_cand_url}："
+                                                    "timeout≤25000 + domcontentloaded；"
+                                                    "console.log HTTP/FINAL_URL/TITLE/H1/"
+                                                    "SCREENSHOT；禁止多主机 for 循环。"
+                                                ),
+                                                "candidate_frontend_url": _cand_url,
+                                                "lookup_phase": "verify_candidate",
+                                                "next_tool": "execute_skill_script",
+                                                "converge": True,
+                                                "soft_reject": True,
+                                                "streak": _streak,
+                                            },
+                                            ensure_ascii=False,
+                                        )
                             except Exception:
                                 pass
+                            _recovery = str(_pref.get("recovery") or "")
+                            if _cand_url and "timeout" not in _recovery.lower():
+                                _recovery = (
+                                    (_recovery + "\n" if _recovery else "")
+                                    + f"仅核验候选：{_cand_url}；"
+                                    "goto timeout≤25000、waitUntil=domcontentloaded；"
+                                    "输出 HTTP/TITLE/H1/SCREENSHOT；禁止再开其他主机。"
+                                )
                             return _json.dumps(
                                 {
                                     "status": "rejected",
@@ -2565,9 +2610,10 @@ def get_skill_tools(
                                         _pref.get("reasons") or []
                                     )[:400]
                                     or "前台已具备，请交付而非继续浏览",
-                                    "recovery": _pref.get("recovery") or "",
+                                    "recovery": _recovery,
                                     "candidate_frontend_url": _cand_url,
-                                    "next_tool": "assert_task_postcondition",
+                                    "lookup_phase": "verify_candidate",
+                                    "next_tool": "execute_skill_script",
                                     "loop_guard": _pref,
                                     "converge": False,
                                     "soft_reject": True,

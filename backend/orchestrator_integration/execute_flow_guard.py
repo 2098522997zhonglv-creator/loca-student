@@ -3520,6 +3520,59 @@ def absorb_discovery_into_facts(
                     if _lookup_url_ok(u):
                         picked = u
                         break
+            # 页面核验证据：HTTP / TITLE / H1 / SCREENSHOT（验收与 completed 必需）
+            verify = (
+                dict(disc.get("lookup_verify") or {})
+                if isinstance(disc.get("lookup_verify"), dict)
+                else {}
+            )
+            m_http = re.search(
+                r"(?im)^(?:HTTP(?:_STATUS)?|HTTP)\s*[:=]\s*(\d{3})\b", blob
+            )
+            if m_http:
+                try:
+                    verify["http_status"] = int(m_http.group(1))
+                except ValueError:
+                    pass
+            m_title = re.search(r"(?im)^TITLE\s*[:=]\s*(.+)$", blob)
+            if m_title:
+                verify["title"] = m_title.group(1).strip()[:240]
+            m_h1 = re.search(r"(?im)^H1\s*[:=]\s*(.+)$", blob)
+            if m_h1:
+                verify["h1"] = m_h1.group(1).strip()[:240]
+            m_req = re.search(
+                r"(?im)^(?:REQ_URL|REQUEST_URL|REQUEST)\s*[:=]\s*(https?://\S+)",
+                blob,
+            )
+            if m_req:
+                verify["request_url"] = m_req.group(1).rstrip(".,;）)'\"")[:500]
+            if page_url:
+                verify["final_url"] = page_url
+            elif re.search(r"(?im)^FINAL_URL\s*[:=]\s*(https?://\S+)", blob):
+                verify["final_url"] = re.search(
+                    r"(?im)^FINAL_URL\s*[:=]\s*(https?://\S+)", blob
+                ).group(1).rstrip(".,;）)'\"")
+            shot_entries = []
+            for m in re.finditer(
+                r"(?im)^(?:SCREENSHOT|SCREENSHOT_PATH)\s*[:=]\s*(\S+)", blob
+            ):
+                p = m.group(1).strip().rstrip(".,;）)'\"")
+                if p:
+                    shot_entries.append(
+                        {
+                            "path": p,
+                            "exists": bool(
+                                p and (os.path.isdir(p) or os.path.isfile(p))
+                            ),
+                        }
+                    )
+            if shot_entries:
+                verify["screenshot_paths"] = shot_entries[:10]
+            if verify:
+                disc["lookup_verify"] = verify
+                out["lookup_verify"] = verify
+                changed = True
+
             if picked:
                 if disc.get("frontend_url") != picked:
                     disc["frontend_url"] = picked
@@ -3528,6 +3581,8 @@ def absorb_discovery_into_facts(
                     out["frontend_url"] = picked
                     out["product_url"] = picked
                     changed = True
+                verify["final_url"] = verify.get("final_url") or picked
+                disc["lookup_verify"] = verify
                 matched = {"url_key": target_key} if target_key else {}
                 if target_key and target_key.lower() in picked.lower():
                     matched["url_key"] = target_key
@@ -3536,28 +3591,57 @@ def absorb_discovery_into_facts(
                     facts={**out, "frontend_url": picked, "discovery_evidence": disc},
                     ids={"frontend_url": picked, "url_key": target_key},
                 )
+                if arts.get("page_verified"):
+                    disc["lookup_page_verified"] = True
+                    out["lookup_page_verified"] = True
+                    out["lookup_phase"] = "verified"
+                elif arts.get("candidate_ready"):
+                    out["lookup_candidate_ready"] = True
+                    out["lookup_phase"] = "verify_candidate"
                 biz = {
                     "matched_product": arts.get("matched_product") or matched,
                     "frontend_url": arts.get("frontend_url") or picked,
                     "target_url_key": arts.get("target_url_key") or target_key,
                     "status": arts.get("status") or "partial",
-                    "note": "工具 succeeded ≠ 业务产物完成；前台 URL 已入账",
+                    "note": "工具 succeeded ≠ 业务产物完成；须页面核验证据才可 completed",
+                    "page_verified": bool(arts.get("page_verified")),
                 }
                 if arts.get("complete"):
                     biz["status"] = "complete"
                 out["business_artifacts"] = biz
                 out["target_url_key"] = biz.get("target_url_key") or ""
+                # 已核验：写入 verify_deliver 检查点，避免 assert ok 却 biz=0/1
+                if arts.get("complete"):
+                    out = update_checkpoint_evidence(
+                        {**out, "discovery_evidence": disc},
+                        stage_id=str(stage_id or "verify_deliver"),
+                        status="passed",
+                        evidence={
+                            "frontend_url": picked,
+                            "lookup_verify": verify,
+                            "operation_id": operation_id or "",
+                            "summary": f"lookup page verified: {picked}",
+                        },
+                        reason="lookup_page_verified",
+                    )
+                    disc = dict(out.get("discovery_evidence") or disc)
                 changed = True
             # 确保已有 frontend_url 时同步 business_artifacts
             elif pick_frontend_url({}, {**out, "discovery_evidence": disc}):
-                arts = evaluate_lookup_artifacts(goal=goal_text, facts=out)
+                arts = evaluate_lookup_artifacts(
+                    goal=goal_text,
+                    facts={**out, "discovery_evidence": disc},
+                )
                 out["business_artifacts"] = {
                     "matched_product": arts.get("matched_product") or {},
                     "frontend_url": arts.get("frontend_url") or "",
                     "target_url_key": arts.get("target_url_key") or "",
                     "status": arts.get("status") or "missing",
                     "note": "工具 succeeded ≠ 业务产物完成",
+                    "page_verified": bool(arts.get("page_verified")),
                 }
+                if arts.get("page_verified"):
+                    out["lookup_page_verified"] = True
                 changed = True
     except Exception:
         pass
