@@ -40,6 +40,9 @@ class LookupFrontendPostconditionTests(SimpleTestCase):
             operation_id="pdp-1",
         )
         self.assertIn("getnamenecklace", str(facts.get("frontend_url") or ""))
+        self.assertTrue(facts.get("lookup_page_verified") or (
+            (facts.get("discovery_evidence") or {}).get("lookup_verify") or {}
+        ).get("http_status") == 200)
         self.assertEqual(
             (facts.get("business_artifacts") or {}).get("status"), "complete"
         )
@@ -53,6 +56,36 @@ class LookupFrontendPostconditionTests(SimpleTestCase):
         )
         self.assertTrue(verdict.get("ok"), verdict)
         self.assertTrue((verdict.get("lookup_artifacts") or {}).get("complete"))
+        self.assertTrue((verdict.get("lookup_artifacts") or {}).get("page_verified"))
+
+    def test_candidate_without_verify_assert_fails(self):
+        from orchestrator_integration.execution_policy import evaluate_post_condition
+
+        key = (
+            "Personalized-Oil-Painting-Style-Photo-Rechargeable-Dimmable-"
+            "Touch-Control-LED-Night-Light-with-Name-and-Year-Engagement-"
+            "Wedding-Gift-for-Couple"
+        )
+        url = f"https://foreverygift-test-svg-cut-1110-web.local.bomiv.com/{key}"
+        goal = f"{key} 这是mc站点的urlkey 给我对应 mc-test-svg-cut-1110 前站地址"
+        facts = {
+            "goal": goal,
+            "frontend_url": url,
+            "matched_url_key": key,
+            "discovery_evidence": {"frontend_url": url},
+        }
+        verdict = evaluate_post_condition(
+            post_condition="交付匹配商品的前台地址",
+            tool_results=["候选已提出但未打开页面"],
+            playbook_id="browser_act",
+            auth_scope={"readonly_verify": True},
+            facts=facts,
+        )
+        self.assertFalse(verdict.get("ok"), verdict)
+        arts = verdict.get("lookup_artifacts") or {}
+        self.assertTrue(arts.get("candidate_ready"), arts)
+        self.assertFalse(arts.get("page_verified"), arts)
+        self.assertFalse(arts.get("complete"), arts)
 
     def test_force_complete_lookup_delivery_marks_completed(self):
         from orchestrator_integration.goal_artifacts import (
@@ -91,6 +124,15 @@ class LookupFrontendPostconditionTests(SimpleTestCase):
             "goal": goal,
             "frontend_url": url,
             "matched_url_key": key,
+            "lookup_page_verified": True,
+            "discovery_evidence": {
+                "frontend_url": url,
+                "lookup_verify": {
+                    "http_status": 200,
+                    "title": "Night Light",
+                    "final_url": url,
+                },
+            },
         }
         task.budget = {
             "expected_business_steps": 1,
@@ -111,8 +153,14 @@ class LookupFrontendPostconditionTests(SimpleTestCase):
             int((task.budget or {}).get("completed_business_steps") or 0), 1
         )
         self.assertTrue(task.facts.get("lookup_force_delivered"))
+        struct = task.facts.get("structured_results") or {}
+        self.assertTrue(
+            int(struct.get("checkpoint_passed") or 0) >= 1
+            or (task.facts.get("checkpoint_evidence") or {}).get("verify_deliver"),
+            struct,
+        )
 
-    def test_force_complete_without_url_arg_uses_facts(self):
+    def test_force_complete_without_verify_stays_candidate(self):
         from orchestrator_integration.goal_artifacts import (
             force_complete_lookup_delivery,
         )
@@ -139,9 +187,13 @@ class LookupFrontendPostconditionTests(SimpleTestCase):
         task.budget = {"expected_business_steps": 1, "completed_business_steps": 0}
         task.stage_plan = [{"stage_id": "verify_deliver"}]
         out = force_complete_lookup_delivery(task, "")
-        self.assertTrue(out.get("ok"), out)
-        self.assertEqual(out.get("frontend_url"), url)
-        self.assertEqual(task.status, "completed")
+        self.assertFalse(out.get("ok"), out)
+        self.assertEqual(out.get("reason"), "lookup_unverified")
+        self.assertTrue(out.get("candidate_ready"))
+        self.assertEqual(task.status, "running")
+        self.assertEqual(
+            int((task.budget or {}).get("completed_business_steps") or 0), 0
+        )
 
     def test_add_to_cart_found_not_cart_evidence(self):
         from orchestrator_integration.execution_policy import (

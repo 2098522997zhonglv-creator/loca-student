@@ -1034,6 +1034,60 @@ def apply_acceptance(task, acceptance: Dict[str, Any]) -> Dict[str, Any]:
         except Exception as gate_err:
             logger.warning("evidence gate skipped: %s", gate_err)
 
+    # 业务步未齐禁止 completed（防 assert ok / 伪交付导致 biz=0/1 却 completed）
+    if acceptance and acceptance.get("ok"):
+        try:
+            budget = dict(getattr(task, "budget", None) or {})
+            expected = int(budget.get("expected_business_steps") or 0)
+            done = int(budget.get("completed_business_steps") or 0)
+            facts = dict(getattr(task, "facts", None) or {})
+            struct = dict(facts.get("structured_results") or {})
+            ck_pass = int(struct.get("checkpoint_passed") or 0)
+            ck_total = int(struct.get("checkpoint_total") or 0)
+            lookup_verified = bool(
+                facts.get("lookup_page_verified")
+                or acceptance.get("lookup_page_verified")
+                or (
+                    (facts.get("discovery_evidence") or {}).get("lookup_page_verified")
+                )
+            )
+            # 查前站：无页面核验不得 completed
+            from orchestrator_integration.goal_artifacts import (
+                evaluate_lookup_artifacts,
+                is_product_frontend_lookup_goal,
+            )
+
+            goal = str(facts.get("goal") or getattr(task, "goal", "") or "")
+            if is_product_frontend_lookup_goal(goal, facts):
+                arts = evaluate_lookup_artifacts(goal=goal, facts=facts)
+                if not arts.get("complete"):
+                    acceptance = dict(acceptance)
+                    acceptance["ok"] = False
+                    acceptance["root_cause"] = "lookup_unverified_or_incomplete"
+                    reasons = list(acceptance.get("reasons") or [])
+                    reasons.append(
+                        "查前站未核验完成：禁止在 biz 未齐/无页面证据时标 completed"
+                    )
+                    acceptance["reasons"] = reasons
+            elif expected > 0 and done < expected and not (
+                ck_total > 0 and ck_pass >= ck_total
+            ):
+                acceptance = dict(acceptance)
+                acceptance["ok"] = False
+                acceptance["root_cause"] = "business_steps_incomplete"
+                reasons = list(acceptance.get("reasons") or [])
+                reasons.append(
+                    f"业务检查点未齐（biz={done}/{expected}），禁止 completed"
+                )
+                acceptance["reasons"] = reasons
+            elif lookup_verified and expected > 0 and done < expected:
+                # 已核验查前站：抬齐 biz，避免展示 0/1
+                budget["completed_business_steps"] = expected
+                type(task).objects.filter(pk=task.pk).update(budget=budget)
+                task.budget = budget
+        except Exception as biz_gate_err:
+            logger.debug("biz complete gate skipped: %s", biz_gate_err)
+
     ok = bool(acceptance.get("ok"))
     status = "completed" if ok else "blocked"
     terminal = ("completed", "failed", "cancelled")

@@ -591,11 +591,23 @@ def create_knowledge_tool(
                                 kb_n = int(
                                     facts.get("lookup_kb_search_count") or 0
                                 )
-                                # 仅有 custom-/https- 假主机时不跳过，继续检索品牌站
-                                if plausible and kb_n >= 1:
-                                    cand = propose_storefront_candidate(
-                                        goal_txt, facts
+                                cand = propose_storefront_candidate(
+                                    goal_txt, facts
+                                )
+                                # 已有候选/前台 URL，或已检索过：同一步内禁止重复 knowledge_search
+                                already_ready = bool(
+                                    cand
+                                    or facts.get("lookup_candidate_ready")
+                                    or facts.get("frontend_url")
+                                    or (
+                                        isinstance(disc, dict)
+                                        and disc.get("frontend_url")
                                     )
+                                )
+                                # 仅有 custom-/https- 假主机时不跳过，继续检索品牌站
+                                if (plausible and kb_n >= 1) or (
+                                    already_ready and (plausible or kb_n >= 1)
+                                ):
                                     logger.info(
                                         "知识库跳过(查前站已有-web) kb=%s hosts=%s "
                                         "kb_n=%s cand=%s",
@@ -604,17 +616,24 @@ def create_knowledge_tool(
                                         kb_n,
                                         (cand or "")[:80],
                                     )
+                                    host_ex = (
+                                        plausible[0]
+                                        if plausible
+                                        else "(candidate)"
+                                    )
                                     return (
                                         "【查前站已入账销售站 -web，停止继续 "
                                         "knowledge_search】\n"
-                                        f"已见主机示例：{plausible[0]}\n"
+                                        f"已见主机示例：{host_ex}\n"
                                         + (
                                             f"请单次 page.goto 打开：{cand}\n"
                                             if cand
                                             else "请拼单个 site-branch-web + url_key 打开。\n"
                                         )
-                                        + "console.log FINAL_URL/TITLE/HTTP；"
-                                        "禁止 sites[] / cands[] for 循环。"
+                                        + "timeout≤25000 + domcontentloaded；"
+                                        "console.log HTTP/FINAL_URL/TITLE/H1/SCREENSHOT；"
+                                        "禁止 sites[] / cands[] for 循环；"
+                                        "同一步勿重复 knowledge_search。"
                                     )
                         except Exception as _lookup_cap_err:
                             logger.debug(

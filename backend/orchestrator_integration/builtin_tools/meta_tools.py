@@ -628,34 +628,65 @@ def get_meta_tools() -> list:
                             _forced_lu = force_complete_lookup_delivery(
                                 _tro, _url_lu
                             )
+                            _deliver = (
+                                _forced_lu.get("frontend_url") or _url_lu
+                            )
+                            if _forced_lu.get("ok"):
+                                record_tool_telemetry(
+                                    zone=ctx.zone,
+                                    playbook=ctx.playbook,
+                                    tool_name="report_task_blocked",
+                                    skill_name="",
+                                    success=False,
+                                    error_kind="lookup_deliver_ready",
+                                    attribution="planning",
+                                    session_id=ctx.session_id,
+                                    user_id=ctx.user_id,
+                                )
+                                return json.dumps(
+                                    {
+                                        "status": "rejected",
+                                        "error_code": "lookup_deliver_ready",
+                                        "ok": True,
+                                        "frontend_url": _deliver,
+                                        "message": (
+                                            "查前站前台地址已核验，禁止 report_task_blocked/"
+                                            "degraded_draft。请直接向用户交付该 URL，任务已收口。"
+                                        ),
+                                        "summary": f"前台地址：{_deliver}",
+                                        "lookup_force_delivered": True,
+                                        "converge": True,
+                                    },
+                                    ensure_ascii=False,
+                                    indent=2,
+                                )
+                            # 有候选未核验：拒 degraded_draft，但不伪造成 completed
                             record_tool_telemetry(
                                 zone=ctx.zone,
                                 playbook=ctx.playbook,
                                 tool_name="report_task_blocked",
                                 skill_name="",
                                 success=False,
-                                error_kind="lookup_deliver_ready",
+                                error_kind="lookup_verify_required",
                                 attribution="planning",
                                 session_id=ctx.session_id,
                                 user_id=ctx.user_id,
                             )
-                            _deliver = (
-                                _forced_lu.get("frontend_url") or _url_lu
-                            )
                             return json.dumps(
                                 {
                                     "status": "rejected",
-                                    "error_code": "lookup_deliver_ready",
-                                    "ok": True,
+                                    "error_code": "lookup_verify_required",
+                                    "ok": False,
                                     "frontend_url": _deliver,
                                     "message": (
-                                        "查前站前台地址已具备，禁止 report_task_blocked/"
-                                        "degraded_draft。请直接向用户交付该 URL，任务已收口。"
+                                        "禁止 degraded_draft：候选前台已具备，"
+                                        "请单次核验该 URL（HTTP/TITLE/H1/截图）后再交付；"
+                                        "未核验不得 completed。"
                                     ),
-                                    "summary": f"前台地址：{_deliver}",
-                                    "lookup_force_delivered": bool(
-                                        _forced_lu.get("ok")
-                                    ),
+                                    "summary": _forced_lu.get("message")
+                                    or f"待核验前台：{_deliver}",
+                                    "recovery": _forced_lu.get("recovery") or "",
+                                    "lookup_phase": "verify_candidate",
                                     "converge": True,
                                 },
                                 ensure_ascii=False,

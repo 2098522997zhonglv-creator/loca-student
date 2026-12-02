@@ -1227,16 +1227,24 @@ def evaluate_post_condition(
                     "target_url_key": arts.get("target_url_key") or "",
                     "status": arts.get("status") or "missing",
                     "complete": bool(arts.get("complete")),
+                    "candidate_ready": bool(arts.get("candidate_ready")),
+                    "page_verified": bool(arts.get("page_verified")),
                 }
                 if arts.get("complete"):
                     ok = True
                     # 清除可能由历史失败文案带入的否决，由 lookup 口径主导
                 else:
                     ok = False
-                    reasons.append(
-                        "查前台地址未完成：须匹配目标 url_key 的非后台前台 URL"
-                        f"（当前 status={arts.get('status') or 'missing'}）"
-                    )
+                    if arts.get("candidate_ready") and not arts.get("page_verified"):
+                        reasons.append(
+                            "查前台候选 URL 已具备，但缺少页面核验证据"
+                            "（须 HTTP/TITLE/H1/截图）；断言成功≠业务验收通过"
+                        )
+                    else:
+                        reasons.append(
+                            "查前台地址未完成：须匹配目标 url_key 的非后台前台 URL"
+                            f"并完成页面核验（当前 status={arts.get('status') or 'missing'}）"
+                        )
         except Exception:
             lookup_handled = False
         if not lookup_handled:

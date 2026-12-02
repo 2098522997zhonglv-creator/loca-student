@@ -848,13 +848,71 @@ def url_key_matches(target_key: str, *, url: str = "", matched: Optional[Dict[st
     return key in blob
 
 
+def lookup_page_verification(facts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """查前站页面核验证据：HTTP/TITLE/H1/截图；候选 URL ≠ 已核验。"""
+    facts = dict(facts or {})
+    disc = (
+        facts.get("discovery_evidence")
+        if isinstance(facts.get("discovery_evidence"), dict)
+        else {}
+    )
+    verify = (
+        disc.get("lookup_verify")
+        if isinstance(disc.get("lookup_verify"), dict)
+        else {}
+    )
+    if not verify and isinstance(facts.get("lookup_verify"), dict):
+        verify = dict(facts.get("lookup_verify") or {})
+    http_raw = verify.get("http_status")
+    try:
+        http_status = int(http_raw) if http_raw not in (None, "") else None
+    except (TypeError, ValueError):
+        http_status = None
+    title = str(verify.get("title") or "").strip()
+    h1 = str(verify.get("h1") or "").strip()
+    final_url = str(
+        verify.get("final_url")
+        or disc.get("frontend_url")
+        or facts.get("frontend_url")
+        or ""
+    ).strip()
+    shots = list(verify.get("screenshot_paths") or disc.get("screenshot_paths") or [])
+    shot_ok = any(
+        (isinstance(s, dict) and (s.get("exists") or s.get("path")))
+        or (isinstance(s, str) and s.strip())
+        for s in shots
+    )
+    http_ok = http_status is not None and 200 <= http_status < 400
+    text_ok = bool(title or h1)
+    # 至少：HTTP 成功，或（标题/H1 + 最终 URL），最好有截图
+    verified = bool(
+        facts.get("lookup_page_verified")
+        or disc.get("lookup_page_verified")
+        or (http_ok and (text_ok or shot_ok or bool(final_url)))
+        or (text_ok and bool(final_url) and shot_ok)
+    )
+    return {
+        "verified": verified,
+        "http_status": http_status,
+        "title": title,
+        "h1": h1,
+        "final_url": final_url,
+        "has_screenshot": shot_ok,
+        "lookup_verify": verify,
+    }
+
+
 def evaluate_lookup_artifacts(
     *,
     goal: str = "",
     facts: Optional[Dict[str, Any]] = None,
     ids: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """返回业务产物视图：工具 ok 不进入本结构的 completed。"""
+    """返回业务产物视图：工具 ok 不进入本结构的 completed。
+
+    complete = 前台 URL 已匹配目标 url_key 且页面已核验（HTTP/TITLE/H1/截图）。
+    candidate_ready = 仅有可信前台 URL（可引导核验，不得单独标任务 completed）。
+    """
     facts = dict(facts or {})
     ids = dict(ids or {})
     lookup = is_product_frontend_lookup_goal(goal, facts)
@@ -869,7 +927,12 @@ def evaluate_lookup_artifacts(
         # 有前台 URL 但无法证明与目标 url_key 相关 → 不算完成
         frontend_ok = frontend_ok and (target_key.lower() in frontend_url.lower())
         matched_ok = frontend_ok
-    complete = (not lookup) or (frontend_ok and (matched_ok or not target_key))
+    candidate_ready = bool(
+        lookup and frontend_ok and (matched_ok or not target_key)
+    )
+    page = lookup_page_verification(facts)
+    page_verified = bool(page.get("verified")) if lookup else True
+    complete = (not lookup) or (candidate_ready and page_verified)
     return {
         "lookup_goal": lookup,
         "target_url_key": target_key,
@@ -877,20 +940,26 @@ def evaluate_lookup_artifacts(
         "frontend_url": frontend_url,
         "frontend_ok": frontend_ok,
         "matched_ok": matched_ok or (frontend_ok and not target_key),
+        "candidate_ready": candidate_ready,
+        "page_verified": page_verified,
+        "lookup_verify": page.get("lookup_verify") or {},
         "complete": complete,
         "status": (
             "complete"
             if complete and lookup
-            else ("partial" if (frontend_url or matched) else "missing")
+            else (
+                "candidate_ready"
+                if candidate_ready
+                else ("partial" if (frontend_url or matched) else "missing")
+            )
         ),
     }
 
 
 def force_complete_lookup_delivery(task, frontend_url: str = "") -> Dict[str, Any]:
-    """查前站已有可信前台 URL 时强制收口：写产物、抬业务步、标 completed。
+    """查前站强制收口：必须有页面核验证据，并同步业务检查点账本。
 
-    用于 soft_reject 空转 / report_task_blocked(degraded_draft) 之前把答案落盘，
-    避免「URL 已在手却降级人工」。
+    仅有候选 URL、无 HTTP/TITLE/H1/截图 → 标记 candidate_ready，禁止 completed（防 biz=0/1）。
     """
     if task is None:
         return {"ok": False, "reason": "no_task"}
@@ -910,27 +979,94 @@ def force_complete_lookup_delivery(task, frontend_url: str = "") -> Dict[str, An
     facts["frontend_url"] = url
     facts["product_url"] = url
     facts["proposed_storefront_url"] = url
+    facts["lookup_candidate_ready"] = True
+    facts["lookup_phase"] = "verify_candidate"
     if key:
         facts["matched_url_key"] = key
+
+    arts = evaluate_lookup_artifacts(goal=goal, facts=facts)
+    page = lookup_page_verification(facts)
+    if not arts.get("page_verified"):
+        facts["business_artifacts"] = {
+            "frontend_url": url,
+            "target_url_key": key,
+            "matched_product": {"url_key": key} if key else {},
+            "status": "candidate_ready",
+            "note": "候选前台 URL 已具备，须核验 HTTP/TITLE/H1/截图后才能 completed",
+        }
+        try:
+            type(task).objects.filter(pk=task.pk).update(facts=facts)
+            task.facts = facts
+        except Exception:
+            task.facts = facts
+        return {
+            "ok": False,
+            "reason": "lookup_unverified",
+            "candidate_ready": True,
+            "frontend_url": url,
+            "target_url_key": key,
+            "lookup_verify": page.get("lookup_verify") or {},
+            "message": (
+                f"前台候选已入账：{url}。请单次 goto 该 URL（timeout≤25000，"
+                "domcontentloaded），console.log HTTP/TITLE/H1/SCREENSHOT 后再交付；"
+                "禁止再枚举主机/首页；未核验不得 completed。"
+            ),
+            "recovery": (
+                f"const u={url!r}; const r=await page.goto(u,"
+                "{waitUntil:'domcontentloaded',timeout:25000});"
+                "console.log('HTTP:',r&&r.status());"
+                "console.log('FINAL_URL:',page.url());"
+                "console.log('TITLE:',await page.title());"
+            ),
+        }
+
     facts["business_artifacts"] = {
         "frontend_url": url,
         "target_url_key": key,
         "matched_product": {"url_key": key} if key else {},
         "status": "complete",
-        "note": "lookup force deliver：已有可信前台 URL，禁止再 degraded_draft",
+        "note": "lookup force deliver：前台 URL 已核验，禁止再 degraded_draft",
     }
     facts.pop("unique_blocker", None)
     facts.pop("halt_agent_loop", None)
     facts.pop("halt_agent_loop_reason", None)
     facts["lookup_force_delivered"] = True
+    facts["lookup_page_verified"] = True
+    facts["lookup_phase"] = "delivered"
     facts["last_final_report"] = (
         f"前台地址：{url}"
         + (f"（url_key={key}）" if key else "")
     )[:4000]
+
+    # 同步业务检查点账本，避免 status=completed 而 UI 仍 biz=0/1
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            sync_structured_results,
+            update_checkpoint_evidence,
+        )
+
+        for sid in ("verify_deliver", "deliver", "check_executable", "fetch_conditions"):
+            facts = update_checkpoint_evidence(
+                facts,
+                stage_id=sid,
+                status="passed",
+                evidence={
+                    "frontend_url": url,
+                    "target_url_key": key,
+                    "lookup_verify": page.get("lookup_verify") or {},
+                    "summary": f"lookup verified: {url}",
+                },
+                reason="lookup_force_deliver",
+            )
+        facts = sync_structured_results(facts, op_kind="lookup_force_deliver")
+    except Exception:
+        pass
+
     budget = dict(getattr(task, "budget", None) or {})
     expected = int(budget.get("expected_business_steps") or 0)
     if expected <= 0:
-        expected = max(1, len(list(getattr(task, "stage_plan", None) or [])) or 1)
+        # 查前站业务步以 verify_deliver 为准，至少 1
+        expected = 1
         budget["expected_business_steps"] = expected
     budget["completed_business_steps"] = expected
     completed_ids = set(facts.get("completed_stage_ids") or [])
@@ -938,8 +1074,19 @@ def force_complete_lookup_delivery(task, frontend_url: str = "") -> Dict[str, An
         sid = str((st or {}).get("stage_id") or "").strip()
         if sid:
             completed_ids.add(sid)
+    completed_ids.add("verify_deliver")
     if completed_ids:
         facts["completed_stage_ids"] = sorted(completed_ids)
+    # 结构化展示与 budget 对齐
+    struct = dict(facts.get("structured_results") or {})
+    struct["checkpoint_passed"] = max(
+        int(struct.get("checkpoint_passed") or 0), expected
+    )
+    struct["checkpoint_total"] = max(
+        int(struct.get("checkpoint_total") or 0), expected
+    )
+    struct["checkpoint_all_passed"] = True
+    facts["structured_results"] = struct
     try:
         from django.utils import timezone as _tz
 
@@ -951,6 +1098,7 @@ def force_complete_lookup_delivery(task, frontend_url: str = "") -> Dict[str, An
                 "ok": True,
                 "root_cause": "",
                 "lookup_force_delivered": True,
+                "lookup_page_verified": True,
                 "frontend_url": url,
             },
             updated_at=_tz.now(),
@@ -1052,14 +1200,28 @@ def shortest_path_hint_for_goal(goal: str = "", facts: Optional[Dict[str, Any]] 
         return ""
     key = extract_target_url_key(goal, facts) or "(目标 url_key)"
     candidate = propose_storefront_candidate(goal, facts)
-    cand_line = (
-        f"2. 已有候选则单次打开：`{candidate}`，console.log FINAL_URL/TITLE/HTTP。\n"
-        if candidate
-        else (
-            "2. 知识库检索「销售站 / -web.local.bomiv.com / 站点归属」，"
-            "得到一个 `{{site}}-{{branch}}-web.local.bomiv.com` 后拼 "
-            f"`https://{{site}}-{{branch}}-web.../{key}` 单次打开核验。\n"
+    arts = evaluate_lookup_artifacts(goal=goal, facts=facts)
+    if arts.get("complete"):
+        url = arts.get("frontend_url") or candidate
+        return (
+            "# 最短路径（查询商品前台地址）— 已核验，立即交付\n"
+            f"前台地址已核验：`{url}`。禁止再 knowledge_search / 枚举主机 / 开首页；"
+            "直接向用户交付该 URL 并结束。"
         )
+    if arts.get("candidate_ready") or candidate:
+        url = arts.get("frontend_url") or candidate
+        return (
+            "# 最短路径（查询商品前台地址）— 候选已入账，只做核验\n"
+            f"1. 禁止再 knowledge_search / 多主机枚举 / 打开站点首页。\n"
+            f"2. 仅单次打开：`{url}`；timeout≤25000，waitUntil=domcontentloaded。\n"
+            "3. 必须 console.log：HTTP / FINAL_URL / TITLE / H1 / SCREENSHOT 路径。\n"
+            "4. 核验成功后交付该 URL；断言 ok 但无上述证据不算完成；biz 未齐禁止 completed。\n"
+            f"url_key={key}。"
+        )
+    cand_line = (
+        "2. 知识库检索「销售站 / -web.local.bomiv.com / 站点归属」一次即可，"
+        "得到一个 `{{site}}-{{branch}}-web.local.bomiv.com` 后拼 "
+        f"`https://{{site}}-{{branch}}-web.../{key}` 单次打开核验。\n"
     )
     return (
         "# 最短路径（查询商品前台地址）\n"
@@ -1067,7 +1229,9 @@ def shortest_path_hint_for_goal(goal: str = "", facts: Optional[Dict[str, Any]] 
         f"url_key={key}。\n"
         f"{cand_line}"
         "3. 禁止：/_site_admin、goods.php、left.php、sites=[] for 循环枚举多主机、login、test1-web。\n"
-        "4. 只允许单次 page.goto 打开一个 `{{site}}-{{branch}}-web.local.bomiv.com/{{url_key}}`。\n"
-        "5. 交付物=含目标 url_key 的非后台前台 URL；脚本 ok=True / 打开后台都不算完成。\n"
-        "6. 无新证据时停止重复 knowledge_search，说明缺哪个销售站 -web 域名。"
+        "4. 只允许单次 page.goto（timeout≤25000, domcontentloaded）打开一个 "
+        "`{{site}}-{{branch}}-web.local.bomiv.com/{{url_key}}`。\n"
+        "5. 交付物=含目标 url_key 的非后台前台 URL + HTTP/TITLE/H1/截图证据；"
+        "脚本 ok=True / 仅有候选 URL / 打开后台都不算 completed。\n"
+        "6. 无新证据时停止重复 knowledge_search；同一步勿并行两次 knowledge_search。"
     )
