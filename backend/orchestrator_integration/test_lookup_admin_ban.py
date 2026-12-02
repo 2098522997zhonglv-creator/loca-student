@@ -502,6 +502,90 @@ class LookupAdminBanTests(SimpleTestCase):
         self.assertFalse(out.get("ok"), out)
         self.assertEqual(out.get("blocker_code"), "lookup_mapping_required")
 
+    def test_preflight_blocks_context_request_get_after_complete(self):
+        """产物已 complete 时仍拦截 context.request.get 多主机探测。"""
+        from orchestrator_integration.execution_loop_control import (
+            preflight_stage_capabilities,
+        )
+        from orchestrator_integration.goal_artifacts import (
+            command_enumerates_storefronts,
+        )
+
+        key = (
+            "Personalized-Oil-Painting-Style-Photo-Rechargeable-Dimmable-"
+            "Touch-Control-LED-Night-Light-with-Name-and-Year-Engagement-"
+            "Wedding-Gift-for-Couple"
+        )
+        cmd = (
+            f"const key = '{key}';\n"
+            "const hosts = [\n"
+            "  'custom-test-svg-cut-1110-web.local.bomiv.com',\n"
+            "  'foreverygift-test-svg-cut-1110-web.local.bomiv.com',\n"
+            "  'doldols-test-svg-cut-1110-web.local.bomiv.com',\n"
+            "  'getnamenecklace-test-svg-cut-1110-web.local.bomiv.com'\n"
+            "];\n"
+            "for (const h of hosts) {\n"
+            "  await context.request.get('https://' + h + '/', { timeout: 20000 });\n"
+            "  await context.request.get('https://' + h + '/' + key, { timeout: 20000 });\n"
+            "}\n"
+        )
+        info = command_enumerates_storefronts(cmd, goal=self._goal())
+        self.assertTrue(info.get("enumerating"), info)
+
+        class T:
+            pk = 11
+            goal = self._goal()
+            current_stage = "verify_deliver"
+            auth_scope = {"readonly_verify": True, "allow_actions": ["navigate"]}
+            facts = {
+                "goal": self._goal(),
+                "readonly_verify": True,
+                # 模拟假 custom 页已入账 → arts.complete=True 的旧绕过路径
+                "frontend_url": (
+                    f"https://custom-test-svg-cut-1110-web.local.bomiv.com/{key}"
+                ),
+                "matched_url_key": key,
+            }
+
+        out = preflight_stage_capabilities(
+            T(),
+            stage_id="verify_deliver",
+            skill_name="playwright-skill",
+            command=cmd,
+        )
+        self.assertFalse(out.get("ok"), out)
+        self.assertEqual(out.get("blocker_code"), "lookup_mapping_required")
+
+    def test_propose_candidate_prefers_brand_over_custom(self):
+        from orchestrator_integration.goal_artifacts import (
+            is_plausible_sales_web_host,
+            propose_storefront_candidate,
+        )
+
+        self.assertFalse(
+            is_plausible_sales_web_host(
+                "custom-test-svg-cut-1110-web.local.bomiv.com",
+                "test-svg-cut-1110",
+            )
+        )
+        facts = {
+            "goal": self._goal(),
+            "discovery_evidence": {
+                "storefront_web_hosts": [
+                    "custom-test-svg-cut-1110-web.local.bomiv.com",
+                    "foreverygift-test-svg-cut-1110-web.local.bomiv.com",
+                    "doldols-test-svg-cut-1110-web.local.bomiv.com",
+                ]
+            },
+            "kb_context": (
+                "销售站 custom-test-svg-cut-1110-web.local.bomiv.com "
+                "foreverygift-test-svg-cut-1110-web.local.bomiv.com"
+            ),
+        }
+        cand = propose_storefront_candidate(self._goal(), facts)
+        self.assertIn("foreverygift-test-svg-cut-1110-web.local.bomiv.com/", cand)
+        self.assertNotIn("custom-test-svg-cut", cand)
+
     def test_shortest_path_bans_admin(self):
         from orchestrator_integration.goal_artifacts import shortest_path_hint_for_goal
 

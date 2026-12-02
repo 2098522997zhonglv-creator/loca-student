@@ -108,7 +108,7 @@ def extract_branch_token(goal: str = "", facts: Optional[Dict[str, Any]] = None)
 _NON_STOREFRONT_FIRST = frozenset(
     {"mc", "sale", "admin", "backend", "cms", "api", "ops", "manage"}
 )
-# 协议/占位词：禁止拼成 https-*-web / site-*-web 假候选
+# 协议/占位词：禁止拼成 https-*-web / site-*-web / custom-*-web 假候选
 _INVALID_SITE_TOKENS = frozenset(
     {
         "http",
@@ -129,7 +129,26 @@ _INVALID_SITE_TOKENS = frozenset(
         "example",
         "test1",
         "placeholder",
+        # 泛化/占位销售站缩写：不是真实前台品牌站
+        "custom",
+        "feature",
+        "demo",
+        "sample",
+        "temp",
+        "tmp",
+        "default",
+        "test",
+        "dev",
+        "staging",
     }
+)
+_PREFERRED_SALES_SITES = (
+    "foreverygift",
+    "doldols",
+    "insgifts",
+    "getnamenecklace",
+    "bycute",
+    "bekomme",
 )
 
 
@@ -403,7 +422,8 @@ def command_enumerates_storefronts(
                 ):
                     hosts.add(net)
     _NAV_RE = (
-        r"(?:page\.goto|location\.href\s*=|page\.request\.get|request\.get\s*\()"
+        r"(?:page\.goto|location\.href\s*=|"
+        r"(?:page|context)\.request\.get|request\.get\s*\()"
     )
     for_loop = bool(
         re.search(rf"(?is)for\s*\([^)]+\)\s*\{{[^}}]{{0,1200}}{_NAV_RE}", cmd)
@@ -545,16 +565,28 @@ def extract_sales_site_names(text: str = "") -> list:
         seen.add(low)
         out.append(low)
     # 口语里点名的站点（与分支并列出现时）
-    for lit in re.findall(
-        r"(?i)\b(foreverygift|doldols|insgifts|getnamenecklace|bycute|bekomme)\b",
-        bag,
-    ):
+    pref = "|".join(_PREFERRED_SALES_SITES)
+    for lit in re.findall(rf"(?i)\b({pref})\b", bag):
         low = lit.lower()
         if low in seen:
             continue
         seen.add(low)
         out.append(low)
     return out
+
+
+def _sales_site_rank_key(host: str = "") -> tuple:
+    """优选真实品牌站；custom/https 等已在 plausibility 淘汰。"""
+    hl = normalize_bomiv_host(host)
+    head = hl.split(".")[0]
+    if head.endswith("-web"):
+        head = head[: -len("-web")]
+    first = head.split("-")[0] if head else ""
+    try:
+        pref_i = _PREFERRED_SALES_SITES.index(first)
+    except ValueError:
+        pref_i = len(_PREFERRED_SALES_SITES)
+    return (pref_i, hl)
 
 
 def propose_storefront_candidate(
@@ -573,7 +605,12 @@ def propose_storefront_candidate(
         return ""
     existing = pick_frontend_url({}, facts)
     if existing and key.lower() in existing.lower() and not is_admin_url(existing):
-        return existing
+        try:
+            host = normalize_bomiv_host(urlparse(existing).netloc or "")
+            if is_plausible_sales_web_host(host, ""):
+                return existing
+        except Exception:
+            pass
     disc = facts.get("discovery_evidence") if isinstance(facts.get("discovery_evidence"), dict) else {}
     bag = "\n".join(
         [
@@ -591,6 +628,11 @@ def propose_storefront_candidate(
     branch = extract_branch_token(goal, facts)
     branch_core = _branch_core(branch) or extract_js_branch_literal(command, goal, facts)
     web_hosts = extract_storefront_web_hosts(bag)
+    # discovery 里已入账的主机优先纳入（可能尚未出现在 bag 原文）
+    for h in disc.get("storefront_web_hosts") or []:
+        hl = normalize_bomiv_host(str(h))
+        if hl and hl not in web_hosts:
+            web_hosts.append(hl)
     ranked = [h for h in web_hosts if is_plausible_sales_web_host(h, branch_core)]
     if not ranked:
         # 分支未知时仍要过滤过短主机；分支已知但无命中时不要回退到 test1-web
@@ -602,6 +644,7 @@ def propose_storefront_candidate(
                 if branch_core in h.lower()
             ]
     if ranked:
+        ranked = sorted(ranked, key=_sales_site_rank_key)
         return f"https://{ranked[0]}/{key}"
     # 脚本/知识库已给出站点缩写 + 分支：拼「单站」候选（禁止 mc-/sale-/https）
     sites = [
@@ -611,6 +654,15 @@ def propose_storefront_candidate(
         )
         if is_valid_sales_site_token(s)
     ]
+    # 优选品牌站缩写
+    sites = sorted(
+        sites,
+        key=lambda s: (
+            _PREFERRED_SALES_SITES.index(s)
+            if s in _PREFERRED_SALES_SITES
+            else len(_PREFERRED_SALES_SITES)
+        ),
+    )
     if sites and branch_core:
         host = f"{sites[0]}-{branch_core}-web.local.bomiv.com"
         if is_plausible_sales_web_host(host, branch_core):
@@ -662,8 +714,13 @@ def command_has_justified_storefront_goto(
     if (
         len(expanded) == 1
         and key in cmd.lower()
-        and re.search(r"(?i)page\.goto\s*\(|location\.href\s*=", cmd)
+        and re.search(
+            r"(?i)page\.goto\s*\(|location\.href\s*=|"
+            r"(?:page|context)\.request\.get|request\.get\s*\(",
+            cmd,
+        )
         and not is_non_storefront_host(expanded[0])
+        and is_plausible_sales_web_host(expanded[0], "")
     ):
         return True
     return False
@@ -698,8 +755,20 @@ def pick_frontend_url(ids: Optional[Dict[str, Any]] = None, facts: Optional[Dict
     ]
     for raw in candidates:
         url = str(raw or "").strip()
-        if url.startswith("http") and not is_admin_url(url):
-            return url
+        if not url.startswith("http") or is_admin_url(url):
+            continue
+        try:
+            host = normalize_bomiv_host(urlparse(url).netloc or "")
+        except Exception:
+            host = ""
+        # 非 bomiv 前台仍可保留；bomiv -web 必须是可信销售站
+        if host.endswith("-web.local.bomiv.com") and not is_plausible_sales_web_host(
+            host, ""
+        ):
+            continue
+        if is_non_storefront_host(host):
+            continue
+        return url
     return ""
 
 
