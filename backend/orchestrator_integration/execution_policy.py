@@ -280,8 +280,15 @@ def evaluate_browser_checkpoints(
             )
         )
         and not re.search(r"preview\s*not\s*refresh|预览.*未|未刷新", text, re.I),
+        # 仅「查找到加购按钮 / ADD_TO_CART_FOUND」不算加购动作证据
         "has_cart_evidence": bool(
-            re.search(r"cart_id|cart_item|/cart/|加入购物车|add\s*to\s*cart", text, re.I)
+            re.search(
+                r"cart_id\s*[:=]|cart_item_id\s*[:=]|/cart/|"
+                r"加入购物车成功|已加入购物车|"
+                r"add\s*to\s*cart\s*(ok|success|succeeded|成功)",
+                text,
+                re.I,
+            )
         ),
         "has_typed_identifier": bool(typed),
         "has_product_link_evidence": bool(
@@ -1181,14 +1188,66 @@ def evaluate_post_condition(
                     # 有结构化失败信号但未见写入尝试：勿冒充「写入路径」结论
                     reasons.append("工具返回失败且未产生可确认的写入草稿")
     elif playbook_id == "browser_act":
-        browser = evaluate_browser_checkpoints(joined, auth_scope=auth_scope)
-        extra["browser_checks"] = browser.get("checks")
-        if not browser.get("ok", True):
-            ok = False
-            reasons.extend(browser.get("reasons") or [])
-        elif not joined.strip():
-            ok = False
-            reasons.append("浏览器任务无工具结果可用于断言")
+        # 查商品前台地址：按 lookup 业务产物验收，禁止套用加购/上传检查点
+        lookup_handled = False
+        try:
+            from orchestrator_integration.goal_artifacts import (
+                evaluate_lookup_artifacts,
+                is_product_frontend_lookup_goal,
+            )
+
+            fx_b = dict(facts or {})
+            goal_b = str(
+                fx_b.get("goal")
+                or ((fx_b.get("task_plan") or {}).get("goal") if isinstance(fx_b.get("task_plan"), dict) else "")
+                or ""
+            )
+            if is_product_frontend_lookup_goal(goal_b, fx_b):
+                lookup_handled = True
+                # 从本轮工具输出补入 frontend_url（若 facts 尚未吸收）
+                try:
+                    from orchestrator_integration.execute_flow_guard import (
+                        absorb_discovery_into_facts,
+                    )
+
+                    fx_b = absorb_discovery_into_facts(
+                        fx_b,
+                        joined,
+                        skill_name="playwright-skill",
+                        command="browser_act_postcondition",
+                        tool_succeeded=True,
+                    )
+                except Exception:
+                    pass
+                arts = evaluate_lookup_artifacts(
+                    goal=goal_b, facts=fx_b, ids=dict(fx_b.get("execution_ids") or {})
+                )
+                extra["lookup_artifacts"] = {
+                    "frontend_url": arts.get("frontend_url") or "",
+                    "target_url_key": arts.get("target_url_key") or "",
+                    "status": arts.get("status") or "missing",
+                    "complete": bool(arts.get("complete")),
+                }
+                if arts.get("complete"):
+                    ok = True
+                    # 清除可能由历史失败文案带入的否决，由 lookup 口径主导
+                else:
+                    ok = False
+                    reasons.append(
+                        "查前台地址未完成：须匹配目标 url_key 的非后台前台 URL"
+                        f"（当前 status={arts.get('status') or 'missing'}）"
+                    )
+        except Exception:
+            lookup_handled = False
+        if not lookup_handled:
+            browser = evaluate_browser_checkpoints(joined, auth_scope=auth_scope)
+            extra["browser_checks"] = browser.get("checks")
+            if not browser.get("ok", True):
+                ok = False
+                reasons.extend(browser.get("reasons") or [])
+            elif not joined.strip():
+                ok = False
+                reasons.append("浏览器任务无工具结果可用于断言")
 
     delivery = evaluate_delivery_evidence(
         tool_results=tool_results,
@@ -1277,6 +1336,16 @@ def evaluate_post_condition(
                 reasons.append(cross)
     except Exception:
         pass
+
+    # 查前台地址已完成：不得被加购/上传类交付门禁再次否决
+    la = extra.get("lookup_artifacts") if isinstance(extra.get("lookup_artifacts"), dict) else {}
+    if la.get("complete") and not had_unconfirmed_write:
+        ok = True
+        reasons = [
+            r
+            for r in reasons
+            if "未确认写入" in str(r) or "越权" in str(r)
+        ]
 
     return {
         "ok": ok,
