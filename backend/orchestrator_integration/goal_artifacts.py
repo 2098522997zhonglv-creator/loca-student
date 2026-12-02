@@ -575,7 +575,7 @@ def extract_sales_site_names(text: str = "") -> list:
     return out
 
 
-def _sales_site_rank_key(host: str = "") -> tuple:
+def sales_site_rank_key(host: str = "") -> tuple:
     """优选真实品牌站；custom/https 等已在 plausibility 淘汰。"""
     hl = normalize_bomiv_host(host)
     head = hl.split(".")[0]
@@ -644,7 +644,7 @@ def propose_storefront_candidate(
                 if branch_core in h.lower()
             ]
     if ranked:
-        ranked = sorted(ranked, key=_sales_site_rank_key)
+        ranked = sorted(ranked, key=sales_site_rank_key)
         return f"https://{ranked[0]}/{key}"
     # 脚本/知识库已给出站点缩写 + 分支：拼「单站」候选（禁止 mc-/sale-/https）
     sites = [
@@ -679,6 +679,49 @@ def propose_storefront_candidate(
     return ""
 
 
+def _lookup_storefront_url_ok(url: str = "") -> bool:
+    """查前站目标 URL：非后台，且 bomiv -web 必须是可信销售站（拒 custom-/https-）。"""
+    u = str(url or "").strip()
+    if not u.startswith("http") or is_admin_url(u):
+        return False
+    host = normalize_bomiv_host(urlparse(u).netloc or "")
+    if not host or is_non_storefront_host(host):
+        return False
+    if host.endswith("-web.local.bomiv.com"):
+        return is_plausible_sales_web_host(host, "")
+    return True
+
+
+def command_targets_implausible_storefront(command: str = "") -> list:
+    """脚本中出现的假销售站 -web 主机（custom-/https-/test1- 等）。"""
+    cmd = command or ""
+    bad: list = []
+    seen = set()
+    for raw in re.findall(
+        r"(?i)\b([a-z0-9._-]+-web\.local\.bomiv\.com)\b", cmd
+    ):
+        hl = normalize_bomiv_host(raw)
+        if not hl or hl in seen:
+            continue
+        seen.add(hl)
+        if not is_plausible_sales_web_host(hl, ""):
+            bad.append(hl)
+    for u in re.findall(r"https?://[^\s'\"\\)`]+", cmd):
+        try:
+            hl = normalize_bomiv_host(urlparse(u).netloc or "")
+        except Exception:
+            continue
+        if (
+            hl
+            and hl not in seen
+            and hl.endswith("-web.local.bomiv.com")
+            and not is_plausible_sales_web_host(hl, "")
+        ):
+            seen.add(hl)
+            bad.append(hl)
+    return bad[:8]
+
+
 def command_has_justified_storefront_goto(
     command: str = "", *, goal: str = "", facts: Optional[Dict[str, Any]] = None
 ) -> bool:
@@ -686,6 +729,7 @@ def command_has_justified_storefront_goto(
 
     支持完整 URL、``'https://site-branch-web.../' + key`` 拼接，
     以及「单站」模板 ``https://${site}-${branch}-web.../${key}``（多站 for 循环不算）。
+    custom-/https- 等假 -web 即便带 url_key 也不算有依据。
     """
     key = extract_target_url_key(goal, facts).lower()
     if not key:
@@ -696,16 +740,10 @@ def command_has_justified_storefront_goto(
         return False
     urls = re.findall(r"https?://[^\s'\"\\)]+", cmd)
     for u in urls:
-        if is_admin_url(u):
-            continue
-        if key in u.lower():
+        if key in u.lower() and _lookup_storefront_url_ok(u):
             return True
     for u in _reconstruct_concat_storefront_urls(cmd, key):
-        if is_admin_url(u):
-            continue
-        if key in u.lower() and not is_non_storefront_host(
-            (urlparse(u).netloc or "")
-        ):
+        if key in u.lower() and _lookup_storefront_url_ok(u):
             return True
     # 单站模板：sites 仅 1 个或站点字面量 + branch + key + goto
     expanded = enum.get("expanded") or expand_template_storefront_hosts(
@@ -719,7 +757,6 @@ def command_has_justified_storefront_goto(
             r"(?:page|context)\.request\.get|request\.get\s*\(",
             cmd,
         )
-        and not is_non_storefront_host(expanded[0])
         and is_plausible_sales_web_host(expanded[0], "")
     ):
         return True

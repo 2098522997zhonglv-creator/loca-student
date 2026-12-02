@@ -586,6 +586,58 @@ class LookupAdminBanTests(SimpleTestCase):
         self.assertIn("foreverygift-test-svg-cut-1110-web.local.bomiv.com/", cand)
         self.assertNotIn("custom-test-svg-cut", cand)
 
+    def test_preflight_blocks_custom_web_goto_even_with_url_key(self):
+        from orchestrator_integration.execution_loop_control import (
+            preflight_stage_capabilities,
+        )
+        from orchestrator_integration.goal_artifacts import (
+            command_has_justified_storefront_goto,
+        )
+
+        key = (
+            "Personalized-Oil-Painting-Style-Photo-Rechargeable-Dimmable-"
+            "Touch-Control-LED-Night-Light-with-Name-and-Year-Engagement-"
+            "Wedding-Gift-for-Couple"
+        )
+        cmd = (
+            f"const KEY = '{key}';\n"
+            "const url = 'https://custom-test-svg-cut-1110-web.local.bomiv.com/' + KEY;\n"
+            "await page.goto(url, { waitUntil: 'domcontentloaded' });\n"
+        )
+        self.assertFalse(
+            command_has_justified_storefront_goto(
+                cmd, goal=self._goal(), facts={"goal": self._goal()}
+            )
+        )
+
+        class T:
+            pk = 12
+            goal = self._goal()
+            current_stage = "check_executable"
+            auth_scope = {"readonly_verify": True, "allow_actions": ["navigate"]}
+            facts = {
+                "goal": self._goal(),
+                "readonly_verify": True,
+                "discovery_evidence": {
+                    "storefront_web_hosts": [
+                        "custom-test-svg-cut-1110-web.local.bomiv.com",
+                        "foreverygift-test-svg-cut-1110-web.local.bomiv.com",
+                    ]
+                },
+            }
+
+        out = preflight_stage_capabilities(
+            T(),
+            stage_id="check_executable",
+            skill_name="playwright-skill",
+            command=cmd,
+        )
+        self.assertFalse(out.get("ok"), out)
+        self.assertEqual(out.get("blocker_code"), "lookup_mapping_required")
+        recovery = str(out.get("recovery") or "")
+        self.assertIn("foreverygift-test-svg-cut-1110-web", recovery)
+        self.assertNotIn("custom-test-svg-cut-1110-web", recovery)
+
     def test_shortest_path_bans_admin(self):
         from orchestrator_integration.goal_artifacts import shortest_path_hint_for_goal
 

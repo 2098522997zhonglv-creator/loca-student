@@ -556,6 +556,7 @@ def create_knowledge_tool(
                                 is_plausible_sales_web_host,
                                 is_product_frontend_lookup_goal,
                                 propose_storefront_candidate,
+                                sales_site_rank_key,
                             )
 
                             goal_txt = str(
@@ -578,15 +579,19 @@ def create_knowledge_tool(
                                         disc.get("storefront_web_hosts") or []
                                     )
                                 ]
-                                plausible = [
-                                    h
-                                    for h in hosts
-                                    if is_plausible_sales_web_host(h, branch)
-                                    or is_plausible_sales_web_host(h, "")
-                                ]
+                                plausible = sorted(
+                                    [
+                                        h
+                                        for h in hosts
+                                        if is_plausible_sales_web_host(h, branch)
+                                        or is_plausible_sales_web_host(h, "")
+                                    ],
+                                    key=sales_site_rank_key,
+                                )
                                 kb_n = int(
                                     facts.get("lookup_kb_search_count") or 0
                                 )
+                                # 仅有 custom-/https- 假主机时不跳过，继续检索品牌站
                                 if plausible and kb_n >= 1:
                                     cand = propose_storefront_candidate(
                                         goal_txt, facts
