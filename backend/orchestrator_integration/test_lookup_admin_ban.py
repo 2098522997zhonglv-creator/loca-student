@@ -36,6 +36,99 @@ class LookupAdminBanTests(SimpleTestCase):
         self.assertNotIn("_site_admin", url2)
         self.assertNotIn("mc-test-svg-cut-1110-web", url2)
 
+    def test_propose_candidate_rejects_short_test1_web(self):
+        from orchestrator_integration.goal_artifacts import (
+            merge_kb_storefront_into_facts,
+            propose_storefront_candidate,
+        )
+
+        self.assertEqual(
+            propose_storefront_candidate(
+                self._goal(),
+                {
+                    "goal": self._goal(),
+                    "kb_context": "只有 test1-web.local.bomiv.com",
+                },
+            ),
+            "",
+        )
+        facts = {
+            "goal": self._goal(),
+            "kb_context": (
+                "杂项 test1-web.local.bomiv.com 以及 "
+                "foreverygift-test-svg-cut-1110-web.local.bomiv.com"
+            ),
+        }
+        url = propose_storefront_candidate(self._goal(), facts)
+        self.assertIn("foreverygift-test-svg-cut-1110-web.local.bomiv.com/", url)
+        self.assertNotIn("test1-web.local.bomiv.com", url)
+
+        merged = merge_kb_storefront_into_facts(
+            {"goal": self._goal()},
+            "销售站 foreverygift-test-svg-cut-1110-web.local.bomiv.com 可用",
+        )
+        hosts = (merged.get("discovery_evidence") or {}).get(
+            "storefront_web_hosts"
+        ) or []
+        self.assertIn(
+            "foreverygift-test-svg-cut-1110-web.local.bomiv.com", hosts
+        )
+
+    def test_concat_key_goto_is_justified(self):
+        from orchestrator_integration.goal_artifacts import (
+            command_has_justified_storefront_goto,
+        )
+
+        key = (
+            "Personalized-Oil-Painting-Style-Photo-Rechargeable-Dimmable-"
+            "Touch-Control-LED-Night-Light-with-Name-and-Year-Engagement-"
+            "Wedding-Gift-for-Couple"
+        )
+        cmd = (
+            f"const key='{key}';\n"
+            "const url='https://foreverygift-test-svg-cut-1110-web.local.bomiv.com/'+key;\n"
+            "await page.goto(url,{waitUntil:'domcontentloaded'});\n"
+            "console.log('FINAL_URL:', page.url());"
+        )
+        self.assertTrue(
+            command_has_justified_storefront_goto(
+                cmd, goal=self._goal(), facts={"goal": self._goal()}
+            )
+        )
+
+    def test_preflight_allows_concat_storefront_goto(self):
+        from orchestrator_integration.execution_loop_control import (
+            preflight_stage_capabilities,
+        )
+
+        key = (
+            "Personalized-Oil-Painting-Style-Photo-Rechargeable-Dimmable-"
+            "Touch-Control-LED-Night-Light-with-Name-and-Year-Engagement-"
+            "Wedding-Gift-for-Couple"
+        )
+
+        class T:
+            pk = 4
+            goal = self._goal()
+            current_stage = "check_executable"
+            auth_scope = {"readonly_verify": True, "allow_actions": ["navigate"]}
+            facts = {"goal": self._goal(), "readonly_verify": True}
+
+        cmd = (
+            f"const key='{key}';\n"
+            "const url='https://foreverygift-test-svg-cut-1110-web.local.bomiv.com/'+key;\n"
+            "let resp; try{ resp=await page.goto(url,{waitUntil:'domcontentloaded'}); }"
+            "catch(e){ console.log(e); }\n"
+            "console.log('FINAL_URL:', page.url());"
+        )
+        out = preflight_stage_capabilities(
+            T(),
+            stage_id="check_executable",
+            skill_name="playwright-skill",
+            command=cmd,
+        )
+        self.assertTrue(out.get("ok"), out)
+
     def test_count_enumerated_hosts_from_array_literal(self):
         from orchestrator_integration.goal_artifacts import count_enumerated_hosts
 

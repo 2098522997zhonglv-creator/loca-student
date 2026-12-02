@@ -2375,6 +2375,17 @@ def absorb_discovery_into_facts(
         disc["kb_hits"] = hits[-10:]
         if op_id:
             disc["kb_operation_id"] = op_id
+        # 查前站：把命中文本中的销售站 -web 主机入账，避免候选拼装空转
+        try:
+            from orchestrator_integration.goal_artifacts import (
+                merge_kb_storefront_into_facts,
+            )
+
+            merged = merge_kb_storefront_into_facts(out, blob)
+            out.update(merged)
+            disc = dict(out.get("discovery_evidence") or disc)
+        except Exception:
+            pass
         out = update_checkpoint_evidence(
             out,
             stage_id=stage_id or "kb_rules",
