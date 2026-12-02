@@ -85,6 +85,111 @@ class LookupAdminBanTests(SimpleTestCase):
         sig2 = evidence_progress_signature(merged)
         self.assertNotEqual(sig1, sig2)
 
+    def test_reject_https_as_site_and_underscore_host_enum(self):
+        from orchestrator_integration.execution_loop_control import (
+            preflight_stage_capabilities,
+        )
+        from orchestrator_integration.goal_artifacts import (
+            command_enumerates_storefronts,
+            is_plausible_sales_web_host,
+            propose_storefront_candidate,
+        )
+
+        self.assertFalse(
+            is_plausible_sales_web_host(
+                "https-test-svg-cut-1110-web.local.bomiv.com",
+                "test-svg-cut-1110",
+            )
+        )
+        bad_facts = {
+            "goal": self._goal(),
+            "discovery_evidence": {
+                "storefront_web_hosts": [
+                    "https-test-svg-cut-1110-web.local.bomiv.com",
+                    "foreverygift-test-svg-cut-1110-web.local.bomiv.com",
+                ]
+            },
+            "kb_context": "销售站: https WEB_SIGN=https",
+        }
+        cand = propose_storefront_candidate(self._goal(), bad_facts)
+        self.assertIn("foreverygift-test-svg-cut-1110-web", cand)
+        self.assertNotIn("https-test-svg-cut", cand)
+
+        cmd_us = (
+            "const hosts = [\n"
+            "  'foreverygift-test_svg_cut_1110-web.local.bomiv.com',\n"
+            "  'doldols-test_svg_cut_1110-web.local.bomiv.com'\n"
+            "];\n"
+            "for (const h of hosts) {\n"
+            "  await page.goto('https://' + h + '/' + key);\n"
+            "}\n"
+        )
+        info = command_enumerates_storefronts(cmd_us, goal=self._goal())
+        self.assertTrue(info.get("enumerating"), info)
+        self.assertGreaterEqual(int(info.get("host_count") or 0), 2)
+
+        class T:
+            pk = 9
+            goal = self._goal()
+            current_stage = "verify_deliver"
+            auth_scope = {"readonly_verify": True, "allow_actions": ["navigate"]}
+            facts = {"goal": self._goal(), "readonly_verify": True}
+
+        out = preflight_stage_capabilities(
+            T(),
+            stage_id="verify_deliver",
+            skill_name="playwright-skill",
+            command=cmd_us,
+        )
+        self.assertFalse(out.get("ok"), out)
+        self.assertEqual(out.get("blocker_code"), "lookup_mapping_required")
+
+    def test_block_hop_to_other_storefront_after_candidate(self):
+        from orchestrator_integration.execution_loop_control import (
+            preflight_stage_capabilities,
+        )
+
+        key = (
+            "Personalized-Oil-Painting-Style-Photo-Rechargeable-Dimmable-"
+            "Touch-Control-LED-Night-Light-with-Name-and-Year-Engagement-"
+            "Wedding-Gift-for-Couple"
+        )
+        cand = (
+            f"https://foreverygift-test-svg-cut-1110-web.local.bomiv.com/{key}"
+        )
+        cmd = (
+            f"const KEY = '{key}';\n"
+            "const URL = 'https://doldols-test-svg-cut-1110-web.local.bomiv.com/' + KEY;\n"
+            "await page.goto(URL);\n"
+        )
+
+        class T:
+            pk = 10
+            goal = self._goal()
+            current_stage = "verify_deliver"
+            auth_scope = {"readonly_verify": True, "allow_actions": ["navigate"]}
+            facts = {
+                "goal": self._goal(),
+                "readonly_verify": True,
+                "discovery_evidence": {
+                    "storefront_web_hosts": [
+                        "foreverygift-test-svg-cut-1110-web.local.bomiv.com"
+                    ],
+                    "proposed_storefront_url": cand,
+                },
+                "proposed_storefront_url": cand,
+            }
+
+        out = preflight_stage_capabilities(
+            T(),
+            stage_id="verify_deliver",
+            skill_name="playwright-skill",
+            command=cmd,
+        )
+        self.assertFalse(out.get("ok"), out)
+        self.assertEqual(out.get("blocker_code"), "lookup_mapping_required")
+        self.assertIn("foreverygift-test-svg-cut-1110-web", str(out.get("recovery")))
+
     def test_concat_key_goto_is_justified(self):
         from orchestrator_integration.goal_artifacts import (
             command_has_justified_storefront_goto,

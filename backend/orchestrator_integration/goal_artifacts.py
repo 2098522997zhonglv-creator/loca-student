@@ -108,6 +108,29 @@ def extract_branch_token(goal: str = "", facts: Optional[Dict[str, Any]] = None)
 _NON_STOREFRONT_FIRST = frozenset(
     {"mc", "sale", "admin", "backend", "cms", "api", "ops", "manage"}
 )
+# 协议/占位词：禁止拼成 https-*-web / site-*-web 假候选
+_INVALID_SITE_TOKENS = frozenset(
+    {
+        "http",
+        "https",
+        "www",
+        "site",
+        "sites",
+        "branch",
+        "url",
+        "urls",
+        "web",
+        "local",
+        "bomiv",
+        "com",
+        "host",
+        "hosts",
+        "domain",
+        "example",
+        "test1",
+        "placeholder",
+    }
+)
 
 
 def is_non_storefront_host(host: str = "") -> bool:
@@ -121,20 +144,48 @@ def is_non_storefront_host(host: str = "") -> bool:
     return first in _NON_STOREFRONT_FIRST
 
 
+def is_valid_sales_site_token(site: str = "") -> bool:
+    """销售站缩写：拒绝 http/https/site 等协议或占位词。"""
+    low = (site or "").lower().strip()
+    if not low or low in _NON_STOREFRONT_FIRST or low in _INVALID_SITE_TOKENS:
+        return False
+    if low.startswith(("http", "www")):
+        return False
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{1,40}", low):
+        return False
+    return True
+
+
+def normalize_bomiv_host(host: str = "") -> str:
+    """裸主机规范化：小写；分支段里的 `_` 视为 `-`（test_svg_cut → test-svg-cut）。"""
+    hl = (host or "").lower().strip()
+    if not hl:
+        return ""
+    if hl.startswith("https://"):
+        hl = hl[len("https://") :]
+    elif hl.startswith("http://"):
+        hl = hl[len("http://") :]
+    hl = hl.split("/")[0].split("?")[0]
+    # 仅替换主机名中的下划线，保持可读
+    return hl.replace("_", "-")
+
+
 def is_plausible_sales_web_host(host: str = "", branch: str = "") -> bool:
     """销售站 -web 主机须有足够结构；已知分支时优先要求主机含该分支核。"""
-    hl = (host or "").lower().strip()
+    hl = normalize_bomiv_host(host)
     if not hl or is_non_storefront_host(hl):
         return False
     name = hl.split(".")[0]
     if name.endswith("-web"):
         name = name[: -len("-web")]
     parts = [p for p in name.split("-") if p]
-    # 拒绝 test1-web / foo-web 这类过短臆造域
+    # 拒绝 test1-web / foo-web / https-*-web 这类臆造域
     if len(parts) < 3:
         return False
+    if parts[0] in _INVALID_SITE_TOKENS or parts[0] in _NON_STOREFRONT_FIRST:
+        return False
     if branch:
-        b = (branch or "").lower().strip()
+        b = normalize_bomiv_host(branch)
         core = re.sub(r"^(mc|sale)-", "", b)
         if b and b not in hl and core and core not in hl:
             return False
@@ -142,16 +193,21 @@ def is_plausible_sales_web_host(host: str = "", branch: str = "") -> bool:
 
 
 def extract_storefront_web_hosts(text: str = "") -> list:
-    """从文本提取销售站 -web 主机（排除 mc-/sale- 臆造域）。"""
+    """从文本提取销售站 -web 主机（排除 mc-/sale-/https- 臆造域）。"""
     bag = text or ""
     found = re.findall(
-        r"(?i)(?:https?://)?([a-z0-9.-]+-web\.local\.bomiv\.com)\b", bag
+        r"(?i)(?:https?://)?([a-z0-9._-]+-web\.local\.bomiv\.com)\b", bag
     )
     out: list = []
     seen = set()
     for h in found:
-        hl = h.lower()
-        if hl in seen or is_non_storefront_host(hl):
+        hl = normalize_bomiv_host(h)
+        if (
+            not hl
+            or hl in seen
+            or is_non_storefront_host(hl)
+            or not is_plausible_sales_web_host(hl, "")
+        ):
             continue
         seen.add(hl)
         out.append(hl)
@@ -174,12 +230,17 @@ def merge_kb_storefront_into_facts(
             out["kb_context"] = (prev + "\n" + blob[:1200]).strip()[-4000:]
         return out
     disc = dict(out.get("discovery_evidence") or {})
-    known = list(disc.get("storefront_web_hosts") or [])
+    known = [
+        normalize_bomiv_host(h)
+        for h in (disc.get("storefront_web_hosts") or [])
+        if is_plausible_sales_web_host(normalize_bomiv_host(h), "")
+    ]
     seen = {str(h).lower() for h in known}
     for h in hosts:
-        if h not in seen:
-            known.append(h)
-            seen.add(h)
+        hl = normalize_bomiv_host(h)
+        if hl and hl not in seen and is_plausible_sales_web_host(hl, ""):
+            known.append(hl)
+            seen.add(hl)
     disc["storefront_web_hosts"] = known[-20:]
     urls = list(disc.get("urls") or [])
     for h in hosts:
@@ -275,7 +336,7 @@ def expand_template_storefront_hosts(command: str = "", goal: str = "", facts: O
 
 
 def _is_concrete_bomiv_host(host: str = "") -> bool:
-    hl = (host or "").lower().strip()
+    hl = normalize_bomiv_host(host)
     if not hl or any(ch in hl for ch in "${}`"):
         return False
     if hl in {"web.local.bomiv.com", "local.bomiv.com"}:
@@ -290,15 +351,17 @@ def command_enumerates_storefronts(
     cmd = command or ""
     hosts = set()
     for h in re.findall(
-        r"(?i)\b([a-z0-9][a-z0-9.-]*-web\.local\.bomiv\.com)\b", cmd
+        r"(?i)\b([a-z0-9][a-z0-9._-]*-web\.local\.bomiv\.com)\b", cmd
     ):
-        hl = h.lower()
+        hl = normalize_bomiv_host(h)
         if not _is_concrete_bomiv_host(hl) or is_non_storefront_host(hl):
+            continue
+        if not hl.endswith("-web.local.bomiv.com"):
             continue
         hosts.add(hl)
     for u in re.findall(r"https?://[^\s'\"\\)`]+", cmd):
         try:
-            net = (urlparse(u).netloc or "").lower()
+            net = normalize_bomiv_host(urlparse(u).netloc or "")
             if (
                 _is_concrete_bomiv_host(net)
                 and net.endswith("-web.local.bomiv.com")
@@ -309,23 +372,36 @@ def command_enumerates_storefronts(
             continue
     expanded = expand_template_storefront_hosts(cmd, goal, facts)
     for h in expanded:
-        if _is_concrete_bomiv_host(h):
-            hosts.add(h)
-    site_n = len(extract_js_string_array(cmd))
-    # 也统计 cands/urls 数组里的完整 https 主机
+        hn = normalize_bomiv_host(h)
+        if _is_concrete_bomiv_host(hn):
+            hosts.add(hn)
+    # 裸主机数组：['foreverygift-...-web.local.bomiv.com', ...]（可无 https://）
+    site_tokens = extract_js_string_array(cmd)
+    site_n = len([s for s in site_tokens if is_valid_sales_site_token(s)])
     for vn in ("cands", "candidates", "urls", "targets", "hosts"):
         for m in re.finditer(
             rf"(?is)(?:const|let|var)?\s*{vn}\s*=\s*\[([^\]]*)\]", cmd
         ):
-            for u in re.findall(r"https?://[^\s'\"\\)`]+", m.group(1)):
+            body = m.group(1)
+            for u in re.findall(r"https?://[^\s'\"\\)`]+", body):
                 try:
-                    net = (urlparse(u).netloc or "").lower()
+                    net = normalize_bomiv_host(urlparse(u).netloc or "")
                     if _is_concrete_bomiv_host(net) and not is_non_storefront_host(
                         net
                     ):
                         hosts.add(net)
                 except Exception:
                     continue
+            for lit in re.findall(
+                r"['\"]([A-Za-z0-9._-]{8,120}\.local\.bomiv\.com)['\"]", body
+            ):
+                net = normalize_bomiv_host(lit)
+                if (
+                    _is_concrete_bomiv_host(net)
+                    and net.endswith("-web.local.bomiv.com")
+                    and not is_non_storefront_host(net)
+                ):
+                    hosts.add(net)
     _NAV_RE = (
         r"(?:page\.goto|location\.href\s*=|page\.request\.get|request\.get\s*\()"
     )
@@ -347,8 +423,8 @@ def command_enumerates_storefronts(
         "enumerating": bool(count >= 2 or multi_sites or web_host_n >= 2),
         "host_count": int(count),
         "hosts": sorted(hosts)[:12],
-        "sites": extract_js_string_array(cmd)[:12],
-        "expanded": expanded[:12],
+        "sites": [s for s in site_tokens if is_valid_sales_site_token(s)][:12],
+        "expanded": [normalize_bomiv_host(h) for h in expanded][:12],
     }
 
 
@@ -445,7 +521,7 @@ def _reconstruct_concat_storefront_urls(command: str, key: str) -> list:
 
 
 def extract_sales_site_names(text: str = "") -> list:
-    """从文本提取销售站缩写（排除 mc/sale/admin）。"""
+    """从文本提取销售站缩写（排除 mc/sale/admin/http/https）。"""
     bag = text or ""
     out: list = []
     seen = set()
@@ -455,16 +531,16 @@ def extract_sales_site_names(text: str = "") -> list:
         bag,
     ):
         low = lit.lower()
-        if low in seen or low in _NON_STOREFRONT_FIRST:
+        if low in seen or not is_valid_sales_site_token(low):
             continue
         seen.add(low)
         out.append(low)
     for lit in re.findall(
-        r"(?i)\b([a-z][a-z0-9]{2,24})-(?:test|dev|staging)[-a-z0-9]*-web\.local\.bomiv\.com\b",
+        r"(?i)\b([a-z][a-z0-9]{2,24})-(?:test|dev|staging)[-a-z0-9_]*-web\.local\.bomiv\.com\b",
         bag,
     ):
         low = lit.lower()
-        if low in seen or low in _NON_STOREFRONT_FIRST:
+        if low in seen or not is_valid_sales_site_token(low):
             continue
         seen.add(low)
         out.append(low)
@@ -527,19 +603,27 @@ def propose_storefront_candidate(
             ]
     if ranked:
         return f"https://{ranked[0]}/{key}"
-    # 脚本/知识库已给出站点缩写 + 分支：拼「单站」候选（禁止 mc-/sale-）
-    sites = extract_js_string_array(command) or extract_sales_site_names(bag)
+    # 脚本/知识库已给出站点缩写 + 分支：拼「单站」候选（禁止 mc-/sale-/https）
+    sites = [
+        s
+        for s in (
+            extract_js_string_array(command) or extract_sales_site_names(bag) or []
+        )
+        if is_valid_sales_site_token(s)
+    ]
     if sites and branch_core:
         host = f"{sites[0]}-{branch_core}-web.local.bomiv.com"
         if is_plausible_sales_web_host(host, branch_core):
             return f"https://{host}/{key}"
     # 仅当已见「销售站名-分支-web」形态才拼；绝不把 mc-test-... 改成 mc-test-...-web
     m = re.search(
-        r"(?i)\b([a-z0-9-]+(?:test|dev|staging)[-a-z0-9]*-web)\.local\.bomiv\.com\b",
+        r"(?i)\b([a-z0-9_-]+(?:test|dev|staging)[-a-z0-9_]*-web)\.local\.bomiv\.com\b",
         bag,
     )
-    if m and is_plausible_sales_web_host(m.group(1) + ".local.bomiv.com", branch_core):
-        return f"https://{m.group(1)}.local.bomiv.com/{key}"
+    if m:
+        host = normalize_bomiv_host(m.group(1) + ".local.bomiv.com")
+        if is_plausible_sales_web_host(host, branch_core):
+            return f"https://{host}/{key}"
     return ""
 
 
