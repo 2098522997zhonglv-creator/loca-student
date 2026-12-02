@@ -25,6 +25,8 @@ MAX_IDENTICAL_FAILURES = 2
 NO_PROGRESS_TOOL_THRESHOLD = 12
 # 同一持久阶段无迁移时（非准备类）工具调用上限
 SAME_STAGE_NO_PROGRESS_THRESHOLD = 8
+# 执行已查到的功能用例：登录 + 逐步操作远超 8 次，且阶段要等整批做完才迁移
+CASE_EXEC_STAGE_NO_PROGRESS_THRESHOLD = 48
 # 长期停在 fetch_conditions 烧预算的上限
 FETCH_CONDITIONS_STALL_TOOLS = 8
 # 查前站类目标：条件检索更早收口，避免反复 knowledge_search
@@ -1120,6 +1122,18 @@ def note_tool_outcome(
         category=category,
     )
     facts = dict(wd.get("facts") or facts)
+    # 执行功能用例：页面/截图等证据有进展就清零阶段空转计数。
+    # 登录、填表、点下一步都会换 URL 或新增观测，不应被「8 次未迁移」掐断。
+    if wd.get("progressed"):
+        try:
+            if _is_case_execution_task(task, facts):
+                facts["tools_since_business_progress"] = 0
+                facts["tools_since_stage_progress"] = 0
+                tools_since = 0
+                stage_tools = 0
+                progress_metric = 0
+        except Exception:
+            pass
     _save_facts(task, facts)
     if wd.get("block"):
         return promote_block_decision(
@@ -1231,11 +1245,20 @@ def note_tool_outcome(
             },
         )
 
-    # 同阶段工具成功但未迁移：暂停，避免 49 次工具仍 0/3 式空转
-    if stage_tools >= SAME_STAGE_NO_PROGRESS_THRESHOLD:
+    # 同阶段工具成功但未迁移：暂停，避免 49 次工具仍 0/3 式空转。
+    # 执行已入账用例时登录+逐步操作单独放宽，空转仍由同调用/墙钟看门狗收口。
+    stage_limit = SAME_STAGE_NO_PROGRESS_THRESHOLD
+    try:
+        if stage in {"run_or_browser", "execute", "execute_testcase"} and (
+            _is_case_execution_task(task, facts)
+        ):
+            stage_limit = CASE_EXEC_STAGE_NO_PROGRESS_THRESHOLD
+    except Exception:
+        stage_limit = SAME_STAGE_NO_PROGRESS_THRESHOLD
+    if stage_tools >= stage_limit:
         reasons = [
             f"阶段「{stage or '(空)'}」内已连续 {stage_tools} 次非准备类工具调用"
-            f"仍未迁移（阈值 {SAME_STAGE_NO_PROGRESS_THRESHOLD}）；"
+            f"仍未迁移（阈值 {stage_limit}）；"
             "页面 inspect / 工具 succeeded 不能替代检查点证据。",
             f"调用台账：{ledger_sum.get('text') or '无'}",
         ]

@@ -2984,13 +2984,17 @@ def absorb_discovery_into_facts(
             primary_list_cmd = bool(
                 re.search(r"(?i)--action\s+get_testcases\b", command or "")
             ) and not _is_list_recount_or_verify_command(command, blob)
-            # 已有成功列表时：非主查询失败（计数/夹带 get_testcases 的脚本）不得反写
-            if prior_list_ok and not primary_list_cmd:
+            # 已有成功列表（含用例）时：其它技能的 get_testcases 失败、
+            # 计数复核失败都不得反写台账或把检查点改成失败。
+            # ui-automation 对功能模块查询会固定 400，不能覆盖 loca-stude 的成功列表。
+            if prior_list_ok and (
+                not primary_list_cmd or disc.get("list_case_ids")
+            ):
                 fails = list(disc.get("list_recount_failures") or [])
                 fails.append(
                     {
                         "operation_id": op_id,
-                        "summary": "非主列表查询失败，保留已成功列表证据",
+                        "summary": "已有成功用例列表，本次查询失败不反写",
                         "at": _utcnow_iso(),
                     }
                 )
