@@ -383,7 +383,11 @@ def acceptance_delivery_ready(
 
 
 def mark_interim_result_reply(text: str, *, reason: str = "") -> str:
-    """验收未完成时，将回复明确标为阶段性结果（非最终交付）。"""
+    """验收未完成时，将回复明确标为阶段性结果（非最终交付）。
+
+    禁止把任务 status（completed/blocked）塞进括号，避免
+    「验收尚未结束…（completed）」这种矛盾终态。
+    """
     body = (text or "").strip()
     if not body:
         body = "查询已产出中间结果，验收尚未完成。"
@@ -393,8 +397,22 @@ def mark_interim_result_reply(text: str, *, reason: str = "") -> str:
     else:
         out = f"{prefix}{body}"
     note = "验收尚未结束；任务卡进度与最终结论以验收完成后的统一结果为准。"
-    if reason:
-        note = f"{note}（{reason}）"
+    reason_bit = str(reason or "").strip()
+    # 过滤任务态字面量，只保留 blocker / pending 原因码
+    if reason_bit.lower() in {
+        "completed",
+        "succeeded",
+        "ok",
+        "blocked",
+        "failed",
+        "cancelled",
+        "cancelling",
+        "running",
+        "paused",
+    }:
+        reason_bit = ""
+    if reason_bit:
+        note = f"{note}（原因：{reason_bit}）"
     if note not in out:
         out = f"{out}\n\n{note}"
     return out

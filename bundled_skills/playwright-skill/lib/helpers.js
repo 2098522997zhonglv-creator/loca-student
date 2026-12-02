@@ -528,6 +528,60 @@ async function describePageForAI(page) {
   return desc;
 }
 
+/**
+ * Playwright 无 Puppeteer 的 request.redirectChain()。
+ * 用 redirectedFrom() 回溯链，避免模型脚本报 redirectChain is not a function。
+ */
+function installRedirectChainCompat() {
+  try {
+    // eslint-disable-next-line global-require
+    const { Request } = require('playwright-core/lib/client/network');
+    if (Request && Request.prototype && typeof Request.prototype.redirectChain !== 'function') {
+      Request.prototype.redirectChain = function redirectChain() {
+        const chain = [];
+        let req = this;
+        // redirectedFrom 指向更早的请求；反向收集后再翻转
+        const seen = new Set();
+        while (req && typeof req.redirectedFrom === 'function') {
+          const prev = req.redirectedFrom();
+          if (!prev || seen.has(prev)) break;
+          seen.add(prev);
+          chain.push(prev);
+          req = prev;
+        }
+        return chain.reverse();
+      };
+    }
+  } catch (e) {
+    // 回退：挂到全局，供脚本显式调用 helpers.redirectChain(request)
+  }
+}
+
+function redirectChain(request) {
+  if (!request) return [];
+  if (typeof request.redirectChain === 'function') {
+    try {
+      return request.redirectChain();
+    } catch (e) {
+      // fall through
+    }
+  }
+  const chain = [];
+  let req = request;
+  const seen = new Set();
+  while (req && typeof req.redirectedFrom === 'function') {
+    const prev = req.redirectedFrom();
+    if (!prev || seen.has(prev)) break;
+    seen.add(prev);
+    chain.push(prev);
+    req = prev;
+  }
+  return chain.reverse();
+}
+
+// 模块加载时尝试安装兼容（失败则脚本用 helpers.redirectChain）
+installRedirectChainCompat();
+
 module.exports = {
   launchBrowser,
   createPage,
@@ -546,5 +600,7 @@ module.exports = {
   getExtraHeadersFromEnv,
   getPageText,
   getPageStructure,
-  describePageForAI
+  describePageForAI,
+  installRedirectChainCompat,
+  redirectChain,
 };

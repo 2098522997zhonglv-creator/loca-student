@@ -273,6 +273,14 @@ def build_task_plan(
                 )
 
     nodes = _build_nodes(text, decision, allow=allow, deny=deny, facts=facts)
+    # 硬约束：禁止动作与计划节点无交集（权限门控只是兜底，不得靠它纠错计划）
+    if deny:
+        nodes = [n for n in nodes if str(n.node_id or "") not in deny]
+        for n in nodes:
+            n.pending_auth_actions = [
+                a for a in (n.pending_auth_actions or []) if str(a) not in deny
+            ]
+            n.depends_on = [d for d in (n.depends_on or []) if str(d) not in deny]
     # 校验并清洗候选能力标识
     for n in nodes:
         n.primary_candidates = _filter_real(n.primary_candidates)
@@ -959,8 +967,23 @@ def _build_nodes(
         else:
             cart_dep = ["check_executable"]
 
-        if "add_to_cart" in allow or any(
-            k in text for k in ("加购", "购物车", "下单", "订单")
+        # 禁止动作优先：不要加购 → 不得因「加购」子串生成加购节点
+        if "add_to_cart" not in deny and (
+            "add_to_cart" in allow
+            or (
+                any(k in text for k in ("加购", "加入购物车", "购物车", "下单", "订单"))
+                and not any(
+                    k in text
+                    for k in (
+                        "不要加购",
+                        "禁止加购",
+                        "勿加购",
+                        "别加购",
+                        "不需要加购",
+                        "不加购",
+                    )
+                )
+            )
         ):
             nodes.append(
                 PlanNode(
