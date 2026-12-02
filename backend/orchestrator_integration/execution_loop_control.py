@@ -1687,6 +1687,56 @@ def preflight_stage_capabilities(
                         "recovery": _lookup_recovery,
                         "candidate_frontend_url": candidate,
                     }
+                # 已有单一候选时，禁止改跳到另一个销售站 -web（换站盲探）
+                if (
+                    gotoish
+                    and candidate
+                    and not enumerating
+                    and not arts.get("matched_ok")
+                ):
+                    try:
+                        from orchestrator_integration.goal_artifacts import (
+                            normalize_bomiv_host,
+                        )
+                        from urllib.parse import urlparse as _urlparse
+
+                        cand_host = normalize_bomiv_host(
+                            _urlparse(candidate).netloc or ""
+                        )
+                        cmd_hosts = [
+                            normalize_bomiv_host(h)
+                            for h in (enum_info.get("hosts") or [])
+                            if str(h).endswith("-web.local.bomiv.com")
+                        ]
+                        # 命令里写死的 -web 主机
+                        for raw in re.findall(
+                            r"(?i)\b([a-z0-9._-]+-web\.local\.bomiv\.com)\b",
+                            command or "",
+                        ):
+                            nh = normalize_bomiv_host(raw)
+                            if nh and nh not in cmd_hosts:
+                                cmd_hosts.append(nh)
+                        other = [
+                            h
+                            for h in cmd_hosts
+                            if h and cand_host and h != cand_host
+                        ]
+                        if other:
+                            return {
+                                "ok": False,
+                                "block": True,
+                                "blocker_code": "lookup_mapping_required",
+                                "wait_kind": "lookup_mapping_required",
+                                "root_cause": "lookup_mapping_required",
+                                "reasons": [
+                                    "已有有依据的前台候选，禁止改跳其他销售站主机盲探。",
+                                    f"候选主机={cand_host}；脚本改跳={other[:3]}。",
+                                ],
+                                "recovery": _lookup_recovery,
+                                "candidate_frontend_url": candidate,
+                            }
+                    except Exception:
+                        pass
                 if gotoish and not justified and not arts.get("matched_ok"):
                     return {
                         "ok": False,
