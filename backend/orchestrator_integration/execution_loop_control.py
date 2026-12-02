@@ -1600,6 +1600,7 @@ def preflight_stage_capabilities(
             command_enumerates_storefronts,
             command_has_justified_storefront_goto,
             command_targets_admin,
+            command_targets_implausible_storefront,
             evaluate_lookup_artifacts,
             is_product_frontend_lookup_goal,
             propose_storefront_candidate,
@@ -1685,6 +1686,24 @@ def preflight_stage_capabilities(
                     "recovery": _lookup_recovery,
                     "candidate_frontend_url": candidate,
                 }
+            # 假销售站 -web（custom-/https- 等）：即使带 url_key / 产物 complete 也拦
+            if gotoish:
+                bad_hosts = command_targets_implausible_storefront(command or "")
+                if bad_hosts and not justified:
+                    return {
+                        "ok": False,
+                        "block": True,
+                        "blocker_code": "lookup_mapping_required",
+                        "wait_kind": "lookup_mapping_required",
+                        "root_cause": "lookup_mapping_required",
+                        "reasons": [
+                            "禁止打开 custom-/https-/test1- 等假销售站 -web。",
+                            f"脚本主机={bad_hosts[:3]}；请改用真实品牌站 "
+                            f"（foreverygift/doldols/…）+ url_key。",
+                        ],
+                        "recovery": _lookup_recovery,
+                        "candidate_frontend_url": candidate,
+                    }
             # 以下仅在产物未完成时约束单次 goto / 换站
             if not arts.get("complete"):
                 # 已有单一候选时，禁止改跳到另一个销售站 -web（换站盲探）
