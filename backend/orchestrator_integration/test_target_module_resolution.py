@@ -302,6 +302,122 @@ class DetailRereadDuringExecuteTests(SimpleTestCase):
             coerce_project_pk("None")
 
 
+class CaseExecStepIdentityTests(SimpleTestCase):
+    def test_form_steps_are_different_calls(self):
+        from orchestrator_integration.execution_loop_control import (
+            call_identity_fingerprint,
+        )
+
+        add = call_identity_fingerprint(
+            skill_name="playwright-skill",
+            command=(
+                "const r = await page.evaluate(() => { "
+                "el.innerText === '新增'; return 'CLICKED'; }); "
+                "setter.call(inp, 'REGAttrGroup1112');"
+            ),
+        )
+        pick = call_identity_fingerprint(
+            skill_name="playwright-skill",
+            command=(
+                "const o = Array.from(document.querySelectorAll("
+                "'.el-select-dropdown__item')).find(e => e.innerText.trim() === '单行文字');"
+            ),
+        )
+        inspect = call_identity_fingerprint(
+            skill_name="playwright-skill",
+            command=(
+                "const info = await page.evaluate(() => "
+                "document.querySelectorAll('.el-form-item'));"
+            ),
+        )
+        self.assertNotEqual(add, pick)
+        self.assertNotEqual(pick, inspect)
+
+    def test_identical_browser_step_still_blocks(self):
+        from orchestrator_integration.execution_loop_control import (
+            SAME_CALL_NO_EVIDENCE_LIMIT,
+            evaluate_no_evidence_progress_watchdog,
+        )
+
+        facts = {"readonly_verify": True}
+        cmd = "await page.click('text=搜索'); // same step"
+        out = {}
+        for _ in range(SAME_CALL_NO_EVIDENCE_LIMIT):
+            out = evaluate_no_evidence_progress_watchdog(
+                facts,
+                skill_name="playwright-skill",
+                command=cmd,
+                category="business",
+            )
+            facts = out["facts"]
+        self.assertTrue(out.get("block"), out)
+        self.assertEqual(out.get("wait_kind"), "same_call_no_evidence")
+
+    def test_comment_and_screenshot_name_do_not_reset_identity(self):
+        from orchestrator_integration.execution_loop_control import (
+            call_identity_fingerprint,
+        )
+
+        a = call_identity_fingerprint(
+            skill_name="playwright-skill",
+            command=(
+                "await page.click('text=搜索'); // v1\n"
+                "await page.screenshot({ path: dir + '/a.png' });"
+            ),
+        )
+        b = call_identity_fingerprint(
+            skill_name="playwright-skill",
+            command=(
+                "await page.click('text=搜索'); // retry\n"
+                "await page.screenshot({ path: dir + '/b.png' });"
+            ),
+        )
+        self.assertEqual(a, b)
+
+    def test_case_execution_same_page_survives_short_wall(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from orchestrator_integration.execution_loop_control import (
+            CASE_EXEC_NO_PROGRESS_WALL_SECONDS,
+            evaluate_no_evidence_progress_watchdog,
+        )
+
+        facts = {
+            "discovery_evidence": {
+                "list_query_ok": True,
+                "list_case_ids": [584],
+            },
+            "last_evidence_signature": "fixed-sig",
+            "last_evidence_progress_at": (
+                timezone.now() - timedelta(seconds=120)
+            ).isoformat(),
+            "tools_since_evidence_progress": 2,
+            "same_call_no_evidence": {
+                "fingerprint": "other",
+                "streak": 1,
+                "evidence_signature": "fixed-sig",
+            },
+        }
+        # 签名函数会按事实重算；先用真实签名钉住，模拟同页无新 URL。
+        from orchestrator_integration.execution_loop_control import (
+            evidence_progress_signature,
+        )
+
+        sig = evidence_progress_signature(facts)
+        facts["last_evidence_signature"] = sig
+        facts["same_call_no_evidence"]["evidence_signature"] = sig
+        out = evaluate_no_evidence_progress_watchdog(
+            facts,
+            skill_name="playwright-skill",
+            command="await page.click('text=保存')",
+            category="business",
+        )
+        self.assertFalse(out.get("block"), out)
+        self.assertGreater(CASE_EXEC_NO_PROGRESS_WALL_SECONDS, 120)
+
+
 class CaseExecutionStageBudgetTests(SimpleTestCase):
     def _task(self, facts):
         from unittest.mock import MagicMock

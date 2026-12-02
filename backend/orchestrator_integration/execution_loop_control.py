@@ -37,6 +37,9 @@ PREP_STALL_TOOL_THRESHOLD = 8
 SAME_CALL_NO_EVIDENCE_LIMIT = 3
 # 自上次证据进展起的墙钟秒数；超时且仍无新证据 → 看门狗终止
 NO_PROGRESS_WALL_SECONDS = 90
+# 功能用例在同一页填表、点选，URL 往往不变。同页操作允许更长，
+# 真正的原样重试仍由相同调用上限拦住。
+CASE_EXEC_NO_PROGRESS_WALL_SECONDS = 600
 # 墙钟看门狗至少再经过若干非准备类调用，避免首轮刚启动误杀
 NO_PROGRESS_WALL_MIN_TOOLS = 2
 # 工具调用台账保留条数
@@ -448,10 +451,43 @@ def failure_fingerprint(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
+def browser_step_key(command: str = "") -> str:
+    """同一浏览器步骤的稳定身份：方法 + 引号字面量。
+
+    去掉注释、等待毫秒和截图文件名，避免「只改注释/截图名」重置 streak。
+    点「新增」和选「单行文字」字面量不同，不算同一次调用。
+    """
+    cmd = command or ""
+    cmd = re.sub(r"//.*?$", "", cmd, flags=re.M)
+    cmd = re.sub(r"(?is)screenshot\s*\([^)]*\)", "screenshot()", cmd)
+    cmd = re.sub(r"(?i)waitForTimeout\s*\(\s*\d+\s*\)", "wait()", cmd)
+    methods = re.findall(
+        r"\.(goto|click|dblclick|fill|press|check|uncheck|selectOption|"
+        r"evaluate|locator|type|hover)\b",
+        cmd,
+        re.I,
+    )
+    literals = re.findall(r"""['"]([^'"\n]{1,48})['"]""", cmd)
+    kept = []
+    for item in literals:
+        if re.fullmatch(r"\d+", item):
+            continue
+        if re.search(r"\.(png|jpe?g|webp)$", item, re.I):
+            continue
+        if "screenshot" in item.lower():
+            continue
+        kept.append(item)
+        if len(kept) >= 12:
+            break
+    raw = ",".join(m.lower() for m in methods[:10]) + "|" + "|".join(kept)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
 def call_identity_fingerprint(*, skill_name: str = "", command: str = "") -> str:
     """相同工具调用身份：skill + action + 关键参数（不含易变时间戳）。
 
-    浏览器探索脚本微差归并为动作桶，避免换一段相似脚本重置 streak。
+    浏览器探索脚本微差归并为动作桶，再叠加步骤字面量，
+    避免换一段相似脚本重置 streak，也避免把填表的连续步骤收成同一次调用。
     """
     action = ""
     params = ""
@@ -475,8 +511,11 @@ def call_identity_fingerprint(*, skill_name: str = "", command: str = "") -> str
     cmd = " ".join((command or "").split())[:160]
     cmd = re.sub(r"\b\d{10,}\b", "<n>", cmd)
     if explore_bucket:
-        # 探索类：用动作桶代替全文脚本，实现动作级收敛
-        raw = f"{(skill_name or '').strip()}|explore|{explore_bucket}"
+        # 探索类：动作桶 + 步骤字面量。同 URL 只改注释仍相同；换按钮文案则不同。
+        raw = (
+            f"{(skill_name or '').strip()}|explore|{explore_bucket}|"
+            f"{browser_step_key(command)}"
+        )
     else:
         raw = f"{(skill_name or '').strip()}|{action}|{params}|{cmd}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
@@ -570,6 +609,14 @@ def _parse_iso_ts(value: str = ""):
         return _dt.fromisoformat(text.replace("Z", "+00:00"))
     except Exception:
         return None
+
+
+def _case_execution_facts(facts: Optional[Dict[str, Any]]) -> bool:
+    """看门狗没有 task 对象时，用事实判断是不是在执行已列出的功能用例。"""
+    fx = dict(facts or {})
+    if fx.get("readonly_verify") or fx.get("forbid_case_execution"):
+        return False
+    return discovery_cases_ready(fx)
 
 
 def evaluate_no_evidence_progress_watchdog(
@@ -675,6 +722,11 @@ def evaluate_no_evidence_progress_watchdog(
     out["no_progress_wall_seconds"] = int(wall_seconds)
 
     ledger_sum = summarize_tool_call_ledger(out)
+    wall_limit = (
+        CASE_EXEC_NO_PROGRESS_WALL_SECONDS
+        if _case_execution_facts(out)
+        else NO_PROGRESS_WALL_SECONDS
+    )
     if streak >= SAME_CALL_NO_EVIDENCE_LIMIT:
         return {
             "facts": out,
@@ -700,7 +752,7 @@ def evaluate_no_evidence_progress_watchdog(
         }
 
     if (
-        wall_seconds >= NO_PROGRESS_WALL_SECONDS
+        wall_seconds >= wall_limit
         and tools_since_ev >= NO_PROGRESS_WALL_MIN_TOOLS
     ):
         return {
@@ -711,7 +763,7 @@ def evaluate_no_evidence_progress_watchdog(
             "stop_condition": "no_progress_wall_clock",
             "reasons": [
                 f"自上次证据进展起已过 {int(wall_seconds)} 秒"
-                f"（阈值 {NO_PROGRESS_WALL_SECONDS}s），期间非准备类调用 "
+                f"（阈值 {wall_limit}s），期间非准备类调用 "
                 f"{tools_since_ev} 次仍无新增可验收证据。",
                 f"evidence_sig={sig}；最近调用 skill={skill_name or '?'}",
                 f"调用台账：{ledger_sum.get('text') or '无'}",
