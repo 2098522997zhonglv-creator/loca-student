@@ -1,0 +1,147 @@
+"""目标模块锁定：「该模块」承接上一任务；探索性多模块列表不误报 query_target_drift。"""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from django.test import SimpleTestCase
+
+
+def _cases_blob(module_id, case_ids):
+    return json.dumps(
+        {
+            "total": len(case_ids),
+            "cases": [{"case_id": c, "module_id": module_id} for c in case_ids],
+        }
+    )
+
+
+def _list(facts, module_id, case_ids, op_id):
+    from orchestrator_integration.execute_flow_guard import absorb_discovery_into_facts
+
+    return absorb_discovery_into_facts(
+        facts,
+        _cases_blob(module_id, case_ids),
+        command=f"python loca_stude_tools.py --action get_testcases --project_id 1 --module_id {module_id}",
+        tool_succeeded=True,
+        operation_id=op_id,
+        stage_id="query_cases",
+    )
+
+
+class ExploratoryListDriftTests(SimpleTestCase):
+    def setUp(self):
+        p = patch("testcases.models.TestCaseModule.objects")
+        self.addCleanup(p.stop)
+        mgr = p.start()
+        mgr.filter.return_value.first.return_value = None
+
+    def test_parallel_module_enumeration_not_blocked(self):
+        facts = {}
+        facts = _list(facts, 2, [], "op-2")
+        self.assertEqual((facts.get("query_context") or {}).get("frozen_module_source"), "auto")
+        facts = _list(facts, 33, [501, 502], "op-33")
+        self.assertFalse(facts.get("data_conflict"))
+        disc = facts.get("discovery_evidence") or {}
+        self.assertFalse(disc.get("query_target_drift"))
+        self.assertEqual((facts.get("query_context") or {}).get("module_id"), 33)
+        self.assertEqual(disc.get("list_module_id"), 33)
+        self.assertEqual(disc.get("list_case_ids"), [501, 502])
+        self.assertIn(2, disc.get("explored_module_ids") or [])
+
+    def test_empty_exploration_keeps_module_with_cases(self):
+        facts = _list({}, 35, [701, 702], "op-35")
+        facts = _list(facts, 30, [], "op-30")
+        self.assertFalse(facts.get("data_conflict"))
+        self.assertEqual((facts.get("query_context") or {}).get("module_id"), 35)
+        self.assertEqual((facts.get("discovery_evidence") or {}).get("list_case_ids"), [701, 702])
+
+    def test_pinned_module_ignores_off_target_lists(self):
+        from orchestrator_integration.target_module_resolution import seed_pinned_module
+
+        facts = seed_pinned_module({}, {"module_id": 35, "project_id": 1, "source": "prior_task"})
+        for mid, ids, op in ((2, [11], "op-2"), (35, [701, 702], "op-35"), (33, [501], "op-33")):
+            facts = _list(facts, mid, ids, op)
+            self.assertFalse(facts.get("data_conflict"))
+        disc = facts.get("discovery_evidence") or {}
+        self.assertEqual(disc.get("list_case_ids"), [701, 702])
+        self.assertEqual(disc.get("list_module_id"), 35)
+        self.assertEqual(disc.get("list_operation_id"), "op-35")
+        self.assertEqual(
+            [q["module_id"] for q in disc.get("off_target_queries") or []], [2, 33]
+        )
+        self.assertEqual((facts.get("query_context") or {}).get("frozen_module_source"), "pinned")
+
+    def test_drift_after_detail_still_blocks(self):
+        facts = _list({}, 2, [11], "op-2")
+        disc = dict(facts.get("discovery_evidence") or {})
+        disc["detail_operation_ids"] = ["d-1"]
+        facts["discovery_evidence"] = disc
+        disc["list_query_ok"] = False
+        facts = _list(facts, 33, [501], "op-33")
+        self.assertEqual(
+            (facts.get("data_conflict") or {}).get("blocker_code"), "query_target_drift"
+        )
+
+
+class ResolveTargetModuleTests(SimpleTestCase):
+    def test_anaphora_and_explicit_refs(self):
+        from orchestrator_integration.target_module_resolution import (
+            explicit_module_ref,
+            has_module_anaphora,
+            module_id_from_step_inputs,
+        )
+
+        msg = "执行该模块用例：分支test-product-produce-1112 商品中心账号/密码：tester/tester"
+        self.assertTrue(has_module_anaphora(msg))
+        self.assertEqual(explicit_module_ref(msg), {})
+        self.assertEqual(explicit_module_ref("执行模块35的用例"), {"module_id": 35})
+        self.assertEqual(
+            explicit_module_ref("用例保存到“常规品多语言回归”这个模块里"),
+            {"module_name": "常规品多语言回归"},
+        )
+        self.assertEqual(
+            module_id_from_step_inputs(
+                [
+                    {"command": "--action get_testcases --project_id 1 --module_id 2"},
+                    {"command": "--action batch_create_testcases --module_id 35"},
+                    {"command": "--action get_testcases --project_id 1 --module_id 33"},
+                ]
+            ),
+            35,
+        )
+
+    def test_resolves_prior_task_module_by_name(self):
+        from orchestrator_integration import target_module_resolution as tmr
+
+        prior = SimpleNamespace(
+            public_task_id="t-save",
+            project_id=1,
+            goal="把这12条用例保存到“常规品多语言回归”这个模块里",
+            facts={},
+        )
+        mod = SimpleNamespace(pk=35, name="常规品多语言回归", project_id=1)
+        with patch.object(tmr, "_recent_session_tasks", return_value=[prior]), patch.object(
+            tmr, "_lookup_module_by_name", side_effect=lambda n, p: mod if n == mod.name else None
+        ):
+            res = tmr.resolve_target_module(
+                "执行该模块用例：分支test-product-produce-1112", session=object(), project_id=1
+            )
+        self.assertEqual(res["module_id"], 35)
+        self.assertEqual(res["source"], "prior_task")
+        hint = tmr.format_target_module_hint(res)
+        self.assertIn("module_id=35", hint)
+        self.assertIn("常规品多语言回归", hint)
+        facts = tmr.seed_pinned_module({}, res)
+        self.assertEqual(facts["query_context"]["frozen_module_id"], 35)
+
+    def test_no_anaphora_no_pin(self):
+        from orchestrator_integration import target_module_resolution as tmr
+
+        with patch.object(tmr, "_recent_session_tasks") as recent:
+            self.assertIsNone(
+                tmr.resolve_target_module("执行全部用例", session=object(), project_id=1)
+            )
+            recent.assert_not_called()

@@ -384,6 +384,21 @@ class TaskStore:
         current_stage = stages[0]["stage_id"] if stages else ""
         merged_auth = dict(auth_scope or {})
         merged_auth.update(effective.get("auth_scope") or {})
+        initial_facts: Dict[str, Any] = {}
+        try:
+            from orchestrator_integration.target_module_resolution import (
+                resolve_target_module,
+                seed_pinned_module,
+            )
+
+            initial_facts = seed_pinned_module(
+                {},
+                resolve_target_module(
+                    goal or "", session=session, project_id=project_id
+                ),
+            )
+        except Exception:
+            initial_facts = {}
         task = AgentTask.objects.create(
             session=session,
             project_id=project_id,
@@ -405,7 +420,7 @@ class TaskStore:
                 "schema_version": budget.get("schema_version", 1),
             },
             budget=budget,
-            facts={},
+            facts=initial_facts,
             lease_owner=lease_owner,
             lease_expires_at=now + timedelta(minutes=15),
             version=1,
