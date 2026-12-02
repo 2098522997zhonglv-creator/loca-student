@@ -128,6 +128,22 @@ class AdvanceSavepointTests(TestCase):
         self.assertEqual(task.current_stage, "fetch_conditions")
         self.assertEqual(int((task.budget or {}).get("completed_business_steps") or 0), 0)
 
+    def test_closed_database_advance_is_deferred_not_halt(self):
+        from orchestrator_integration.agent_runtime import advance_task_stage
+
+        task = self._task()
+        with patch(
+            "orchestrator_integration.task_orchestrator.node_runtime.advance_orchestrator_on_task",
+            side_effect=OperationalError("Cannot operate on a closed database."),
+        ):
+            out = advance_task_stage(task, tool_results=['{"status":"succeeded"}'])
+        self.assertEqual(out.get("reason"), "orchestrator_advance_deferred")
+        self.assertTrue(out.get("retryable"))
+        self.assertFalse(out.get("halt_recommended"))
+        self.assertFalse(out.get("advanced"))
+        task.refresh_from_db()
+        self.assertEqual(task.current_stage, "fetch_conditions")
+
     def test_any_https_not_enough_for_lookup_fetch(self):
         from orchestrator_integration.task_orchestrator.node_runtime import (
             orch_node_acceptance,

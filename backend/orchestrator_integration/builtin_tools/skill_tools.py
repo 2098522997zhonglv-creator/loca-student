@@ -2537,22 +2537,29 @@ def get_skill_tools(
                                 },
                                 ensure_ascii=False,
                             )
-                        # 无业务进展 / 准备阶段空转：执行前阻断，避免继续烧预算
+                        # 无业务进展：按非准备类计数 + 调用台账分类，避免把读说明算进门槛
                         _np = effective_tools_without_business_progress(_task)
                         _budget = dict(getattr(_task, "budget", None) or {})
                         _biz = int(_budget.get("completed_business_steps") or 0)
                         _stage = str(getattr(_task, "current_stage", "") or "")
+                        _fx = dict(getattr(_task, "facts", None) or {})
+                        _prep_n = int(_fx.get("prep_tool_calls") or 0)
+                        _cat = dict(_fx.get("tool_call_category_counts") or {})
                         _np_decision = None
                         if _biz <= 0 and _np >= NO_PROGRESS_TOOL_THRESHOLD:
                             _np_decision = {
                                 "block": True,
                                 "blocker_code": "no_business_progress_threshold",
                                 "reasons": [
-                                    f"工具已调用 {_np} 次仍停在工具准备/权限检查，"
-                                    f"业务进度 0；阈值 {NO_PROGRESS_TOOL_THRESHOLD}。"
+                                    f"非准备类工具已调用 {_np} 次仍无业务检查点进展"
+                                    f"（阈值 {NO_PROGRESS_TOOL_THRESHOLD}）；"
+                                    f"准备类 {_prep_n} 次已分列；"
+                                    f"分类 counts={_cat or {}}。"
                                 ],
                                 "recovery": (
-                                    "取得检查点合格证据或修复环境/授权后再发送「继续」。"
+                                    "取得检查点合格证据（查前站：单次 page.goto 含 url_key "
+                                    "并 console.log FINAL_URL/TITLE/HTTP）后再「继续」；"
+                                    "勿重复 knowledge_search / 多站枚举。"
                                 ),
                             }
                         elif (

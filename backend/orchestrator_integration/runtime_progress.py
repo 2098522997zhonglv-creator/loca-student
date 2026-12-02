@@ -392,12 +392,26 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
         adv = advance_task_stage(
             task, tool_results=[json.dumps(result, ensure_ascii=False)]
         )
-        if isinstance(adv, dict) and adv.get("reason") == "orchestrator_advance_failed":
-            # 阶段写入失败：明确记录并阻止假装正常续跑
+        if isinstance(adv, dict) and adv.get("reason") in {
+            "orchestrator_advance_failed",
+            "orchestrator_advance_deferred",
+        }:
             err = str(adv.get("error") or "orchestrator advance failed")[:400]
+            deferred = (
+                adv.get("reason") == "orchestrator_advance_deferred"
+                or bool(adv.get("retryable"))
+                or "closed database" in err.lower()
+            )
             data["next_action"] = (
-                "编排状态推进失败并已回滚；勿继续假装阶段已推进。"
-                "请「继续」前核对数据库锁/事务，再重试推进。"
+                (
+                    "编排推进因 DB 连接关闭已推迟（阶段未写入）；"
+                    "工具结果仍会入账，下一轮或「继续」将用新连接重试推进。"
+                )
+                if deferred
+                else (
+                    "编排状态推进失败并已回滚；勿继续假装阶段已推进。"
+                    "请「继续」前核对数据库锁/事务，再重试推进。"
+                )
             )
             data["orchestrator_advance_error"] = err
             result["data"] = data
@@ -408,23 +422,30 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
                 "error": err,
                 "at": _tz.now().isoformat(),
                 "step_id": call_id,
+                "deferred": deferred,
             }
-            facts["halt_agent_loop"] = True
-            facts["halt_agent_loop_reason"] = "orchestrator_advance_failed"
-            facts["unique_blocker"] = {
-                "blocker_code": "orchestrator_advance_failed",
-                "wait_kind": "orchestrator_advance_failed",
-                "role": "root_cause",
-                "reasons": [err],
-                "recovery": (
-                    "编排推进已回滚；核对 SQLite 锁/并发写后发送「继续」。"
-                    "禁止在状态未写入时假装进入下一阶段。"
-                ),
-            }
+            if deferred:
+                # 不 unique-halt：允许本轮工具收尾与同会话恢复
+                facts["orchestrator_advance_deferred"] = True
+                facts.pop("halt_agent_loop", None)
+                facts.pop("halt_agent_loop_reason", None)
+            else:
+                facts["halt_agent_loop"] = True
+                facts["halt_agent_loop_reason"] = "orchestrator_advance_failed"
+                facts["unique_blocker"] = {
+                    "blocker_code": "orchestrator_advance_failed",
+                    "wait_kind": "orchestrator_advance_failed",
+                    "role": "root_cause",
+                    "reasons": [err],
+                    "recovery": (
+                        "编排推进已回滚；核对 SQLite 锁/并发写后发送「继续」。"
+                        "禁止在状态未写入时假装进入下一阶段。"
+                    ),
+                }
+                if str(getattr(task, "status", "") or "") == "running":
+                    task.status = "blocked"
+                    task.error_message = f"orchestrator_advance_failed: {err}"[:500]
             task.facts = facts
-            if str(getattr(task, "status", "") or "") == "running":
-                task.status = "blocked"
-                task.error_message = f"orchestrator_advance_failed: {err}"[:500]
     if loop_guard_blocked:
         task.status = "blocked"
         task.error_message = "no_progress_loop: repeated SCREENSHOT_DIR probe"

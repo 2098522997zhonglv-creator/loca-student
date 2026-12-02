@@ -73,6 +73,17 @@ class LookupAdminBanTests(SimpleTestCase):
         self.assertIn(
             "foreverygift-test-svg-cut-1110-web.local.bomiv.com", hosts
         )
+        proposed = str(merged.get("proposed_storefront_url") or "")
+        self.assertIn("foreverygift-test-svg-cut-1110-web", proposed)
+        self.assertIn("Personalized-Oil-Painting", proposed)
+
+        from orchestrator_integration.execution_loop_control import (
+            evidence_progress_signature,
+        )
+
+        sig1 = evidence_progress_signature({"goal": self._goal()})
+        sig2 = evidence_progress_signature(merged)
+        self.assertNotEqual(sig1, sig2)
 
     def test_concat_key_goto_is_justified(self):
         from orchestrator_integration.goal_artifacts import (
