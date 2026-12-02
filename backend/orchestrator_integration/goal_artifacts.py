@@ -11,10 +11,16 @@ from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
 _LOOKUP_GOAL_RE = re.compile(
-    r"(前台(?:地址|链接|url)|商品前台|storefront|pdp[_\s-]?url|"
+    r"(前[台站](?:地址|链接|url)|商品前台|商品前站|storefront|pdp[_\s-]?url|"
     r"url[_\s-]?key|商品.?url.?key|根据.{0,12}url.?key|"
-    r"找到该商品的前台|前台访问地址)",
+    r"找到该商品的前[台站]|前[台站]访问地址)",
     re.I,
+)
+_BRANCH_HOST_RE = re.compile(
+    r"(?i)\b((?:[a-z0-9-]+-)?(?:test|dev|staging)[-a-z0-9]*\d*)\.(?:local\.)?bomiv\.com\b"
+)
+_WEB_RULE_RE = re.compile(
+    r"(?i)(-web\.local\.bomiv\.com|前台(?:销售)?站|销售站域名|域名规则)"
 )
 _ADMIN_URL_RE = re.compile(
     r"(?i)(/_?site_?admin\w*|/admin\b|/backend\b|/manage\b|/cms\b|/dashboard\b|"
@@ -67,6 +73,110 @@ def extract_target_url_key(goal: str = "", facts: Optional[Dict[str, Any]] = Non
 
 def is_admin_url(url: str = "") -> bool:
     return bool(url and _ADMIN_URL_RE.search(url))
+
+
+def extract_branch_token(goal: str = "", facts: Optional[Dict[str, Any]] = None) -> str:
+    """从目标/facts 提取分支主机片段，如 mc-test-svg-cut-1110。"""
+    text = str(goal or "")
+    facts = dict(facts or {})
+    if facts.get("goal"):
+        text = f"{text}\n{facts.get('goal')}"
+    disc = facts.get("discovery_evidence") if isinstance(facts.get("discovery_evidence"), dict) else {}
+    blob = "\n".join(
+        [
+            text,
+            str(facts.get("entry_url") or ""),
+            str(facts.get("env_base_url") or ""),
+            str(disc.get("last_page_url") or ""),
+            " ".join(str(u) for u in (disc.get("urls") or [])[:8]),
+        ]
+    )
+    m = _BRANCH_HOST_RE.search(blob)
+    if not m:
+        return ""
+    host = m.group(1)
+    # 去掉站点前缀销售名，保留 test-svg-cut-1110 一类分支核
+    parts = host.split("-")
+    for i, p in enumerate(parts):
+        if p in {"test", "dev", "staging"} or re.match(r"test\d*$", p):
+            return "-".join(parts[i:])
+        if "test" in p and any(ch.isdigit() for ch in host):
+            return "-".join(parts[i:])
+    return host
+
+
+def propose_storefront_candidate(
+    goal: str = "", facts: Optional[Dict[str, Any]] = None
+) -> str:
+    """按已见 -web 主机 / 分支规则 + url_key 拼一个可核验候选（非后台）。"""
+    facts = dict(facts or {})
+    key = extract_target_url_key(goal, facts)
+    if not key:
+        return ""
+    existing = pick_frontend_url({}, facts)
+    if existing and key.lower() in existing.lower():
+        return existing
+    disc = facts.get("discovery_evidence") if isinstance(facts.get("discovery_evidence"), dict) else {}
+    bag = "\n".join(
+        [
+            str(goal or ""),
+            str(facts.get("goal") or ""),
+            str(facts.get("entry_url") or ""),
+            str(disc.get("last_page_url") or ""),
+            " ".join(str(u) for u in (disc.get("urls") or [])[:20]),
+            str(disc.get("frontend_url") or ""),
+        ]
+    )
+    # 优先复用知识库/历史中的前台 -web 主机
+    web_hosts = re.findall(
+        r"(?i)https?://([a-z0-9.-]+-web\.local\.bomiv\.com)", bag
+    )
+    if web_hosts:
+        return f"https://{web_hosts[0]}/{key}"
+    # 从 MC 分支主机推导：mc-test-svg-cut-1110.local.bomiv.com
+    # → 保留完整前缀拼 -web（站点名未知时仍给出单候选，禁止枚举）
+    m = re.search(
+        r"(?i)\b([a-z0-9-]+(?:test|dev|staging)[-a-z0-9]*)\.local\.bomiv\.com\b",
+        bag,
+    )
+    if m:
+        base = m.group(1)
+        if base.endswith("-web"):
+            return f"https://{base}.local.bomiv.com/{key}"
+        return f"https://{base}-web.local.bomiv.com/{key}"
+    branch = extract_branch_token(goal, facts)
+    if branch:
+        return f"https://{branch}-web.local.bomiv.com/{key}"
+    return ""
+
+
+def command_has_justified_storefront_goto(
+    command: str = "", *, goal: str = "", facts: Optional[Dict[str, Any]] = None
+) -> bool:
+    """命令是否打开「含目标 url_key 的非后台」候选页（允许核验）。"""
+    key = extract_target_url_key(goal, facts).lower()
+    if not key:
+        return False
+    urls = re.findall(r"https?://[^\s'\"\\)]+", command or "")
+    for u in urls:
+        if is_admin_url(u):
+            continue
+        if key in u.lower():
+            return True
+    return False
+
+
+def command_targets_admin(command: str = "") -> bool:
+    cmd = command or ""
+    if re.search(
+        r"(?i)_site_admin|/admin\b|goods/goods\.php|left\.php|后台|登录页",
+        cmd,
+    ):
+        return True
+    for u in re.findall(r"https?://[^\s'\"\\)]+", cmd):
+        if is_admin_url(u):
+            return True
+    return False
 
 
 def pick_frontend_url(ids: Optional[Dict[str, Any]] = None, facts: Optional[Dict[str, Any]] = None) -> str:

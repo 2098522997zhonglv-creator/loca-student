@@ -350,6 +350,9 @@ def public_progress_view(task) -> Dict[str, Any]:
     elif wait_kind == "report_consistency_conflict":
         wait_label = "报告与执行台账冲突（可补证）"
         label = wait_label
+    elif wait_kind == "lookup_admin_explore_forbidden":
+        wait_label = "禁止后台探索（须核验前台 URL）"
+        label = wait_label
     elif wait_kind == "lookup_mapping_required":
         wait_label = "须先确认商品前站映射"
         label = wait_label
