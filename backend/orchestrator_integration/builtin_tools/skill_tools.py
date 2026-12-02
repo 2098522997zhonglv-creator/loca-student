@@ -2801,15 +2801,23 @@ def get_skill_tools(
                                 ensure_ascii=False,
                             )
                         # 无业务进展：按非准备类计数 + 调用台账分类，避免把读说明算进门槛
+                        # 超时待核对：优先允许只读 reconcile，勿用无进展阈值掐死
+                        _fx = dict(getattr(_task, "facts", None) or {})
+                        _pending_to = _fx.get("pending_timeout_reconcile")
                         _np = effective_tools_without_business_progress(_task)
                         _budget = dict(getattr(_task, "budget", None) or {})
                         _biz = int(_budget.get("completed_business_steps") or 0)
                         _stage = str(getattr(_task, "current_stage", "") or "")
-                        _fx = dict(getattr(_task, "facts", None) or {})
                         _prep_n = int(_fx.get("prep_tool_calls") or 0)
                         _cat = dict(_fx.get("tool_call_category_counts") or {})
                         _np_decision = None
-                        if _biz <= 0 and _np >= NO_PROGRESS_TOOL_THRESHOLD:
+                        if (
+                            _biz <= 0
+                            and _np >= NO_PROGRESS_TOOL_THRESHOLD
+                            and not (
+                                isinstance(_pending_to, dict) and _pending_to
+                            )
+                        ):
                             _np_decision = {
                                 "block": True,
                                 "blocker_code": "no_business_progress_threshold",

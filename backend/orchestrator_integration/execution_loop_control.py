@@ -740,11 +740,30 @@ def _facts(task) -> Dict[str, Any]:
     return dict(getattr(task, "facts", None) or {})
 
 
+def discovery_cases_ready(facts: Optional[Dict[str, Any]] = None) -> bool:
+    """执行区：用例列表已入账（≠ 检查点通过，但足以停止枚举模块）。"""
+    fx = dict(facts or {})
+    disc = fx.get("discovery_evidence") if isinstance(fx.get("discovery_evidence"), dict) else {}
+    struct = (
+        fx.get("structured_results")
+        if isinstance(fx.get("structured_results"), dict)
+        else {}
+    )
+    ids = (
+        list(disc.get("list_case_ids") or [])
+        or list(disc.get("case_ids") or [])
+        or list(struct.get("case_ids") or [])
+    )
+    ok = bool(disc.get("list_query_ok") or struct.get("list_query_ok"))
+    return bool(ok and ids)
+
+
 def effective_tools_without_business_progress(task) -> int:
     """无业务进展时的非准备类工具消耗。
 
     优先用 tools_since_business_progress（已排除 tool_prep）；
     兜底用 used_tool_actions 减去已登记 prep，避免把读说明/扩权算进无进展。
+    用例列表已入账后：只用自入账起的 tools_since，避免历史 discovery 枚举烧尽阈值。
     """
     facts = _facts(task)
     tools_since = int(facts.get("tools_since_business_progress") or 0)
@@ -753,6 +772,8 @@ def effective_tools_without_business_progress(task) -> int:
     used = int(budget.get("used_tool_actions") or 0)
     prep = int(facts.get("prep_tool_calls") or 0)
     used_non_prep = max(0, used - prep)
+    if discovery_cases_ready(facts):
+        return tools_since
     if biz_done <= 0:
         return max(tools_since, used_non_prep)
     return tools_since
@@ -911,12 +932,39 @@ def note_tool_outcome(
         _save_facts(task, facts)
         return {"ok": True, "cleared": True, "category": category}
 
+    # 用例列表刚入账：清零无进展计数，给执行/登录留预算
+    cases_ready = discovery_cases_ready(facts)
+    if cases_ready and not facts.get("discovery_cases_progress_cleared"):
+        facts["tools_since_business_progress"] = 0
+        facts["tools_since_stage_progress"] = 0
+        facts["discovery_cases_progress_cleared"] = True
+        facts["discovery_cases_ready_at"] = timezone.now().isoformat()
+
+    # 超时后只读核对：按准备类计，不烧业务无进展阈值
+    reconcile_read = bool(
+        facts.get("pending_timeout_reconcile")
+        and _is_timeout_reconcile_read(command or "")
+    )
+    # 用例已入账后的继续枚举（get_modules/get_testcases/knowledge_search）：不烧阈值
+    freeze_discovery = bool(cases_ready and category == "discovery")
+
     # 准备类（读说明/扩权）与发现/业务分计数，避免准备空转冒充业务无进展
-    if category == "tool_prep":
-        prep_tools = int(facts.get("prep_tool_calls") or 0) + 1
-        facts["prep_tool_calls"] = prep_tools
+    if category == "tool_prep" or reconcile_read:
+        if category == "tool_prep":
+            prep_tools = int(facts.get("prep_tool_calls") or 0) + 1
+            facts["prep_tool_calls"] = prep_tools
+        else:
+            prep_tools = int(facts.get("prep_tool_calls") or 0)
         tools_since = int(facts.get("tools_since_business_progress") or 0)
         stage_tools = int(facts.get("tools_since_stage_progress") or 0)
+    elif freeze_discovery:
+        # 有用例后禁止靠多模块枚举烧尽阈值；计数冻结
+        tools_since = int(facts.get("tools_since_business_progress") or 0)
+        stage_tools = int(facts.get("tools_since_stage_progress") or 0)
+        prep_tools = int(facts.get("prep_tool_calls") or 0)
+        facts["discovery_post_cases_frozen"] = int(
+            facts.get("discovery_post_cases_frozen") or 0
+        ) + 1
     else:
         tools_since = int(facts.get("tools_since_business_progress") or 0) + 1
         facts["tools_since_business_progress"] = tools_since
@@ -936,10 +984,13 @@ def note_tool_outcome(
     used_budget = int(budget.get("used_tool_actions") or 0)
     # 无进展度量：只用非准备类计数；总 used 扣掉已登记的准备次数后作兜底
     used_non_prep = max(0, used_budget - int(facts.get("prep_tool_calls") or 0))
-    progress_metric = max(
-        tools_since,
-        used_non_prep if biz_done <= 0 else tools_since,
-    )
+    if cases_ready:
+        progress_metric = tools_since
+    else:
+        progress_metric = max(
+            tools_since,
+            used_non_prep if biz_done <= 0 else tools_since,
+        )
 
     if is_fail:
         prev = dict(facts.get("identical_failure") or {})

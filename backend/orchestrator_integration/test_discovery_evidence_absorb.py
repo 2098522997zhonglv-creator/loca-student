@@ -288,6 +288,68 @@ class QueryCasesBrowserFallback(SimpleTestCase):
             int((task.facts or {}).get("tools_since_business_progress") or 0), 0
         )
 
+    def test_post_cases_discovery_does_not_burn_progress_threshold(self):
+        """用例列表入账后，继续 get_modules/get_testcases 不得烧尽无进展阈值。"""
+        from orchestrator_integration.execution_loop_control import (
+            NO_PROGRESS_TOOL_THRESHOLD,
+            effective_tools_without_business_progress,
+            note_tool_outcome,
+        )
+
+        task = MagicMock()
+        task.pk = 11
+        task.current_stage = "query_cases"
+        task.status = "running"
+        task.budget = {
+            "completed_business_steps": 0,
+            "expected_business_steps": 3,
+            "used_tool_actions": 20,
+            "max_tool_actions": 76,
+        }
+        task.facts = {
+            "discovery_evidence": {
+                "list_query_ok": True,
+                "list_case_ids": [603, 602, 601],
+                "list_operation_id": "op-list-1",
+            }
+        }
+        task.acceptance = {}
+
+        # 首次发现有用例 → 清零
+        first = note_tool_outcome(
+            task,
+            skill_name="loca-stude",
+            command="python x.py --action get_testcases --module_id 35",
+            status="succeeded",
+            summary="cases=20",
+        )
+        self.assertFalse(first.get("block"), msg=first)
+        self.assertTrue((task.facts or {}).get("discovery_cases_progress_cleared"))
+        self.assertEqual(
+            int((task.facts or {}).get("tools_since_business_progress") or 0), 0
+        )
+
+        # 继续枚举其它模块：不推高计数、不阻塞
+        for mid in (15, 2, 27, 29, 16, 17, 20, 24):
+            out = note_tool_outcome(
+                task,
+                skill_name="loca-stude",
+                command=f"python x.py --action get_testcases --module_id {mid}",
+                status="succeeded",
+                summary="cases",
+            )
+            self.assertFalse(out.get("block"), msg=out)
+        self.assertEqual(
+            int((task.facts or {}).get("tools_since_business_progress") or 0), 0
+        )
+        self.assertGreaterEqual(
+            int((task.facts or {}).get("discovery_post_cases_frozen") or 0), 8
+        )
+        self.assertLess(
+            effective_tools_without_business_progress(task),
+            NO_PROGRESS_TOOL_THRESHOLD,
+        )
+
 
 class ReadonlyAuthAndOneshot(SimpleTestCase):
     def test_infer_auth_scope_readonly_denies_login_and_writes(self):
