@@ -113,24 +113,25 @@
           @change="handleAttachmentInputChange"
         />
 
-        <a-button
-          v-if="supportsVision && !isLoading"
-          type="secondary"
-          class="upload-button"
-          @click="openFilePicker"
-        >
-          <template #icon><icon-image /></template>
-          <span>{{ text.image }}</span>
-        </a-button>
-        <a-dropdown v-if="!isLoading" trigger="click">
+        <a-tooltip v-if="supportsVision && !isLoading" :content="text.image">
           <a-button
-            type="secondary"
-            class="upload-button"
-            :loading="isUploadingAttachments"
+            type="text"
+            class="tool-btn"
+            @click="openFilePicker"
           >
-            <template #icon><icon-upload /></template>
-            <span>{{ text.attachment }}</span>
+            <template #icon><icon-image /></template>
           </a-button>
+        </a-tooltip>
+        <a-dropdown v-if="!isLoading" trigger="click">
+          <a-tooltip :content="text.attachment">
+            <a-button
+              type="text"
+              class="tool-btn"
+              :loading="isUploadingAttachments"
+            >
+              <template #icon><icon-upload /></template>
+            </a-button>
+          </a-tooltip>
           <template #content>
             <a-doption @click="openManagedFileChoose">{{ text.chooseManagedFile }}</a-doption>
             <a-doption @click="openAttachmentPicker">{{ text.uploadLocalFile }}</a-doption>
@@ -728,9 +729,10 @@ const handlePaste = (e: ClipboardEvent) => {
 }
 
 .chat-input-container {
-  padding: 12px 16px 14px;
-  background-color: rgba(255, 255, 255, 0.96);
-  border-top: 1px solid rgba(15, 61, 56, 0.08);
+  padding: 14px 20px 18px;
+  background:
+    linear-gradient(180deg, rgba(247, 250, 249, 0.2), rgba(255, 255, 255, 0.96));
+  border-top: 1px solid rgba(15, 61, 56, 0.06);
   flex-shrink: 0;
 }
 
@@ -925,51 +927,68 @@ const handlePaste = (e: ClipboardEvent) => {
 
 .input-wrapper {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   width: 100%;
-  gap: 8px;
+  max-width: 920px;
+  margin: 0 auto;
+  gap: 10px;
   position: relative;
-  transition: all 0.3s;
+  padding: 8px 8px 8px 12px;
+  border-radius: 16px;
+  background: #fff;
+  border: 1px solid rgba(15, 61, 56, 0.1);
+  box-shadow: 0 8px 28px rgba(15, 61, 56, 0.05);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
 }
 
 .input-wrapper.drag-over {
-  transform: scale(1.02);
+  border-color: rgba(15, 118, 110, 0.45);
+  box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.12);
 }
 
 .textarea-wrapper {
   position: relative;
   flex: 1;
+  min-width: 0;
 }
 
 .chat-input {
   width: 100%;
-  border-radius: 12px;
-  background-color: #f2f3f5;
-  transition: all 0.2s;
+  border-radius: 10px;
+  background-color: transparent;
+  transition: none;
   resize: none;
-  min-height: 36px;
+  min-height: 40px;
 }
 
-.chat-input:hover, .chat-input:focus {
-  background-color: white;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+.chat-input:hover,
+.chat-input:focus {
+  background-color: transparent;
+  box-shadow: none;
 }
 
 .chat-input :deep(.arco-textarea) {
-  border-radius: 12px;
-  padding: 8px 12px;
-  line-height: 20px;
-  min-height: 36px;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  border-radius: 10px;
+  padding: 8px 4px;
+  line-height: 22px;
+  min-height: 40px;
+  font-size: 14px;
+  color: #1e293b;
+}
+
+.chat-input :deep(.arco-textarea):focus {
+  border: 0 !important;
+  box-shadow: none !important;
 }
 
 .drag-overlay {
   position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: linear-gradient(135deg, rgba(22, 93, 255, 0.1), rgba(22, 93, 255, 0.05));
-  border: 2px dashed #165dff;
+  inset: 0;
+  background: rgba(15, 118, 110, 0.06);
+  border: 1.5px dashed rgba(15, 118, 110, 0.45);
   border-radius: 12px;
   display: flex;
   flex-direction: column;
@@ -978,18 +997,17 @@ const handlePaste = (e: ClipboardEvent) => {
   gap: 8px;
   pointer-events: none;
   z-index: 10;
-  animation: pulse 1.5s ease-in-out infinite;
 }
 
 .drag-icon {
-  font-size: 32px;
-  color: #165dff;
+  font-size: 28px;
+  color: #0f766e;
 }
 
 .drag-overlay span {
-  font-size: 14px;
-  color: #165dff;
-  font-weight: 500;
+  font-size: 13px;
+  color: #0f766e;
+  font-weight: 600;
 }
 
 @keyframes pulse {
@@ -1006,24 +1024,43 @@ const handlePaste = (e: ClipboardEvent) => {
 .input-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
   flex-shrink: 0;
+  padding-bottom: 2px;
 }
 
-.upload-button,
+.tool-btn {
+  width: 34px !important;
+  height: 34px !important;
+  padding: 0 !important;
+  border-radius: 10px !important;
+  color: #4a635c !important;
+}
+
+.tool-btn:hover {
+  background: rgba(15, 118, 110, 0.08) !important;
+  color: #0f3d38 !important;
+}
+
 .send-button,
 .stop-button {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 4px;
-  border-radius: 20px;
-  padding: 0 16px;
+  gap: 6px;
+  border-radius: 11px !important;
+  padding: 0 14px !important;
   height: 36px;
   flex-shrink: 0;
+  font-weight: 600;
+  background: #0f766e !important;
+  border: none !important;
+  box-shadow: 0 6px 14px rgba(15, 118, 110, 0.2);
 }
 
 .stop-button {
   animation: pulse-stop 1.5s ease-in-out infinite;
+  background: #dc2626 !important;
+  box-shadow: 0 6px 14px rgba(220, 38, 38, 0.18);
 }
 
 @keyframes pulse-stop {

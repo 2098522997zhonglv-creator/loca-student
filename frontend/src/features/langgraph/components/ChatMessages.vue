@@ -218,11 +218,14 @@ defineExpose({
 <style scoped>
 .chat-messages {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 24px;
+  padding: 28px 24px 32px;
   display: flex;
   flex-direction: column;
-  gap: 24px;
+  gap: 20px;
+  background:
+    radial-gradient(680px 240px at 50% 0%, rgba(126, 224, 200, 0.1), transparent 60%);
 }
 
 .load-more-container {
@@ -290,23 +293,32 @@ defineExpose({
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  color: #6f857e;
+  color: #6b7c76;
+  gap: 4px;
+}
+
+.empty-chat p {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  color: #3d5a52;
 }
 
 .empty-icon {
-  width: 64px;
-  height: 64px;
+  width: 56px;
+  height: 56px;
   display: flex;
   align-items: center;
   justify-content: center;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
 }
 
 .empty-logo {
-  width: 64px;
-  height: 64px;
+  width: 56px;
+  height: 56px;
   object-fit: contain;
   border-radius: 14px;
-  filter: drop-shadow(0 8px 18px rgba(15, 61, 56, 0.16));
+  filter: drop-shadow(0 10px 22px rgba(15, 61, 56, 0.14));
 }
 </style>

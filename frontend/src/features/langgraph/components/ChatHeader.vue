@@ -1,17 +1,17 @@
 <template>
   <div class="chat-header-container">
     <div class="chat-header">
-      <div class="chat-actions-primary">
-        <div class="kb-toggle">
-          <span class="toggle-label">{{ text.knowledgeBase }}</span>
+      <div class="left">
+        <label class="kb-switch">
+          <span>{{ text.knowledgeBase }}</span>
           <a-switch
             :model-value="useKnowledgeBase"
             size="small"
             @update:model-value="handleKnowledgeBaseToggle"
           />
-        </div>
+        </label>
 
-        <div v-if="useKnowledgeBase" class="kb-inline">
+        <div v-if="useKnowledgeBase" class="kb-pick">
           <KnowledgeBaseSelector
             :project-id="projectId"
             :use-knowledge-base="useKnowledgeBase"
@@ -25,8 +25,10 @@
           />
         </div>
 
-        <div class="prompt-selector">
-          <span class="prompt-label">{{ text.promptLabel }}</span>
+        <div class="divider" aria-hidden="true" />
+
+        <div class="prompt-pick">
+          <span class="field-label">{{ text.promptLabel }}</span>
           <a-select
             v-model="selectedPromptId"
             :placeholder="defaultPrompt ? defaultPrompt.name : text.selectPrompt"
@@ -47,7 +49,7 @@
               <span>{{ prompt.name }}</span>
               <a-tag
                 v-if="prompt.is_default"
-                color="blue"
+                color="arcoblue"
                 size="small"
                 style="margin-left: 8px;"
               >{{ text.default }}</a-tag>
@@ -56,44 +58,19 @@
         </div>
       </div>
 
-      <div class="chat-actions-secondary">
-        <a-dropdown trigger="click" position="br">
-          <a-button type="text" size="small" class="more-btn">
-            <template #icon><icon-more /></template>
-            {{ text.more }}
-          </a-button>
-          <template #content>
-            <a-doption @click="$emit('show-system-prompt')">
-              <span class="menu-item">
-                <icon-file />
-                {{ text.managePrompts }}
-              </span>
-            </a-doption>
-            <a-doption @click="goToLlmConfigs">
-              <span class="menu-item">
-                <icon-settings />
-                {{ text.llmConfig }}
-              </span>
-            </a-doption>
-            <a-doption @click="$emit('show-tool-approval-settings')">
-              <span class="menu-item">
-                <icon-thunderbolt />
-                {{ text.toolApproval }}
-              </span>
-            </a-doption>
-            <a-doption
-              v-if="hasMessages"
-              class="danger-option"
-              @click="$emit('clear-chat')"
-            >
-              <span class="menu-item menu-item--danger">
-                <icon-delete />
-                {{ text.clearChat }}
-              </span>
-            </a-doption>
-          </template>
-        </a-dropdown>
-      </div>
+      <a-dropdown trigger="click" position="br">
+        <a-button type="text" size="small" class="more-btn">
+          <template #icon><icon-more /></template>
+        </a-button>
+        <template #content>
+          <a-doption @click="$emit('show-system-prompt')">{{ text.managePrompts }}</a-doption>
+          <a-doption @click="goToLlmConfigs">{{ text.llmConfig }}</a-doption>
+          <a-doption @click="$emit('show-tool-approval-settings')">{{ text.toolApproval }}</a-doption>
+          <a-doption v-if="hasMessages" @click="$emit('clear-chat')">
+            <span class="danger">{{ text.clearChat }}</span>
+          </a-doption>
+        </template>
+      </a-dropdown>
     </div>
   </div>
 </template>
@@ -110,13 +87,7 @@ import {
   Dropdown as ADropdown,
   Doption as ADoption,
 } from '@arco-design/web-vue';
-import {
-  IconDelete,
-  IconSettings,
-  IconThunderbolt,
-  IconFile,
-  IconMore,
-} from '@arco-design/web-vue/es/icon';
+import { IconMore } from '@arco-design/web-vue/es/icon';
 import KnowledgeBaseSelector from './KnowledgeBaseSelector.vue';
 import { getUserPrompts, getDefaultPrompt } from '@/features/prompts/services/promptService';
 import type { UserPrompt } from '@/features/prompts/types/prompt';
@@ -129,15 +100,14 @@ const { isEnglish } = useAppI18n();
 const text = computed(() => (
   isEnglish.value
     ? {
-        knowledgeBase: 'Knowledge Base',
+        knowledgeBase: 'KB',
         promptLabel: 'Prompt',
         selectPrompt: 'Select prompt',
         default: 'Default',
-        managePrompts: 'Manage Prompts',
-        llmConfig: 'LLM Config',
-        toolApproval: 'Tool Approval',
-        clearChat: 'Clear Chat',
-        more: 'More',
+        managePrompts: 'Manage prompts',
+        llmConfig: 'LLM config',
+        toolApproval: 'Tool approval',
+        clearChat: 'Clear chat',
       }
     : {
         knowledgeBase: '知识库',
@@ -145,10 +115,9 @@ const text = computed(() => (
         selectPrompt: '选择提示词',
         default: '默认',
         managePrompts: '管理提示词',
-        llmConfig: 'LLM配置',
+        llmConfig: 'LLM 配置',
         toolApproval: '工具审批',
         clearChat: '清除对话',
-        more: '更多',
       }
 ));
 
@@ -176,9 +145,7 @@ const emit = defineEmits<{
   (e: 'update:selected-prompt-id', value: number | null): void;
 }>();
 
-const goToLlmConfigs = () => {
-  router.push('/llm-configs');
-};
+const goToLlmConfigs = () => router.push('/llm-configs');
 
 const selectedPromptId = ref<number | null>(props.selectedPromptId);
 const userPrompts = ref<UserPrompt[]>([]);
@@ -189,33 +156,22 @@ const loadUserPrompts = async () => {
   promptsLoading.value = true;
   try {
     const [promptsResponse, defaultResponse] = await Promise.all([
-      getUserPrompts({
-        is_active: true,
-        ordering: 'name',
-        page_size: 100
-      }),
-      getDefaultPrompt()
+      getUserPrompts({ is_active: true, ordering: 'name', page_size: 100 }),
+      getDefaultPrompt(),
     ]);
 
     if (promptsResponse.status === 'success' && promptsResponse.data) {
       let allPrompts = toArray<UserPrompt>((promptsResponse.data as any)?.results ?? promptsResponse.data);
-      if (!Array.isArray(allPrompts)) {
-        allPrompts = [];
-      }
-
-      allPrompts = allPrompts.filter(prompt =>
-        (prompt.prompt_type || 'general') === 'general'
-      );
-
+      if (!Array.isArray(allPrompts)) allPrompts = [];
+      allPrompts = allPrompts.filter((p) => (p.prompt_type || 'general') === 'general');
       userPrompts.value = allPrompts.sort((a, b) => {
         if (a.is_default && !b.is_default) return -1;
         if (!a.is_default && b.is_default) return 1;
         return a.name.localeCompare(b.name);
       });
-
       if (selectedPromptId.value !== null) {
-        const selectedExists = userPrompts.value.some(p => p.id === selectedPromptId.value);
-        if (!selectedExists) {
+        const ok = userPrompts.value.some((p) => p.id === selectedPromptId.value);
+        if (!ok) {
           selectedPromptId.value = null;
           emit('update:selected-prompt-id', null);
         }
@@ -244,164 +200,123 @@ const handlePromptChange = (promptId: number | null) => {
 };
 
 const handleDropdownVisibleChange = (visible: boolean) => {
-  if (visible) {
-    loadUserPrompts();
-  }
+  if (visible) loadUserPrompts();
 };
 
 const handleKnowledgeBaseToggle = (value: string | number | boolean) => {
   emit('update:use-knowledge-base', Boolean(value));
 };
 
-watch(
-  () => props.selectedPromptId,
-  (newValue) => {
-    selectedPromptId.value = newValue;
-  }
-);
-
-onMounted(() => {
-  loadUserPrompts();
-});
-
-defineExpose({
-  refreshPrompts: loadUserPrompts
-});
+watch(() => props.selectedPromptId, (v) => { selectedPromptId.value = v; });
+onMounted(() => loadUserPrompts());
+defineExpose({ refreshPrompts: loadUserPrompts });
 </script>
 
 <style scoped>
 .chat-header-container {
   position: relative;
-  background: rgba(255, 255, 255, 0.96);
-  border-bottom: 1px solid rgba(15, 61, 56, 0.07);
-  z-index: 2;
   flex-shrink: 0;
+  background: rgba(255, 255, 255, 0.88);
+  border-bottom: 1px solid rgba(15, 61, 56, 0.06);
+  backdrop-filter: blur(10px);
+  z-index: 2;
 }
 
 .chat-header {
-  padding: 8px 14px;
+  height: 48px;
+  padding: 0 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  min-height: 44px;
+  gap: 12px;
   box-sizing: border-box;
 }
 
-.chat-actions-primary {
+.left {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   min-width: 0;
   flex: 1;
   overflow: hidden;
 }
 
-.chat-actions-secondary {
-  flex-shrink: 0;
-}
-
-.kb-toggle {
+.kb-switch {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 10px;
-  background: rgba(15, 118, 110, 0.07);
-  border-radius: 999px;
   font-size: 12px;
+  font-weight: 600;
+  color: #3d5a52;
+  white-space: nowrap;
+  cursor: pointer;
   flex-shrink: 0;
 }
 
-.toggle-label {
-  color: #35524a;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.kb-inline {
+.kb-pick {
   min-width: 0;
   flex-shrink: 1;
   overflow: hidden;
 }
 
-.kb-inline :deep(.knowledge-base-selector) {
+.kb-pick :deep(.knowledge-base-selector) {
   padding: 0;
-  border: 0;
-  background: transparent;
 }
 
-.kb-inline :deep(.kb-select-container) {
-  gap: 4px;
-}
-
-.kb-inline :deep(.advanced-settings) {
+.kb-pick :deep(.advanced-settings) {
   position: absolute;
-  right: 14px;
-  top: calc(100% + 4px);
-  z-index: 5;
+  left: 16px;
+  top: calc(100% + 6px);
+  z-index: 6;
   background: #fff;
   border: 1px solid rgba(15, 61, 56, 0.1);
-  border-radius: 10px;
-  padding: 10px 12px;
-  box-shadow: 0 10px 24px rgba(15, 61, 56, 0.1);
+  border-radius: 12px;
+  padding: 12px;
+  box-shadow: 0 12px 32px rgba(15, 61, 56, 0.12);
 }
 
-.prompt-selector {
+.divider {
+  width: 1px;
+  height: 16px;
+  background: rgba(15, 61, 56, 0.1);
+  flex-shrink: 0;
+}
+
+.prompt-pick {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
-  flex-shrink: 1;
 }
 
-.prompt-label {
+.field-label {
   font-size: 12px;
-  color: #4a635c;
+  color: #7a9089;
   white-space: nowrap;
-  font-weight: 600;
 }
 
 .prompt-select {
-  width: 168px;
-  max-width: 100%;
+  width: 180px;
+  max-width: 28vw;
 }
 
 .more-btn {
-  color: #35524a !important;
+  color: #6b7c76 !important;
   border-radius: 8px !important;
+  flex-shrink: 0;
 }
 
-.menu-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.menu-item--danger {
+.danger {
   color: #dc2626;
 }
 
-@media (max-width: 900px) {
-  .prompt-label {
+@media (max-width: 860px) {
+  .field-label,
+  .divider {
     display: none;
   }
-
   .prompt-select {
     width: 140px;
-  }
-}
-
-@media (max-width: 720px) {
-  .chat-header {
-    flex-wrap: wrap;
-  }
-
-  .chat-actions-primary {
-    flex-wrap: wrap;
-  }
-
-  .prompt-select {
-    width: 120px;
   }
 }
 </style>

@@ -426,24 +426,25 @@ async function logout() {
 }
 
 .nav {
-  padding: 12px 8px 24px;
+  padding: 14px 8px 28px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 18px;
 }
 
 .nav-group {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
 }
 
 .nav-title {
-  padding: 0 10px 4px;
+  padding: 0 10px 6px;
   font-size: 10px;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.14em;
   text-transform: uppercase;
-  color: #8aa098;
+  color: #9aada6;
+  font-weight: 600;
 }
 
 .nav-item {
@@ -453,10 +454,10 @@ async function logout() {
   text-align: left;
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 7px 10px;
+  gap: 10px;
+  padding: 8px 10px;
   border-radius: 9px;
-  color: #3d5a52;
+  color: #4a635c;
   font-size: 13px;
   font-family: inherit;
   cursor: pointer;
