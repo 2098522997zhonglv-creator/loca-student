@@ -17,14 +17,18 @@ _LOOKUP_GOAL_RE = re.compile(
     re.I,
 )
 _ADMIN_URL_RE = re.compile(
-    r"(?i)(/admin\b|/backend\b|/manage\b|/cms\b|/dashboard\b|"
-    r"/edit\b|product/edit|goods/edit|magento.?admin|wp-admin)",
+    r"(?i)(/_?site_?admin\w*|/admin\b|/backend\b|/manage\b|/cms\b|/dashboard\b|"
+    r"/edit\b|product/edit|goods/edit|/goods/goods\.php|magento.?admin|wp-admin)",
 )
 _URL_KEY_RE = re.compile(
     r"(?i)(?:url[_\s-]?key|商品[_\s-]?key|key)\s*[=:：]\s*([A-Za-z0-9_\-./]+)"
 )
 _URL_KEY_BARE_RE = re.compile(
     r"(?i)url[_\s-]?key\s*[「\"']?([A-Za-z0-9_\-./]{3,})",
+)
+# 「长 slug 这是 mc 站点的 urlkey」口语标定
+_URL_KEY_SPOKEN_RE = re.compile(
+    r"(?i)([A-Za-z0-9][A-Za-z0-9_\-]{8,})\s*(?:这是|即为|就是).{0,24}url[_\s-]?key"
 )
 
 
@@ -53,7 +57,11 @@ def extract_target_url_key(goal: str = "", facts: Optional[Dict[str, Any]] = Non
             return str(ids.get(key)).strip()
         if facts.get(key):
             return str(facts.get(key)).strip()
-    m = _URL_KEY_RE.search(text or "") or _URL_KEY_BARE_RE.search(text or "")
+    m = (
+        _URL_KEY_RE.search(text or "")
+        or _URL_KEY_BARE_RE.search(text or "")
+        or _URL_KEY_SPOKEN_RE.search(text or "")
+    )
     return (m.group(1).strip() if m else "")
 
 
@@ -244,7 +252,10 @@ def shortest_path_hint_for_goal(goal: str = "", facts: Optional[Dict[str, Any]] 
     return (
         "# 最短路径（查询商品前台地址）\n"
         f"1. 从知识库/环境配置提取前台域名规则与商品定位方式（url_key={key}）。\n"
-        "2. 仅当规则不足时，才在后台用该 url_key 精确搜索；核实记录匹配后再读前台地址。\n"
-        "3. 交付物=匹配商品 + 可匿名访问的前台 URL；打开任意后台编辑页 / 脚本 ok=True 都不算完成。\n"
-        "4. 相同页面或相同搜索无新证据时停止重复探索，改为说明缺什么证据。"
+        "2. 优先按规则直接拼出可匿名访问的前台 URL 并打开核对（TITLE/最终 URL）；"
+        "仅当规则不足时，才在后台用该 url_key 精确搜索。\n"
+        "3. 后台搜索优先 `goto(...?url_key=...)` 或短超时提交；"
+        "禁止长时间 waitForNavigation 挂死；每次脚本须 console.log FINAL_URL/TITLE/ROWS。\n"
+        "4. 交付物=匹配商品 + 非后台前台 URL；打开 /_site_admin 或 goods.php / 脚本 ok=True 都不算完成。\n"
+        "5. 相同页面或相同搜索无新证据时停止重复探索，改为说明缺什么证据。"
     )

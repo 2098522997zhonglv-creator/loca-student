@@ -33,6 +33,10 @@ description: 浏览器自动化执行工具。用于执行 Web 页面测试、�
 - **禁止**使用 Puppeteer API `request.redirectChain()`（Playwright 没有该方法）。
 - 需要重定向链时：用 `request.redirectedFrom()` / `redirectedTo()` 回溯，或 `helpers.redirectChain(request)`。
 - 核对只读页面时记录：HTTP 状态、`page.url()` 最终地址、`page.title()`；不要猜测加购/登录。
+- 脚本必须打印可入账证据行：`FINAL_URL:`、`TITLE:`、（列表页）`ROWS:` / `ROWS_COUNT:`。
+- 后台搜索优先 `page.goto(listUrl + '?url_key=' + encodeURIComponent(key))`；
+  **禁止** `waitForNavigation` + 表单提交长时间挂死（易 timeout_unknown 空转）。
+- 查商品前台地址：优先按知识库域名规则拼前台 URL；后台 `/_site_admin` / `goods.php` 不算交付物。
 
 ## ⚠️ 强制规则：先获取页面结构，再操作元素
 
