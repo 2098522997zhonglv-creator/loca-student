@@ -1850,6 +1850,8 @@ def get_skill_tools(
         """门控拒绝不扣预算；主类未授权立即唯一阻塞；扩权后仍拒也停重试。"""
         escalate = False
         auth_gap = False
+        auth_gap_soft = False
+        soft_reject_msg = ""
         streak = 1
         try:
             from orchestrator_integration.models import AgentTask
@@ -1896,9 +1898,23 @@ def get_skill_tools(
                         name = (skill_name or "").strip()
                         if not name and "「" in msg and "」" in msg:
                             name = msg.split("「", 1)[1].split("」", 1)[0].strip()
-                        block_skill_not_authorized(
+                        blocked = block_skill_not_authorized(
                             task, skill_name=name, message=msg[:300]
                         )
+                        # kb_qa + 知识命中：软拒，勿锁死唯一阻塞/停环
+                        if blocked.get("soft_reject"):
+                            auth_gap_soft = True
+                            auth_gap = False
+                            soft_reject_msg = str(
+                                blocked.get("recovery") or blocked.get("message") or ""
+                            )
+                            facts = dict(getattr(task, "facts", None) or {})
+                            facts["platform_auth_blocked"] = False
+                            facts["halt_agent_loop"] = False
+                            facts.pop("halt_agent_loop_reason", None)
+                            facts["progress_phase"] = "business_exec"
+                            task.facts = facts
+                            type(task).objects.filter(pk=task.pk).update(facts=facts)
                     except Exception:
                         pass
                 elif escalate:
@@ -1938,6 +1954,19 @@ def get_skill_tools(
             f"门禁 kind={kind or '-'}；skill={skill_name or '-'}；"
             f"连续拒绝 {streak}/{_AUTH_GATE_ESCALATE_STREAK}。"
         )
+        if auth_gap_soft:
+            return (
+                f"{message}\n"
+                f"【知识问答软拒】{gate_hint}"
+                + (
+                    soft_reject_msg
+                    or (
+                        "该 Skill 未授权且非本轮冻结必需；知识库已有命中，"
+                        "请直接基于 knowledge_search 结果作答，"
+                        "禁止再 read_skill_content / request_tool_expansion。"
+                    )
+                )
+            )
         if auth_gap:
             return (
                 f"{message}\n"

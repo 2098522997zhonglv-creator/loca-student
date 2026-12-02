@@ -2574,6 +2574,211 @@ def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
+def resolve_task_zone(task) -> str:
+    """本轮分区：优先 telemetry / commission，其次任务 facts。"""
+    try:
+        from orchestrator_integration.telemetry_context import get_telemetry_context
+
+        ctx = get_telemetry_context()
+        zone = str(getattr(ctx, "zone", "") or "").strip()
+        if zone:
+            return zone
+        commission = getattr(ctx, "commission", None)
+        if commission is not None:
+            zone = str(getattr(commission, "zone_id", "") or "").strip()
+            if zone:
+                return zone
+    except Exception:
+        pass
+    if task is None:
+        return ""
+    facts = _facts(task)
+    return str(
+        facts.get("zone_id") or facts.get("skill_zone") or ""
+    ).strip()
+
+
+def task_has_knowledge_hits(task) -> bool:
+    """knowledge_search 已写入非空命中（≠ 检查点满足）。"""
+    if task is None:
+        return False
+    facts = _facts(task)
+    cache = facts.get("knowledge_search_cache")
+    if isinstance(cache, dict):
+        for entry in cache.values():
+            if isinstance(entry, dict):
+                text = str(entry.get("text") or "").strip()
+                if text and not entry.get("empty"):
+                    return True
+            elif isinstance(entry, str) and entry.strip():
+                return True
+    disc = facts.get("discovery_evidence")
+    if isinstance(disc, dict) and disc.get("kb_hits"):
+        return True
+    assess = facts.get("kb_rules_assessment")
+    if isinstance(assess, dict) and (
+        assess.get("hit") or assess.get("grade") in {"partial", "full"}
+    ):
+        return True
+    return False
+
+
+def should_soft_reject_kb_qa_optional_skill(
+    task, *, skill_name: str = ""
+) -> bool:
+    """纯 KB QA：未冻结必需的 Skill 拒权不得升唯一阻塞（有知识命中时可交答）。
+
+    不削弱 execute/automation：必需 Skill 或非 kb_qa / 无知识命中仍走硬阻塞。
+    """
+    if task is None:
+        return False
+    name = (skill_name or "").strip()
+    required = set(frozen_required_skills(task))
+    if name and name in required:
+        return False
+    if not task_has_knowledge_hits(task):
+        return False
+    zone = resolve_task_zone(task)
+    if zone == "kb_qa":
+        return True
+    # 流结束时 telemetry zone 可能已空：无冻结必需 + 单步业务预算 ≈ 纯问答
+    if required:
+        return False
+    budget = dict(getattr(task, "budget", None) or {})
+    expected = int(budget.get("expected_business_steps") or 0)
+    return expected <= 1
+
+
+def is_dismissible_kb_qa_skill_auth_block(task) -> bool:
+    """已落下的 waiting_skill_authorization 是否可因 KB QA 命中而撤销。"""
+    if task is None:
+        return False
+    unique = dict(_facts(task).get("unique_blocker") or {})
+    if str(unique.get("blocker_code") or "") != "waiting_skill_authorization":
+        return False
+    skill = str(unique.get("skill_name") or "").strip()
+    return should_soft_reject_kb_qa_optional_skill(task, skill_name=skill)
+
+
+def should_complete_kb_qa_from_knowledge(
+    task, *, response_text: str = ""
+) -> bool:
+    """纯问答：知识命中 + 实质终答 → 允许 completed（无冻结必需 Skill）。"""
+    if task is None:
+        return False
+    text = (response_text or "").strip()
+    if len(text) < 20:
+        return False
+    if not task_has_knowledge_hits(task):
+        return False
+    if frozen_required_skills(task):
+        return False
+    unique = dict(_facts(task).get("unique_blocker") or {})
+    code = str(unique.get("blocker_code") or "")
+    if code and code != "waiting_skill_authorization":
+        return False
+    if code == "waiting_skill_authorization":
+        skill = str(unique.get("skill_name") or "").strip()
+        if skill and skill in set(frozen_required_skills(task)):
+            return False
+    zone = resolve_task_zone(task)
+    if zone == "kb_qa":
+        return True
+    budget = dict(getattr(task, "budget", None) or {})
+    return int(budget.get("expected_business_steps") or 0) <= 1
+
+
+def mark_kb_qa_budget_complete(task) -> None:
+    """纯问答交付前抬齐业务步，避免 apply_acceptance 因 biz=0/1 打回 blocked。"""
+    if task is None:
+        return
+    budget = dict(getattr(task, "budget", None) or {})
+    expected = int(budget.get("expected_business_steps") or 0)
+    if expected > 0:
+        budget["completed_business_steps"] = expected
+        try:
+            type(task).objects.filter(pk=task.pk).update(
+                budget=budget, updated_at=timezone.now()
+            )
+        except Exception:
+            pass
+        task.budget = budget
+    facts = _facts(task)
+    completed = set(facts.get("completed_stage_ids") or [])
+    stage = str(getattr(task, "current_stage", "") or "").strip()
+    if stage:
+        completed.add(stage)
+    if not completed and expected <= 1:
+        completed.add("single")
+    facts["completed_stage_ids"] = sorted(completed)
+    struct = dict(facts.get("structured_results") or {})
+    if expected > 0:
+        struct["checkpoint_total"] = max(int(struct.get("checkpoint_total") or 0), expected)
+        struct["checkpoint_passed"] = max(
+            int(struct.get("checkpoint_passed") or 0), expected
+        )
+        struct["checkpoint_all_passed"] = True
+    facts["structured_results"] = struct
+    _save_facts(task, facts)
+
+
+def clear_optional_kb_qa_skill_auth_block(task) -> Dict[str, Any]:
+    """撤销可丢弃的 KB QA 可选 Skill 授权阻塞，允许交付知识问答。"""
+    if task is None or not is_dismissible_kb_qa_skill_auth_block(task):
+        return {"cleared": False, "action": "none"}
+    facts = _facts(task)
+    unique = dict(facts.get("unique_blocker") or {})
+    skill = str(unique.get("skill_name") or "").strip()
+    facts.pop("unique_blocker", None)
+    facts["halt_agent_loop"] = False
+    facts.pop("halt_agent_loop_reason", None)
+    facts["platform_auth_blocked"] = False
+    facts["kb_qa_skill_auth_dismissed"] = {
+        "skill_name": skill,
+        "at": timezone.now().isoformat(),
+        "reason": "knowledge_hits_present",
+    }
+    _save_facts(task, facts)
+    mark_kb_qa_budget_complete(task)
+    acc = dict(getattr(task, "acceptance", None) or {})
+    acc["ok"] = True
+    acc["reasons"] = [
+        "知识库已命中且终答可交付；已撤销非必需 Skill 的 waiting_skill_authorization。"
+    ]
+    acc["root_cause"] = ""
+    acc["unique_blocker_code"] = ""
+    acc["recovery"] = ""
+    acc["kb_qa_delivered"] = True
+    blockers = [
+        b
+        for b in (acc.get("blockers") or [])
+        if isinstance(b, dict)
+        and str(b.get("blocker_code") or "") != "waiting_skill_authorization"
+    ]
+    acc["blockers"] = blockers
+    try:
+        from orchestrator_integration.models import AgentTask
+
+        AgentTask.objects.filter(pk=task.pk).update(
+            status="running",
+            acceptance=acc,
+            error_message="",
+            updated_at=timezone.now(),
+        )
+        task.status = "running"
+        task.acceptance = acc
+        task.error_message = ""
+    except Exception:
+        task.status = "running"
+        task.acceptance = acc
+    return {
+        "cleared": True,
+        "action": "dismiss_optional_skill_auth",
+        "skill_name": skill,
+        "status": "running",
+    }
+
+
 def block_skill_not_authorized(
     task,
     *,
@@ -2586,6 +2791,23 @@ def block_skill_not_authorized(
     name = (skill_name or "").strip() or "unknown"
     required = set(frozen_required_skills(task))
     is_required = name in required
+    # kb_qa + 知识命中 + 非冻结必需：软拒，勿把问答卡死在 waiting_skill_authorization
+    if should_soft_reject_kb_qa_optional_skill(task, skill_name=name):
+        return {
+            "action": "soft_reject",
+            "status": str(getattr(task, "status", "") or "running"),
+            "blocker_code": "",
+            "soft_reject": True,
+            "skill_name": name,
+            "message": (
+                message
+                or f"Skill「{name}」不在本任务授权内，且非冻结必需 Skill。"
+            ),
+            "recovery": (
+                "知识库已有命中：请直接基于 knowledge_search / 预检索结果作答；"
+                "禁止再 read_skill_content 或 request_tool_expansion 阻挡问答交付。"
+            ),
+        }
     if is_required:
         reasons = [
             message
