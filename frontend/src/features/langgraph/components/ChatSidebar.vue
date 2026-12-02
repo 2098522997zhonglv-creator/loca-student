@@ -1,139 +1,129 @@
 <template>
-  <div class="chat-sidebar">
-    <div class="sidebar-header">
-      <div class="sidebar-brand">
-        <span class="sidebar-mark" aria-hidden="true" />
-        <div class="sidebar-brand-text">
-          <div class="sidebar-title">会话</div>
-          <div class="sidebar-sub">{{ sessions.length ? `${sessions.length} 条记录` : '开始新对话' }}</div>
-        </div>
+  <aside class="chat-sidebar" :class="{ 'is-selecting': selectMode }">
+    <header class="sidebar-top">
+      <div class="sidebar-heading">
+        <h2>{{ text.sessions }}</h2>
+        <span class="count">{{ sessions.length }}</span>
       </div>
-
-      <div v-if="selectedSessions.length === 0" class="header-row">
-        <a-button type="primary" class="btn-new" @click="$emit('create-new-chat')">
-          <template #icon>
-            <icon-plus />
-          </template>
-          {{ text.newChat }}
-        </a-button>
-        <a-button
-          v-if="sessions.length > 0"
-          class="btn-select"
-          @click="toggleSelectAll"
-        >
-          <template #icon>
-            <icon-check-circle />
-          </template>
-          {{ text.selectAll }}
-        </a-button>
-      </div>
-
-      <template v-else>
-        <div class="header-row">
-          <a-button type="primary" class="btn-new btn-new--full" @click="$emit('create-new-chat')">
+      <div class="sidebar-tools">
+        <a-tooltip :content="selectMode ? text.doneSelect : text.manage">
+          <a-button
+            type="text"
+            size="mini"
+            class="icon-tool"
+            :class="{ 'is-on': selectMode }"
+            @click="toggleSelectMode"
+          >
             <template #icon>
-              <icon-plus />
+              <icon-check-circle />
             </template>
-            {{ text.newChat }}
           </a-button>
-        </div>
-        <div class="header-row header-row--bulk">
-          <a-space>
-            <a-button size="small" @click="toggleSelectAll">
-              <template #icon>
-                <icon-close-circle />
-              </template>
-              {{ text.clearSelection }}
-            </a-button>
-            <a-button
-              type="primary"
-              status="danger"
-              size="small"
-              @click="handleBatchDelete"
-            >
-              <template #icon>
-                <icon-delete />
-              </template>
-              {{ text.batchDelete(selectedSessions.length) }}
-            </a-button>
-          </a-space>
-        </div>
-      </template>
+        </a-tooltip>
+      </div>
+    </header>
+
+    <div class="new-chat-wrap">
+      <button type="button" class="new-chat" @click="$emit('create-new-chat')">
+        <icon-plus />
+        <span>{{ text.newChat }}</span>
+      </button>
     </div>
 
-    <div class="chat-history-list">
-      <div v-if="sessions.length === 0" class="empty-history">
+    <div class="session-list" role="list">
+      <div v-if="sessions.length === 0" class="empty">
         {{ text.noHistory }}
       </div>
+
       <div
         v-for="session in sessions"
         :key="session.id"
-        :class="[
-          'chat-history-item',
-          session.id === currentSessionId ? 'active' : '',
-          selectedSessions.includes(session.id) ? 'is-checked' : '',
-        ]"
+        role="listitem"
+        class="session"
+        :class="{
+          'is-active': session.id === currentSessionId,
+          'is-checked': selectedSessions.includes(session.id),
+        }"
+        @click="onSessionClick(session)"
       >
         <a-checkbox
-          v-model="selectedSessions"
-          :value="session.id"
-          class="history-item-checkbox"
+          v-if="selectMode"
+          class="session-check"
+          :model-value="selectedSessions.includes(session.id)"
           @click.stop
+          @change="(v: boolean | (string | number | boolean)[]) => toggleOne(session.id, Boolean(v))"
         />
-        <div
-          class="history-item-content"
-          @click="editingSessionId !== session.id && $emit('switch-session', session.id)"
-        >
-          <div class="history-item-info">
-            <template v-if="editingSessionId === session.id">
-              <a-input
-                v-model="editingTitle"
-                size="mini"
-                autofocus
-                @press-enter="handleSaveRename(session.id)"
-                @blur="handleSaveRename(session.id)"
-                @keydown.esc="cancelRename"
-                @click.stop
-                class="rename-input"
-              />
-            </template>
-            <template v-else>
-              <div class="history-item-title" :title="session.title || text.untitledChat">
-                {{ session.title || text.untitledChat }}
-              </div>
-            </template>
-            <div class="history-item-meta">
-              <span class="history-item-time">{{ formatTime(session.lastTime) }}</span>
-              <span v-if="session.messageCount" class="history-item-count">{{ session.messageCount }} 条</span>
+
+        <div class="session-main">
+          <template v-if="editingSessionId === session.id">
+            <a-input
+              v-model="editingTitle"
+              size="mini"
+              autofocus
+              class="rename-input"
+              @press-enter="handleSaveRename(session.id)"
+              @blur="handleSaveRename(session.id)"
+              @keydown.esc="cancelRename"
+              @click.stop
+            />
+          </template>
+          <template v-else>
+            <div class="session-title" :title="session.title || text.untitledChat">
+              {{ session.title || text.untitledChat }}
             </div>
-          </div>
+            <div class="session-time">{{ formatTime(session.lastTime) }}</div>
+          </template>
         </div>
+
         <div
-          v-if="selectedSessions.length === 0 && editingSessionId !== session.id"
-          class="history-item-actions"
+          v-if="!selectMode && editingSessionId !== session.id"
+          class="session-actions"
+          @click.stop
         >
-          <a-space :size="0">
-            <a-button type="text" size="mini" @click.stop="startRename(session)">
-              <template #icon>
-                <icon-edit />
-              </template>
-            </a-button>
-            <a-button type="text" size="mini" status="danger" @click.stop="$emit('delete-session', session.id)">
-              <template #icon>
-                <icon-delete />
-              </template>
-            </a-button>
-          </a-space>
+          <a-button type="text" size="mini" @click="startRename(session)">
+            <template #icon><icon-edit /></template>
+          </a-button>
+          <a-button type="text" size="mini" status="danger" @click="$emit('delete-session', session.id)">
+            <template #icon><icon-delete /></template>
+          </a-button>
         </div>
       </div>
     </div>
-  </div>
+
+    <footer v-if="selectMode" class="select-bar">
+      <button type="button" class="bar-link" @click="toggleSelectAll">
+        {{ isAllSelected ? text.clearSelection : text.selectAll }}
+      </button>
+      <span class="bar-count">{{ text.selected(selectedSessions.length) }}</span>
+      <a-button
+        type="primary"
+        status="danger"
+        size="mini"
+        class="bar-delete"
+        :disabled="!selectedSessions.length"
+        @click="handleBatchDelete"
+      >
+        {{ text.delete }}
+      </a-button>
+    </footer>
+  </aside>
 </template>
 
 <script setup lang="ts">
 import { ref, computed } from 'vue';
-import { Button as AButton, Checkbox as ACheckbox, Input as AInput, Space as ASpace, Modal, Message } from '@arco-design/web-vue';
-import { IconPlus, IconDelete, IconCheckCircle, IconCloseCircle, IconEdit } from '@arco-design/web-vue/es/icon';
+import {
+  Button as AButton,
+  Checkbox as ACheckbox,
+  Input as AInput,
+  Tooltip as ATooltip,
+  Modal,
+  Message,
+} from '@arco-design/web-vue';
+import {
+  IconPlus,
+  IconDelete,
+  IconCheckCircle,
+  IconEdit,
+} from '@arco-design/web-vue/es/icon';
 import { useAppI18n } from '@/composables/useAppI18n';
 
 interface ChatSession {
@@ -155,34 +145,42 @@ const { isEnglish } = useAppI18n();
 const text = computed(() => (
   isEnglish.value
     ? {
-        newChat: 'New Chat',
-        selectAll: 'Select All',
-        clearSelection: 'Clear Selection',
-        batchDelete: (count: number) => `Batch Delete (${count})`,
-        noHistory: 'No chat history',
-        untitledChat: 'Untitled Chat',
-        selectBeforeDelete: 'Select chats to delete first',
-        confirmBatchDelete: 'Confirm Batch Delete',
-        confirmBatchDeleteContent: (count: number) => `Delete the selected ${count} chat(s)? This action cannot be undone.`,
+        sessions: 'Chats',
+        newChat: 'New chat',
+        manage: 'Select',
+        doneSelect: 'Done',
+        selectAll: 'Select all',
+        clearSelection: 'Clear',
+        selected: (count: number) => `${count} selected`,
+        delete: 'Delete',
+        noHistory: 'No conversations yet',
+        untitledChat: 'Untitled',
+        selectBeforeDelete: 'Select chats first',
+        confirmBatchDelete: 'Delete conversations',
+        confirmBatchDeleteContent: (count: number) => `Delete ${count} conversation(s)? This cannot be undone.`,
         confirmDelete: 'Delete',
         cancel: 'Cancel',
-        unknownTime: 'Unknown time',
+        unknownTime: '—',
         today: 'Today',
         yesterday: 'Yesterday',
       }
     : {
+        sessions: '会话',
         newChat: '新对话',
+        manage: '多选',
+        doneSelect: '完成',
         selectAll: '全选',
-        clearSelection: '取消全选',
-        batchDelete: (count: number) => `批量删除 (${count})`,
-        noHistory: '暂无历史对话',
+        clearSelection: '清空',
+        selected: (count: number) => `已选 ${count}`,
+        delete: '删除',
+        noHistory: '暂无会话',
         untitledChat: '未命名对话',
-        selectBeforeDelete: '请先选择要删除的对话',
-        confirmBatchDelete: '确认批量删除',
-        confirmBatchDeleteContent: (count: number) => `确定要删除选中的 ${count} 个对话吗？此操作不可恢复。`,
-        confirmDelete: '确认删除',
+        selectBeforeDelete: '请先选择会话',
+        confirmBatchDelete: '删除会话',
+        confirmBatchDeleteContent: (count: number) => `确定删除选中的 ${count} 个会话吗？此操作不可恢复。`,
+        confirmDelete: '删除',
         cancel: '取消',
-        unknownTime: '时间未知',
+        unknownTime: '—',
         today: '今天',
         yesterday: '昨天',
       }
@@ -196,280 +194,307 @@ const emit = defineEmits<{
   'rename-session': [id: string, title: string];
 }>();
 
+const selectMode = ref(false);
 const selectedSessions = ref<string[]>([]);
 const editingSessionId = ref<string | null>(null);
 const editingTitle = ref<string>('');
 
-const startRename = (session: ChatSession) => {
+const isAllSelected = computed(
+  () => props.sessions.length > 0 && selectedSessions.value.length === props.sessions.length,
+);
+
+function toggleSelectMode() {
+  selectMode.value = !selectMode.value;
+  if (!selectMode.value) {
+    selectedSessions.value = [];
+  }
+}
+
+function toggleOne(id: string, checked: boolean) {
+  if (checked) {
+    if (!selectedSessions.value.includes(id)) {
+      selectedSessions.value = [...selectedSessions.value, id];
+    }
+  } else {
+    selectedSessions.value = selectedSessions.value.filter((x) => x !== id);
+  }
+}
+
+function onSessionClick(session: ChatSession) {
+  if (editingSessionId.value === session.id) return;
+  if (selectMode.value) {
+    const on = selectedSessions.value.includes(session.id);
+    toggleOne(session.id, !on);
+    return;
+  }
+  emit('switch-session', session.id);
+}
+
+function startRename(session: ChatSession) {
   editingSessionId.value = session.id;
   editingTitle.value = session.title;
-};
+}
 
-const cancelRename = () => {
+function cancelRename() {
   editingSessionId.value = null;
   editingTitle.value = '';
-};
+}
 
-const handleSaveRename = (id: string) => {
+function handleSaveRename(id: string) {
   if (!editingSessionId.value) return;
   const newTitle = editingTitle.value.trim();
-  if (newTitle && newTitle !== props.sessions.find(s => s.id === id)?.title) {
+  if (newTitle && newTitle !== props.sessions.find((s) => s.id === id)?.title) {
     emit('rename-session', id, newTitle);
   }
   editingSessionId.value = null;
   editingTitle.value = '';
-};
+}
 
-const isAllSelected = computed(() => {
-  return props.sessions.length > 0 && selectedSessions.value.length === props.sessions.length;
-});
-
-const toggleSelectAll = () => {
-  if (isAllSelected.value || selectedSessions.value.length > 0) {
+function toggleSelectAll() {
+  if (isAllSelected.value) {
     selectedSessions.value = [];
   } else {
-    selectedSessions.value = props.sessions.map(session => session.id);
+    selectedSessions.value = props.sessions.map((s) => s.id);
   }
-};
+}
 
-const handleBatchDelete = () => {
-  if (selectedSessions.value.length === 0) {
+function handleBatchDelete() {
+  if (!selectedSessions.value.length) {
     Message.warning(text.value.selectBeforeDelete);
     return;
   }
-
   Modal.confirm({
     title: text.value.confirmBatchDelete,
     content: text.value.confirmBatchDeleteContent(selectedSessions.value.length),
     okText: text.value.confirmDelete,
     cancelText: text.value.cancel,
-    okButtonProps: {
-      status: 'danger',
-    },
+    okButtonProps: { status: 'danger' },
     onOk: () => {
       emit('batch-delete-sessions', [...selectedSessions.value]);
       selectedSessions.value = [];
+      selectMode.value = false;
     },
   });
-};
+}
 
-const formatTime = (date: Date) => {
+function formatTime(date: Date) {
   if (!date || !(date instanceof Date) || isNaN(date.getTime()) || date.getTime() === 0) {
     return text.value.unknownTime;
   }
-
   const now = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const yesterday = new Date(today);
   yesterday.setDate(yesterday.getDate() - 1);
-
   const hh = date.getHours().toString().padStart(2, '0');
   const mm = date.getMinutes().toString().padStart(2, '0');
-
-  if (date >= today) {
-    return `${hh}:${mm}`;
-  }
-  if (date >= yesterday) {
-    return `${text.value.yesterday} ${hh}:${mm}`;
-  }
-  if (isEnglish.value) {
-    return `${date.getMonth() + 1}/${date.getDate()} ${hh}:${mm}`;
-  }
-  return `${date.getMonth() + 1}月${date.getDate()}日 ${hh}:${mm}`;
-};
+  if (date >= today) return `${hh}:${mm}`;
+  if (date >= yesterday) return `${text.value.yesterday} ${hh}:${mm}`;
+  if (isEnglish.value) return `${date.getMonth() + 1}/${date.getDate()}`;
+  return `${date.getMonth() + 1}/${date.getDate()}`;
+}
 </script>
 
 <style scoped>
 .chat-sidebar {
-  width: 248px;
+  width: 260px;
   flex-shrink: 0;
-  background: rgba(255, 255, 255, 0.92);
-  border-right: 1px solid rgba(15, 61, 56, 0.08);
   display: flex;
   flex-direction: column;
   min-height: 0;
   height: 100%;
+  background: #fbfcfc;
+  border-right: 1px solid rgba(15, 61, 56, 0.06);
 }
 
-.sidebar-header {
-  padding: 12px 10px 10px;
-  border-bottom: 1px solid rgba(15, 61, 56, 0.07);
-  flex-shrink: 0;
-}
-
-.sidebar-brand {
+.sidebar-top {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin-bottom: 12px;
-  padding: 0 2px;
-}
-
-.sidebar-mark {
-  width: 9px;
-  height: 9px;
-  border-radius: 3px;
-  background: linear-gradient(135deg, #0f766e, #14b8a6);
-  box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.14);
+  justify-content: space-between;
+  padding: 16px 14px 4px;
   flex-shrink: 0;
 }
 
-.sidebar-title {
+.sidebar-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sidebar-heading h2 {
+  margin: 0;
   font-size: 13px;
   font-weight: 700;
+  letter-spacing: 0.04em;
   color: #0f3d38;
-  letter-spacing: 0.02em;
-  line-height: 1.2;
 }
 
-.sidebar-sub {
-  margin-top: 2px;
+.count {
   font-size: 11px;
-  color: #7a9089;
+  color: #8aa098;
+  font-variant-numeric: tabular-nums;
 }
 
-.header-row {
-  display: flex;
+.icon-tool {
+  color: #6b7c76 !important;
+  border-radius: 8px !important;
+}
+
+.icon-tool.is-on {
+  color: #0f766e !important;
+  background: rgba(15, 118, 110, 0.1) !important;
+}
+
+.new-chat-wrap {
+  padding: 10px 12px 8px;
+  flex-shrink: 0;
+}
+
+.new-chat {
+  appearance: none;
+  width: 100%;
+  display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 8px;
-  width: 100%;
-}
-
-.header-row--bulk {
-  margin-top: 10px;
-}
-
-.btn-new {
-  flex: 1.35;
-  border-radius: 10px !important;
+  height: 36px;
+  border: 0;
+  border-radius: 10px;
+  background: #0f766e;
+  color: #fff;
+  font: inherit;
+  font-size: 13px;
   font-weight: 600;
-  background: linear-gradient(135deg, #0f766e, #0d9488) !important;
-  border: none !important;
-  box-shadow: 0 6px 14px rgba(15, 118, 110, 0.18);
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.15s ease;
 }
 
-.btn-new--full {
+.new-chat:hover {
+  background: #0d9488;
+}
+
+.new-chat:active {
+  transform: translateY(1px);
+}
+
+.session-list {
   flex: 1;
-  width: 100%;
-}
-
-.btn-select {
-  flex: 1;
-  border-radius: 10px !important;
-  color: #35524a !important;
-  background: rgba(15, 61, 56, 0.04) !important;
-  border: 1px solid transparent !important;
-}
-
-.btn-select:hover {
-  background: rgba(15, 118, 110, 0.08) !important;
-  border-color: rgba(15, 118, 110, 0.12) !important;
-}
-
-.chat-history-list {
-  flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 10px 8px 16px;
+  padding: 4px 8px 16px;
   overscroll-behavior: contain;
 }
 
-.empty-history {
-  padding: 28px 16px;
-  color: #7a9089;
+.empty {
+  padding: 36px 12px;
   text-align: center;
+  color: #94a3b8;
   font-size: 13px;
 }
 
-.chat-history-item {
-  padding: 10px 8px 10px 10px;
-  border-radius: 12px;
-  margin-bottom: 4px;
+.session {
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 4px;
-  border: 1px solid transparent;
-  transition: background-color 0.16s ease, border-color 0.16s ease;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 10px;
+  margin-bottom: 2px;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: background 0.14s ease;
 }
 
-.chat-history-item:hover {
-  background-color: rgba(15, 118, 110, 0.05);
+.session:hover {
+  background: rgba(15, 61, 56, 0.04);
 }
 
-.chat-history-item.active {
-  background-color: rgba(15, 118, 110, 0.1);
-  border-color: rgba(15, 118, 110, 0.12);
+.session.is-active {
+  background: rgba(15, 118, 110, 0.1);
 }
 
-.chat-history-item.is-checked:not(.active) {
-  background-color: rgba(15, 61, 56, 0.04);
+.session.is-checked {
+  background: rgba(15, 118, 110, 0.08);
 }
 
-.history-item-checkbox {
-  margin-right: 6px;
+.session-check {
+  margin-top: 2px;
   flex-shrink: 0;
 }
 
-.history-item-content {
-  display: flex;
-  align-items: center;
-  flex: 1;
-  min-width: 0;
-  cursor: pointer;
-}
-
-.history-item-info {
+.session-main {
   flex: 1;
   min-width: 0;
 }
 
-.history-item-title {
+.session-title {
   font-size: 13px;
-  font-weight: 550;
-  color: #1e293b;
-  margin-bottom: 3px;
-  line-height: 1.35;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
+  font-weight: 500;
+  color: #243b36;
+  line-height: 1.4;
+  white-space: nowrap;
   overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.chat-history-item.active .history-item-title {
+.session.is-active .session-title {
   color: #0f3d38;
   font-weight: 650;
 }
 
-.history-item-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.history-item-time {
+.session-time {
+  margin-top: 3px;
   font-size: 11px;
-  color: #94a3b8;
+  color: #9aada6;
   font-variant-numeric: tabular-nums;
-}
-
-.history-item-count {
-  font-size: 11px;
-  color: #a8b8b2;
 }
 
 .rename-input {
   width: 100%;
-  margin-bottom: 4px;
 }
 
-.history-item-actions {
+.session-actions {
   opacity: 0;
-  transition: opacity 0.16s ease;
+  display: flex;
   flex-shrink: 0;
+  transition: opacity 0.14s ease;
 }
 
-.chat-history-item:hover .history-item-actions {
+.session:hover .session-actions {
   opacity: 1;
+}
+
+.select-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid rgba(15, 61, 56, 0.08);
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(8px);
+}
+
+.bar-link {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: #0f766e;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+}
+
+.bar-count {
+  flex: 1;
+  text-align: center;
+  font-size: 12px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+
+.bar-delete {
+  border-radius: 8px !important;
+  min-width: 56px;
 }
 </style>
