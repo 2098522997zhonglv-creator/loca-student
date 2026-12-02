@@ -19,6 +19,15 @@
       </div>
     </template>
 
+    <!-- 进度 / 系统状态：不用空头像+气泡，避免裁切与错位 -->
+    <template v-else-if="isStatusLane">
+      <div class="status-lane message-render-skip" data-i18n-skip>
+        <span class="status-lane__pulse" aria-hidden="true" />
+        <span class="status-lane__text">{{ message.content }}</span>
+        <span v-if="message.time" class="status-lane__time">{{ message.time }}</span>
+      </div>
+    </template>
+
     <!-- 其他消息类型：使用头像+气泡布局 -->
     <template v-else>
       <div class="avatar">
@@ -77,9 +86,6 @@
           <span></span>
           <span></span>
           <span></span>
-        </div>
-        <div v-else-if="message.isProgress" class="progress-line message-render-skip" data-i18n-skip>
-          {{ message.content }}
         </div>
 
         <div v-else-if="message.messageType === 'tool'" class="tool-message-content">
@@ -490,11 +496,19 @@ const handleCopy = async () => {
 };
 
 // 消息样式类
+/** 进度/系统旁白：走状态条，避免空头像 + 气泡裁切 */
+const isStatusLane = computed(() => {
+  if (props.message.isProgress) return true;
+  if (props.message.messageType === 'system') return true;
+  return false;
+});
+
 const messageClass = computed(() => {
   // ✅ agent_step 和 step_separator 使用相同的容器样式
   if (props.message.messageType === 'step_separator' || props.message.messageType === 'agent_step') {
     return 'step-separator-message';
   }
+  if (isStatusLane.value) return 'status-lane-message';
   if (props.message.isUser) return 'user-message';
   if (props.message.messageType === 'tool') return 'tool-message';
   return 'ai-message';
@@ -1001,6 +1015,60 @@ const formatToolMessage = (content: string) => {
   align-self: flex-start;
 }
 
+.status-lane-message {
+  max-width: 100%;
+  width: 100%;
+  align-self: stretch;
+  margin: 2px 0;
+}
+
+.status-lane {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(15, 61, 56, 0.04);
+  border: 1px solid rgba(15, 61, 56, 0.06);
+  box-sizing: border-box;
+}
+
+.status-lane__pulse {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #0f766e;
+  box-shadow: 0 0 0 0 rgba(15, 118, 110, 0.35);
+  animation: status-pulse 1.6s ease-out infinite;
+}
+
+@keyframes status-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(15, 118, 110, 0.35); }
+  70% { box-shadow: 0 0 0 7px rgba(15, 118, 110, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(15, 118, 110, 0); }
+}
+
+.status-lane__text {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: #3d5a52;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.status-lane__time {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+}
+
 /* Step Separator 样式 - 步骤分隔符 */
 .step-separator-message {
   max-width: 100%;
@@ -1294,8 +1362,11 @@ const formatToolMessage = (content: string) => {
   border-radius: 12px;
   max-width: 100%;
   word-break: break-word;
+  overflow-wrap: anywhere;
+  overflow: visible;
   text-align: left;
-  transition: all 0.2s ease;
+  line-height: 1.6;
+  transition: box-shadow 0.2s ease, background-color 0.2s ease;
 }
 
 /* 加载指示器样式 */
@@ -1370,10 +1441,11 @@ const formatToolMessage = (content: string) => {
 }
 
 .progress-line {
-  font-size: 0.88em;
+  font-size: 0.92em;
   color: var(--theme-text-secondary);
-  padding: 2px 0 6px;
-  line-height: 1.45;
+  padding: 2px 0;
+  line-height: 1.6;
+  overflow: visible;
 }
 
 .tool-count {
@@ -1592,10 +1664,15 @@ const formatToolMessage = (content: string) => {
 }
 
 .message-time {
-  font-size: 12px;
-  color: #86909c;
+  font-size: 11px;
+  color: #94a3b8;
   margin-top: 4px;
-  text-align: center;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+
+.user-message .message-time {
+  text-align: right;
 }
 
 /* 打字指示器动画 */
