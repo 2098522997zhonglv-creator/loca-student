@@ -5251,11 +5251,27 @@ class AgentLoopStreamAPIView(View):
                                 original_final_ai_text or ""
                             )
                         )
+                        # 把本轮实质终答带入闭环，供 kb_qa 知识命中交付判定
+                        _acc_for_close = (
+                            dict(acceptance)
+                            if isinstance(acceptance, dict)
+                            else {}
+                        )
+                        _reply_for_close = str(
+                            original_final_ai_text or final_ai_text or ""
+                        ).strip()
+                        if _reply_for_close:
+                            _acc_for_close.setdefault(
+                                "final_report", _reply_for_close[:8000]
+                            )
+                            _acc_for_close.setdefault(
+                                "summary", _reply_for_close[:800]
+                            )
                         closure_result = await sync_to_async(close_task_after_stream)(
                             _closure_task,
                             user_stopped=bool(user_stopped),
                             interrupt_detected=bool(interrupt_detected),
-                            acceptance=acceptance,
+                            acceptance=_acc_for_close or acceptance,
                             auto_continue_attempted=_auto_attempted,
                             auto_continue_succeeded=_auto_ok,
                         )
@@ -5293,55 +5309,133 @@ class AgentLoopStreamAPIView(View):
                             and not user_stopped
                             and not interrupt_detected
                         ):
+                            _kept_kb_qa_answer = False
                             try:
-                                from orchestrator_integration.final_response_policy import (
-                                    factual_blocked_reply_from_task,
+                                from orchestrator_integration.execution_loop_control import (
+                                    clear_optional_kb_qa_skill_auth_block,
+                                    is_dismissible_kb_qa_skill_auth_block,
                                 )
 
-                                final_response_corrected = True
-                                final_ai_text = factual_blocked_reply_from_task(
-                                    _closure_task
+                                # kb_qa + 知识命中：保留 LLM 终答，勿用授权阻塞文案覆盖
+                                if bool(
+                                    (original_final_ai_text or "").strip()
+                                ) and (
+                                    bool(
+                                        (closure_result or {}).get(
+                                            "kb_qa_skill_auth_dismissed"
+                                        )
+                                    )
+                                    or is_dismissible_kb_qa_skill_auth_block(
+                                        _closure_task
+                                    )
+                                ):
+                                    _dismiss2 = await sync_to_async(
+                                        clear_optional_kb_qa_skill_auth_block
+                                    )(_closure_task)
+                                    if _dismiss2.get("cleared") or (
+                                        closure_result or {}
+                                    ).get("kb_qa_skill_auth_dismissed"):
+                                        final_ai_text = original_final_ai_text
+                                        _kept_kb_qa_answer = True
+                                        logger.info(
+                                            "AgentLoopStreamAPI: keep KB QA answer "
+                                            "despite skill-auth block session=%s "
+                                            "skill=%s",
+                                            session_id,
+                                            (
+                                                (
+                                                    getattr(
+                                                        _closure_task, "facts", None
+                                                    )
+                                                    or {}
+                                                ).get("kb_qa_skill_auth_dismissed")
+                                                or {}
+                                            ).get("skill_name")
+                                            or "",
+                                        )
+                                        try:
+                                            closure_result = await sync_to_async(
+                                                close_task_after_stream
+                                            )(
+                                                _closure_task,
+                                                user_stopped=False,
+                                                interrupt_detected=False,
+                                                acceptance={
+                                                    "ok": True,
+                                                    "final_report": (
+                                                        original_final_ai_text or ""
+                                                    )[:8000],
+                                                    "kb_qa_delivered": True,
+                                                },
+                                                auto_continue_attempted=_auto_attempted,
+                                                auto_continue_succeeded=True,
+                                            )
+                                            _c_status = str(
+                                                (closure_result or {}).get("status")
+                                                or ""
+                                            )
+                                            if closure_result.get("acceptance"):
+                                                acceptance = closure_result[
+                                                    "acceptance"
+                                                ]
+                                        except Exception:
+                                            pass
+                            except Exception as _kb_keep_err:
+                                logger.debug(
+                                    "kb_qa keep-answer path skipped: %s",
+                                    _kb_keep_err,
                                 )
-                                await _persist_corrected_final_message(
-                                    agent,
-                                    invoke_config,
-                                    original_final_ai_text,
-                                    final_ai_text,
-                                    "AgentLoopStreamAPI",
-                                )
-                                yield create_sse_data(
-                                    {
-                                        "type": "final_answer",
-                                        "content": final_ai_text,
-                                        "response_locale": (
-                                            _response_locale
-                                            if "_response_locale" in locals()
-                                            else "zh-CN"
-                                        ),
-                                        "message_kind": "final",
-                                    }
-                                )
-                                logger.warning(
-                                    "AgentLoopStreamAPI: forced factual block reply "
-                                    "session=%s code=%s",
-                                    session_id,
-                                    (
+                            if not _kept_kb_qa_answer:
+                                try:
+                                    from orchestrator_integration.final_response_policy import (
+                                        factual_blocked_reply_from_task,
+                                    )
+
+                                    final_response_corrected = True
+                                    final_ai_text = factual_blocked_reply_from_task(
+                                        _closure_task
+                                    )
+                                    await _persist_corrected_final_message(
+                                        agent,
+                                        invoke_config,
+                                        original_final_ai_text,
+                                        final_ai_text,
+                                        "AgentLoopStreamAPI",
+                                    )
+                                    yield create_sse_data(
+                                        {
+                                            "type": "final_answer",
+                                            "content": final_ai_text,
+                                            "response_locale": (
+                                                _response_locale
+                                                if "_response_locale" in locals()
+                                                else "zh-CN"
+                                            ),
+                                            "message_kind": "final",
+                                        }
+                                    )
+                                    logger.warning(
+                                        "AgentLoopStreamAPI: forced factual block reply "
+                                        "session=%s code=%s",
+                                        session_id,
                                         (
-                                            getattr(_closure_task, "facts", None) or {}
-                                        ).get("unique_blocker")
-                                        or {}
-                                    ).get("blocker_code")
-                                    or (
-                                        acceptance.get("unique_blocker_code")
-                                        if isinstance(acceptance, dict)
-                                        else ""
-                                    ),
-                                )
-                            except Exception as _fact_err:
-                                logger.warning(
-                                    "AgentLoopStreamAPI: factual block reply failed: %s",
-                                    _fact_err,
-                                )
+                                            (
+                                                getattr(_closure_task, "facts", None)
+                                                or {}
+                                            ).get("unique_blocker")
+                                            or {}
+                                        ).get("blocker_code")
+                                        or (
+                                            acceptance.get("unique_blocker_code")
+                                            if isinstance(acceptance, dict)
+                                            else ""
+                                        ),
+                                    )
+                                except Exception as _fact_err:
+                                    logger.warning(
+                                        "AgentLoopStreamAPI: factual block reply failed: %s",
+                                        _fact_err,
+                                    )
                         if _c_status == "blocked":
                             yield create_sse_data(
                                 {
