@@ -488,15 +488,16 @@ function isDone(stageId: string): boolean {
 
 <style scoped>
 .task-stage-bar {
-  margin: 0 16px 10px;
-  padding: 12px 14px;
-  border-radius: 14px;
+  margin: 0 14px 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
   border: 1px solid rgba(15, 61, 56, 0.08);
   background:
     linear-gradient(145deg, rgba(255, 255, 255, 0.96), rgba(243, 248, 246, 0.92));
-  box-shadow: 0 8px 22px rgba(15, 61, 56, 0.04);
+  box-shadow: 0 6px 16px rgba(15, 61, 56, 0.04);
   font-size: 12.5px;
   color: #334155;
+  flex-shrink: 0;
 }
 
 .task-stage-bar.is-ok {

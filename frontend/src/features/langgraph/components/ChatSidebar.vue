@@ -281,19 +281,20 @@ const formatTime = (date: Date) => {
 
 <style scoped>
 .chat-sidebar {
-  width: 272px;
+  width: 248px;
   flex-shrink: 0;
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(247, 250, 249, 0.94) 100%);
-  border-right: 1px solid rgba(15, 61, 56, 0.07);
+  background: rgba(255, 255, 255, 0.92);
+  border-right: 1px solid rgba(15, 61, 56, 0.08);
   display: flex;
   flex-direction: column;
   min-height: 0;
+  height: 100%;
 }
 
 .sidebar-header {
-  padding: 14px 12px 12px;
+  padding: 12px 10px 10px;
   border-bottom: 1px solid rgba(15, 61, 56, 0.07);
+  flex-shrink: 0;
 }
 
 .sidebar-brand {

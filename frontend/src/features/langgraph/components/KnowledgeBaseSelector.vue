@@ -199,14 +199,20 @@ onMounted(() => {
 .knowledge-base-selector {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 12px 16px;
+  gap: 8px;
+  padding: 0;
+  min-width: 0;
 }
 
 .kb-select-container {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
+  min-width: 0;
+}
+
+.kb-select-container :deep(.arco-select) {
+  max-width: 220px;
 }
 
 .kb-option {

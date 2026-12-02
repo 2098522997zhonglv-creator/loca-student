@@ -728,9 +728,10 @@ const handlePaste = (e: ClipboardEvent) => {
 }
 
 .chat-input-container {
-  padding: 16px 20px;
-  background-color: white;
-  border-top: 1px solid #e5e6eb;
+  padding: 12px 16px 14px;
+  background-color: rgba(255, 255, 255, 0.96);
+  border-top: 1px solid rgba(15, 61, 56, 0.08);
+  flex-shrink: 0;
 }
 
 .quote-preview-wrapper {
