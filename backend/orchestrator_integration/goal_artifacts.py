@@ -195,19 +195,147 @@ def merge_kb_storefront_into_facts(
     return out
 
 
+def _branch_core(branch: str = "") -> str:
+    b = (branch or "").lower().strip()
+    return re.sub(r"^(mc|sale)-", "", b)
+
+
+def extract_js_string_array(command: str, var_names: tuple = ()) -> list:
+    """提取 ``const sites = ['a','b']`` 一类站点名数组。"""
+    cmd = command or ""
+    names = var_names or (
+        "sites",
+        "hosts",
+        "keys",
+        "web_signs",
+        "websigns",
+        "site_list",
+        "candidates",
+    )
+    out: list = []
+    seen = set()
+    for vn in names:
+        for m in re.finditer(
+            rf"(?is)(?:const|let|var)?\s*{re.escape(vn)}\s*=\s*\[([^\]]*)\]",
+            cmd,
+        ):
+            for lit in re.findall(r"['\"]([A-Za-z0-9_-]{2,40})['\"]", m.group(1)):
+                low = lit.lower()
+                if low in seen or low in {"web", "http", "https", "local", "bomiv"}:
+                    continue
+                seen.add(low)
+                out.append(low)
+    return out
+
+
+def extract_js_branch_literal(command: str = "", goal: str = "", facts: Optional[Dict[str, Any]] = None) -> str:
+    cmd = command or ""
+    m = re.search(
+        r"(?i)(?:const|let|var)?\s*branch\s*=\s*['\"]([A-Za-z0-9_-]+)['\"]",
+        cmd,
+    )
+    if m:
+        return _branch_core(m.group(1))
+    return _branch_core(extract_branch_token(goal, facts))
+
+
+def expand_template_storefront_hosts(command: str = "", goal: str = "", facts: Optional[Dict[str, Any]] = None) -> list:
+    """把 ``sites + branch`` 模板拼成虚拟销售站 -web 主机列表。"""
+    cmd = command or ""
+    sites = extract_js_string_array(cmd)
+    branch = extract_js_branch_literal(cmd, goal, facts)
+    if not sites or not branch:
+        return []
+    # 仅当脚本确有「站点 + 分支 + -web」拼装意图
+    if not re.search(
+        r"(?i)(-web\.local\.bomiv\.com|\$\{[^}]*\}[^;\n]{0,40}-web)",
+        cmd,
+    ):
+        return []
+    out = []
+    for s in sites:
+        if s in {"mc", "sale", "admin"} or s.startswith("mc-") or s.startswith("sale-"):
+            continue
+        host = f"{s}-{branch}-web.local.bomiv.com"
+        if is_plausible_sales_web_host(host, branch):
+            out.append(host)
+    return out
+
+
+def _is_concrete_bomiv_host(host: str = "") -> bool:
+    hl = (host or "").lower().strip()
+    if not hl or any(ch in hl for ch in "${}`"):
+        return False
+    if hl in {"web.local.bomiv.com", "local.bomiv.com"}:
+        return False
+    return bool(re.fullmatch(r"[a-z0-9][a-z0-9.-]*\.local\.bomiv\.com", hl))
+
+
+def command_enumerates_storefronts(
+    command: str = "", *, goal: str = "", facts: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """是否多销售站枚举（含 sites[] for 循环 + 模板主机）。"""
+    cmd = command or ""
+    hosts = set()
+    for h in re.findall(
+        r"(?i)\b([a-z0-9][a-z0-9.-]*-web\.local\.bomiv\.com)\b", cmd
+    ):
+        hl = h.lower()
+        if not _is_concrete_bomiv_host(hl) or is_non_storefront_host(hl):
+            continue
+        hosts.add(hl)
+    for u in re.findall(r"https?://[^\s'\"\\)`]+", cmd):
+        try:
+            net = (urlparse(u).netloc or "").lower()
+            if (
+                _is_concrete_bomiv_host(net)
+                and net.endswith("-web.local.bomiv.com")
+                and not is_non_storefront_host(net)
+            ):
+                hosts.add(net)
+        except Exception:
+            continue
+    expanded = expand_template_storefront_hosts(cmd, goal, facts)
+    for h in expanded:
+        if _is_concrete_bomiv_host(h):
+            hosts.add(h)
+    site_n = len(extract_js_string_array(cmd))
+    for_loop = bool(
+        re.search(r"(?is)for\s*\([^)]+\)\s*\{[^}]{0,800}page\.goto", cmd)
+    ) or bool(
+        re.search(r"(?is)\.forEach\s*\([^)]{0,200}page\.goto", cmd)
+    )
+    multi_sites = site_n >= 2 and (
+        for_loop
+        or bool(re.search(r"(?i)-web\.local\.bomiv\.com", cmd))
+    )
+    count = max(len(hosts), site_n if multi_sites else 0)
+    return {
+        "enumerating": bool(count >= 2 or multi_sites),
+        "host_count": int(count),
+        "hosts": sorted(hosts)[:12],
+        "sites": extract_js_string_array(cmd)[:12],
+        "expanded": expanded[:12],
+    }
+
+
 def count_enumerated_hosts(command: str = "") -> int:
     """统计脚本中出现的独立 bomiv 主机（含数组字面量/拼接，不只完整 https URL）。"""
+    info = command_enumerates_storefronts(command)
+    if info.get("host_count"):
+        return int(info["host_count"])
     cmd = command or ""
     hosts = {
         h.lower()
         for h in re.findall(
             r"(?i)\b([a-z0-9][a-z0-9.-]*\.local\.bomiv\.com)\b", cmd
         )
+        if h.lower() != "web.local.bomiv.com"
     }
     for u in re.findall(r"https?://[^\s'\"\\)]+", cmd):
         try:
             net = (urlparse(u).netloc or "").lower()
-            if net:
+            if net and net != "web.local.bomiv.com":
                 hosts.add(net)
         except Exception:
             continue
@@ -283,10 +411,53 @@ def _reconstruct_concat_storefront_urls(command: str, key: str) -> list:
     return out
 
 
+def extract_sales_site_names(text: str = "") -> list:
+    """从文本提取销售站缩写（排除 mc/sale/admin）。"""
+    bag = text or ""
+    out: list = []
+    seen = set()
+    # WEB_SIGN / 站点列表常见写法
+    for lit in re.findall(
+        r"(?i)(?:WEB_SIGN|站点(?:缩写|标识)?|销售站)\s*[=:：]\s*['\"]?([A-Za-z0-9_-]{2,40})",
+        bag,
+    ):
+        low = lit.lower()
+        if low in seen or low in _NON_STOREFRONT_FIRST:
+            continue
+        seen.add(low)
+        out.append(low)
+    for lit in re.findall(
+        r"(?i)\b([a-z][a-z0-9]{2,24})-(?:test|dev|staging)[-a-z0-9]*-web\.local\.bomiv\.com\b",
+        bag,
+    ):
+        low = lit.lower()
+        if low in seen or low in _NON_STOREFRONT_FIRST:
+            continue
+        seen.add(low)
+        out.append(low)
+    # 口语里点名的站点（与分支并列出现时）
+    for lit in re.findall(
+        r"(?i)\b(foreverygift|doldols|insgifts|getnamenecklace|bycute|bekomme)\b",
+        bag,
+    ):
+        low = lit.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        out.append(low)
+    return out
+
+
 def propose_storefront_candidate(
-    goal: str = "", facts: Optional[Dict[str, Any]] = None
+    goal: str = "",
+    facts: Optional[Dict[str, Any]] = None,
+    *,
+    command: str = "",
 ) -> str:
-    """按已见销售站 -web 主机 + url_key 拼候选；禁止把 mc-/sale- 臆造成 -web。"""
+    """按已见销售站 -web 主机 + url_key 拼候选；禁止把 mc-/sale- 臆造成 -web。
+
+    若脚本是 sites[] 枚举，recovery 取数组首站 + 分支拼单次候选。
+    """
     facts = dict(facts or {})
     key = extract_target_url_key(goal, facts)
     if not key:
@@ -305,29 +476,36 @@ def propose_storefront_candidate(
             " ".join(str(h) for h in (disc.get("storefront_web_hosts") or [])[:20]),
             str(disc.get("frontend_url") or ""),
             str(facts.get("kb_context") or "")[:2000],
+            str(command or "")[:1500],
         ]
     )
     branch = extract_branch_token(goal, facts)
+    branch_core = _branch_core(branch) or extract_js_branch_literal(command, goal, facts)
     web_hosts = extract_storefront_web_hosts(bag)
-    ranked = [h for h in web_hosts if is_plausible_sales_web_host(h, branch)]
+    ranked = [h for h in web_hosts if is_plausible_sales_web_host(h, branch_core)]
     if not ranked:
         # 分支未知时仍要过滤过短主机；分支已知但无命中时不要回退到 test1-web
         ranked = [h for h in web_hosts if is_plausible_sales_web_host(h, "")]
-        if branch:
+        if branch_core:
             ranked = [
                 h
                 for h in ranked
-                if branch.lower() in h.lower()
-                or re.sub(r"^(mc|sale)-", "", branch.lower()) in h.lower()
+                if branch_core in h.lower()
             ]
     if ranked:
         return f"https://{ranked[0]}/{key}"
+    # 脚本/知识库已给出站点缩写 + 分支：拼「单站」候选（禁止 mc-/sale-）
+    sites = extract_js_string_array(command) or extract_sales_site_names(bag)
+    if sites and branch_core:
+        host = f"{sites[0]}-{branch_core}-web.local.bomiv.com"
+        if is_plausible_sales_web_host(host, branch_core):
+            return f"https://{host}/{key}"
     # 仅当已见「销售站名-分支-web」形态才拼；绝不把 mc-test-... 改成 mc-test-...-web
     m = re.search(
         r"(?i)\b([a-z0-9-]+(?:test|dev|staging)[-a-z0-9]*-web)\.local\.bomiv\.com\b",
         bag,
     )
-    if m and is_plausible_sales_web_host(m.group(1) + ".local.bomiv.com", branch):
+    if m and is_plausible_sales_web_host(m.group(1) + ".local.bomiv.com", branch_core):
         return f"https://{m.group(1)}.local.bomiv.com/{key}"
     return ""
 
@@ -337,12 +515,16 @@ def command_has_justified_storefront_goto(
 ) -> bool:
     """命令是否打开「含目标 url_key 的非后台」候选页（允许核验）。
 
-    支持完整 URL，以及 ``'https://site-branch-web.../' + key`` 拼接后 goto。
+    支持完整 URL、``'https://site-branch-web.../' + key`` 拼接，
+    以及「单站」模板 ``https://${site}-${branch}-web.../${key}``（多站 for 循环不算）。
     """
     key = extract_target_url_key(goal, facts).lower()
     if not key:
         return False
     cmd = command or ""
+    enum = command_enumerates_storefronts(cmd, goal=goal, facts=facts)
+    if enum.get("enumerating"):
+        return False
     urls = re.findall(r"https?://[^\s'\"\\)]+", cmd)
     for u in urls:
         if is_admin_url(u):
@@ -356,6 +538,17 @@ def command_has_justified_storefront_goto(
             (urlparse(u).netloc or "")
         ):
             return True
+    # 单站模板：sites 仅 1 个或站点字面量 + branch + key + goto
+    expanded = enum.get("expanded") or expand_template_storefront_hosts(
+        cmd, goal, facts
+    )
+    if (
+        len(expanded) == 1
+        and key in cmd.lower()
+        and re.search(r"(?i)page\.goto\s*\(|location\.href\s*=", cmd)
+        and not is_non_storefront_host(expanded[0])
+    ):
+        return True
     return False
 
 
@@ -567,7 +760,8 @@ def shortest_path_hint_for_goal(goal: str = "", facts: Optional[Dict[str, Any]] 
         f"1. 从知识库提取销售站 -web 域名（禁止把 mc-/sale- 主机臆造成 -web）。"
         f"url_key={key}。\n"
         f"{cand_line}"
-        "3. 禁止：/_site_admin、goods.php、left.php、多主机 for 循环枚举、login。\n"
-        "4. 交付物=含目标 url_key 的非后台前台 URL；脚本 ok=True / 打开后台都不算完成。\n"
-        "5. 无新证据时停止重复探索，说明缺哪个销售站 -web 域名。"
+        "3. 禁止：/_site_admin、goods.php、left.php、sites=[] for 循环枚举多主机、login、test1-web。\n"
+        "4. 只允许单次 page.goto 打开一个 `{{site}}-{{branch}}-web.local.bomiv.com/{{url_key}}`。\n"
+        "5. 交付物=含目标 url_key 的非后台前台 URL；脚本 ok=True / 打开后台都不算完成。\n"
+        "6. 无新证据时停止重复 knowledge_search，说明缺哪个销售站 -web 域名。"
     )

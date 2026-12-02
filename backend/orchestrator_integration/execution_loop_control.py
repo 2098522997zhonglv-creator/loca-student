@@ -1564,9 +1564,9 @@ def preflight_stage_capabilities(
     # 前站查询：禁止后台空转；仅允许「含 url_key 的非后台」单次核验
     try:
         from orchestrator_integration.goal_artifacts import (
+            command_enumerates_storefronts,
             command_has_justified_storefront_goto,
             command_targets_admin,
-            count_enumerated_hosts,
             evaluate_lookup_artifacts,
             is_product_frontend_lookup_goal,
             propose_storefront_candidate,
@@ -1584,7 +1584,9 @@ def preflight_stage_capabilities(
         if is_product_frontend_lookup_goal(goal_text, facts):
             arts = evaluate_lookup_artifacts(goal=goal_text, facts=facts)
             if not arts.get("complete"):
-                candidate = propose_storefront_candidate(goal_text, facts)
+                candidate = propose_storefront_candidate(
+                    goal_text, facts, command=command or ""
+                )
                 adminish = command_targets_admin(command or "")
                 gotoish = bool(
                     re.search(r"(?i)page\.goto\s*\(|location\.href\s*=", command or "")
@@ -1592,16 +1594,19 @@ def preflight_stage_capabilities(
                 justified = command_has_justified_storefront_goto(
                     command or "", goal=goal_text, facts=facts
                 )
-                # 含数组字面量/字符串拼接的多主机枚举（不只完整 https://）
-                host_n = count_enumerated_hosts(command or "")
-                enumerating = host_n >= 2 and not justified
+                enum_info = command_enumerates_storefronts(
+                    command or "", goal=goal_text, facts=facts
+                )
+                host_n = int(enum_info.get("host_count") or 0)
+                enumerating = bool(enum_info.get("enumerating")) and not justified
                 _lookup_recovery = (
                     (
-                        f"请直接打开并核验前台候选：{candidate}"
+                        f"请直接打开并核验前台候选（仅 1 个主机，禁止 sites[] for 循环）："
+                        f"{candidate}"
                         if candidate
                         else (
                             "先 knowledge_search 销售站 -web 域名（禁止把 mc-/sale- "
-                            "臆造成 -web），再拼 url_key 单次 goto。"
+                            "臆造成 -web，禁止 test1-web），再拼 url_key 单次 goto。"
                         )
                     )
                     + " console.log FINAL_URL/TITLE/HTTP；不要再进后台或枚举多主机。"
@@ -1625,6 +1630,9 @@ def preflight_stage_capabilities(
                         "candidate_frontend_url": candidate,
                     }
                 if enumerating and not arts.get("matched_ok"):
+                    site_bit = ""
+                    if enum_info.get("sites"):
+                        site_bit = f"sites={enum_info.get('sites')}; "
                     return {
                         "ok": False,
                         "block": True,
@@ -1633,7 +1641,7 @@ def preflight_stage_capabilities(
                         "root_cause": "lookup_mapping_required",
                         "reasons": [
                             "禁止一次脚本枚举多个销售站主机猜测前台地址。",
-                            f"检测到 {host_n} 个主机；"
+                            f"{site_bit}检测到 {host_n} 个主机/站点；"
                             f"target_url_key={arts.get('target_url_key') or '?'}。",
                         ],
                         "recovery": _lookup_recovery,
