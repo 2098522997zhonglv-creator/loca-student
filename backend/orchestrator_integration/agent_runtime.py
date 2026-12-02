@@ -1803,6 +1803,25 @@ def advance_task_stage(
             last_err,
             exc_info=True,
         )
+        try:
+            from orchestrator_integration.failure_logging import log_failure_detail
+
+            log_failure_detail(
+                kind="orchestrator_advance_failed",
+                tool="advance_task_stage",
+                task_id=str(getattr(task, "public_task_id", "") or ""),
+                stage=str(getattr(task, "current_stage", "") or ""),
+                reasons=[str(last_err)[:500] if last_err else "unknown"],
+                recovery=(
+                    "SQLite locked/事务污染：关闭并发写或重试「继续」；"
+                    "勿在未恢复前宣称阶段已推进。"
+                ),
+                extra={
+                    "exc_type": type(last_err).__name__ if last_err else "",
+                },
+            )
+        except Exception:
+            pass
         return {
             "advanced": False,
             "current_stage": str(getattr(task, "current_stage", "") or ""),
