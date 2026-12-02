@@ -90,9 +90,11 @@
 
         <div v-else-if="message.messageType === 'tool'" class="tool-message-content">
           <div class="tool-header message-render-skip" data-i18n-skip>
-            🔧 {{ message.isExecutionLog ? (pageText.executionLog || '执行记录') : (message.toolName || 'tool') }}
+            <span class="tool-header__label">
+              {{ message.isExecutionLog ? (pageText.executionLog || '执行记录') : (message.toolName || 'tool') }}
+            </span>
             <span v-if="message.isExecutionLog && message.toolEntries?.length" class="tool-count">
-              ({{ message.toolEntries.length }})
+              {{ message.toolEntries.length }}
             </span>
           </div>
           <div
@@ -1201,11 +1203,12 @@ const formatToolMessage = (content: string) => {
 }
 
 .tool-avatar {
-  background-color: #ff7d00;
+  background: linear-gradient(145deg, #0f766e, #0b5f59);
+  box-shadow: 0 2px 6px rgba(15, 118, 110, 0.22);
 }
 
 .tool-avatar-icon {
-  font-size: 18px;
+  font-size: 16px;
 }
 
 
@@ -1422,14 +1425,16 @@ const formatToolMessage = (content: string) => {
 }
 
 .tool-message .message-bubble {
-  background-color: #fff7e6;
-  color: #1d2129;
-  border-top-left-radius: 2px;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+  background:
+    linear-gradient(145deg, rgba(255, 255, 255, 0.98), rgba(243, 248, 246, 0.94));
+  color: #334155;
+  border: 1px solid rgba(15, 61, 56, 0.08);
+  border-top-left-radius: 4px;
+  box-shadow: 0 6px 16px rgba(15, 61, 56, 0.04);
   /* 增强工具消息的文本换行 */
   word-wrap: break-word;
   overflow-wrap: break-word;
-  word-break: break-all;
+  word-break: break-word;
   white-space: pre-wrap;
 }
 
@@ -1449,14 +1454,24 @@ const formatToolMessage = (content: string) => {
 }
 
 .tool-count {
-  font-weight: 500;
-  opacity: 0.75;
-  margin-left: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  margin-left: 2px;
+  border-radius: 999px;
+  background: rgba(15, 118, 110, 0.12);
+  color: #0b5f59;
+  font-weight: 600;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 .execution-diagnostics {
   margin-top: 8px;
-  border-top: 1px dashed rgba(var(--theme-accent-rgb), 0.2);
+  border-top: 1px dashed rgba(15, 61, 56, 0.12);
   padding-top: 8px;
   max-height: 280px;
   overflow: auto;
@@ -1480,26 +1495,37 @@ const formatToolMessage = (content: string) => {
 }
 
 .tool-header {
-  font-size: 0.9em;
-  font-weight: 600;
-  color: var(--theme-text-secondary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f3d38;
+  letter-spacing: 0.01em;
   margin-bottom: 8px;
-  padding-bottom: 6px;
-  border-bottom: 1px solid rgba(var(--theme-accent-rgb), 0.16);
+  padding-bottom: 8px;
+  border-bottom: 1px solid rgba(15, 61, 56, 0.08);
+}
+
+.tool-header__label {
+  line-height: 1.2;
 }
 
 .tool-content {
   transition: all 0.3s ease;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #4a635c;
   /* 确保工具内容能够正确换行 */
   word-wrap: break-word;
   overflow-wrap: break-word;
-  word-break: break-all;
+  word-break: break-word;
   max-width: 100%;
   overflow-x: hidden; /* 防止水平溢出 */
 }
 
 .tool-content.collapsed {
-  max-height: 120px;
+  max-height: 112px;
   overflow: hidden;
   position: relative;
 }
@@ -1511,7 +1537,7 @@ const formatToolMessage = (content: string) => {
   left: 0;
   right: 0;
   height: 40px;
-  background: linear-gradient(transparent, color-mix(in srgb, var(--theme-surface) 78%, white 22%));
+  background: linear-gradient(transparent, rgba(243, 248, 246, 0.96));
   pointer-events: none;
 }
 
@@ -1573,26 +1599,35 @@ const formatToolMessage = (content: string) => {
 
 
 
-.expand-button {
+.tool-footer-actions {
   display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+.expand-button {
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
-  margin-top: 8px;
-  padding: 4px 8px;
-  background-color: rgba(255, 125, 0, 0.1);
-  border: 1px solid rgba(255, 125, 0, 0.3);
-  border-radius: 4px;
-  color: #ff7d00;
+  padding: 4px 10px;
+  background: rgba(15, 61, 56, 0.05);
+  border: 1px solid rgba(15, 61, 56, 0.1);
+  border-radius: 999px;
+  color: #0b5f59;
   font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
-  transition: all 0.2s ease;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
   user-select: none;
 }
 
 .expand-button:hover {
-  background-color: rgba(255, 125, 0, 0.2);
-  border-color: rgba(255, 125, 0, 0.5);
+  background: rgba(15, 118, 110, 0.12);
+  border-color: rgba(15, 118, 110, 0.22);
+  color: #0f766e;
 }
 
 
