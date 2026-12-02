@@ -1,61 +1,72 @@
 <template>
-  <a-layout class="shell">
+  <a-layout class="shell" :class="{ 'is-chat': isChatPage }">
     <a-layout-header class="header">
-      <div class="brand-block" role="link" tabindex="0" @click="router.push('/dashboard')" @keydown.enter="router.push('/dashboard')">
-        <img class="brand-mark" :src="brandLogoUrl" alt="" />
-        <div class="brand-copy">
-          <div class="brand">本地知识中心</div>
-          <div class="brand-sub">Knowledge Studio</div>
+      <div class="header-left">
+        <div
+          class="brand-block"
+          role="link"
+          tabindex="0"
+          @click="router.push('/dashboard')"
+          @keydown.enter="router.push('/dashboard')"
+        >
+          <img class="brand-mark" :src="brandLogoUrl" alt="" />
+          <div class="brand-copy">
+            <div class="brand">本地知识中心</div>
+            <div class="brand-sub">Knowledge Studio</div>
+          </div>
         </div>
       </div>
 
-      <div class="project-wrap">
-        <span class="project-label">当前项目</span>
-        <a-select
-          v-model="selectedProject"
-          :placeholder="projectSelectPlaceholder"
-          allow-search
-          class="project-select"
-          :loading="projectStore.loading"
-          :disabled="projectStore.loading"
-          @change="changeProject"
-        >
-          <a-option
-            v-for="item in projectStore.projectOptions"
-            :key="item.value"
-            :value="item.value"
+      <div class="header-main">
+        <div class="project-wrap">
+          <span class="project-label">项目</span>
+          <a-select
+            v-model="selectedProject"
+            :placeholder="projectSelectPlaceholder"
+            allow-search
+            size="small"
+            class="project-select"
+            :loading="projectStore.loading"
+            :disabled="projectStore.loading"
+            @change="changeProject"
           >
-            {{ item.label }}
-          </a-option>
-        </a-select>
-        <span
-          v-if="!projectStore.loading && (projectStore.error || !projectStore.projectOptions.length)"
-          class="project-hint"
-        >
-          {{ projectStore.error || '暂无可用项目，请先到项目管理创建或加入项目' }}
-        </span>
-      </div>
-
-      <div v-if="isTestCaseManagementPage" class="view-switch">
-        <a-radio-group v-model="testCaseActiveView" type="button" size="small">
-          <a-radio value="list">列表视图</a-radio>
-          <a-radio value="mindmap">思维导图</a-radio>
-        </a-radio-group>
-      </div>
-
-      <div class="spacer" />
-
-      <div class="header-actions">
-        <div class="user-chip" :title="auth.user?.username || ''">
-          <span class="user-dot" />
-          <span class="user-name">{{ auth.user?.username }}</span>
+            <a-option
+              v-for="item in projectStore.projectOptions"
+              :key="item.value"
+              :value="item.value"
+            >
+              {{ item.label }}
+            </a-option>
+          </a-select>
+          <a-tooltip
+            v-if="!projectStore.loading && (projectStore.error || !projectStore.projectOptions.length)"
+            :content="projectStore.error || '暂无可用项目，请先到项目管理创建或加入项目'"
+          >
+            <span class="project-hint-dot" aria-label="项目提示" />
+          </a-tooltip>
         </div>
-        <a-button class="logout-btn" type="text" @click="logout">退出</a-button>
+
+        <div v-if="isTestCaseManagementPage" class="view-switch">
+          <a-radio-group v-model="testCaseActiveView" type="button" size="small">
+            <a-radio value="list">列表视图</a-radio>
+            <a-radio value="mindmap">思维导图</a-radio>
+          </a-radio-group>
+        </div>
+
+        <div class="spacer" />
+
+        <div class="header-actions">
+          <div class="user-chip" :title="auth.user?.username || ''">
+            <span class="user-dot" />
+            <span class="user-name">{{ auth.user?.username }}</span>
+          </div>
+          <a-button class="logout-btn" type="text" size="small" @click="logout">退出</a-button>
+        </div>
       </div>
     </a-layout-header>
 
     <a-layout class="body">
-      <a-layout-sider :width="212" class="sider">
+      <a-layout-sider :width="siderWidth" class="sider">
         <div class="sider-scroll">
           <nav class="nav" aria-label="主导航">
             <section v-for="group in menuGroups" :key="group.title" class="nav-group">
@@ -76,7 +87,6 @@
         </div>
       </a-layout-sider>
       <a-layout-content class="content">
-        <!-- 对话页 keep-alive：切到其它列表再回来时不销毁，避免 SSE abort 把后端编排停掉 -->
         <div class="content-frame" :class="{ 'is-chat': isChatPage }">
           <router-view v-slot="{ Component, route: viewRoute }">
             <keep-alive :include="['LangGraphChat']">
@@ -99,13 +109,14 @@ import { useAuthStore } from '@/store/authStore'
 import { useProjectStore } from '@/store/projectStore'
 import { brandLogoUrl } from '@/utils/assetUrl'
 
+const siderWidth = 200
+
 const router = useRouter()
 const route = useRoute()
 const auth = useAuthStore()
 const projectStore = useProjectStore()
 const selectedProject = ref<number | undefined>(projectStore.currentProject?.id)
 
-/** 对话页稳定 key 以命中 keep-alive；其它页按路径强制刷新 */
 function viewCacheKey(viewRoute: { name?: string | symbol | null; fullPath: string }) {
   if (viewRoute?.name === 'LangGraphChat') return 'LangGraphChat'
   return viewRoute?.fullPath || 'view'
@@ -198,29 +209,39 @@ async function logout() {
   display: flex;
   flex-direction: column;
   background:
-    radial-gradient(900px 360px at 0% 0%, rgba(126, 224, 200, 0.18), transparent 55%),
-    linear-gradient(180deg, #f4f7f6 0%, #e9f0ed 100%);
+    radial-gradient(900px 360px at 0% 0%, rgba(126, 224, 200, 0.16), transparent 55%),
+    linear-gradient(180deg, #f3f6f5 0%, #e8efec 100%);
 }
 
 .header {
-  height: 60px;
-  flex: 0 0 60px;
+  height: 56px;
+  flex: 0 0 56px;
   display: flex;
-  align-items: center;
-  gap: 18px;
-  padding: 0 20px;
-  background: rgba(255, 255, 255, 0.88);
-  border-bottom: 1px solid rgba(15, 61, 56, 0.07);
+  align-items: stretch;
+  padding: 0;
+  background: rgba(255, 255, 255, 0.92);
+  border-bottom: 1px solid rgba(15, 61, 56, 0.08);
   backdrop-filter: blur(14px);
   z-index: 20;
+  overflow: hidden;
+}
+
+.header-left {
+  width: 200px;
+  flex: 0 0 200px;
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  border-right: 1px solid rgba(15, 61, 56, 0.07);
+  box-sizing: border-box;
 }
 
 .brand-block {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
   cursor: pointer;
-  min-width: 176px;
+  min-width: 0;
   border-radius: 10px;
   padding: 4px 6px 4px 2px;
   transition: background 0.18s ease;
@@ -233,72 +254,86 @@ async function logout() {
 }
 
 .brand-mark {
-  width: 32px;
-  height: 32px;
-  border-radius: 9px;
-  box-shadow: 0 4px 12px rgba(15, 61, 56, 0.14);
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  box-shadow: 0 3px 10px rgba(15, 61, 56, 0.12);
+  flex-shrink: 0;
 }
 
 .brand-copy {
   display: flex;
   flex-direction: column;
   line-height: 1.15;
+  min-width: 0;
 }
 
 .brand {
   font-family: var(--kc-display);
-  font-size: 17px;
+  font-size: 15px;
   font-weight: 700;
   color: var(--kc-forest);
   letter-spacing: 0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .brand-sub {
-  font-size: 10px;
+  font-size: 9px;
   color: var(--theme-text-tertiary);
-  letter-spacing: 0.1em;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
+}
+
+.header-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 16px;
 }
 
 .project-wrap {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 8px;
-  max-width: min(560px, 48vw);
-  padding: 4px 8px 4px 10px;
-  border-radius: 12px;
-  background: rgba(15, 61, 56, 0.035);
-  border: 1px solid rgba(15, 61, 56, 0.05);
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 320px;
 }
 
-.project-hint {
-  font-size: 12px;
-  color: #b45309;
-  line-height: 1.3;
-  max-width: 280px;
+.project-hint-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #f59e0b;
+  flex-shrink: 0;
+  cursor: help;
 }
 
 .view-switch {
-  margin-left: 8px;
+  flex-shrink: 0;
 }
 
 .project-label {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: #7a9089;
+  color: #6b7c76;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .project-select {
-  width: 240px;
+  width: 220px;
+  max-width: 100%;
+  min-width: 140px;
 }
 
 .project-select :deep(.arco-select-view-single) {
-  border-radius: 10px;
-  background: #fff;
+  border-radius: 8px;
+  background: rgba(15, 61, 56, 0.04);
   border-color: transparent;
   font-weight: 600;
   color: #0f3d38;
@@ -312,24 +347,26 @@ async function logout() {
 
 .spacer {
   flex: 1;
+  min-width: 8px;
 }
 
 .header-actions {
   display: flex;
   align-items: center;
   gap: 4px;
+  flex-shrink: 0;
 }
 
 .user-chip {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 5px 10px;
+  padding: 4px 10px;
   border-radius: 999px;
   background: rgba(15, 61, 56, 0.05);
   color: var(--theme-text-secondary);
   font-size: 13px;
-  max-width: 140px;
+  max-width: 120px;
 }
 
 .user-name {
@@ -359,13 +396,13 @@ async function logout() {
 .body {
   flex: 1 1 auto;
   min-height: 0;
-  height: calc(100vh - 60px);
-  max-height: calc(100vh - 60px);
+  height: calc(100vh - 56px);
+  max-height: calc(100vh - 56px);
   overflow: hidden;
 }
 
 .sider {
-  background: rgba(255, 255, 255, 0.72);
+  background: rgba(255, 255, 255, 0.78);
   border-right: 1px solid rgba(15, 61, 56, 0.07);
   backdrop-filter: blur(10px);
   height: 100% !important;
@@ -389,10 +426,10 @@ async function logout() {
 }
 
 .nav {
-  padding: 14px 10px 28px;
+  padding: 12px 8px 24px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
 }
 
 .nav-group {
@@ -402,7 +439,7 @@ async function logout() {
 }
 
 .nav-title {
-  padding: 0 12px 5px;
+  padding: 0 10px 4px;
   font-size: 10px;
   letter-spacing: 0.12em;
   text-transform: uppercase;
@@ -416,11 +453,11 @@ async function logout() {
   text-align: left;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 8px 12px;
-  border-radius: 10px;
+  gap: 9px;
+  padding: 7px 10px;
+  border-radius: 9px;
   color: #3d5a52;
-  font-size: 13.5px;
+  font-size: 13px;
   font-family: inherit;
   cursor: pointer;
   transition: background 0.16s ease, color 0.16s ease;
@@ -466,7 +503,7 @@ async function logout() {
 }
 
 .content {
-  padding: 16px 18px 18px;
+  padding: 14px 16px 16px;
   min-width: 0;
   min-height: 0 !important;
   height: 100% !important;
@@ -476,17 +513,20 @@ async function logout() {
   align-self: stretch;
 }
 
+.shell.is-chat .content {
+  padding: 0;
+}
+
 .content-frame {
   flex: 1 1 auto;
   min-height: 0;
-  /* 不再使用 calc(100vh - 92px) 固定高度，随主区剩余空间伸缩 */
   height: auto;
-  background: rgba(255, 255, 255, 0.78);
+  background: rgba(255, 255, 255, 0.82);
   border: 1px solid rgba(15, 61, 56, 0.06);
-  border-radius: 18px;
+  border-radius: 16px;
   padding: 0;
   overflow: auto;
-  box-shadow: 0 10px 28px rgba(15, 61, 56, 0.04);
+  box-shadow: 0 8px 24px rgba(15, 61, 56, 0.04);
   animation: rise-in 0.35s ease both;
 }
 
@@ -494,7 +534,11 @@ async function logout() {
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  background: rgba(255, 255, 255, 0.55);
+  background: #f7faf9;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  animation: none;
 }
 
 .content-frame.is-chat > * {
@@ -515,8 +559,16 @@ async function logout() {
 }
 
 @media (max-width: 960px) {
-  .brand-sub,
-  .project-label {
+  .brand-sub {
+    display: none;
+  }
+  .header-left {
+    width: 64px;
+    flex-basis: 64px;
+    justify-content: center;
+    padding: 0 8px;
+  }
+  .brand-copy {
     display: none;
   }
   .project-select {
@@ -525,8 +577,11 @@ async function logout() {
   .content {
     padding: 10px;
   }
+  .shell.is-chat .content {
+    padding: 0;
+  }
   .content-frame {
-    border-radius: 14px;
+    border-radius: 12px;
   }
 }
 </style>

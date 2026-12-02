@@ -2811,9 +2811,8 @@ export default {
   display: flex;
   height: 100%;
   min-height: 0;
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.55), rgba(247, 250, 249, 0.9));
-  border-radius: 18px;
+  width: 100%;
+  background: #f7faf9;
   overflow: hidden;
 }
 
@@ -2824,9 +2823,7 @@ export default {
   display: flex;
   flex-direction: column;
   height: 100%;
-  background:
-    radial-gradient(720px 280px at 100% 0%, rgba(126, 224, 200, 0.12), transparent 55%),
-    #f7faf9;
+  background: #f7faf9;
   overflow: hidden;
   position: relative;
 }
