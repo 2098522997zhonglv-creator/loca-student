@@ -2345,6 +2345,7 @@ def absorb_discovery_into_facts(
             else:
                 op_kind = "list_cases"
     # 规范检查点：模块→query_modules，列表→query_case_list，详情→query_case_detail
+    caller_stage = str(stage_id or "").strip()
     stage_id = canonical_checkpoint_stage(
         command=command,
         skill_name=skill_name,
@@ -2468,28 +2469,43 @@ def absorb_discovery_into_facts(
                 }
             )
             disc["detail_read_failures"] = fails[-20:]
-            out["detail_read_failed"] = {
-                "blocker_code": "detail_read_failed",
-                "case_id": cid,
-                "operation_id": op_id,
-                "summary": "详情读取业务失败，不得记为成功",
+            already_read = cid is not None and str(cid) in {
+                str(x) for x in (disc.get("detail_reads") or [])
             }
-            out = update_checkpoint_evidence(
-                out,
-                stage_id=stage_id or "query_case_list",
-                status="failed",
-                evidence={
-                    "op_kind": "detail_case",
-                    "object_id": str(cid) if cid is not None else "",
+            executing = caller_stage in {
+                "run_or_browser",
+                "execute",
+                "execute_testcase",
+            }
+            # 执行阶段补读详情失败，或该用例详情此前已成功：只记账，不打断浏览器执行
+            if executing or already_read:
+                out.pop("detail_read_failed", None)
+                disc["updated_at"] = _utcnow_iso()
+                out["discovery_evidence"] = disc
+                changed = True
+            else:
+                out["detail_read_failed"] = {
+                    "blocker_code": "detail_read_failed",
+                    "case_id": cid,
                     "operation_id": op_id,
-                    "summary": "详情业务失败，不得记为成功",
-                    "detail_read_failures": disc["detail_read_failures"][-3:],
-                },
-                reason="detail_read_failed",
-            )
-            disc["updated_at"] = _utcnow_iso()
-            out["discovery_evidence"] = disc
-            changed = True
+                    "summary": "详情读取业务失败，不得记为成功",
+                }
+                out = update_checkpoint_evidence(
+                    out,
+                    stage_id=stage_id or "query_case_list",
+                    status="failed",
+                    evidence={
+                        "op_kind": "detail_case",
+                        "object_id": str(cid) if cid is not None else "",
+                        "operation_id": op_id,
+                        "summary": "详情业务失败，不得记为成功",
+                        "detail_read_failures": disc["detail_read_failures"][-3:],
+                    },
+                    reason="detail_read_failed",
+                )
+                disc["updated_at"] = _utcnow_iso()
+                out["discovery_evidence"] = disc
+                changed = True
             # 失败详情不入成功账，继续吸收列表/模块等其它字段
         elif cid is not None:
             prior_fields = (
