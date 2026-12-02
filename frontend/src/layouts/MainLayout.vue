@@ -76,8 +76,16 @@
         </div>
       </a-layout-sider>
       <a-layout-content class="content">
-        <div class="content-frame" :key="active">
-          <router-view />
+        <!-- 对话页 keep-alive：切到其它列表再回来时不销毁，避免 SSE abort 把后端编排停掉 -->
+        <div class="content-frame">
+          <router-view v-slot="{ Component, route: viewRoute }">
+            <keep-alive :include="['LangGraphChat']">
+              <component
+                :is="Component"
+                :key="viewCacheKey(viewRoute)"
+              />
+            </keep-alive>
+          </router-view>
         </div>
       </a-layout-content>
     </a-layout>
@@ -96,6 +104,12 @@ const route = useRoute()
 const auth = useAuthStore()
 const projectStore = useProjectStore()
 const selectedProject = ref<number | undefined>(projectStore.currentProject?.id)
+
+/** 对话页稳定 key 以命中 keep-alive；其它页按路径强制刷新 */
+function viewCacheKey(viewRoute: { name?: string | symbol | null; fullPath: string }) {
+  if (viewRoute?.name === 'LangGraphChat') return 'LangGraphChat'
+  return viewRoute?.fullPath || 'view'
+}
 
 const testCaseActiveView = ref<'list' | 'mindmap'>('list')
 provide('testCaseActiveView', testCaseActiveView)
