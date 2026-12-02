@@ -1439,6 +1439,19 @@ def mark_business_progress(task) -> None:
 BROWSER_ONESHOT_MAX_ATTEMPTS = 4
 
 
+def _is_case_execution_task(task, facts: Dict[str, Any]) -> bool:
+    """非只读且已有功能用例列表：浏览器是在逐条执行用例，不是只读可达性回退。"""
+    auth = dict(getattr(task, "auth_scope", None) or {})
+    if (
+        facts.get("readonly_verify")
+        or auth.get("readonly_verify")
+        or auth.get("forbid_case_execution")
+        or "execute_testcase" in set(auth.get("deny_actions") or [])
+    ):
+        return False
+    return discovery_cases_ready(facts)
+
+
 def ensure_browser_oneshot_plan(task) -> Dict[str, Any]:
     """无结构化 UI 用例时写入一次性只读回退计划。"""
     if task is None:
@@ -1447,6 +1460,8 @@ def ensure_browser_oneshot_plan(task) -> Dict[str, Any]:
     plan = dict(facts.get("browser_oneshot") or {})
     if plan.get("active"):
         return plan
+    if _is_case_execution_task(task, facts):
+        return {}
     disc = dict(facts.get("discovery_evidence") or {})
     entry = (
         str(facts.get("entry_url") or "")
@@ -1503,6 +1518,12 @@ def note_browser_oneshot_attempt(
     facts = _facts(task)
     plan = dict(facts.get("browser_oneshot") or {})
     if not plan.get("active"):
+        return {"ok": True}
+    if _is_case_execution_task(task, facts):
+        plan["active"] = False
+        plan["deactivated_reason"] = "case_execution"
+        facts["browser_oneshot"] = plan
+        _save_facts(task, facts)
         return {"ok": True}
     attempts = int(plan.get("attempts") or 0) + 1
     plan["attempts"] = attempts

@@ -129,6 +129,83 @@ class ExecuteDetailReadCapTests(SimpleTestCase):
         self.assertEqual(detail_read_cap(facts, 999), 3)
 
 
+class CaseExecutionBrowserOneshotTests(SimpleTestCase):
+    def _task(self, facts, auth=None):
+        from unittest.mock import MagicMock
+
+        task = MagicMock()
+        task.pk = 188
+        task.current_stage = "run_or_browser"
+        task.auth_scope = auth or {}
+        task.facts = facts
+        return task
+
+    def _facts(self, **extra):
+        return {
+            "query_outcome": "browser_fallback",
+            "discovery_evidence": {"list_query_ok": True, "list_case_ids": [584, 585]},
+            **extra,
+        }
+
+    def test_execute_with_cases_not_capped_by_readonly_fallback(self):
+        from orchestrator_integration.execution_loop_control import (
+            ensure_browser_oneshot_plan,
+            note_browser_oneshot_attempt,
+        )
+
+        task = self._task(self._facts(browser_oneshot={"active": True, "attempts": 3, "max_attempts": 4}))
+        self.assertEqual(ensure_browser_oneshot_plan(task).get("active"), True)
+        for _ in range(6):
+            out = note_browser_oneshot_attempt(
+                task, skill_name="playwright-skill", command="await page.fill('#password','x')"
+            )
+            self.assertFalse(out.get("block"), out)
+        self.assertFalse(task.facts["browser_oneshot"]["active"])
+
+        fresh = self._task(self._facts())
+        self.assertEqual(ensure_browser_oneshot_plan(fresh), {})
+
+    def test_readonly_still_capped(self):
+        from orchestrator_integration.execution_loop_control import (
+            ensure_browser_oneshot_plan,
+            note_browser_oneshot_attempt,
+        )
+
+        task = self._task(self._facts(readonly_verify=True), auth={"allow_actions": ["navigate"]})
+        ensure_browser_oneshot_plan(task)
+        outs = [
+            note_browser_oneshot_attempt(task, skill_name="playwright-skill", command="page.goto(x)")
+            for _ in range(4)
+        ]
+        self.assertEqual(outs[-1].get("blocker_code"), "no_business_progress_threshold")
+
+    def test_reject_summary_names_request(self):
+        from orchestrator_integration.tool_result import classify_skill_output
+
+        obs = {
+            "browser_observation": {
+                "responses": [
+                    {
+                        "url": "https://sso.example/api/login",
+                        "method": "POST",
+                        "http_status": 200,
+                        "success": False,
+                        "error_code": "200",
+                        "message": "",
+                    }
+                ]
+            }
+        }
+        tr = classify_skill_output(
+            text="AFTER_LOGIN_URL: x\n" + json.dumps(obs),
+            exit_code=0,
+            skill_name="playwright-skill",
+            command="await page.click('登录')",
+        )
+        self.assertEqual(tr.error_code, "business_rejected")
+        self.assertIn("https://sso.example/api/login", tr.summary)
+
+
 class ResolveTargetModuleTests(SimpleTestCase):
     def test_anaphora_and_explicit_refs(self):
         from orchestrator_integration.target_module_resolution import (
