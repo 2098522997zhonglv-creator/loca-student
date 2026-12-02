@@ -1778,6 +1778,8 @@ def advance_task_stage(
                     or "database is busy" in msg
                     or "current transaction is no longer usable" in msg
                     or "can't execute queries until the end" in msg
+                    or "closed database" in msg
+                    or "cannot operate on a closed database" in msg
                 )
                 if locked and attempt < 3:
                     try:
@@ -1791,6 +1793,22 @@ def advance_task_stage(
                         close_old_connections()
                     except Exception:
                         pass
+                    # Daphne 杀请求后连接已关：强制拿新连接再试
+                    try:
+                        from django.db import connection as _conn2
+
+                        _conn2.ensure_connection()
+                    except Exception:
+                        pass
+                    # 刷新 task 实例，避免挂着已关闭连接上的缓存状态
+                    try:
+                        task.refresh_from_db()
+                    except Exception:
+                        try:
+                            close_old_connections()
+                            task.refresh_from_db()
+                        except Exception:
+                            pass
                     import time as _time
 
                     _time.sleep(0.1 * (attempt + 1))
@@ -1806,15 +1824,22 @@ def advance_task_stage(
         try:
             from orchestrator_integration.failure_logging import log_failure_detail
 
+            _msg = str(last_err)[:500] if last_err else "unknown"
+            _closed = "closed database" in _msg.lower()
             log_failure_detail(
                 kind="orchestrator_advance_failed",
                 tool="advance_task_stage",
                 task_id=str(getattr(task, "public_task_id", "") or ""),
                 stage=str(getattr(task, "current_stage", "") or ""),
-                reasons=[str(last_err)[:500] if last_err else "unknown"],
+                reasons=[_msg],
                 recovery=(
-                    "SQLite locked/事务污染：关闭并发写或重试「继续」；"
+                    "请求被 Daphne 中断导致 DB 连接关闭：请重新发送同一任务或「继续」；"
                     "勿在未恢复前宣称阶段已推进。"
+                    if _closed
+                    else (
+                        "SQLite locked/事务污染：关闭并发写或重试「继续」；"
+                        "勿在未恢复前宣称阶段已推进。"
+                    )
                 ),
                 extra={
                     "exc_type": type(last_err).__name__ if last_err else "",

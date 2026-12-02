@@ -771,7 +771,11 @@ def _save_facts(task, facts: Dict[str, Any]) -> None:
         except OperationalError as exc:
             last_exc = exc
             msg = str(exc).lower()
-            if "locked" not in msg and "busy" not in msg:
+            if (
+                "locked" not in msg
+                and "busy" not in msg
+                and "closed database" not in msg
+            ):
                 raise
             try:
                 if getattr(connection, "needs_rollback", False):
@@ -779,13 +783,18 @@ def _save_facts(task, facts: Dict[str, Any]) -> None:
             except Exception:
                 pass
             close_old_connections()
+            try:
+                connection.ensure_connection()
+            except Exception:
+                pass
             time.sleep(0.08 * (attempt + 1))
         except Exception as exc:
-            # 外层 atomic 已被锁污染：尽量回滚连接后再抛，供上层 savepoint 重试
+            # 外层 atomic 已被锁污染 / 连接被 Daphne 关掉：尽量重开再试
             msg = str(exc).lower()
             if (
                 "can't execute queries until the end" in msg
                 or "current transaction is no longer usable" in msg
+                or "closed database" in msg
             ):
                 last_exc = exc
                 try:
@@ -793,6 +802,10 @@ def _save_facts(task, facts: Dict[str, Any]) -> None:
                 except Exception:
                     pass
                 close_old_connections()
+                try:
+                    connection.ensure_connection()
+                except Exception:
+                    pass
                 time.sleep(0.08 * (attempt + 1))
                 continue
             raise

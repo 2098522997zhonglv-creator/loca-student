@@ -2380,7 +2380,7 @@ def get_skill_tools(
                         _pref = preflight_stage_capabilities(
                             _task,
                             stage_id=str(
-                                getattr(ctx, "current_stage", "")
+                                getattr(_ctx, "current_stage", "")
                                 or getattr(_task, "current_stage", "")
                                 or ""
                             ),
@@ -2404,7 +2404,7 @@ def get_skill_tools(
                                         getattr(_task, "public_task_id", "") or ""
                                     ),
                                     stage=str(
-                                        getattr(ctx, "current_stage", "")
+                                        getattr(_ctx, "current_stage", "")
                                         or getattr(_task, "current_stage", "")
                                         or ""
                                     ),
