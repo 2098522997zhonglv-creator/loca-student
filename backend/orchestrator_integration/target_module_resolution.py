@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 PINNED_SOURCE = "pinned"
 AUTO_SOURCE = "auto"
+RULE_VERSION = 2
 
 _ANAPHORA_RE = re.compile(
     r"(该|这个|此|本|上述|上面的?|刚才的?|刚刚的?|前面的?|那个)\s*模块"
@@ -60,42 +61,31 @@ def quoted_names(text: str) -> List[str]:
 
 
 def module_id_from_step_inputs(step_inputs: Iterable[Any]) -> Optional[int]:
-    """优先取写入类动作里的 module_id，其次取最后一次出现的 module_id。"""
+    """只取写入类动作（保存/创建用例）里的 module_id；纯查询枚举不算目标。"""
     write_hit: Optional[int] = None
-    any_hit: Optional[int] = None
     for raw in step_inputs or []:
         try:
             blob = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
         except Exception:
             blob = str(raw)
-        ids = [int(x) for x in _MODULE_ARG_RE.findall(blob or "")]
-        if not ids:
+        if not _WRITE_ACTION_RE.search(blob or ""):
             continue
-        any_hit = ids[-1]
-        if _WRITE_ACTION_RE.search(blob or ""):
+        ids = [int(x) for x in _MODULE_ARG_RE.findall(blob or "")]
+        if ids:
             write_hit = ids[-1]
-    return write_hit if write_hit is not None else any_hit
+    return write_hit
 
 
 def module_id_from_facts(facts: Dict[str, Any]) -> Optional[int]:
+    """只承接按当前规则锁定过的目标；探索性查询留下的 query_context 不算。"""
     f = facts if isinstance(facts, dict) else {}
-    ctx = f.get("query_context") if isinstance(f.get("query_context"), dict) else {}
-    if ctx.get("frozen_module_source") == PINNED_SOURCE and ctx.get("frozen_module_id"):
-        return int(ctx["frozen_module_id"])
     res = f.get("target_module_resolution")
-    if isinstance(res, dict) and res.get("module_id"):
-        return int(res["module_id"])
-    disc = f.get("discovery_evidence") if isinstance(f.get("discovery_evidence"), dict) else {}
-    for v in (
-        ctx.get("frozen_module_id"),
-        ctx.get("module_id"),
-        disc.get("list_module_id"),
+    if (
+        isinstance(res, dict)
+        and res.get("module_id")
+        and int(res.get("rule_version") or 0) >= RULE_VERSION
     ):
-        if v not in (None, ""):
-            try:
-                return int(v)
-            except (TypeError, ValueError):
-                continue
+        return int(res["module_id"])
     return None
 
 
@@ -125,15 +115,36 @@ def _resolution(mod, *, source: str, evidence: str) -> Dict[str, Any]:
         "project_id": getattr(mod, "project_id", None),
         "source": source,
         "evidence": evidence[:200],
+        "rule_version": RULE_VERSION,
     }
 
 
-def _recent_session_tasks(session, limit: int = 6):
+def _recent_session_tasks(session, limit: int = 12):
     from orchestrator_integration.models import AgentTask
 
     if session is None:
         return []
     return list(AgentTask.objects.filter(session=session).order_by("-updated_at")[:limit])
+
+
+def _recent_written_module(session, tasks, project_id: Optional[int]) -> Optional[Dict[str, Any]]:
+    """会话期间新保存的用例所在模块（「该模块」最常指刚保存到的模块）。"""
+    from testcases.models import TestCase
+
+    since = getattr(session, "created_at", None)
+    starts = [getattr(t, "created_at", None) for t in tasks or []]
+    starts = [s for s in starts if s is not None]
+    if since is None and starts:
+        since = min(starts)
+    if since is None:
+        return None
+    qs = TestCase.objects.filter(created_at__gte=since)
+    if project_id:
+        qs = qs.filter(project_id=int(project_id))
+    row = qs.select_related("module").order_by("-created_at").first()
+    if row is None or row.module is None:
+        return None
+    return _resolution(row.module, source="prior_task", evidence=f"recent_saved_case={row.pk}")
 
 
 def _resolve_from_task(task, project_id: Optional[int]) -> Optional[Dict[str, Any]]:
@@ -158,13 +169,15 @@ def _resolve_from_task(task, project_id: Optional[int]) -> Optional[Dict[str, An
         )
     except Exception:
         inputs = []
-    mid = module_id_from_step_inputs(inputs)
+    mid = module_id_from_facts(dict(getattr(task, "facts", None) or {}))
+    label = "pinned"
     if mid is None:
-        mid = module_id_from_facts(dict(getattr(task, "facts", None) or {}))
+        mid = module_id_from_step_inputs(inputs)
+        label = "write_steps"
     if mid is not None:
         mod = _lookup_module_by_id(mid, pid)
         if mod is not None:
-            return _resolution(mod, source="prior_task", evidence=f"task={task.public_task_id} steps/facts")
+            return _resolution(mod, source="prior_task", evidence=f"task={task.public_task_id} {label}")
     return None
 
 
@@ -188,10 +201,12 @@ def resolve_target_module(
                 return _resolution(mod, source="user_explicit", evidence=f"「{mod.name}」")
         if not has_module_anaphora(text):
             return None
-        for task in _recent_session_tasks(session):
+        tasks = _recent_session_tasks(session)
+        for task in tasks:
             res = _resolve_from_task(task, project_id)
             if res is not None:
                 return res
+        return _recent_written_module(session, tasks, project_id)
     except Exception as exc:
         logger.debug("resolve_target_module skipped: %s", exc)
     return None

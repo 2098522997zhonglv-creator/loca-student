@@ -86,6 +86,49 @@ class ExploratoryListDriftTests(SimpleTestCase):
         )
 
 
+class ExecuteDetailReadCapTests(SimpleTestCase):
+    def setUp(self):
+        p = patch("testcases.models.TestCaseModule.objects")
+        self.addCleanup(p.stop)
+        p.start().filter.return_value.first.return_value = None
+
+    def _detail(self, facts, cid):
+        from orchestrator_integration.execute_flow_guard import absorb_discovery_into_facts
+
+        return absorb_discovery_into_facts(
+            facts,
+            json.dumps({"case_id": cid, "module_id": 33, "name": f"c{cid}", "steps": [{"step": 1}]}),
+            command=f"python loca_stude_tools.py --action get_testcase_detail --project_id 1 --case_id {cid}",
+            tool_succeeded=True,
+            operation_id=f"d-{cid}",
+            stage_id="query_cases",
+        )
+
+    def test_execute_reads_all_listed_details(self):
+        ids = list(range(573, 579))
+        facts = _list({}, 33, ids, "op-33")
+        for cid in ids:
+            facts = self._detail(facts, cid)
+            self.assertFalse(facts.get("detail_read_limit"), cid)
+        self.assertEqual(
+            len((facts.get("discovery_evidence") or {}).get("detail_reads") or []), 6
+        )
+
+    def test_readonly_keeps_three(self):
+        ids = list(range(573, 579))
+        facts = _list({"readonly_verify": True}, 33, ids, "op-33")
+        for cid in ids[:4]:
+            facts = self._detail(facts, cid)
+        self.assertTrue(facts.get("detail_read_limit"))
+
+    def test_unlisted_case_still_capped(self):
+        from orchestrator_integration.execute_flow_guard import detail_read_cap
+
+        facts = _list({}, 33, list(range(573, 579)), "op-33")
+        self.assertEqual(detail_read_cap(facts, 573), 6)
+        self.assertEqual(detail_read_cap(facts, 999), 3)
+
+
 class ResolveTargetModuleTests(SimpleTestCase):
     def test_anaphora_and_explicit_refs(self):
         from orchestrator_integration.target_module_resolution import (
@@ -136,6 +179,48 @@ class ResolveTargetModuleTests(SimpleTestCase):
         self.assertIn("常规品多语言回归", hint)
         facts = tmr.seed_pinned_module({}, res)
         self.assertEqual(facts["query_context"]["frozen_module_id"], 35)
+
+    def test_failed_execute_task_query_steps_not_target(self):
+        from orchestrator_integration import target_module_resolution as tmr
+
+        self.assertIsNone(
+            tmr.module_id_from_step_inputs(
+                [
+                    {"command": "--action get_testcases --project_id 1 --module_id 2"},
+                    {"command": "--action get_testcases --project_id 1 --module_id 33"},
+                ]
+            )
+        )
+        self.assertIsNone(
+            tmr.module_id_from_facts(
+                {
+                    "query_context": {"module_id": 33, "frozen_module_id": 33},
+                    "target_module_resolution": {"module_id": 33, "source": "prior_task"},
+                }
+            )
+        )
+        failed_exec = SimpleNamespace(
+            public_task_id="t-exec", project_id=1, goal="执行该模块用例", facts={}
+        )
+        saver = SimpleNamespace(
+            public_task_id="t-save",
+            project_id=1,
+            goal="用例保存到“常规品多语言回归”这个模块里",
+            facts={},
+        )
+        mod = SimpleNamespace(pk=35, name="常规品多语言回归", project_id=1)
+        with patch.object(
+            tmr, "_recent_session_tasks", return_value=[failed_exec, saver]
+        ), patch.object(
+            tmr, "_lookup_module_by_name", side_effect=lambda n, p: mod if n == mod.name else None
+        ), patch(
+            "orchestrator_integration.models.AgentStep.objects"
+        ) as steps:
+            steps.filter.return_value.order_by.return_value.values_list.return_value = [
+                {"command": "--action get_testcases --project_id 1 --module_id 33"}
+            ]
+            res = tmr.resolve_target_module("执行该模块用例", session=object(), project_id=1)
+        self.assertEqual(res["module_id"], 35)
 
     def test_no_anaphora_no_pin(self):
         from orchestrator_integration import target_module_resolution as tmr

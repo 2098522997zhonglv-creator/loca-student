@@ -1139,6 +1139,8 @@ def _finalize_skill_result(
                                     facts["goal"] = str(
                                         getattr(task, "goal", "") or ""
                                     )
+                                if isinstance(facts, dict):
+                                    facts.pop("detail_read_limit", None)
                                 facts = absorb_discovery_into_facts(
                                     facts,
                                     absorb_blob,
@@ -4112,6 +4114,7 @@ def get_skill_tools(
             from orchestrator_integration.execute_flow_guard import (
                 MAX_CASE_DETAIL_READS,
                 _extract_cmd_context,
+                detail_read_cap,
             )
             from orchestrator_integration.models import AgentTask as _ATPre
             from orchestrator_integration.telemetry_context import (
@@ -4203,9 +4206,14 @@ def get_skill_tools(
                 ) and not re.search(
                     r"(?i)get_testcases|list_testcases", command or ""
                 )
+                _cap = detail_read_cap(
+                    _facts_p,
+                    _cmd_ctx.get("case_id"),
+                    auth_scope=dict(getattr(_taskp, "auth_scope", None) or {}),
+                )
                 if (
                     _is_detail
-                    and len(_reads) >= MAX_CASE_DETAIL_READS
+                    and len(_reads) >= _cap
                 ):
                     from orchestrator_integration.execution_loop_control import (
                         apply_loop_block as _alb_lim,
@@ -4213,8 +4221,8 @@ def get_skill_tools(
 
                     _lim = {
                         "blocker_code": "detail_read_limit",
-                        "limit": MAX_CASE_DETAIL_READS,
-                        "already": _reads[:MAX_CASE_DETAIL_READS],
+                        "limit": _cap,
+                        "already": _reads[:_cap],
                         "attempted_case_id": _cmd_ctx.get("case_id"),
                     }
                     _facts_p["detail_read_limit"] = _lim
@@ -4228,7 +4236,7 @@ def get_skill_tools(
                             "wait_kind": "detail_read_limit",
                             "message": "用例详情读取已达上限",
                             "reasons": [
-                                f"最多 {MAX_CASE_DETAIL_READS} 条；已读 {_reads}"
+                                f"最多 {_cap} 条；已读 {_reads}"
                             ],
                             "acceptance": {
                                 "ok": False,
@@ -4240,7 +4248,7 @@ def get_skill_tools(
                         {
                             "status": "blocked",
                             "blocker_code": "detail_read_limit",
-                            "limit": MAX_CASE_DETAIL_READS,
+                            "limit": _cap,
                             "already": _reads,
                             "message": "详情读取上限已用满，跨续跑不再重复查询",
                         },

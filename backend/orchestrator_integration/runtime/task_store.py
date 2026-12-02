@@ -399,6 +399,8 @@ class TaskStore:
             )
         except Exception:
             initial_facts = {}
+        if merged_auth.get("readonly_verify") or merged_auth.get("forbid_case_execution"):
+            initial_facts["readonly_verify"] = True
         task = AgentTask.objects.create(
             session=session,
             project_id=project_id,

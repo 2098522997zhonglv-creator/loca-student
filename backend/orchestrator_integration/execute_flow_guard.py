@@ -1416,6 +1416,31 @@ def absorb_batch_sub_results_into_facts(
 
 # 跨续跑硬限：同一任务最多读取 N 条用例详情
 MAX_CASE_DETAIL_READS = 3
+MAX_EXEC_CASE_DETAIL_READS = 50
+
+
+def detail_read_cap(
+    facts: Optional[Dict[str, Any]],
+    case_id: Any = None,
+    *,
+    auth_scope: Optional[Dict[str, Any]] = None,
+) -> int:
+    """只读验收固定 3 条；执行任务可读完已成功列表内的用例详情。"""
+    f = facts if isinstance(facts, dict) else {}
+    auth = auth_scope if isinstance(auth_scope, dict) else {}
+    if (
+        f.get("readonly_verify")
+        or auth.get("readonly_verify")
+        or auth.get("forbid_case_execution")
+    ):
+        return MAX_CASE_DETAIL_READS
+    disc = f.get("discovery_evidence") if isinstance(f.get("discovery_evidence"), dict) else {}
+    listed = {str(x) for x in (disc.get("list_case_ids") or [])}
+    if not (disc.get("list_query_ok") and listed):
+        return MAX_CASE_DETAIL_READS
+    if case_id is not None and str(case_id) not in listed:
+        return MAX_CASE_DETAIL_READS
+    return max(MAX_CASE_DETAIL_READS, min(len(listed), MAX_EXEC_CASE_DETAIL_READS))
 
 
 def _blob_looks_like_business_failure(blob: str) -> bool:
@@ -2486,12 +2511,13 @@ def absorb_discovery_into_facts(
             if already and not allow_upgrade:
                 pass
             else:
-                if (not already) and len(detail_ids) >= MAX_CASE_DETAIL_READS:
+                _cap = detail_read_cap({**out, "discovery_evidence": disc}, cid)
+                if (not already) and len(detail_ids) >= _cap:
                     out["detail_read_limit"] = {
                         "blocker_code": "detail_read_limit",
-                        "limit": MAX_CASE_DETAIL_READS,
+                        "limit": _cap,
                         "attempted_case_id": cid,
-                        "already": detail_ids[:MAX_CASE_DETAIL_READS],
+                        "already": detail_ids[:_cap],
                     }
                     out = update_checkpoint_evidence(
                         out,
