@@ -3581,14 +3581,14 @@ class AgentLoopStreamAPIView(View):
                     len(kb_prefetch or ""),
                     kb_policy.force_kb,
                 )
-                # 预检索中的销售站 -web 主机写入任务 facts，供查前站候选拼装
+                # 预检索正文 + 销售站 -web 一并写入 facts，供 KB QA 命中判定 / 查前站
                 if kb_prefetch and runtime_task is not None:
                     try:
-                        from orchestrator_integration.goal_artifacts import (
-                            merge_kb_storefront_into_facts,
-                        )
-
                         def _persist_kb_prefetch():
+                            from orchestrator_integration.execution_loop_control import (
+                                book_knowledge_excerpt_into_facts,
+                            )
+
                             runtime_task.refresh_from_db(
                                 fields=["facts", "goal"]
                             )
@@ -3597,20 +3597,12 @@ class AgentLoopStreamAPIView(View):
                                 fx["goal"] = str(
                                     getattr(runtime_task, "goal", "") or ""
                                 )
-                            fx = merge_kb_storefront_into_facts(
-                                fx, kb_prefetch or ""
+                            fx = book_knowledge_excerpt_into_facts(
+                                fx,
+                                kb_prefetch or "",
+                                query=str(_prefetch_query or "")[:200],
+                                source="kb_prefetch",
                             )
-                            # 预检索已吸收 -web → 计为 1 次 KB，后续工具检索可直接收口
-                            hosts = (
-                                (fx.get("discovery_evidence") or {}).get(
-                                    "storefront_web_hosts"
-                                )
-                                or []
-                            )
-                            if hosts and int(
-                                fx.get("lookup_kb_search_count") or 0
-                            ) < 1:
-                                fx["lookup_kb_search_count"] = 1
                             runtime_task.facts = fx
                             runtime_task.save(update_fields=["facts"])
 
@@ -4175,12 +4167,9 @@ class AgentLoopStreamAPIView(View):
                                                     )
                                                 ):
                                                     try:
-                                                        from orchestrator_integration.goal_artifacts import (
-                                                            merge_kb_storefront_into_facts,
-                                                        )
-
                                                         def _absorb_kb_tool():
                                                             from orchestrator_integration.execution_loop_control import (
+                                                                book_knowledge_excerpt_into_facts,
                                                                 evidence_progress_signature,
                                                             )
 
@@ -4188,9 +4177,13 @@ class AgentLoopStreamAPIView(View):
                                                             t.refresh_from_db(
                                                                 fields=["facts"]
                                                             )
-                                                            fx = merge_kb_storefront_into_facts(
+                                                            fx = book_knowledge_excerpt_into_facts(
                                                                 dict(t.facts or {}),
                                                                 str(content)[:6000],
+                                                                query=str(
+                                                                    tool_name or ""
+                                                                ),
+                                                                source="knowledge_search_tool",
                                                             )
                                                             hosts = (
                                                                 (
@@ -4203,8 +4196,17 @@ class AgentLoopStreamAPIView(View):
                                                                 )
                                                                 or []
                                                             )
-                                                            # -web 入账 → 证据签名推进，清零无证据进展计数
-                                                            if hosts:
+                                                            kb_hit_n = len(
+                                                                (
+                                                                    fx.get(
+                                                                        "discovery_evidence"
+                                                                    )
+                                                                    or {}
+                                                                ).get("kb_hits")
+                                                                or []
+                                                            )
+                                                            # -web 或 KB 命中入账 → 证据签名推进
+                                                            if hosts or kb_hit_n:
                                                                 sig = evidence_progress_signature(
                                                                     fx
                                                                 )
@@ -4227,11 +4229,71 @@ class AgentLoopStreamAPIView(View):
                                                                     fx[
                                                                         "tools_since_evidence_progress"
                                                                     ] = 0
+                                                            # 再读一次合并并发工具写入的 knowledge_search_cache
+                                                            try:
+                                                                t.refresh_from_db(
+                                                                    fields=["facts"]
+                                                                )
+                                                                latest = dict(
+                                                                    t.facts or {}
+                                                                )
+                                                                merged_cache = dict(
+                                                                    latest.get(
+                                                                        "knowledge_search_cache"
+                                                                    )
+                                                                    or {}
+                                                                )
+                                                                merged_cache.update(
+                                                                    dict(
+                                                                        fx.get(
+                                                                            "knowledge_search_cache"
+                                                                        )
+                                                                        or {}
+                                                                    )
+                                                                )
+                                                                fx[
+                                                                    "knowledge_search_cache"
+                                                                ] = merged_cache
+                                                                disc_latest = dict(
+                                                                    latest.get(
+                                                                        "discovery_evidence"
+                                                                    )
+                                                                    or {}
+                                                                )
+                                                                disc_fx = dict(
+                                                                    fx.get(
+                                                                        "discovery_evidence"
+                                                                    )
+                                                                    or {}
+                                                                )
+                                                                hits = list(
+                                                                    disc_latest.get(
+                                                                        "kb_hits"
+                                                                    )
+                                                                    or []
+                                                                ) + list(
+                                                                    disc_fx.get(
+                                                                        "kb_hits"
+                                                                    )
+                                                                    or []
+                                                                )
+                                                                if hits:
+                                                                    disc_fx[
+                                                                        "kb_hits"
+                                                                    ] = hits[-10:]
+                                                                    fx[
+                                                                        "discovery_evidence"
+                                                                    ] = {
+                                                                        **disc_latest,
+                                                                        **disc_fx,
+                                                                    }
+                                                            except Exception:
+                                                                pass
                                                             t.facts = fx
                                                             t.save(
                                                                 update_fields=["facts"]
                                                             )
-                                                            return len(hosts)
+                                                            return len(hosts) + kb_hit_n
 
                                                         _host_n = await sync_to_async(
                                                             _absorb_kb_tool
@@ -5314,72 +5376,109 @@ class AgentLoopStreamAPIView(View):
                                 from orchestrator_integration.execution_loop_control import (
                                     clear_optional_kb_qa_skill_auth_block,
                                     is_dismissible_kb_qa_skill_auth_block,
+                                    mark_kb_qa_budget_complete,
+                                    should_complete_kb_qa_from_knowledge,
+                                    task_has_knowledge_hits,
                                 )
 
-                                # kb_qa + 知识命中：保留 LLM 终答，勿用授权阻塞文案覆盖
-                                if bool(
-                                    (original_final_ai_text or "").strip()
-                                ) and (
+                                _orig_reply = str(
+                                    original_final_ai_text or ""
+                                ).strip()
+                                _blocker_code = str(
+                                    (
+                                        (
+                                            getattr(_closure_task, "facts", None)
+                                            or {}
+                                        ).get("unique_blocker")
+                                        or {}
+                                    ).get("blocker_code")
+                                    or (
+                                        acceptance.get("unique_blocker_code")
+                                        if isinstance(acceptance, dict)
+                                        else ""
+                                    )
+                                    or ""
+                                )
+                                _can_deliver_kb = bool(_orig_reply) and (
                                     bool(
                                         (closure_result or {}).get(
                                             "kb_qa_skill_auth_dismissed"
                                         )
                                     )
+                                    or bool(
+                                        (closure_result or {}).get(
+                                            "kb_qa_from_knowledge"
+                                        )
+                                    )
                                     or is_dismissible_kb_qa_skill_auth_block(
                                         _closure_task
                                     )
-                                ):
-                                    _dismiss2 = await sync_to_async(
-                                        clear_optional_kb_qa_skill_auth_block
-                                    )(_closure_task)
-                                    if _dismiss2.get("cleared") or (
-                                        closure_result or {}
-                                    ).get("kb_qa_skill_auth_dismissed"):
-                                        final_ai_text = original_final_ai_text
-                                        _kept_kb_qa_answer = True
-                                        logger.info(
-                                            "AgentLoopStreamAPI: keep KB QA answer "
-                                            "despite skill-auth block session=%s "
-                                            "skill=%s",
-                                            session_id,
-                                            (
+                                    or should_complete_kb_qa_from_knowledge(
+                                        _closure_task,
+                                        response_text=_orig_reply,
+                                    )
+                                    or (
+                                        # 空 blocker + 有命中/长终答：勿用空洞事实阻塞覆盖问答
+                                        not _blocker_code
+                                        and len(_orig_reply) >= 40
+                                        and (
+                                            task_has_knowledge_hits(_closure_task)
+                                            or str(
                                                 (
                                                     getattr(
                                                         _closure_task, "facts", None
                                                     )
                                                     or {}
-                                                ).get("kb_qa_skill_auth_dismissed")
-                                                or {}
-                                            ).get("skill_name")
-                                            or "",
-                                        )
-                                        try:
-                                            closure_result = await sync_to_async(
-                                                close_task_after_stream
-                                            )(
-                                                _closure_task,
-                                                user_stopped=False,
-                                                interrupt_detected=False,
-                                                acceptance={
-                                                    "ok": True,
-                                                    "final_report": (
-                                                        original_final_ai_text or ""
-                                                    )[:8000],
-                                                    "kb_qa_delivered": True,
-                                                },
-                                                auto_continue_attempted=_auto_attempted,
-                                                auto_continue_succeeded=True,
-                                            )
-                                            _c_status = str(
-                                                (closure_result or {}).get("status")
+                                                ).get("zone_id")
                                                 or ""
                                             )
-                                            if closure_result.get("acceptance"):
-                                                acceptance = closure_result[
-                                                    "acceptance"
-                                                ]
-                                        except Exception:
-                                            pass
+                                            == "kb_qa"
+                                        )
+                                    )
+                                )
+                                if _can_deliver_kb:
+                                    _dismiss2 = await sync_to_async(
+                                        clear_optional_kb_qa_skill_auth_block
+                                    )(_closure_task)
+                                    await sync_to_async(mark_kb_qa_budget_complete)(
+                                        _closure_task
+                                    )
+                                    final_ai_text = original_final_ai_text
+                                    _kept_kb_qa_answer = True
+                                    logger.info(
+                                        "AgentLoopStreamAPI: keep KB QA answer "
+                                        "session=%s dismissed=%s blocker=%s",
+                                        session_id,
+                                        bool(_dismiss2.get("cleared")),
+                                        _blocker_code or "-",
+                                    )
+                                    try:
+                                        closure_result = await sync_to_async(
+                                            close_task_after_stream
+                                        )(
+                                            _closure_task,
+                                            user_stopped=False,
+                                            interrupt_detected=False,
+                                            acceptance={
+                                                "ok": True,
+                                                "final_report": _orig_reply[
+                                                    :8000
+                                                ],
+                                                "kb_qa_delivered": True,
+                                            },
+                                            auto_continue_attempted=_auto_attempted,
+                                            auto_continue_succeeded=True,
+                                        )
+                                        _c_status = str(
+                                            (closure_result or {}).get("status")
+                                            or ""
+                                        )
+                                        if closure_result.get("acceptance"):
+                                            acceptance = closure_result[
+                                                "acceptance"
+                                            ]
+                                    except Exception:
+                                        pass
                             except Exception as _kb_keep_err:
                                 logger.debug(
                                     "kb_qa keep-answer path skipped: %s",

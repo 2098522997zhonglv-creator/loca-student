@@ -248,3 +248,71 @@ class KbQaSkillAuthSoftRejectTests(TestCase):
             and task.status == "blocked",
             f"out={out.get('action')} soft={out.get('soft_reject')} status={task.status}",
         )
+
+    def test_book_prefetch_excerpt_enables_kb_qa_complete(self):
+        """预检索正文入账后，即使无 unique_blocker / biz=0，也应 completed。"""
+        from orchestrator_integration.execution_loop_control import (
+            book_knowledge_excerpt_into_facts,
+            task_has_knowledge_hits,
+        )
+        from orchestrator_integration.task_state_closure import close_task_after_stream
+        from orchestrator_integration.telemetry_context import (
+            TelemetryContext,
+            set_telemetry_context,
+        )
+
+        task = self._task(
+            facts={
+                "zone_id": "kb_qa",
+                "stage_skills_frozen": True,
+                "stage_skill_requirements": {},
+            },
+            budget={
+                "max_tool_actions": 20,
+                "used_tool_actions": 4,
+                "expected_business_steps": 1,
+                "completed_business_steps": 0,
+            },
+        )
+        set_telemetry_context(
+            TelemetryContext(zone="kb_qa", runtime_task_id=task.pk)
+        )
+        excerpt = (
+            "[结果1] (相似度: 96.1%, 来源: 商品中心操作流程2)\n"
+            "常规品测试点：单行文本必填、多行文本字数、多选项互斥、贴图规格……"
+        )
+        facts = book_knowledge_excerpt_into_facts(
+            dict(task.facts or {}),
+            excerpt,
+            query="常规品 测试内容",
+            source="kb_prefetch",
+        )
+        task.facts = facts
+        task.save(update_fields=["facts"])
+        task.refresh_from_db()
+        self._record(
+            "KBQA-BOOK-V1-prefetch-hits",
+            task_has_knowledge_hits(task) is True,
+            f"facts_keys={list((task.facts or {}).keys())} "
+            f"cache={bool((task.facts or {}).get('knowledge_search_cache'))} "
+            f"hits={((task.facts or {}).get('discovery_evidence') or {}).get('kb_hits')}",
+        )
+
+        answer = (
+            "常规品对应测试内容如下：\n"
+            "1. 定制项必填校验\n2. 属性组/属性项预览\n"
+            "3. 单行/多行文本与多选项\n4. 贴图规格与橱窗图。"
+        )
+        closure = close_task_after_stream(
+            task,
+            acceptance={"ok": False, "final_report": answer},
+        )
+        task.refresh_from_db()
+        self._record(
+            "KBQA-BOOK-V2-close-completes-without-blocker",
+            closure.get("status") == "completed"
+            and task.status == "completed"
+            and bool(closure.get("kb_qa_from_knowledge") or closure.get("acceptance")),
+            f"closure={closure.get('status')}/{closure.get('action')} "
+            f"task={task.status} biz={(task.budget or {}).get('completed_business_steps')}",
+        )

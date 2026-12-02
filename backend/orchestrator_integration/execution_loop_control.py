@@ -2623,6 +2623,83 @@ def task_has_knowledge_hits(task) -> bool:
     return False
 
 
+def book_knowledge_excerpt_into_facts(
+    facts: Optional[Dict[str, Any]],
+    excerpt: str,
+    *,
+    query: str = "",
+    source: str = "knowledge_search",
+) -> Dict[str, Any]:
+    """把预检索/工具检索正文记入 facts，供 KB QA 收口判定命中。
+
+    避免只吸收销售站 -web 主机（hosts=0）时 knowledge_search_cache / kb_hits
+    仍为空，导致有实质终答仍被 incomplete-checkpoint 打成 blocked。
+    """
+    out = dict(facts or {})
+    text = str(excerpt or "").strip()
+    if not text:
+        return out
+
+    # 非空检索摘录 → 写入 cache（与工具侧 knowledge_search_cache 对齐）
+    try:
+        import hashlib
+
+        from django.utils import timezone as _tz
+
+        q = (query or "").strip()
+        qkey = hashlib.sha1(
+            f"{source}|{q.lower() or text[:80].lower()}".encode("utf-8")
+        ).hexdigest()[:16]
+        cache = dict(out.get("knowledge_search_cache") or {})
+        prev = cache.get(qkey) if isinstance(cache.get(qkey), dict) else {}
+        # 保留更长正文；不把非空覆盖成 empty
+        if not (isinstance(prev, dict) and prev.get("empty") is False and len(
+            str(prev.get("text") or "")
+        ) >= len(text)):
+            cache[qkey] = {
+                "query": (q or text[:120])[:200],
+                "text": text[:8000],
+                "updated_at": _tz.now().isoformat(),
+                "source": source,
+            }
+            if len(cache) > 24:
+                for k in list(cache.keys())[: len(cache) - 24]:
+                    cache.pop(k, None)
+            out["knowledge_search_cache"] = cache
+    except Exception:
+        pass
+
+    # discovery_evidence.kb_hits / kb_rules_assessment
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+        )
+
+        out = absorb_discovery_into_facts(
+            out,
+            text[:6000],
+            skill_name="knowledge_search",
+            command=f"knowledge_search:{(query or source)[:200]}",
+            stage_id=str(out.get("current_stage") or ""),
+        )
+    except Exception:
+        pass
+
+    # 销售站 -web 主机（查前站）；纯问答无主机时也无害
+    try:
+        from orchestrator_integration.goal_artifacts import (
+            merge_kb_storefront_into_facts,
+        )
+
+        out = merge_kb_storefront_into_facts(out, text[:6000])
+    except Exception:
+        pass
+
+    if int(out.get("lookup_kb_search_count") or 0) < 1:
+        out["lookup_kb_search_count"] = 1
+    return out
+
+
 def should_soft_reject_kb_qa_optional_skill(
     task, *, skill_name: str = ""
 ) -> bool:
