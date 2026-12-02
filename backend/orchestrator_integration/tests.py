@@ -790,6 +790,7 @@ class AgentSmartnessTests(SimpleTestCase):
         for text in (
             "确认", "好的", "可以，写入吧", "ok", "同意写入", "直接保存，不用问我", "执行吧",
             "继续更新", "接着改", "剩下的也更新", "不要问我，直接写",
+            "帮我新增一个商品模块", "你直接修改吧", "请删除这条记录", "直接更新",
         ):
             self.assertTrue(detect_user_write_approval(text), text)
         for text in (
@@ -803,6 +804,31 @@ class AgentSmartnessTests(SimpleTestCase):
             "",
         ):
             self.assertFalse(detect_user_write_approval(text), text)
+
+    def test_mutating_skips_field_names_and_readonly_actions(self):
+        from orchestrator_integration.builtin_tools.skill_tools import (
+            is_mutating_skill_command,
+        )
+
+        # 字段名/参数值里的 create_/update_ 不得误伤
+        self.assertFalse(
+            is_mutating_skill_command(
+                "python loca_stude_tools.py --name update_time --owner create_user"
+            )
+        )
+        # sync/login/verify 视为只读会话动作
+        for action in ("sync_catalog", "login", "verify_status"):
+            self.assertFalse(
+                is_mutating_skill_command(
+                    f"python loca_stude_tools.py --action {action}"
+                ),
+                action,
+            )
+        self.assertTrue(
+            is_mutating_skill_command(
+                "python loca_stude_tools.py add_testcase --name demo"
+            )
+        )
 
     def test_execute_testcase_path_skips_kb_and_keeps_tool(self):
         from orchestrator_integration.builtin_tools.skill_tools import (
@@ -1417,11 +1443,15 @@ class AgentSmartnessTests(SimpleTestCase):
             blocked,
         )
 
-        # kb_qa 分区不挂 execute
-        only_read = get_skill_tools(
+        # allow_execute=False 仍挂载 execute，避免 remount 后绑定盲区；
+        # 实际能否执行由分区/授权门在 invoke 时拦截（routing 仍可从模型可见列表去掉）。
+        always_mount = get_skill_tools(
             user_id=1, project_id=1, allow_execute=False
         )
-        self.assertEqual([t.name for t in only_read], ["read_skill_content"])
+        self.assertEqual(
+            [t.name for t in always_mount],
+            ["read_skill_content", "execute_skill_script"],
+        )
 
     def test_skill_catalog_and_unregistered_write(self):
         from orchestrator_integration.skill_catalog import (

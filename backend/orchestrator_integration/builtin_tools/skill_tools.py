@@ -188,24 +188,36 @@ _QUOTED_ARTIFACT_TOKEN_RE = re.compile(
 )
 
 # --action 采用只读白名单：不在白名单里的 action 一律视为写入，避免 edit_/approve_ 等新动词漏网。
-# execute_/run_ 触发用例执行，不改用例数据，放行。
+# execute_/run_/sync_/login_/verify_ 等为读或会话动作，不改平台数据，放行。
 _ACTION_RE = re.compile(r"(?i)--action[\s=]+['\"]?(?P<action>[\w-]+)")
 _READONLY_ACTION_RE = re.compile(
     r"(?i)^(?:get|list|search|query|find|read|view|show|count|describe|detail|check|fetch"
-    r"|download|export|preview|validate|help|stat|stats|execute|run)(?:[_-]|$)"
+    r"|download|export|preview|validate|help|stat|stats|execute|run"
+    r"|sync|login|verify|inspect|probe|wait|status|health|ping|bind)(?:[_-]|$)"
 )
-# 无 --action 的脚本：只识别明显的写入函数名
+# 无 --action：仅匹配独立入口/调用名，避免路径或字段（update_time、/create_xxx）误伤
 _MUTATING_FUNC_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:batch_)?(?:add|create|update|edit|delete|save|insert|remove|upsert)_[\w-]+"
+    r"(?:^|[\s;|&])(?:batch_)?(?:add|create|update|edit|delete|save|insert|remove|upsert)_[\w-]+(?=\s|$|\()"
 )
 
 _NO_ASK_APPROVAL_RE = re.compile(r"(不用|无需|不需要|不要|别)(再)?(问我|确认|询问)")
-# 「确认执行用例」不算同意写入；写入须出现写入/保存/创建等语义
+# 「确认执行用例」不算同意写入；写入须出现写入/保存/创建等语义（含口语新增/修改/删除）
 _EXPLICIT_WRITE_APPROVAL_RE = re.compile(
-    r"(确认|同意|允许|可以|直接)(写入|入库|落库|保存|创建|提交|执行写入)"
-    r"|直接(写|存|建|保存|入库)"
-    r"|(继续|接着|剩下的?|其余的?)(也|都)?(更新|修改|改|编辑|写入|保存|创建|添加|新增|处理)"
+    r"(确认|同意|允许|可以|直接)(写入|入库|落库|保存|创建|提交|执行写入|新增|修改|删除|更新|编辑)"
+    r"|直接(写|存|建|保存|入库|新增|修改|删除|更新|编辑|执行)"
+    r"|(继续|接着|剩下的?|其余的?)(也|都)?(更新|修改|改|编辑|写入|保存|创建|添加|新增|处理|删除)"
+    r"|(帮我|请|麻烦|给我)(直接)?(新增|创建|修改|更新|删除|编辑|写入|保存|添加)"
+    r"|你直接(新增|修改|删除|更新|编辑|写入|执行)"
 )
+
+# 内网/本地域名不走系统代理；保留 HTTP(S)_PROXY 供外网 url-reader / playwright
+_DEFAULT_NO_PROXY = (
+    "127.0.0.1,localhost,::1,"
+    "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,"
+    "*.local,*.bomiv.com,*.netflying.net,*.callie.cc"
+)
+# 授权门连续拒绝升阈：过低会两步锁死；扩权后仍拒仍立即升级
+_AUTH_GATE_ESCALATE_STREAK = 4
 # 肯定词后须紧跟标点/空白/结尾，避免“可以帮我执行用例35吗”被当成同意
 _SHORT_APPROVAL_RE = re.compile(
     r"^\s*(?:(?:确认|同意|可以|好的?|好滴|行|是的?|对的?|没问题|ok|okay|yes|y)(?:$|[\s。.!！~，,、;；])"
@@ -308,10 +320,13 @@ def is_mutating_skill_command(
     actions = [m.group("action") for m in _ACTION_RE.finditer(text)]
     if actions:
         return any(not _READONLY_ACTION_RE.match(a) for a in actions)
-    # 无 --action：仅对 python 脚本里的写入函数名判定，避免 JS 标识符误伤
+    # 无 --action：仅对 python 脚本里的写入入口判定，避免 JS 标识符误伤
     if not re.search(r"(?i)\.py\b", text):
         return False
-    return bool(_MUTATING_FUNC_RE.search(text))
+    # 去掉引号串与 --key=value / --key value，避免字段名/路径误触
+    scrubbed = re.sub(r"""['"][^'"]*['"]""", " ", text)
+    scrubbed = re.sub(r"(?i)--[\w-]+(?:=|\s+)[^\s]+", " ", scrubbed)
+    return bool(_MUTATING_FUNC_RE.search(scrubbed))
 
 
 def prefer_url_reader_instead(
@@ -493,7 +508,7 @@ def _enrich_discovery_structured_data(full_text: str) -> dict:
     return out
 
 
-def compact_skill_tool_output(text: str, max_chars: int = 2500) -> str:
+def compact_skill_tool_output(text: str, max_chars: int = 4000) -> str:
     """压缩过长 skill 输出，保留决策信息，避免撑爆上下文。"""
     raw = text if isinstance(text, str) else str(text or "")
     if not raw:
@@ -512,12 +527,12 @@ def compact_skill_tool_output(text: str, max_chars: int = 2500) -> str:
                     trimmed_results.append(item)
                     continue
                 copy = dict(item)
-                if isinstance(copy.get("result"), str) and len(copy["result"]) > 800:
+                if isinstance(copy.get("result"), str) and len(copy["result"]) > 1200:
                     body = copy["result"]
                     copy["result"] = (
-                        body[:500]
-                        + f"\n…[已截断 {len(body) - 700} 字符]…\n"
-                        + body[-200:]
+                        body[:700]
+                        + f"\n…[已截断 {len(body) - 1000} 字符]…\n"
+                        + body[-300:]
                     )
                 trimmed_results.append(copy)
             data["results"] = trimmed_results
@@ -561,14 +576,31 @@ def compact_skill_tool_output(text: str, max_chars: int = 2500) -> str:
     except (json.JSONDecodeError, TypeError, ValueError):
         pass
 
-    head = max_chars - 400
-    if head < 800:
-        head = 800
+    head = max_chars - 500
+    if head < 1200:
+        head = 1200
     return (
         raw[:head]
-        + f"\n\n…[skill 输出过长，已截断 {len(raw) - head - 200} 字符，完整日志见服务端]…\n\n"
-        + raw[-200:]
+        + f"\n\n…[skill 输出过长，已截断 {len(raw) - head - 300} 字符，完整日志见服务端]…\n\n"
+        + raw[-300:]
     )
+
+
+def _status_from_tool_text(text: str) -> tuple[Optional[str], dict]:
+    """若工具输出已是结构化 ToolResult JSON，直接取 status，避免二次误分类。"""
+    raw = (text or "").strip()
+    if not raw.startswith("{"):
+        return None, {}
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None, {}
+    if not isinstance(data, dict):
+        return None, {}
+    status = str(data.get("status") or "").strip().lower()
+    if not status:
+        return None, {}
+    return status, data
 
 
 def _needs_write_confirmation_payload(
@@ -1011,12 +1043,7 @@ def _finalize_skill_result(
 
                 ctx = get_telemetry_context()
                 commission = ctx.commission
-                if commission is not None:
-                    commission.last_tool_results.append(tr.to_tool_text())
-                    if len(commission.last_tool_results) > 20:
-                        commission.last_tool_results = commission.last_tool_results[
-                            -20:
-                        ]
+                # commission / AgentStep 等到 runtime_notices 拼完再落，避免纠偏提示丢失
                 # 中间件路径会设 active_tool_call_id 并由 finish_call 记 AgentStep；
                 # 无论是否已有 call_id，都必须把发现结果写入检查点证据（此前因此漏账）。
                 if ctx.runtime_task_id:
@@ -1038,15 +1065,12 @@ def _finalize_skill_result(
                                 else str(compact)[:500]
                             )
                             # 避免与 RuntimeProgressMiddleware.finish_call 双重写 AgentStep
-                            if not ctx.active_tool_call_id:
-                                record_step_result(
-                                    task,
-                                    tool_name=skill_name or "execute_skill_script",
-                                    tool_input={"command": (command or "")[:500]},
-                                    structured=tr.to_dict(),
-                                    summary=step_summary,
-                                    stage_id=ctx.current_stage or "",
-                                )
+                            # record_step_result 延后到 notices 组装后再写
+                            setattr(tr, "_pending_step_record", {
+                                "task_pk": task.pk,
+                                "summary": step_summary,
+                                "stage_id": ctx.current_stage or "",
+                            })
                             # 绑定本次 execution_id/record_id 到 facts（禁止后续串用最新记录）
                             # 发现入账必须用完整 stdout；compact 仅作模型预览
                             absorb_blob = result_output or (
@@ -1187,7 +1211,7 @@ def _finalize_skill_result(
                                     _results = list(
                                         getattr(commission, "last_tool_results", None)
                                         or []
-                                    ) or [raw_text]
+                                    ) or [absorb_blob]
                                     from django.db import transaction as _tx
 
                                     _sp = _tx.savepoint()
@@ -1539,23 +1563,66 @@ def _finalize_skill_result(
                         pass
             except Exception:
                 pass
-            out_text = tr.to_tool_text()
+            # 合并 runtime_notices（extend，禁止覆盖对账/护栏提示）
             note = getattr(tr, "_execution_note", None)
-            notices = []
+            extra_notices: list[str] = []
             if note:
-                notices.append(str(note))
+                extra_notices.append(str(note))
             cross_err = getattr(tr, "_cross_tool_error", None)
             if cross_err:
-                notices.append(str(cross_err))
+                extra_notices.append(str(cross_err))
             adv = getattr(tr, "_stage_advanced", None)
             if isinstance(adv, dict) and adv.get("advanced"):
-                notices.append(f"阶段：{adv.get('from_stage')} → {adv.get('current_stage')}")
-            reconcile = getattr(tr, "_reconcile_plan", None)
-            if reconcile:
-                tr.data["reconcile"] = reconcile
-            if notices:
-                tr.data["runtime_notices"] = notices
-            return tr.to_tool_text()
+                extra_notices.append(
+                    f"阶段：{adv.get('from_stage')} → {adv.get('current_stage')}"
+                )
+            orch_fail = getattr(tr, "_orch_advance_failed", None)
+            if orch_fail:
+                extra_notices.append(f"阶段推进失败：{orch_fail}")
+            merged_notices: list[str] = []
+            for n in list(tr.data.get("runtime_notices") or []) + extra_notices:
+                text_n = str(n or "").strip()
+                if text_n and text_n not in merged_notices:
+                    merged_notices.append(text_n)
+            if merged_notices:
+                tr.data["runtime_notices"] = merged_notices
+            final_text = tr.to_tool_text()
+            # notices 齐全后再写入 commission / AgentStep
+            try:
+                from orchestrator_integration.telemetry_context import (
+                    get_telemetry_context as _gtc_final,
+                )
+
+                _ctx_f = _gtc_final()
+                _comm = _ctx_f.commission
+                if _comm is not None:
+                    _comm.last_tool_results.append(final_text)
+                    if len(_comm.last_tool_results) > 20:
+                        _comm.last_tool_results = _comm.last_tool_results[-20:]
+                pending = getattr(tr, "_pending_step_record", None)
+                if (
+                    isinstance(pending, dict)
+                    and pending.get("task_pk")
+                    and not getattr(_ctx_f, "active_tool_call_id", None)
+                ):
+                    from orchestrator_integration.agent_runtime import (
+                        record_step_result as _rsr_final,
+                    )
+                    from orchestrator_integration.models import AgentTask as _ATFinal
+
+                    _tf = _ATFinal.objects.filter(pk=pending["task_pk"]).first()
+                    if _tf is not None:
+                        _rsr_final(
+                            _tf,
+                            tool_name=skill_name or "execute_skill_script",
+                            tool_input={"command": (command or "")[:500]},
+                            structured=tr.to_dict(),
+                            summary=str(pending.get("summary") or "")[:500],
+                            stage_id=str(pending.get("stage_id") or ""),
+                        )
+            except Exception:
+                pass
+            return final_text
         except Exception as exc:
             logger.debug("ToolResult 适配失败，回退原文: %s", exc)
 
@@ -1690,7 +1757,8 @@ def get_skill_tools(
     """获取 Skill 工具列表（Skills 全局共享，不限制项目）。
 
     allowed_skill_names: 本轮分区白名单；None 表示不限制，空 set 表示禁止执行任何 skill。
-    allow_execute: False 时不挂载 execute_skill_script（纯知识库问答分区）。
+    allow_execute: 历史参数；工具列表始终包含 execute_skill_script，实际能否执行
+    由分区/授权门与 _mount_execute_active 在 invoke 时判定（避免 remount 盲区）。
     """
     current_user_id = user_id
     current_project_id = project_id if project_id is not None else 0
@@ -1808,8 +1876,10 @@ def get_skill_tools(
                     or "辅类，尚未授权" in msg
                     or "不在本轮分区白名单内" in msg
                 )
-                # 扩权后重试仍被同一门拒，或连续 2 次 → 平台阻塞
-                escalate = (not auth_gap) and (awaiting or streak >= 2)
+                # 扩权后重试仍拒立即升级；普通连续拒绝放宽阈值，避免两步锁死
+                escalate = (not auth_gap) and (
+                    awaiting or streak >= _AUTH_GATE_ESCALATE_STREAK
+                )
                 if auth_gap or escalate:
                     facts["expansion_awaiting_retry"] = False
                     facts["platform_auth_blocked"] = True
@@ -1863,23 +1933,30 @@ def get_skill_tools(
                     except Exception:
                         pass
         except Exception:
-            escalate = streak >= 2
+            escalate = streak >= _AUTH_GATE_ESCALATE_STREAK
+        gate_hint = (
+            f"门禁 kind={kind or '-'}；skill={skill_name or '-'}；"
+            f"连续拒绝 {streak}/{_AUTH_GATE_ESCALATE_STREAK}。"
+        )
         if auth_gap:
             return (
                 f"{message}\n"
-                "【等待 Skill 授权】该 Skill 不在本任务授权内，已停止重复尝试并记录唯一阻塞。"
+                f"【等待 Skill 授权】{gate_hint}"
+                "该 Skill 不在本任务授权内，已停止重复尝试并记录唯一阻塞。"
                 "请 request_tool_expansion 获批后发送「继续」；"
                 "在完成授权并实际进入下一阶段取得证据前，不得判定用例通过。"
             )
         if escalate:
             return (
                 f"{message}\n"
-                "【平台阻塞】分区/Skill 授权门在扩权或重试后仍拒绝执行，"
+                f"【平台阻塞】{gate_hint}"
+                "分区/Skill 授权门在扩权或连续拒绝后仍拒绝执行，"
                 "已停止继续消耗工具预算，任务已标记为可诊断阻塞。"
-                "请修复任务分区与有效授权同步后重试；"
+                "请核对：1) 任务 auth_scope.allowed_skills；2) 当前 zone 是否允许该动作；"
+                "3) 是否已挂载 execute_skill_script。修复后发送「继续」；"
                 "在恢复执行通道并留下本轮页面/截图证据前，不得判定用例通过或失败。"
             )
-        return message
+        return f"{message}\n（{gate_hint}未达锁死阈值，可改用已授权 skill 或 request_tool_expansion。）"
 
     def _clear_auth_gate_streak() -> None:
         try:
@@ -2796,18 +2873,26 @@ def get_skill_tools(
 
             env = os.environ.copy()
             _prepend_interpreter_to_path(env)
-            # 内网 Skill（url-reader 等）勿走系统代理，否则 192.168.* 常被劫持失败
-            for proxy_key in (
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "ALL_PROXY",
-                "http_proxy",
-                "https_proxy",
-                "all_proxy",
-            ):
-                env.pop(proxy_key, None)
-            env["NO_PROXY"] = "*"
-            env["no_proxy"] = "*"
+            # 保留系统代理供外网；仅把内网/本地域名加入 NO_PROXY，避免 192.168.* 被劫持
+            _existing_no_proxy = (
+                env.get("NO_PROXY") or env.get("no_proxy") or ""
+            ).strip()
+            _parts = [
+                p.strip()
+                for p in f"{_existing_no_proxy},{_DEFAULT_NO_PROXY}".split(",")
+                if p.strip() and p.strip() != "*"
+            ]
+            # 去重且保序
+            _seen_np: set[str] = set()
+            _merged_np: list[str] = []
+            for p in _parts:
+                key = p.lower()
+                if key in _seen_np:
+                    continue
+                _seen_np.add(key)
+                _merged_np.append(p)
+            env["NO_PROXY"] = ",".join(_merged_np)
+            env["no_proxy"] = env["NO_PROXY"]
             # 1) 运维配置 / 2) 当前用户有效 API Key / 3) 不注入（保留脚本默认）
             backend_url = _resolve_skill_runtime_backend_url()
             api_key, key_source = _resolve_skill_runtime_api_key(current_user_id)
@@ -2900,6 +2985,10 @@ def get_skill_tools(
 
                 exec_command = re.sub(
                     r"(--\w+\s+)'([^']*)'", convert_quotes, exec_command
+                )
+                # 兼容 --param='value'
+                exec_command = re.sub(
+                    r"(--\w+=)'([^']*)'", convert_quotes, exec_command
                 )
 
                 if exec_command != command:
@@ -3468,17 +3557,35 @@ def get_skill_tools(
                     result = _execute_single_skill_script(
                         cmd_skill_name, cmd_command, cmd_session_id
                     )
-                    classified = classify_skill_output(
-                        text=str(result or ""),
-                        skill_name=str(cmd_skill_name or ""),
-                        command=str(cmd_command or ""),
+                    # 优先复用已结构化 ToolResult，避免对格式化文本二次误分类
+                    parsed_status, parsed_data = _status_from_tool_text(
+                        str(result or "")
                     )
+                    if parsed_status:
+                        status = parsed_status
+                        data_blob = (
+                            parsed_data.get("data")
+                            if isinstance(parsed_data.get("data"), dict)
+                            else parsed_data
+                        )
+                        resource_id = parsed_data.get("resource_id")
+                        resource_type = parsed_data.get("resource_type")
+                    else:
+                        classified = classify_skill_output(
+                            text=str(result or ""),
+                            skill_name=str(cmd_skill_name or ""),
+                            command=str(cmd_command or ""),
+                        )
+                        status = classified.status
+                        data_blob = classified.data
+                        resource_id = classified.resource_id
+                        resource_type = classified.resource_type
                     if step_id:
                         outputs_by_step[step_id] = {
-                            "status": classified.status,
-                            "data": classified.data,
-                            "resource_id": classified.resource_id,
-                            "resource_type": classified.resource_type,
+                            "status": status,
+                            "data": data_blob or {},
+                            "resource_id": resource_id,
+                            "resource_type": resource_type,
                         }
                     return {
                         "index": idx,
@@ -3486,7 +3593,7 @@ def get_skill_tools(
                         "skill_name": cmd_skill_name,
                         "command": cmd_command,
                         "result": result,
-                        "status": classified.status,
+                        "status": status,
                     }
                 except Exception as e:
                     if step_id:
@@ -3560,9 +3667,15 @@ def get_skill_tools(
             def _result_failed(item: Optional[dict[str, object]]) -> bool:
                 if item is None:
                     return True
-                if "error" in item:
+                if "error" in item and "result" not in item:
                     return True
+                known = str(item.get("status") or "").strip().lower()
+                if known:
+                    return known in {"failed", "unknown", "error", "blocked"}
                 text = str(item.get("result") or "")
+                parsed, _ = _status_from_tool_text(text)
+                if parsed:
+                    return parsed in {"failed", "unknown", "error", "blocked"}
                 classified = classify_skill_output(
                     text=text,
                     skill_name=str(item.get("skill_name") or ""),
@@ -3753,6 +3866,17 @@ def get_skill_tools(
                         )
                     )
                     continue
+                # 复用 execute_single 已解析的 status，禁止对同一文本第三次 classify
+                known_status = str(r.get("status") or "").strip().lower()
+                if known_status:
+                    tool_results.append(
+                        ToolResult(
+                            status=known_status,
+                            operation_id=f"batch-{r.get('index')}",
+                            summary=str(r.get("result") or "")[:300],
+                        )
+                    )
+                    continue
                 tool_results.append(
                     classify_skill_output(
                         text=str(r.get("result") or ""),
@@ -3891,6 +4015,9 @@ def get_skill_tools(
                 result_text=out[:800],
             )
             _release_batch_reservation()
+            # 批量有成功项即清零授权门计数，避免「中间跑通仍挂着 streak=1 → 再撞一次锁死」
+            if success_count > 0 or batch_summary.get("ok"):
+                _clear_auth_gate_streak()
             return _maybe_force_run_nudge(out, commands=list(commands or []))
 
         # 单个执行模式
@@ -4251,6 +4378,6 @@ def get_skill_tools(
                 )
                 raise exc
 
-    if not allow_execute:
-        return [read_skill_content]
+    # 始终挂载 execute：allow_execute=False / 分区门在 invoke 时拦截。
+    # 若此处省略，remount 扩权后模型仍看不到 execute_skill_script（绑定盲区）。
     return [read_skill_content, execute_skill_script]
