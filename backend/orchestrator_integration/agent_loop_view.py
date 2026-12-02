@@ -3581,6 +3581,40 @@ class AgentLoopStreamAPIView(View):
                     len(kb_prefetch or ""),
                     kb_policy.force_kb,
                 )
+                # 预检索中的销售站 -web 主机写入任务 facts，供查前站候选拼装
+                if kb_prefetch and runtime_task is not None:
+                    try:
+                        from orchestrator_integration.goal_artifacts import (
+                            merge_kb_storefront_into_facts,
+                        )
+
+                        def _persist_kb_prefetch():
+                            runtime_task.refresh_from_db(
+                                fields=["facts", "goal"]
+                            )
+                            fx = dict(runtime_task.facts or {})
+                            if not fx.get("goal"):
+                                fx["goal"] = str(
+                                    getattr(runtime_task, "goal", "") or ""
+                                )
+                            fx = merge_kb_storefront_into_facts(
+                                fx, kb_prefetch or ""
+                            )
+                            runtime_task.facts = fx
+                            runtime_task.save(update_fields=["facts"])
+
+                        await sync_to_async(_persist_kb_prefetch)()
+                        logger.info(
+                            "TASK_PROGRESS phase=kb_prefetch_absorbed "
+                            "task=%s ctx_len=%s",
+                            getattr(runtime_task, "public_task_id", "")
+                            or getattr(runtime_task, "pk", ""),
+                            len(kb_prefetch or ""),
+                        )
+                    except Exception as _kb_abs_err:
+                        logger.debug(
+                            "kb prefetch absorb skipped: %s", _kb_abs_err
+                        )
                 yield create_sse_data(
                     {
                         "type": "status",
@@ -3732,9 +3766,33 @@ class AgentLoopStreamAPIView(View):
                     logger.warning(
                         "AgentLoopStreamAPI: sanitize skipped: %s", san_err
                     )
+                _progress_t0 = time.monotonic()
+                _step_t0 = _progress_t0
+                _progress_task_id = (
+                    getattr(runtime_task, "public_task_id", "")
+                    if runtime_task is not None
+                    else ""
+                ) or (
+                    str(getattr(runtime_task, "pk", "") or "")
+                    if runtime_task is not None
+                    else ""
+                )
+                _progress_stage = (
+                    str(getattr(runtime_task, "current_stage", "") or "")
+                    if runtime_task is not None
+                    else ""
+                )
                 logger.info(
                     "AgentLoopStreamAPI: starting astream thread=%s tools=%s",
                     _invoke_thread_id,
+                    len(tools),
+                )
+                logger.info(
+                    "TASK_PROGRESS phase=astream_start task=%s stage=%s "
+                    "session=%s tools=%s",
+                    _progress_task_id,
+                    _progress_stage,
+                    session_id,
                     len(tools),
                 )
 
@@ -3995,8 +4053,43 @@ class AgentLoopStreamAPIView(View):
                                                         "tools": tool_names_in_step,
                                                     }
                                                 )
+                                                _step_t0 = time.monotonic()
+                                                try:
+                                                    if (
+                                                        agent_runtime
+                                                        and agent_runtime.task
+                                                        is not None
+                                                    ):
+                                                        _progress_stage = str(
+                                                            getattr(
+                                                                agent_runtime.task,
+                                                                "current_stage",
+                                                                "",
+                                                            )
+                                                            or _progress_stage
+                                                        )
+                                                        _progress_task_id = (
+                                                            getattr(
+                                                                agent_runtime.task,
+                                                                "public_task_id",
+                                                                "",
+                                                            )
+                                                            or _progress_task_id
+                                                        )
+                                                except Exception:
+                                                    pass
                                                 logger.info(
                                                     f"AgentLoopStreamAPI: Step {step_count} started with tools: {tool_names_in_step}"
+                                                )
+                                                logger.info(
+                                                    "TASK_PROGRESS phase=step_start "
+                                                    "task=%s stage=%s step=%s tools=%s "
+                                                    "wall_s=%.1f",
+                                                    _progress_task_id,
+                                                    _progress_stage,
+                                                    step_count,
+                                                    tool_names_in_step,
+                                                    time.monotonic() - _progress_t0,
                                                 )
 
                                     elif node_name == "tools" and isinstance(
@@ -4012,6 +4105,65 @@ class AgentLoopStreamAPIView(View):
                                                 ) or getattr(
                                                     tool_msg, "tool_name", "unknown"
                                                 )
+                                                # 查前站：knowledge_search 命中即时入账 -web 主机
+                                                if (
+                                                    str(tool_name or "")
+                                                    == "knowledge_search"
+                                                    and content
+                                                    and (
+                                                        agent_runtime
+                                                        and agent_runtime.task
+                                                        is not None
+                                                    )
+                                                ):
+                                                    try:
+                                                        from orchestrator_integration.goal_artifacts import (
+                                                            merge_kb_storefront_into_facts,
+                                                        )
+
+                                                        def _absorb_kb_tool():
+                                                            t = agent_runtime.task
+                                                            t.refresh_from_db(
+                                                                fields=["facts"]
+                                                            )
+                                                            fx = merge_kb_storefront_into_facts(
+                                                                dict(t.facts or {}),
+                                                                str(content)[:6000],
+                                                            )
+                                                            t.facts = fx
+                                                            t.save(
+                                                                update_fields=["facts"]
+                                                            )
+                                                            return len(
+                                                                (
+                                                                    fx.get(
+                                                                        "discovery_evidence"
+                                                                    )
+                                                                    or {}
+                                                                ).get(
+                                                                    "storefront_web_hosts"
+                                                                )
+                                                                or []
+                                                            )
+
+                                                        _host_n = await sync_to_async(
+                                                            _absorb_kb_tool
+                                                        )()
+                                                        logger.info(
+                                                            "TASK_PROGRESS "
+                                                            "phase=kb_tool_absorbed "
+                                                            "task=%s stage=%s "
+                                                            "hosts=%s excerpt_len=%s",
+                                                            _progress_task_id,
+                                                            _progress_stage,
+                                                            _host_n,
+                                                            len(str(content or "")),
+                                                        )
+                                                    except Exception as _kb_tool_err:
+                                                        logger.debug(
+                                                            "kb tool absorb skipped: %s",
+                                                            _kb_tool_err,
+                                                        )
 
                                                 events, write_confirm = (
                                                     _tool_result_sse_events(
@@ -4134,10 +4286,49 @@ class AgentLoopStreamAPIView(View):
                                                     yield create_sse_data(await sync_to_async(progress_event)(agent_runtime.task.pk))
                                         # 步骤完成
                                         if step_count > 0:
+                                            _step_ms = (
+                                                time.monotonic() - _step_t0
+                                            ) * 1000.0
+                                            _tool_names_done = [
+                                                tc.get("name", "unknown")
+                                                if isinstance(tc, dict)
+                                                else getattr(tc, "name", "unknown")
+                                                for tc in (current_tool_calls or [])
+                                            ]
+                                            try:
+                                                if (
+                                                    agent_runtime
+                                                    and agent_runtime.task
+                                                    is not None
+                                                ):
+                                                    _progress_stage = str(
+                                                        getattr(
+                                                            agent_runtime.task,
+                                                            "current_stage",
+                                                            "",
+                                                        )
+                                                        or _progress_stage
+                                                    )
+                                            except Exception:
+                                                pass
+                                            logger.info(
+                                                "TASK_PROGRESS phase=step_done "
+                                                "task=%s stage=%s step=%s tools=%s "
+                                                "step_ms=%.0f wall_s=%.1f",
+                                                _progress_task_id,
+                                                _progress_stage,
+                                                step_count,
+                                                _tool_names_done,
+                                                _step_ms,
+                                                time.monotonic() - _progress_t0,
+                                            )
                                             yield create_sse_data(
                                                 {
                                                     "type": "step_complete",
                                                     "step": step_count,
+                                                    "step_ms": int(_step_ms),
+                                                    "tools": _tool_names_done,
+                                                    "stage": _progress_stage,
                                                 }
                                             )
                                         # 授权/无进展唯一阻塞：立即停 astream，禁止再烧模型轮次

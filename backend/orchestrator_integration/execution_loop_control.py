@@ -27,6 +27,8 @@ NO_PROGRESS_TOOL_THRESHOLD = 12
 SAME_STAGE_NO_PROGRESS_THRESHOLD = 8
 # 长期停在 fetch_conditions 烧预算的上限
 FETCH_CONDITIONS_STALL_TOOLS = 8
+# 查前站类目标：条件检索更早收口，避免反复 knowledge_search
+LOOKUP_FETCH_CONDITIONS_STALL_TOOLS = 4
 # 准备/读说明/扩权空转上限（不与业务无进展阈值混用）
 PREP_STALL_TOOL_THRESHOLD = 8
 # 相同工具调用反复执行且证据签名未变 → 终止本轮（不计预算加码）
@@ -113,6 +115,7 @@ def loop_guard_config_snapshot() -> Dict[str, Any]:
         "no_progress_tool_threshold": NO_PROGRESS_TOOL_THRESHOLD,
         "same_stage_no_progress_threshold": SAME_STAGE_NO_PROGRESS_THRESHOLD,
         "fetch_conditions_stall_tools": FETCH_CONDITIONS_STALL_TOOLS,
+        "lookup_fetch_conditions_stall_tools": LOOKUP_FETCH_CONDITIONS_STALL_TOOLS,
         "prep_stall_tool_threshold": PREP_STALL_TOOL_THRESHOLD,
         "max_identical_failures": MAX_IDENTICAL_FAILURES,
         "same_call_no_evidence_limit": SAME_CALL_NO_EVIDENCE_LIMIT,
@@ -1194,7 +1197,19 @@ def note_tool_outcome(
             },
         )
 
-    if stage == "fetch_conditions" and progress_metric >= FETCH_CONDITIONS_STALL_TOOLS:
+    _fc_stall_limit = FETCH_CONDITIONS_STALL_TOOLS
+    try:
+        from orchestrator_integration.goal_artifacts import (
+            is_product_frontend_lookup_goal,
+        )
+
+        if is_product_frontend_lookup_goal(
+            str(facts.get("goal") or getattr(task, "goal", "") or ""), facts
+        ):
+            _fc_stall_limit = LOOKUP_FETCH_CONDITIONS_STALL_TOOLS
+    except Exception:
+        pass
+    if stage == "fetch_conditions" and progress_metric >= _fc_stall_limit:
         # 有入口证据但缺下一阶段授权 → 转唯一授权阻塞，而非重复 stall
         missing = missing_skills_for_stage(task, "check_executable")
         if missing:
@@ -2078,23 +2093,47 @@ def evaluate_stage_exit_fetch_conditions(
             )
         except Exception:
             evidence_bit = ""
-        if tools_since >= FETCH_CONDITIONS_STALL_TOOLS:
+        stall_limit = FETCH_CONDITIONS_STALL_TOOLS
+        try:
+            from orchestrator_integration.goal_artifacts import (
+                is_product_frontend_lookup_goal,
+                propose_storefront_candidate,
+            )
+
+            _goal_fc = str(
+                facts_now.get("goal") or getattr(task, "goal", "") or ""
+            )
+            if is_product_frontend_lookup_goal(_goal_fc, facts_now):
+                stall_limit = LOOKUP_FETCH_CONDITIONS_STALL_TOOLS
+        except Exception:
+            _goal_fc = ""
+        if tools_since >= stall_limit:
             reasons = [
                 "fetch_conditions 未取得可推进证据且持续消耗工具预算。",
                 str(verdict.get("reason") or "stage_not_accepted"),
             ]
             if evidence_bit:
                 reasons.append(f"已入账发现：{evidence_bit}")
+            recovery = (
+                "补齐入口 URL/规则后推进；缺执行器或 Skill 时报告环境缺口并 blocked。"
+                "停止重复诊断，勿继续烧预算。"
+            )
+            try:
+                cand = propose_storefront_candidate(_goal_fc, facts_now)
+                if cand:
+                    recovery = (
+                        f"停止重复 knowledge_search；直接打开并核验前台候选：{cand}；"
+                        "console.log FINAL_URL/TITLE/HTTP。"
+                    )
+            except Exception:
+                pass
             return {
                 "ok": False,
                 "block": True,
                 "blocker_code": "fetch_conditions_stall",
                 "wait_kind": "fetch_conditions_stall",
                 "reasons": reasons,
-                "recovery": (
-                    "补齐入口 URL/规则后推进；缺执行器或 Skill 时报告环境缺口并 blocked。"
-                    "停止重复诊断，勿继续烧预算。"
-                ),
+                "recovery": recovery,
                 "verdict": verdict,
             }
         return {"ok": True, "advance": False, "verdict": verdict}

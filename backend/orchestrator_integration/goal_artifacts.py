@@ -121,6 +121,26 @@ def is_non_storefront_host(host: str = "") -> bool:
     return first in _NON_STOREFRONT_FIRST
 
 
+def is_plausible_sales_web_host(host: str = "", branch: str = "") -> bool:
+    """销售站 -web 主机须有足够结构；已知分支时优先要求主机含该分支核。"""
+    hl = (host or "").lower().strip()
+    if not hl or is_non_storefront_host(hl):
+        return False
+    name = hl.split(".")[0]
+    if name.endswith("-web"):
+        name = name[: -len("-web")]
+    parts = [p for p in name.split("-") if p]
+    # 拒绝 test1-web / foo-web 这类过短臆造域
+    if len(parts) < 3:
+        return False
+    if branch:
+        b = (branch or "").lower().strip()
+        core = re.sub(r"^(mc|sale)-", "", b)
+        if b and b not in hl and core and core not in hl:
+            return False
+    return True
+
+
 def extract_storefront_web_hosts(text: str = "") -> list:
     """从文本提取销售站 -web 主机（排除 mc-/sale- 臆造域）。"""
     bag = text or ""
@@ -135,6 +155,43 @@ def extract_storefront_web_hosts(text: str = "") -> list:
             continue
         seen.add(hl)
         out.append(hl)
+    return out
+
+
+def merge_kb_storefront_into_facts(
+    facts: Optional[Dict[str, Any]], text: str = ""
+) -> Dict[str, Any]:
+    """把知识库/预检索文本中的销售站 -web 主机写入 facts，供候选拼装。"""
+    out = dict(facts or {})
+    blob = str(text or "")
+    if not blob.strip():
+        return out
+    hosts = extract_storefront_web_hosts(blob)
+    if not hosts:
+        # 仍保留片段，便于人工排查
+        prev = str(out.get("kb_context") or "")
+        if blob[:400] and blob[:400] not in prev:
+            out["kb_context"] = (prev + "\n" + blob[:1200]).strip()[-4000:]
+        return out
+    disc = dict(out.get("discovery_evidence") or {})
+    known = list(disc.get("storefront_web_hosts") or [])
+    seen = {str(h).lower() for h in known}
+    for h in hosts:
+        if h not in seen:
+            known.append(h)
+            seen.add(h)
+    disc["storefront_web_hosts"] = known[-20:]
+    urls = list(disc.get("urls") or [])
+    for h in hosts:
+        u = f"https://{h}/"
+        if u not in urls:
+            urls.append(u)
+    disc["urls"] = urls[-40:]
+    out["discovery_evidence"] = disc
+    prev = str(out.get("kb_context") or "")
+    host_line = " ".join(hosts)
+    if host_line not in prev:
+        out["kb_context"] = (prev + "\n" + host_line + "\n" + blob[:800]).strip()[-4000:]
     return out
 
 
@@ -157,6 +214,75 @@ def count_enumerated_hosts(command: str = "") -> int:
     return len(hosts)
 
 
+def _reconstruct_concat_storefront_urls(command: str, key: str) -> list:
+    """从 JS 拼接还原「销售站 -web + url_key」候选 URL。"""
+    cmd = command or ""
+    key_l = (key or "").lower()
+    if not key_l:
+        return []
+    out: list = []
+    # 'https://host/' + 'slug' 或 'https://host/' + var
+    for m in re.finditer(
+        r"(?i)['\"](https?://[a-z0-9.-]+-web\.local\.bomiv\.com)/?['\"]\s*\+\s*"
+        r"(?:['\"]([^'\"]+)['\"]|(\w+))",
+        cmd,
+    ):
+        base = m.group(1).rstrip("/")
+        lit = (m.group(2) or "").strip()
+        var = (m.group(3) or "").strip()
+        if lit and key_l in lit.lower():
+            out.append(f"{base}/{lit}")
+            continue
+        if not var:
+            continue
+        assigned = re.search(
+            rf"(?i)(?:const|let|var)?\s*{re.escape(var)}\s*=\s*['\"]"
+            rf"([^'\"]+)['\"]",
+            cmd,
+        )
+        if assigned and key_l in assigned.group(1).lower():
+            out.append(f"{base}/{assigned.group(1).strip()}")
+        elif var.lower() in {"key", "urlkey", "url_key", "slug", "urlkeyslug"} and (
+            key_l in cmd.lower()
+        ):
+            out.append(f"{base}/{key}")
+    # `https://host/${var}`
+    for m in re.finditer(
+        r"(?i)`(https?://[a-z0-9.-]+-web\.local\.bomiv\.com)/?\$\{(\w+)\}`",
+        cmd,
+    ):
+        base = m.group(1).rstrip("/")
+        var = m.group(2)
+        assigned = re.search(
+            rf"(?i)(?:const|let|var)?\s*{re.escape(var)}\s*=\s*['\"]"
+            rf"([^'\"]+)['\"]",
+            cmd,
+        )
+        if assigned and key_l in assigned.group(1).lower():
+            out.append(f"{base}/{assigned.group(1).strip()}")
+        elif key_l in cmd.lower():
+            out.append(f"{base}/{key}")
+    # host 裸串 + key 变量：'foreverygift-...-web.local.bomiv.com/' + key
+    for m in re.finditer(
+        r"(?i)['\"]([a-z0-9.-]+-web\.local\.bomiv\.com)/?['\"]\s*\+\s*(\w+)",
+        cmd,
+    ):
+        host = m.group(1).lower()
+        var = m.group(2)
+        if is_non_storefront_host(host):
+            continue
+        assigned = re.search(
+            rf"(?i)(?:const|let|var)?\s*{re.escape(var)}\s*=\s*['\"]"
+            rf"([^'\"]+)['\"]",
+            cmd,
+        )
+        if assigned and key_l in assigned.group(1).lower():
+            out.append(f"https://{host}/{assigned.group(1).strip()}")
+        elif var.lower() in {"key", "urlkey", "url_key", "slug"} and key_l in cmd.lower():
+            out.append(f"https://{host}/{key}")
+    return out
+
+
 def propose_storefront_candidate(
     goal: str = "", facts: Optional[Dict[str, Any]] = None
 ) -> str:
@@ -176,19 +302,32 @@ def propose_storefront_candidate(
             str(facts.get("entry_url") or ""),
             str(disc.get("last_page_url") or ""),
             " ".join(str(u) for u in (disc.get("urls") or [])[:20]),
+            " ".join(str(h) for h in (disc.get("storefront_web_hosts") or [])[:20]),
             str(disc.get("frontend_url") or ""),
             str(facts.get("kb_context") or "")[:2000],
         ]
     )
+    branch = extract_branch_token(goal, facts)
     web_hosts = extract_storefront_web_hosts(bag)
-    if web_hosts:
-        return f"https://{web_hosts[0]}/{key}"
+    ranked = [h for h in web_hosts if is_plausible_sales_web_host(h, branch)]
+    if not ranked:
+        # 分支未知时仍要过滤过短主机；分支已知但无命中时不要回退到 test1-web
+        ranked = [h for h in web_hosts if is_plausible_sales_web_host(h, "")]
+        if branch:
+            ranked = [
+                h
+                for h in ranked
+                if branch.lower() in h.lower()
+                or re.sub(r"^(mc|sale)-", "", branch.lower()) in h.lower()
+            ]
+    if ranked:
+        return f"https://{ranked[0]}/{key}"
     # 仅当已见「销售站名-分支-web」形态才拼；绝不把 mc-test-... 改成 mc-test-...-web
     m = re.search(
         r"(?i)\b([a-z0-9-]+(?:test|dev|staging)[-a-z0-9]*-web)\.local\.bomiv\.com\b",
         bag,
     )
-    if m and not is_non_storefront_host(m.group(1)):
+    if m and is_plausible_sales_web_host(m.group(1) + ".local.bomiv.com", branch):
         return f"https://{m.group(1)}.local.bomiv.com/{key}"
     return ""
 
@@ -196,15 +335,26 @@ def propose_storefront_candidate(
 def command_has_justified_storefront_goto(
     command: str = "", *, goal: str = "", facts: Optional[Dict[str, Any]] = None
 ) -> bool:
-    """命令是否打开「含目标 url_key 的非后台」候选页（允许核验）。"""
+    """命令是否打开「含目标 url_key 的非后台」候选页（允许核验）。
+
+    支持完整 URL，以及 ``'https://site-branch-web.../' + key`` 拼接后 goto。
+    """
     key = extract_target_url_key(goal, facts).lower()
     if not key:
         return False
-    urls = re.findall(r"https?://[^\s'\"\\)]+", command or "")
+    cmd = command or ""
+    urls = re.findall(r"https?://[^\s'\"\\)]+", cmd)
     for u in urls:
         if is_admin_url(u):
             continue
         if key in u.lower():
+            return True
+    for u in _reconstruct_concat_storefront_urls(cmd, key):
+        if is_admin_url(u):
+            continue
+        if key in u.lower() and not is_non_storefront_host(
+            (urlparse(u).netloc or "")
+        ):
             return True
     return False
 
