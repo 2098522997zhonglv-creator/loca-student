@@ -25,14 +25,29 @@ CLAIM_RANK = {
     "inference": 1,
 }
 
-# Align with expected_business_steps_from_plan: conversation-only ``single``
-# (and empty ids) are not business checkpoints and must not invent
-# ``single:check:0`` missing_evidence while progress shows ``0/—``.
-_NON_BUSINESS_STAGE_IDS = frozenset({"single", ""})
+# 会话占位 + 编排脚手架：不得发明验收条件（例如 fetch_conditions:check:0），
+# 否则检查点台账已 1/1 通过仍会被 claim_insufficient / missing_evidence 卡住。
+# 注意：不排除 run_or_browser / assert_and_deliver / execute —— 写入/执行流仍需证据门禁。
+_NON_ACCEPTANCE_STAGE_IDS = frozenset(
+    {
+        "",
+        "single",
+        "kb_rules",
+        "summarize",
+        "tool_prep",
+        "fetch_conditions",
+        "check_executable",
+        "verify_ui_coverage",
+        "verify_readonly",
+        "verify_deliver",
+        "deliver",
+        "cleanup_data",
+    }
+)
 
 
 def _is_business_stage(stage_id: str) -> bool:
-    return str(stage_id or "").strip() not in _NON_BUSINESS_STAGE_IDS
+    return str(stage_id or "").strip() not in _NON_ACCEPTANCE_STAGE_IDS
 
 
 def _has_query_result_payload(

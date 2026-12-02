@@ -113,6 +113,84 @@ class ReadonlyPostconditionTests(SimpleTestCase):
             any("缺" in str(r) or "步骤" in str(r) for r in verdict.get("reasons") or [])
         )
 
+    def test_readonly_with_succeeded_does_not_trip_weak_assertion(self):
+        """列表+详情已入账时，外层 succeeded 不得触发弱断言否决。"""
+        from orchestrator_integration.execution_policy import evaluate_post_condition
+
+        facts = {
+            "readonly_verify": True,
+            "task_plan": {
+                "nodes": [
+                    {"node_id": "query_modules"},
+                    {"node_id": "query_case_list"},
+                    {"node_id": "query_case_detail"},
+                ]
+            },
+            "discovery_evidence": {
+                "modules_operation_id": "mod-ro-weak",
+                "module_list_ids": [35],
+                "module_list_total": 1,
+                "list_query_ok": True,
+                "list_case_ids": [603, 602],
+                "list_operation_id": "5efedf04a0a84b41",
+                "detail_reads": [603],
+                "detail_operation_ids": ["cd8e74700bbc48f0"],
+                "detail_fields": {
+                    "has_steps": True,
+                    "has_expected": True,
+                    "complete": True,
+                },
+            },
+            "checkpoint_evidence": {
+                "query_modules": {
+                    "status": "passed",
+                    "evidence": {"modules_operation_id": "mod-ro-weak"},
+                },
+                "query_case_list": {
+                    "status": "passed",
+                    "evidence": {"list_operation_id": "5efedf04a0a84b41"},
+                },
+                "query_case_detail": {
+                    "status": "passed",
+                    "evidence": {
+                        "operation_id": "cd8e74700bbc48f0",
+                        "detail_operation_ids": ["cd8e74700bbc48f0"],
+                    },
+                },
+            },
+            "structured_results": {
+                "list_query_ok": True,
+                "case_ids": [603],
+                "detail_reads": [603],
+                "modules_operation_id": "mod-ro-weak",
+                "list_operation_id": "5efedf04a0a84b41",
+                "detail_operation_ids": ["cd8e74700bbc48f0"],
+                "checkpoint_all_passed": True,
+                "checkpoint_expected": [
+                    "query_modules",
+                    "query_case_list",
+                    "query_case_detail",
+                ],
+                "checkpoint_missing_evidence": [],
+                "checkpoint_passed": 3,
+                "checkpoint_total": 3,
+            },
+        }
+        verdict = evaluate_post_condition(
+            post_condition="readonly",
+            tool_results=[
+                '{"status":"succeeded","message":"用例查询通过"}',
+                "execution succeeded; test passed claim",
+            ],
+            playbook_id="task_orchestrator",
+            auth_scope={"readonly_verify": True, "forbid_case_execution": True},
+            facts=facts,
+        )
+        self.assertTrue(verdict.get("ok"), verdict)
+        self.assertFalse(
+            any("弱断言" in str(r) for r in (verdict.get("reasons") or []))
+        )
+
 
 class DiscoveryFalseRejectTests(SimpleTestCase):
     def test_list_payload_with_bu_cunzai_not_rejected(self):

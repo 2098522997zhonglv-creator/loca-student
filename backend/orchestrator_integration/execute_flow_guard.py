@@ -1807,6 +1807,8 @@ NON_BUSINESS_CHECKPOINT_STAGES = frozenset(
         "fetch_conditions",
         "verify_ui_coverage",
         "verify_readonly",
+        "verify_deliver",
+        "deliver",
         "check_executable",
         "run_or_browser",
         "execute",

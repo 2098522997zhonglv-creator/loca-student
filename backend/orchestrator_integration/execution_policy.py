@@ -1304,14 +1304,18 @@ def evaluate_post_condition(
     _fx_end = dict(facts or {})
     _disc_end = dict(_fx_end.get("discovery_evidence") or {})
     _struct_end = dict(_fx_end.get("structured_results") or {})
-    _readonly_ok_now = bool(
-        _readonly_end
-        and (
+    _discovery_list_detail_ok = bool(
+        (
             (_disc_end.get("list_query_ok") and _disc_end.get("list_case_ids"))
             or (_struct_end.get("list_query_ok") and _struct_end.get("case_ids"))
         )
         and (_disc_end.get("detail_reads") or _struct_end.get("detail_reads"))
         and (_disc_end.get("detail_fields") or {}).get("complete", True) is not False
+    )
+    _readonly_ok_now = bool(_readonly_end and _discovery_list_detail_ok)
+    # 检查点台账已全过 + 列表/详情已入账：外层 succeeded 不得再当弱断言否决
+    _ledger_ok_now = bool(
+        _struct_end.get("checkpoint_all_passed") and _discovery_list_detail_ok
     )
     if (
         _BUSINESS_RE.search(joined)
@@ -1325,18 +1329,20 @@ def evaluate_post_condition(
             reasons.append("业务拒绝不得记为成功")
 
     # 弱断言拒绝（URL 含 order / 外层 success 冒充通过）
+    # 只读或台账已齐：工具侧 succeeded 不得再否决
     try:
         from orchestrator_integration.task_orchestrator.gates import (
             assert_cross_tool_object_ids,
             reject_weak_assertions,
         )
 
-        weak = reject_weak_assertions(tool_results, facts=facts)
-        if weak:
-            ok = False
-            for w in weak:
-                if w not in reasons:
-                    reasons.append(w)
+        if not (_readonly_ok_now or _ledger_ok_now):
+            weak = reject_weak_assertions(tool_results, facts=facts)
+            if weak:
+                ok = False
+                for w in weak:
+                    if w not in reasons:
+                        reasons.append(w)
         cross = assert_cross_tool_object_ids(facts, joined)
         if cross:
             ok = False
