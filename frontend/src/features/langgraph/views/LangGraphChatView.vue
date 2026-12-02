@@ -2785,8 +2785,18 @@ onUnmounted(() => {
   document.removeEventListener('visibilitychange', onDocumentVisibilityChange);
   pendingTitleRefreshTimers.forEach(timer => window.clearTimeout(timer));
   pendingTitleRefreshTimers.clear();
-  // 组件卸载时，终止任何正在进行的流式请求
-  abortController.abort();
+  // 切到其它列表不应停止编排：仅当本页没有活 SSE 时才 abort。
+  // 用户点「停止」走 handleStopGeneration（abort + stop API）。
+  const hasLiveStream = Object.values(activeStreams.value || {}).some(
+    (s) => Boolean(s && !s.isComplete && s.liveGeneration)
+  );
+  if (!hasLiveStream) {
+    abortController.abort();
+  } else {
+    console.log(
+      '[LangGraphChatView] skip abort on unmount: live stream still running'
+    );
+  }
 });
 </script>
 
