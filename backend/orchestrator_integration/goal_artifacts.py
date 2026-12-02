@@ -300,18 +300,39 @@ def command_enumerates_storefronts(
         if _is_concrete_bomiv_host(h):
             hosts.add(h)
     site_n = len(extract_js_string_array(cmd))
+    # 也统计 cands/urls 数组里的完整 https 主机
+    for vn in ("cands", "candidates", "urls", "targets", "hosts"):
+        for m in re.finditer(
+            rf"(?is)(?:const|let|var)?\s*{vn}\s*=\s*\[([^\]]*)\]", cmd
+        ):
+            for u in re.findall(r"https?://[^\s'\"\\)`]+", m.group(1)):
+                try:
+                    net = (urlparse(u).netloc or "").lower()
+                    if _is_concrete_bomiv_host(net) and not is_non_storefront_host(
+                        net
+                    ):
+                        hosts.add(net)
+                except Exception:
+                    continue
+    _NAV_RE = (
+        r"(?:page\.goto|location\.href\s*=|page\.request\.get|request\.get\s*\()"
+    )
     for_loop = bool(
-        re.search(r"(?is)for\s*\([^)]+\)\s*\{[^}]{0,800}page\.goto", cmd)
+        re.search(rf"(?is)for\s*\([^)]+\)\s*\{{[^}}]{{0,1200}}{_NAV_RE}", cmd)
     ) or bool(
-        re.search(r"(?is)\.forEach\s*\([^)]{0,200}page\.goto", cmd)
+        re.search(rf"(?is)\.forEach\s*\([^)]{{0,200}}{_NAV_RE}", cmd)
     )
     multi_sites = site_n >= 2 and (
         for_loop
         or bool(re.search(r"(?i)-web\.local\.bomiv\.com", cmd))
     )
-    count = max(len(hosts), site_n if multi_sites else 0)
+    # 多个完整 -web URL（含每条都带 url_key）一律视为枚举
+    web_host_n = len(
+        [h for h in hosts if str(h).endswith("-web.local.bomiv.com")]
+    )
+    count = max(len(hosts), web_host_n, site_n if multi_sites else 0)
     return {
-        "enumerating": bool(count >= 2 or multi_sites),
+        "enumerating": bool(count >= 2 or multi_sites or web_host_n >= 2),
         "host_count": int(count),
         "hosts": sorted(hosts)[:12],
         "sites": extract_js_string_array(cmd)[:12],

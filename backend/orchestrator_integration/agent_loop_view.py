@@ -3600,6 +3600,17 @@ class AgentLoopStreamAPIView(View):
                             fx = merge_kb_storefront_into_facts(
                                 fx, kb_prefetch or ""
                             )
+                            # 预检索已吸收 -web → 计为 1 次 KB，后续工具检索可直接收口
+                            hosts = (
+                                (fx.get("discovery_evidence") or {}).get(
+                                    "storefront_web_hosts"
+                                )
+                                or []
+                            )
+                            if hosts and int(
+                                fx.get("lookup_kb_search_count") or 0
+                            ) < 1:
+                                fx["lookup_kb_search_count"] = 1
                             runtime_task.facts = fx
                             runtime_task.save(update_fields=["facts"])
 

@@ -549,6 +549,72 @@ def create_knowledge_tool(
                             )
                         ).hexdigest()[:16]
                         facts = dict(task.facts or {})
+                        # 查前站：已入账销售站 -web 后停止继续烧 knowledge_search
+                        try:
+                            from orchestrator_integration.goal_artifacts import (
+                                extract_branch_token,
+                                is_plausible_sales_web_host,
+                                is_product_frontend_lookup_goal,
+                                propose_storefront_candidate,
+                            )
+
+                            goal_txt = str(
+                                facts.get("goal")
+                                or getattr(task, "goal", "")
+                                or ""
+                            )
+                            if is_product_frontend_lookup_goal(goal_txt, facts):
+                                disc = (
+                                    facts.get("discovery_evidence")
+                                    if isinstance(
+                                        facts.get("discovery_evidence"), dict
+                                    )
+                                    else {}
+                                )
+                                branch = extract_branch_token(goal_txt, facts)
+                                hosts = [
+                                    str(h)
+                                    for h in (
+                                        disc.get("storefront_web_hosts") or []
+                                    )
+                                ]
+                                plausible = [
+                                    h
+                                    for h in hosts
+                                    if is_plausible_sales_web_host(h, branch)
+                                    or is_plausible_sales_web_host(h, "")
+                                ]
+                                kb_n = int(
+                                    facts.get("lookup_kb_search_count") or 0
+                                )
+                                if plausible and kb_n >= 1:
+                                    cand = propose_storefront_candidate(
+                                        goal_txt, facts
+                                    )
+                                    logger.info(
+                                        "知识库跳过(查前站已有-web) kb=%s hosts=%s "
+                                        "kb_n=%s cand=%s",
+                                        knowledge_base_id,
+                                        len(plausible),
+                                        kb_n,
+                                        (cand or "")[:80],
+                                    )
+                                    return (
+                                        "【查前站已入账销售站 -web，停止继续 "
+                                        "knowledge_search】\n"
+                                        f"已见主机示例：{plausible[0]}\n"
+                                        + (
+                                            f"请单次 page.goto 打开：{cand}\n"
+                                            if cand
+                                            else "请拼单个 site-branch-web + url_key 打开。\n"
+                                        )
+                                        + "console.log FINAL_URL/TITLE/HTTP；"
+                                        "禁止 sites[] / cands[] for 循环。"
+                                    )
+                        except Exception as _lookup_cap_err:
+                            logger.debug(
+                                "lookup kb cap skipped: %s", _lookup_cap_err
+                            )
                         cache = dict(facts.get("knowledge_search_cache") or {})
                         hit = cache.get(qkey)
                         if isinstance(hit, dict) and (
@@ -713,6 +779,9 @@ def create_knowledge_tool(
                             for k in list(cache.keys())[: len(cache) - 20]:
                                 cache.pop(k, None)
                         facts["knowledge_search_cache"] = cache
+                        facts["lookup_kb_search_count"] = int(
+                            facts.get("lookup_kb_search_count") or 0
+                        ) + 1
                         # 入口 URL 入账（供检查点证据）
                         try:
                             from orchestrator_integration.execute_flow_guard import (

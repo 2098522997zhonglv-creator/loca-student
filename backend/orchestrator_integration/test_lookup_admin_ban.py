@@ -304,6 +304,88 @@ class LookupAdminBanTests(SimpleTestCase):
         )
         self.assertTrue(out.get("ok"), out)
 
+    def test_preflight_blocks_multi_url_even_with_url_key(self):
+        from orchestrator_integration.execution_loop_control import (
+            preflight_stage_capabilities,
+        )
+
+        key = (
+            "Personalized-Oil-Painting-Style-Photo-Rechargeable-Dimmable-"
+            "Touch-Control-LED-Night-Light-with-Name-and-Year-Engagement-"
+            "Wedding-Gift-for-Couple"
+        )
+        cmd = (
+            "const cands = [\n"
+            f"  'https://doldols-test-svg-cut-1110-web.local.bomiv.com/{key}',\n"
+            f"  'https://foreverygift-test-svg-cut-1110-web.local.bomiv.com/{key}'\n"
+            "];\n"
+            "for (const u of cands) { await page.goto(u); }\n"
+        )
+
+        class T:
+            pk = 7
+            goal = self._goal()
+            current_stage = "verify_deliver"
+            auth_scope = {"readonly_verify": True, "allow_actions": ["navigate"]}
+            # matched_url_key 已入账时旧逻辑会放行多站枚举，必须仍拦截
+            facts = {
+                "goal": self._goal(),
+                "readonly_verify": True,
+                "matched_url_key": key,
+            }
+
+        out = preflight_stage_capabilities(
+            T(),
+            stage_id="verify_deliver",
+            skill_name="playwright-skill",
+            command=cmd,
+        )
+        self.assertFalse(out.get("ok"), out)
+        self.assertEqual(out.get("blocker_code"), "lookup_mapping_required")
+        recovery = str(out.get("recovery") or "")
+        self.assertIn("-web.local.bomiv.com", recovery)
+        self.assertIn(key[:40], recovery)
+        self.assertRegex(
+            recovery,
+            r"(foreverygift|doldols)-test-svg-cut-1110-web",
+        )
+
+    def test_preflight_blocks_request_get_site_probe(self):
+        from orchestrator_integration.execution_loop_control import (
+            preflight_stage_capabilities,
+        )
+
+        key = (
+            "Personalized-Oil-Painting-Style-Photo-Rechargeable-Dimmable-"
+            "Touch-Control-LED-Night-Light-with-Name-and-Year-Engagement-"
+            "Wedding-Gift-for-Couple"
+        )
+        cmd = (
+            f"const key = '{key}';\n"
+            "const branch = 'test-svg-cut-1110';\n"
+            "const sites = ['foreverygift','doldols','insgifts'];\n"
+            "for (const s of sites) {\n"
+            "  const host = `https://${s}-${branch}-web.local.bomiv.com`;\n"
+            "  await page.request.get(host + '/' + key, { timeout: 15000 });\n"
+            "}\n"
+        )
+
+        class T:
+            pk = 8
+            goal = self._goal()
+            current_stage = "verify_deliver"
+            auth_scope = {"readonly_verify": True, "allow_actions": ["navigate"]}
+            facts = {"goal": self._goal(), "readonly_verify": True}
+
+        out = preflight_stage_capabilities(
+            T(),
+            stage_id="verify_deliver",
+            skill_name="playwright-skill",
+            command=cmd,
+        )
+        self.assertFalse(out.get("ok"), out)
+        self.assertEqual(out.get("blocker_code"), "lookup_mapping_required")
+
     def test_shortest_path_bans_admin(self):
         from orchestrator_integration.goal_artifacts import shortest_path_hint_for_goal
 

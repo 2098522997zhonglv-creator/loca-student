@@ -1589,7 +1589,11 @@ def preflight_stage_capabilities(
                 )
                 adminish = command_targets_admin(command or "")
                 gotoish = bool(
-                    re.search(r"(?i)page\.goto\s*\(|location\.href\s*=", command or "")
+                    re.search(
+                        r"(?i)page\.goto\s*\(|location\.href\s*=|"
+                        r"page\.request\.get|request\.get\s*\(",
+                        command or "",
+                    )
                 )
                 justified = command_has_justified_storefront_goto(
                     command or "", goal=goal_text, facts=facts
@@ -1598,7 +1602,8 @@ def preflight_stage_capabilities(
                     command or "", goal=goal_text, facts=facts
                 )
                 host_n = int(enum_info.get("host_count") or 0)
-                enumerating = bool(enum_info.get("enumerating")) and not justified
+                # 多主机一律禁止：即便每条 URL 都含 url_key 也不算 justified
+                enumerating = bool(enum_info.get("enumerating"))
                 _lookup_recovery = (
                     (
                         f"请直接打开并核验前台候选（仅 1 个主机，禁止 sites[] for 循环）："
@@ -1629,7 +1634,9 @@ def preflight_stage_capabilities(
                         "recovery": _lookup_recovery,
                         "candidate_frontend_url": candidate,
                     }
-                if enumerating and not arts.get("matched_ok"):
+                # 多主机枚举一律拦：即使 facts 已有 matched_url_key（matched_ok）
+                # 也不允许 cands[]/sites[] 多站探测绕过
+                if enumerating:
                     site_bit = ""
                     if enum_info.get("sites"):
                         site_bit = f"sites={enum_info.get('sites')}; "
