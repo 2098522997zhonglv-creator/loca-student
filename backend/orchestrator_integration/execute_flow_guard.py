@@ -2683,6 +2683,50 @@ def absorb_discovery_into_facts(
                         )
                 except Exception:
                     child_of_frozen = False
+                frozen_source = str(ctx.get("frozen_module_source") or "")
+                new_has_cases = bool(
+                    is_list_cases
+                    and not biz_failed
+                    and _CASE_ID_RE.search(blob or "")
+                )
+                exploring = bool(
+                    frozen_source == "auto"
+                    and not disc.get("detail_operation_ids")
+                    and not disc.get("detail_reads")
+                )
+                if not child_of_frozen and frozen_source == "pinned":
+                    off = list(disc.get("off_target_queries") or [])
+                    off.append(
+                        {
+                            "module_id": new_mid,
+                            "operation_id": op_id,
+                            "pinned_module_id": int(frozen_module),
+                            "at": _utcnow_iso(),
+                        }
+                    )
+                    disc["off_target_queries"] = off[-20:]
+                    out["discovery_evidence"] = disc
+                    out["query_context"] = ctx
+                    return sync_structured_results(out, op_kind=op_kind)
+                if not child_of_frozen and exploring:
+                    explored = [
+                        int(x) for x in (disc.get("explored_module_ids") or [])
+                    ]
+                    for x in (int(frozen_module), new_mid):
+                        if x not in explored:
+                            explored.append(x)
+                    disc["explored_module_ids"] = explored[-50:]
+                    if new_has_cases or not disc.get("list_case_ids"):
+                        ctx["module_id"] = new_mid
+                        ctx["frozen_module_id"] = new_mid
+                        ctx["frozen_module_source"] = "auto"
+                        frozen_module = new_mid
+                        changed = True
+                    else:
+                        out["discovery_evidence"] = disc
+                        out["query_context"] = ctx
+                        return sync_structured_results(out, op_kind=op_kind)
+            if frozen_module is not None and int(frozen_module) != new_mid:
                 verify_only = bool(
                     disc.get("scope_includes_descendants")
                     or disc.get("list_query_ok")
@@ -2748,6 +2792,8 @@ def absorb_discovery_into_facts(
                     out["query_context"] = ctx
                     return sync_structured_results(out, op_kind=op_kind)
             if frozen_module is None or int(frozen_module) == int(new_mid):
+                if frozen_module is None and not ctx.get("frozen_module_source"):
+                    ctx["frozen_module_source"] = "auto"
                 ctx["module_id"] = new_mid
                 ctx["frozen_module_id"] = new_mid
                 changed = True

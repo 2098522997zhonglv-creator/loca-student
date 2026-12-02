@@ -2320,6 +2320,43 @@ class AgentLoopStreamAPIView(View):
                         )
                 except Exception as _rplan_err:
                     logger.debug("resume plan hint skipped: %s", _rplan_err)
+            elif not _preserve_exec:
+                try:
+                    from langgraph_integration.models import ChatSession
+                    from orchestrator_integration.target_module_resolution import (
+                        format_target_module_hint,
+                        resolve_target_module,
+                    )
+
+                    def _resolve_target_sync():
+                        _chat = (
+                            ChatSession.objects.filter(
+                                session_id=session_id or "", user_id=int(request.user.id)
+                            )
+                            .order_by("-updated_at")
+                            .first()
+                        )
+                        return resolve_target_module(
+                            user_message or "",
+                            session=_chat,
+                            project_id=int(project_id) if project_id else None,
+                        )
+
+                    _tmod = await sync_to_async(
+                        _resolve_target_sync, thread_sensitive=False
+                    )()
+                    _thint = format_target_module_hint(_tmod)
+                    if _thint:
+                        logger.info(
+                            "AgentLoopStreamAPI: target module pinned module_id=%s source=%s",
+                            (_tmod or {}).get("module_id"),
+                            (_tmod or {}).get("source"),
+                        )
+                        intent_hint = (
+                            f"{intent_hint}\n\n{_thint}" if intent_hint else _thint
+                        )
+                except Exception as _tmod_err:
+                    logger.debug("target module hint skipped: %s", _tmod_err)
             # 阶段3：工具与授权步骤清单
             try:
                 from orchestrator_integration.task_orchestrator.tool_auth_orchestration import (
