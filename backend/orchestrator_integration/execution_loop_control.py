@@ -540,6 +540,11 @@ def evidence_progress_signature(facts: Optional[Dict[str, Any]]) -> str:
         "matched_product": biz.get("matched_product") or {},
         "target_url_key": biz.get("target_url_key") or facts.get("target_url_key") or "",
         "entry_url": disc.get("entry_url") or facts.get("entry_url") or "",
+        # 浏览器只读页态：FINAL_URL/TITLE/ROWS 入账后须推进签名，避免空转撞墙钟
+        "last_page_url": disc.get("last_page_url") or "",
+        "last_page_title": disc.get("last_page_title") or "",
+        "last_page_rows": disc.get("last_page_rows"),
+        "page_obs_n": len(list(disc.get("page_observations") or [])),
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]

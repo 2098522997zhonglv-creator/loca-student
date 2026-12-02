@@ -71,11 +71,16 @@ _SCREENSHOT_PATH_RE = re.compile(
 )
 _PAGE_TITLE_RE = re.compile(
     r'(?i)"(?:title|page_title)"\s*:\s*"([^"]{1,120})"|'
-    r"(?:page\.title|document\.title)\s*[:=]\s*[\"']([^\"']{1,120})"
+    r"(?:page\.title|document\.title)\s*[:=]\s*[\"']([^\"']{1,120})|"
+    r"(?:^|\n)\s*TITLE\s*:\s*(.+?)(?:\s*$|\n)"
 )
 _PAGE_URL_RE = re.compile(
     r'(?i)"(?:url|page_url|current_url)"\s*:\s*"(https?://[^"]+)"|'
-    r"(?:page\.url|current_url)\s*[:=]\s*(https?://\S+)"
+    r"(?:page\.url|current_url)\s*[:=]\s*(https?://\S+)|"
+    r"(?:^|\n)\s*(?:FINAL_URL|URL)\s*:\s*(https?://\S+)"
+)
+_PAGE_ROWS_RE = re.compile(
+    r"(?i)(?:^|\n)\s*ROWS(?:_COUNT)?\s*:\s*(\d+)"
 )
 
 # 明确「无结构化 UI 用例 → 转临时浏览器」的合格信号
@@ -3286,17 +3291,27 @@ def absorb_discovery_into_facts(
         disc["urls"] = urls
         changed = True
 
-    # 入口 URL 入账（不覆盖已有人工/上游绑定）
-    if urls and not out.get("entry_url"):
-        out["entry_url"] = urls[0]
+    # 入口 URL 入账（不覆盖已有人工/上游绑定；后台地址不得冒充前台入口）
+    def _non_admin_urls(candidates: List[str]) -> List[str]:
+        try:
+            from orchestrator_integration.goal_artifacts import is_admin_url
+
+            return [u for u in candidates if u and not is_admin_url(u)]
+        except Exception:
+            return list(candidates)
+
+    public_urls = _non_admin_urls(urls)
+    if public_urls and not out.get("entry_url"):
+        out["entry_url"] = public_urls[0]
         changed = True
-    if urls and not out.get("env_base_url"):
-        out["env_base_url"] = urls[0]
+    if public_urls and not out.get("env_base_url"):
+        out["env_base_url"] = public_urls[0]
         changed = True
-    if urls and not out.get("product_url") and any(
+    if public_urls and not out.get("product_url") and any(
         k in (command or "").lower() for k in ("product", "goods", "sku")
     ):
-        out["product_url"] = urls[0]
+        # 仅非后台 URL 可作为 product_url；后台列表搜索不算前台地址
+        out["product_url"] = public_urls[0]
         changed = True
 
     # 查询动作与空用例结果入账（供 query_cases 浏览器回退验收）
@@ -3390,30 +3405,49 @@ def absorb_discovery_into_facts(
     for m in _PAGE_URL_RE.finditer(blob):
         page_url = next((g for g in m.groups() if g), None)
         if page_url:
+            page_url = str(page_url).strip().rstrip(".,;）)'\"")
             break
     page_title = None
     for m in _PAGE_TITLE_RE.finditer(blob):
         page_title = next((g for g in m.groups() if g), None)
         if page_title:
+            page_title = str(page_title).strip()[:120]
             break
+    rows_count = None
+    rm = _PAGE_ROWS_RE.search(blob)
+    if rm:
+        try:
+            rows_count = int(rm.group(1))
+        except (TypeError, ValueError):
+            rows_count = None
     observations = list(disc.get("page_observations") or [])
-    if page_url or page_title:
+    if page_url or page_title or rows_count is not None:
         obs = {
             "url": page_url or "",
             "title": page_title or "",
+            "rows_count": rows_count,
             "skill_name": skill_name or "",
             "stage_id": stage_id or "",
+            "operation_id": op_id or "",
             "observed_at": _utcnow_iso(),
         }
-        # 去重：同 URL+title 不重复堆
-        key = (obs["url"], obs["title"])
-        if key != ("", "") and key not in {
-            (str(x.get("url") or ""), str(x.get("title") or ""))
+        # 去重：同 URL+title+rows 不重复堆；新页面态才入账并推进证据签名
+        key = (obs["url"], obs["title"], obs.get("rows_count"))
+        if key != ("", "", None) and key not in {
+            (
+                str(x.get("url") or ""),
+                str(x.get("title") or ""),
+                x.get("rows_count"),
+            )
             for x in observations
             if isinstance(x, dict)
         }:
             observations.append(obs)
             disc["page_observations"] = observations[-20:]
+            disc["last_page_url"] = obs["url"] or disc.get("last_page_url") or ""
+            disc["last_page_title"] = obs["title"] or disc.get("last_page_title") or ""
+            if rows_count is not None:
+                disc["last_page_rows"] = rows_count
             changed = True
 
     if changed:
