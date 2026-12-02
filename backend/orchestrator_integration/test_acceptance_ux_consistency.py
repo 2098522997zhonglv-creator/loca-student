@@ -103,6 +103,125 @@ class AcceptanceUxConsistencyTests(TestCase):
         self.assertEqual(len(criteria), 1)
         self.assertEqual(criteria[0]["stage_id"], "persist")
 
+    def test_fetch_conditions_scaffold_does_not_invent_missing_evidence(self):
+        """编排脚手架 fetch_conditions/verify_deliver 不得冒充验收缺口。"""
+        from orchestrator_integration.result_evidence_delivery import (
+            gate_completion_on_evidence,
+            list_acceptance_criteria,
+        )
+
+        task = self._task(
+            current_stage="verify_deliver",
+            stage_plan=[
+                {
+                    "stage_id": "fetch_conditions",
+                    "completion_checks": ["取得入口与环境"],
+                },
+                {
+                    "stage_id": "query_case_list",
+                    "completion_checks": [
+                        {
+                            "criterion_id": "list1",
+                            "description": "用例列表可追溯",
+                            "required_claim": "observed",
+                        }
+                    ],
+                },
+                {
+                    "stage_id": "verify_deliver",
+                    "completion_checks": ["目标对象与证据齐全"],
+                },
+            ],
+            budget={
+                "expected_business_steps": 1,
+                "completed_business_steps": 1,
+                "used_tool_actions": 11,
+                "max_tool_actions": 76,
+            },
+            facts={
+                "task_plan": {
+                    "nodes": [
+                        {
+                            "node_id": "fetch_conditions",
+                            "completion_checks": ["取得入口与环境"],
+                        },
+                        {
+                            "node_id": "query_case_list",
+                            "completion_checks": [
+                                {
+                                    "criterion_id": "list1",
+                                    "description": "用例列表可追溯",
+                                    "required_claim": "observed",
+                                }
+                            ],
+                        },
+                        {
+                            "node_id": "verify_deliver",
+                            "completion_checks": ["目标对象与证据齐全"],
+                        },
+                    ]
+                },
+                "discovery_evidence": {
+                    "list_query_ok": True,
+                    "list_case_ids": [603, 602],
+                    "list_operation_id": "5efedf04a0a84b41",
+                    "detail_reads": [603],
+                    "detail_operation_ids": ["cd8e74700bbc48f0"],
+                },
+                "structured_results": {
+                    "checkpoint_all_passed": True,
+                    "checkpoint_passed": 1,
+                    "checkpoint_total": 1,
+                    "checkpoint_missing_evidence": [],
+                    "list_query_ok": True,
+                    "case_ids": [603],
+                    "detail_reads": [603],
+                },
+                "checkpoint_evidence": {
+                    "query_case_list": {
+                        "status": "passed",
+                        "evidence": {
+                            "list_operation_id": "5efedf04a0a84b41",
+                            "ids": [603],
+                        },
+                    }
+                },
+            },
+        )
+        from orchestrator_integration.models import AgentStep
+
+        AgentStep.objects.create(
+            task=task,
+            step_number=1,
+            step_id="s-list",
+            stage_id="query_case_list",
+            status="succeeded",
+            tool_name="loca-stude",
+            tool_output_summary="get_testcases total=20",
+            operation_id="5efedf04a0a84b41",
+            structured_result={
+                "status": "succeeded",
+                "operation_id": "5efedf04a0a84b41",
+                "data": {"total": 20, "cases": [{"case_id": 603}]},
+            },
+            evidence={"operation_id": "5efedf04a0a84b41"},
+        )
+
+        criteria = list_acceptance_criteria(task)
+        stage_ids = {c["stage_id"] for c in criteria}
+        self.assertNotIn("fetch_conditions", stage_ids)
+        self.assertNotIn("verify_deliver", stage_ids)
+        self.assertIn("query_case_list", stage_ids)
+        self.assertFalse(
+            any(str(c.get("criterion_id") or "").startswith("fetch_conditions") for c in criteria)
+        )
+
+        gated = gate_completion_on_evidence(task, {"ok": True, "reasons": []})
+        reasons = "；".join((gated.get("acceptance") or {}).get("reasons") or [])
+        self.assertNotIn("fetch_conditions:check:0", reasons)
+        self.assertNotIn("claim_insufficient", reasons)
+        self.assertTrue(gated.get("ok"), msg=f"reasons={reasons}")
+
     def test_platform_write_bare_error_word_is_not_write_path_failure(self):
         from orchestrator_integration.execution_policy import evaluate_post_condition
 
