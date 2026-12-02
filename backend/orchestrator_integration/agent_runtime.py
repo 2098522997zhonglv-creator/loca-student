@@ -1781,12 +1781,19 @@ def advance_task_stage(
                 )
                 if locked and attempt < 3:
                     try:
+                        from django.db import connection as _conn
+
+                        if getattr(_conn, "needs_rollback", False):
+                            transaction.rollback()
+                    except Exception:
+                        pass
+                    try:
                         close_old_connections()
                     except Exception:
                         pass
                     import time as _time
 
-                    _time.sleep(0.08 * (attempt + 1))
+                    _time.sleep(0.1 * (attempt + 1))
                     continue
                 break
         import logging

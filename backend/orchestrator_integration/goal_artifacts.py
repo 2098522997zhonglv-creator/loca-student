@@ -105,16 +105,68 @@ def extract_branch_token(goal: str = "", facts: Optional[Dict[str, Any]] = None)
     return host
 
 
+_NON_STOREFRONT_FIRST = frozenset(
+    {"mc", "sale", "admin", "backend", "cms", "api", "ops", "manage"}
+)
+
+
+def is_non_storefront_host(host: str = "") -> bool:
+    """mc-/sale- 等是商品中心/运营域，不是销售站 -web 前台。"""
+    head = (host or "").lower().split(".")[0]
+    if not head:
+        return False
+    if head.endswith("-web"):
+        head = head[: -len("-web")]
+    first = head.split("-")[0]
+    return first in _NON_STOREFRONT_FIRST
+
+
+def extract_storefront_web_hosts(text: str = "") -> list:
+    """从文本提取销售站 -web 主机（排除 mc-/sale- 臆造域）。"""
+    bag = text or ""
+    found = re.findall(
+        r"(?i)(?:https?://)?([a-z0-9.-]+-web\.local\.bomiv\.com)\b", bag
+    )
+    out: list = []
+    seen = set()
+    for h in found:
+        hl = h.lower()
+        if hl in seen or is_non_storefront_host(hl):
+            continue
+        seen.add(hl)
+        out.append(hl)
+    return out
+
+
+def count_enumerated_hosts(command: str = "") -> int:
+    """统计脚本中出现的独立 bomiv 主机（含数组字面量/拼接，不只完整 https URL）。"""
+    cmd = command or ""
+    hosts = {
+        h.lower()
+        for h in re.findall(
+            r"(?i)\b([a-z0-9][a-z0-9.-]*\.local\.bomiv\.com)\b", cmd
+        )
+    }
+    for u in re.findall(r"https?://[^\s'\"\\)]+", cmd):
+        try:
+            net = (urlparse(u).netloc or "").lower()
+            if net:
+                hosts.add(net)
+        except Exception:
+            continue
+    return len(hosts)
+
+
 def propose_storefront_candidate(
     goal: str = "", facts: Optional[Dict[str, Any]] = None
 ) -> str:
-    """按已见 -web 主机 / 分支规则 + url_key 拼一个可核验候选（非后台）。"""
+    """按已见销售站 -web 主机 + url_key 拼候选；禁止把 mc-/sale- 臆造成 -web。"""
     facts = dict(facts or {})
     key = extract_target_url_key(goal, facts)
     if not key:
         return ""
     existing = pick_frontend_url({}, facts)
-    if existing and key.lower() in existing.lower():
+    if existing and key.lower() in existing.lower() and not is_admin_url(existing):
         return existing
     disc = facts.get("discovery_evidence") if isinstance(facts.get("discovery_evidence"), dict) else {}
     bag = "\n".join(
@@ -125,28 +177,19 @@ def propose_storefront_candidate(
             str(disc.get("last_page_url") or ""),
             " ".join(str(u) for u in (disc.get("urls") or [])[:20]),
             str(disc.get("frontend_url") or ""),
+            str(facts.get("kb_context") or "")[:2000],
         ]
     )
-    # 优先复用知识库/历史中的前台 -web 主机
-    web_hosts = re.findall(
-        r"(?i)https?://([a-z0-9.-]+-web\.local\.bomiv\.com)", bag
-    )
+    web_hosts = extract_storefront_web_hosts(bag)
     if web_hosts:
         return f"https://{web_hosts[0]}/{key}"
-    # 从 MC 分支主机推导：mc-test-svg-cut-1110.local.bomiv.com
-    # → 保留完整前缀拼 -web（站点名未知时仍给出单候选，禁止枚举）
+    # 仅当已见「销售站名-分支-web」形态才拼；绝不把 mc-test-... 改成 mc-test-...-web
     m = re.search(
-        r"(?i)\b([a-z0-9-]+(?:test|dev|staging)[-a-z0-9]*)\.local\.bomiv\.com\b",
+        r"(?i)\b([a-z0-9-]+(?:test|dev|staging)[-a-z0-9]*-web)\.local\.bomiv\.com\b",
         bag,
     )
-    if m:
-        base = m.group(1)
-        if base.endswith("-web"):
-            return f"https://{base}.local.bomiv.com/{key}"
-        return f"https://{base}-web.local.bomiv.com/{key}"
-    branch = extract_branch_token(goal, facts)
-    if branch:
-        return f"https://{branch}-web.local.bomiv.com/{key}"
+    if m and not is_non_storefront_host(m.group(1)):
+        return f"https://{m.group(1)}.local.bomiv.com/{key}"
     return ""
 
 
@@ -359,13 +402,22 @@ def shortest_path_hint_for_goal(goal: str = "", facts: Optional[Dict[str, Any]] 
     if not is_product_frontend_lookup_goal(goal, facts):
         return ""
     key = extract_target_url_key(goal, facts) or "(目标 url_key)"
+    candidate = propose_storefront_candidate(goal, facts)
+    cand_line = (
+        f"2. 已有候选则单次打开：`{candidate}`，console.log FINAL_URL/TITLE/HTTP。\n"
+        if candidate
+        else (
+            "2. 知识库检索「销售站 / -web.local.bomiv.com / 站点归属」，"
+            "得到一个 `{{site}}-{{branch}}-web.local.bomiv.com` 后拼 "
+            f"`https://{{site}}-{{branch}}-web.../{key}` 单次打开核验。\n"
+        )
+    )
     return (
         "# 最短路径（查询商品前台地址）\n"
-        f"1. 从知识库/环境配置提取前台域名规则与商品定位方式（url_key={key}）。\n"
-        "2. 优先按规则直接拼出可匿名访问的前台 URL 并打开核对（TITLE/最终 URL）；"
-        "仅当规则不足时，才在后台用该 url_key 精确搜索。\n"
-        "3. 后台搜索优先 `goto(...?url_key=...)` 或短超时提交；"
-        "禁止长时间 waitForNavigation 挂死；每次脚本须 console.log FINAL_URL/TITLE/ROWS。\n"
-        "4. 交付物=匹配商品 + 非后台前台 URL；打开 /_site_admin 或 goods.php / 脚本 ok=True 都不算完成。\n"
-        "5. 相同页面或相同搜索无新证据时停止重复探索，改为说明缺什么证据。"
+        f"1. 从知识库提取销售站 -web 域名（禁止把 mc-/sale- 主机臆造成 -web）。"
+        f"url_key={key}。\n"
+        f"{cand_line}"
+        "3. 禁止：/_site_admin、goods.php、left.php、多主机 for 循环枚举、login。\n"
+        "4. 交付物=含目标 url_key 的非后台前台 URL；脚本 ok=True / 打开后台都不算完成。\n"
+        "5. 无新证据时停止重复探索，说明缺哪个销售站 -web 域名。"
     )

@@ -14,15 +14,38 @@ class LookupAdminBanTests(SimpleTestCase):
             "mc-test-svg-cut-1110.local.bomiv.com 这个分支的这个商品的前站地址"
         )
 
-    def test_propose_candidate_from_branch(self):
+    def test_propose_candidate_rejects_mc_web_invention(self):
         from orchestrator_integration.goal_artifacts import (
             propose_storefront_candidate,
         )
 
+        # 仅有 mc 主机时不得臆造 mc-*-web
         url = propose_storefront_candidate(self._goal(), {"goal": self._goal()})
-        self.assertIn("-web.local.bomiv.com/", url)
-        self.assertIn("Personalized-Oil-Painting", url)
-        self.assertNotIn("_site_admin", url)
+        self.assertEqual(url, "")
+
+        # 知识库已给出真实销售站 -web 时才拼候选
+        facts = {
+            "goal": self._goal(),
+            "kb_context": (
+                "销售站: getnamenecklace-test-svg-cut-1110-web.local.bomiv.com"
+            ),
+        }
+        url2 = propose_storefront_candidate(self._goal(), facts)
+        self.assertIn("getnamenecklace-test-svg-cut-1110-web.local.bomiv.com/", url2)
+        self.assertIn("Personalized-Oil-Painting", url2)
+        self.assertNotIn("_site_admin", url2)
+        self.assertNotIn("mc-test-svg-cut-1110-web", url2)
+
+    def test_count_enumerated_hosts_from_array_literal(self):
+        from orchestrator_integration.goal_artifacts import count_enumerated_hosts
+
+        cmd = (
+            "const keys=['foreverygift-test-svg-cut-1110-web.local.bomiv.com',"
+            "'doldols-test-svg-cut-1110-web.local.bomiv.com',"
+            "'bycute-test-svg-cut-1110-web.local.bomiv.com'];"
+            "for (const h of keys) { await page.goto('https://'+h+'/'); }"
+        )
+        self.assertGreaterEqual(count_enumerated_hosts(cmd), 3)
 
     def test_preflight_blocks_admin_goto(self):
         from orchestrator_integration.execution_loop_control import (
@@ -47,7 +70,6 @@ class LookupAdminBanTests(SimpleTestCase):
         )
         self.assertFalse(out.get("ok"), out)
         self.assertEqual(out.get("blocker_code"), "lookup_admin_explore_forbidden")
-        self.assertIn("-web.local.bomiv.com/", str(out.get("recovery") or ""))
 
     def test_preflight_allows_justified_storefront(self):
         from orchestrator_integration.execution_loop_control import (
@@ -89,9 +111,13 @@ class LookupAdminBanTests(SimpleTestCase):
             auth_scope = {"readonly_verify": True, "allow_actions": ["navigate"]}
             facts = {"goal": self._goal(), "readonly_verify": True}
 
+        # 现场真实写法：主机在数组里，goto 用字符串拼接（无完整 https URL）
         cmd = (
-            "for (const s of ['a','b','c']) {"
-            " await page.goto('https://'+s+'-test-svg-cut-1110-web.local.bomiv.com/x');"
+            "const keys=['foreverygift-test-svg-cut-1110-web.local.bomiv.com',"
+            "'doldols-test-svg-cut-1110-web.local.bomiv.com',"
+            "'bycute-test-svg-cut-1110-web.local.bomiv.com'];"
+            "for (const h of keys) {"
+            " await page.goto('https://'+h+'/',{waitUntil:'domcontentloaded'});"
             "}"
         )
         out = preflight_stage_capabilities(
@@ -102,3 +128,11 @@ class LookupAdminBanTests(SimpleTestCase):
         )
         self.assertFalse(out.get("ok"), out)
         self.assertEqual(out.get("blocker_code"), "lookup_mapping_required")
+
+    def test_shortest_path_bans_admin(self):
+        from orchestrator_integration.goal_artifacts import shortest_path_hint_for_goal
+
+        hint = shortest_path_hint_for_goal(self._goal(), {"goal": self._goal()})
+        self.assertIn("禁止", hint)
+        self.assertIn("_site_admin", hint)
+        self.assertNotIn("才在后台用该 url_key", hint)
