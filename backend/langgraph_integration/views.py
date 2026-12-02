@@ -394,6 +394,20 @@ def create_llm_instance(active_config, temperature=0.7, streaming=True):
             max_retries,
             streaming,
         )
+        # 每次网关 chat/completions 打 LLM_GATEWAY start/end（耗时/token/host）
+        try:
+            from langgraph_integration.llm_call_logging import (
+                attach_gateway_llm_logger,
+            )
+
+            llm = attach_gateway_llm_logger(
+                llm,
+                model=model_identifier,
+                base_url=base_url or "",
+                provider=provider,
+            )
+        except Exception as _gw_log_err:
+            logger.debug("gateway llm logger attach skipped: %s", _gw_log_err)
     except Exception as e:
         logger.error(
             "Failed to initialize LLM: provider=%s, model=%s, base_url=%s, error=%s: %s",
