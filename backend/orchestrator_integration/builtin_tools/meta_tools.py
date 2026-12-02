@@ -420,6 +420,39 @@ def get_meta_tools() -> list:
             session_id=ctx.session_id,
             user_id=ctx.user_id,
         )
+        if not verdict.get("ok"):
+            try:
+                from orchestrator_integration.failure_logging import log_failure_detail
+
+                arts = (verdict.get("lookup_artifacts") or {}) if isinstance(
+                    verdict.get("lookup_artifacts"), dict
+                ) else {}
+                checks = verdict.get("browser_checks") or verdict.get("checks") or {}
+                log_failure_detail(
+                    kind="postcondition_failed",
+                    tool="assert_task_postcondition",
+                    task_id=str(
+                        getattr(task, "public_task_id", None)
+                        or getattr(commission, "task_id", "")
+                        or ""
+                    ),
+                    stage=str(
+                        getattr(task, "current_stage", None)
+                        or getattr(ctx, "current_stage", "")
+                        or ""
+                    ),
+                    reasons=list(verdict.get("reasons") or []),
+                    recovery=str(verdict.get("recovery") or "")[:400],
+                    extra={
+                        "playbook": commission.playbook_id,
+                        "frontend_url": arts.get("frontend_url") or "",
+                        "target_url_key": arts.get("target_url_key") or "",
+                        "lookup_status": arts.get("status") or "",
+                        "browser_checks": checks if isinstance(checks, dict) else str(checks)[:300],
+                    },
+                )
+            except Exception:
+                pass
         return json.dumps(verdict, ensure_ascii=False, indent=2)
 
     @langchain_tool

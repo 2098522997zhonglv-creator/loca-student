@@ -907,6 +907,70 @@ def _finalize_skill_result(
                 skill_name=skill_name,
                 command=command or "",
             )
+            # 脚本/工具失败：打出具体错误与代码邻域（SyntaxError 行号等）
+            try:
+                _failed = (
+                    str(getattr(tr, "status", "") or "").lower()
+                    in {"failed", "error", "blocked"}
+                    or (
+                        exit_code is not None
+                        and int(exit_code) != 0
+                    )
+                    or str(getattr(tr, "error_code", "") or "")
+                    in {
+                        "browser_script_error",
+                        "nonzero_exit",
+                        "timeout",
+                    }
+                )
+                if _failed:
+                    from orchestrator_integration.failure_logging import (
+                        log_failure_detail,
+                    )
+                    from orchestrator_integration.telemetry_context import (
+                        get_telemetry_context as _gtc_fd,
+                    )
+
+                    _ctx_fd = _gtc_fd()
+                    _exec = {}
+                    if isinstance(getattr(tr, "data", None), dict):
+                        _exec = dict(
+                            (tr.data or {}).get("runtime_execution") or {}
+                        )
+                    _err_blob = "\n".join(
+                        [
+                            str(getattr(tr, "summary", "") or ""),
+                            str(_exec.get("error") or ""),
+                            str(result_output or "")[:4000],
+                        ]
+                    )
+                    log_failure_detail(
+                        kind=str(
+                            getattr(tr, "error_code", None)
+                            or _exec.get("status")
+                            or "skill_script_failed"
+                        ),
+                        tool="execute_skill_script",
+                        skill=skill_name or "",
+                        task_id=str(
+                            getattr(_ctx_fd, "runtime_task_id", "") or ""
+                        ),
+                        stage=str(
+                            getattr(_ctx_fd, "current_stage", "") or ""
+                        ),
+                        reasons=[
+                            str(getattr(tr, "summary", "") or "")[:300],
+                            str(_exec.get("error") or "")[:300],
+                        ],
+                        command=command or "",
+                        output=_err_blob,
+                        extra={
+                            "exit_code": exit_code,
+                            "operation_id": getattr(tr, "operation_id", "") or "",
+                        },
+                    )
+            except Exception:
+                pass
             # 台账用完整结构化结果；raw_text 仅给模型看 compact
             try:
                 enriched = _enrich_discovery_structured_data(result_output)
@@ -2324,6 +2388,39 @@ def get_skill_tools(
                             command=command or "",
                         )
                         if _pref.get("block"):
+                            try:
+                                from orchestrator_integration.failure_logging import (
+                                    log_failure_detail as _log_fd,
+                                )
+
+                                _log_fd(
+                                    kind=str(
+                                        _pref.get("blocker_code")
+                                        or "preflight_blocked"
+                                    ),
+                                    tool="execute_skill_script",
+                                    skill=skill_name or "",
+                                    task_id=str(
+                                        getattr(_task, "public_task_id", "") or ""
+                                    ),
+                                    stage=str(
+                                        getattr(ctx, "current_stage", "")
+                                        or getattr(_task, "current_stage", "")
+                                        or ""
+                                    ),
+                                    reasons=list(_pref.get("reasons") or []),
+                                    recovery=str(_pref.get("recovery") or ""),
+                                    command=command or "",
+                                    extra={
+                                        "candidate": _pref.get(
+                                            "candidate_frontend_url"
+                                        )
+                                        or "",
+                                        "root_cause": _pref.get("root_cause") or "",
+                                    },
+                                )
+                            except Exception:
+                                pass
                             _alb_pref(_task, _pref)
                             return _json.dumps(
                                 {
@@ -2762,6 +2859,22 @@ def get_skill_tools(
                             f"[execute_skill_script] 持久化 Playwright 执行失败: {e}",
                             exc_info=True,
                         )
+                        try:
+                            from orchestrator_integration.failure_logging import (
+                                log_failure_detail,
+                            )
+
+                            log_failure_detail(
+                                kind="persistent_playwright_exception",
+                                tool="execute_skill_script",
+                                skill=skill_name or "",
+                                task_id=str(session_key or ""),
+                                reasons=[str(e)[:400]],
+                                command=command or "",
+                                output=str(e),
+                            )
+                        except Exception:
+                            pass
                         return f"错误: {str(e)}"
 
             # Windows 编码处理：cmd.exe 默认使用 GBK (cp936)，需要使用系统默认编码

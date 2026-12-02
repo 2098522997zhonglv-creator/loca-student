@@ -2138,6 +2138,26 @@ def apply_loop_block(task, decision: Dict[str, Any]) -> Dict[str, Any]:
         return {"action": "none"}
     decision = promote_block_decision(task, decision)
     code = str(decision.get("blocker_code") or "execution_loop_guard")
+    try:
+        from orchestrator_integration.failure_logging import log_failure_detail
+
+        log_failure_detail(
+            kind=code,
+            tool="apply_loop_block",
+            skill=str(decision.get("skill_name") or ""),
+            task_id=str(getattr(task, "public_task_id", "") or ""),
+            stage=str(getattr(task, "current_stage", "") or ""),
+            reasons=list(decision.get("reasons") or []),
+            recovery=str(decision.get("recovery") or ""),
+            command=str(decision.get("command") or decision.get("tool_call_summary") or ""),
+            extra={
+                "root_cause": decision.get("root_cause") or "",
+                "wait_kind": decision.get("wait_kind") or "",
+                "candidate": decision.get("candidate_frontend_url") or "",
+            },
+        )
+    except Exception:
+        pass
     if has_unique_blocker(task, code):
         # 同根因再来停止条件时挂接，而不是只返回 dedupe
         stop = str(
