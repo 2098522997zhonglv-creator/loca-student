@@ -54,6 +54,95 @@ class LookupFrontendPostconditionTests(SimpleTestCase):
         self.assertTrue(verdict.get("ok"), verdict)
         self.assertTrue((verdict.get("lookup_artifacts") or {}).get("complete"))
 
+    def test_force_complete_lookup_delivery_marks_completed(self):
+        from orchestrator_integration.goal_artifacts import (
+            force_complete_lookup_delivery,
+        )
+
+        key = (
+            "Personalized-Oil-Painting-Style-Photo-Rechargeable-Dimmable-"
+            "Touch-Control-LED-Night-Light-with-Name-and-Year-Engagement-"
+            "Wedding-Gift-for-Couple"
+        )
+        url = (
+            f"https://foreverygift-test-svg-cut-1110-web.local.bomiv.com/{key}"
+        )
+        goal = (
+            f"{key} 这是mc站点的urlkey 给我对应 "
+            "mc-test-svg-cut-1110.local.bomiv.com 这个分支的这个商品的前站地址"
+        )
+
+        class _QS:
+            def filter(self, **kwargs):
+                return self
+
+            def update(self, **kwargs):
+                self.kwargs = kwargs
+                return 1
+
+        class T:
+            pk = 77
+            status = "running"
+            objects = _QS()
+
+        task = T()
+        task.goal = goal
+        task.facts = {
+            "goal": goal,
+            "frontend_url": url,
+            "matched_url_key": key,
+        }
+        task.budget = {
+            "expected_business_steps": 1,
+            "completed_business_steps": 0,
+        }
+        task.stage_plan = [
+            {"stage_id": "fetch_conditions"},
+            {"stage_id": "verify_deliver"},
+        ]
+        out = force_complete_lookup_delivery(task, url)
+        self.assertTrue(out.get("ok"), out)
+        self.assertEqual(out.get("frontend_url"), url)
+        self.assertEqual(task.status, "completed")
+        self.assertEqual(
+            (task.facts.get("business_artifacts") or {}).get("status"), "complete"
+        )
+        self.assertEqual(
+            int((task.budget or {}).get("completed_business_steps") or 0), 1
+        )
+        self.assertTrue(task.facts.get("lookup_force_delivered"))
+
+    def test_force_complete_without_url_arg_uses_facts(self):
+        from orchestrator_integration.goal_artifacts import (
+            force_complete_lookup_delivery,
+        )
+
+        key = "Personalized-Oil-Painting-Style-Photo-Rechargeable-Dimmable-Touch-Control-LED-Night-Light-with-Name-and-Year-Engagement-Wedding-Gift-for-Couple"
+        url = f"https://foreverygift-test-svg-cut-1110-web.local.bomiv.com/{key}"
+        goal = f"{key} 给我对应 mc-test-svg-cut-1110 分支前站地址"
+
+        class _QS:
+            def filter(self, **kwargs):
+                return self
+
+            def update(self, **kwargs):
+                return 1
+
+        class T:
+            pk = 78
+            status = "running"
+            objects = _QS()
+
+        task = T()
+        task.goal = goal
+        task.facts = {"goal": goal, "frontend_url": url, "matched_url_key": key}
+        task.budget = {"expected_business_steps": 1, "completed_business_steps": 0}
+        task.stage_plan = [{"stage_id": "verify_deliver"}]
+        out = force_complete_lookup_delivery(task, "")
+        self.assertTrue(out.get("ok"), out)
+        self.assertEqual(out.get("frontend_url"), url)
+        self.assertEqual(task.status, "completed")
+
     def test_add_to_cart_found_not_cart_evidence(self):
         from orchestrator_integration.execution_policy import (
             evaluate_browser_checkpoints,

@@ -2388,12 +2388,35 @@ def get_skill_tools(
                             command=command or "",
                         )
                         if _pref.get("soft_reject") and not _pref.get("block"):
-                            # 已有前台证据：拒本次脚本但不 halt，逼模型改去 assert
+                            # 已有前台证据：拒本次脚本；多次后强制交付，禁止 degraded_draft 空转
+                            _cand_url = str(
+                                _pref.get("candidate_frontend_url") or ""
+                            ).strip()
+                            _streak = 0
                             try:
+                                from orchestrator_integration.execution_loop_control import (
+                                    _facts as _fx_soft,
+                                    _save_facts as _sf_soft,
+                                )
                                 from orchestrator_integration.failure_logging import (
                                     log_failure_detail as _log_fd_soft,
                                 )
+                                from orchestrator_integration.goal_artifacts import (
+                                    force_complete_lookup_delivery,
+                                )
 
+                                _fxs = _fx_soft(_task)
+                                _streak = (
+                                    int(
+                                        _fxs.get("lookup_deliver_soft_reject_streak")
+                                        or 0
+                                    )
+                                    + 1
+                                )
+                                _fxs["lookup_deliver_soft_reject_streak"] = _streak
+                                if _cand_url:
+                                    _fxs["proposed_storefront_url"] = _cand_url
+                                _sf_soft(_task, _fxs)
                                 _log_fd_soft(
                                     kind=str(
                                         _pref.get("blocker_code")
@@ -2413,13 +2436,43 @@ def get_skill_tools(
                                     recovery=str(_pref.get("recovery") or ""),
                                     command=command or "",
                                     extra={
-                                        "candidate": _pref.get(
-                                            "candidate_frontend_url"
-                                        )
-                                        or "",
+                                        "candidate": _cand_url,
                                         "soft_reject": True,
+                                        "streak": _streak,
                                     },
                                 )
+                                if (
+                                    _streak >= 1
+                                    and _cand_url
+                                    and str(_pref.get("blocker_code") or "")
+                                    == "lookup_deliver_required"
+                                ):
+                                    _forced = force_complete_lookup_delivery(
+                                        _task, _cand_url
+                                    )
+                                    if _forced.get("ok"):
+                                        return _json.dumps(
+                                            {
+                                                "status": "completed",
+                                                "execution_status": "completed",
+                                                "reason": "lookup_force_delivered",
+                                                "ok": True,
+                                                "frontend_url": _forced.get(
+                                                    "frontend_url"
+                                                )
+                                                or _cand_url,
+                                                "summary": _forced.get("message")
+                                                or f"前台地址：{_cand_url}",
+                                                "recovery": (
+                                                    "查前站已强制交付，请直接向用户给出 "
+                                                    f"{_cand_url}，禁止再浏览/report_task_blocked。"
+                                                ),
+                                                "converge": True,
+                                                "soft_reject": True,
+                                                "lookup_force_delivered": True,
+                                            },
+                                            ensure_ascii=False,
+                                        )
                             except Exception:
                                 pass
                             return _json.dumps(
@@ -2436,13 +2489,12 @@ def get_skill_tools(
                                     )[:400]
                                     or "前台已具备，请交付而非继续浏览",
                                     "recovery": _pref.get("recovery") or "",
-                                    "candidate_frontend_url": _pref.get(
-                                        "candidate_frontend_url"
-                                    )
-                                    or "",
+                                    "candidate_frontend_url": _cand_url,
+                                    "next_tool": "assert_task_postcondition",
                                     "loop_guard": _pref,
                                     "converge": False,
                                     "soft_reject": True,
+                                    "streak": _streak,
                                 },
                                 ensure_ascii=False,
                             )

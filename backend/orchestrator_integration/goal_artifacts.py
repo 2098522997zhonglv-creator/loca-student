@@ -886,6 +886,89 @@ def evaluate_lookup_artifacts(
     }
 
 
+def force_complete_lookup_delivery(task, frontend_url: str = "") -> Dict[str, Any]:
+    """查前站已有可信前台 URL 时强制收口：写产物、抬业务步、标 completed。
+
+    用于 soft_reject 空转 / report_task_blocked(degraded_draft) 之前把答案落盘，
+    避免「URL 已在手却降级人工」。
+    """
+    if task is None:
+        return {"ok": False, "reason": "no_task"}
+    facts = dict(getattr(task, "facts", None) or {})
+    goal = str(facts.get("goal") or getattr(task, "goal", "") or "")
+    url = str(frontend_url or "").strip()
+    if not url.startswith("http"):
+        arts0 = evaluate_lookup_artifacts(goal=goal, facts=facts)
+        url = str(arts0.get("frontend_url") or "").strip()
+    if not url.startswith("http"):
+        return {"ok": False, "reason": "no_frontend_url"}
+    key = extract_target_url_key(goal, facts)
+    disc = dict(facts.get("discovery_evidence") or {})
+    disc["frontend_url"] = url
+    disc["proposed_storefront_url"] = url
+    facts["discovery_evidence"] = disc
+    facts["frontend_url"] = url
+    facts["product_url"] = url
+    facts["proposed_storefront_url"] = url
+    if key:
+        facts["matched_url_key"] = key
+    facts["business_artifacts"] = {
+        "frontend_url": url,
+        "target_url_key": key,
+        "matched_product": {"url_key": key} if key else {},
+        "status": "complete",
+        "note": "lookup force deliver：已有可信前台 URL，禁止再 degraded_draft",
+    }
+    facts.pop("unique_blocker", None)
+    facts.pop("halt_agent_loop", None)
+    facts.pop("halt_agent_loop_reason", None)
+    facts["lookup_force_delivered"] = True
+    facts["last_final_report"] = (
+        f"前台地址：{url}"
+        + (f"（url_key={key}）" if key else "")
+    )[:4000]
+    budget = dict(getattr(task, "budget", None) or {})
+    expected = int(budget.get("expected_business_steps") or 0)
+    if expected <= 0:
+        expected = max(1, len(list(getattr(task, "stage_plan", None) or [])) or 1)
+        budget["expected_business_steps"] = expected
+    budget["completed_business_steps"] = expected
+    completed_ids = set(facts.get("completed_stage_ids") or [])
+    for st in list(getattr(task, "stage_plan", None) or []):
+        sid = str((st or {}).get("stage_id") or "").strip()
+        if sid:
+            completed_ids.add(sid)
+    if completed_ids:
+        facts["completed_stage_ids"] = sorted(completed_ids)
+    try:
+        from django.utils import timezone as _tz
+
+        type(task).objects.filter(pk=task.pk).update(
+            status="completed",
+            facts=facts,
+            budget=budget,
+            acceptance={
+                "ok": True,
+                "root_cause": "",
+                "lookup_force_delivered": True,
+                "frontend_url": url,
+            },
+            updated_at=_tz.now(),
+        )
+        task.status = "completed"
+        task.facts = facts
+        task.budget = budget
+    except Exception as exc:
+        return {"ok": False, "reason": f"persist_failed:{exc}", "frontend_url": url}
+    return {
+        "ok": True,
+        "status": "completed",
+        "frontend_url": url,
+        "target_url_key": key,
+        "message": f"查前站已交付：{url}",
+    }
+
+
 def lookup_node_gate(
     stage_id: str,
     *,

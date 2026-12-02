@@ -638,6 +638,10 @@ class LookupAdminBanTests(SimpleTestCase):
         self.assertFalse(out.get("block"), out)
         self.assertEqual(out.get("blocker_code"), "lookup_deliver_required")
         self.assertIn("assert_task_postcondition", str(out.get("recovery") or ""))
+        self.assertIn(
+            "foreverygift-test-svg-cut-1110-web",
+            str(out.get("candidate_frontend_url") or out.get("recovery") or ""),
+        )
 
     def test_preflight_blocks_custom_web_goto_even_with_url_key(self):
         from orchestrator_integration.execution_loop_control import (

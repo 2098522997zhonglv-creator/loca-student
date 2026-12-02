@@ -597,6 +597,72 @@ def get_meta_tools() -> list:
 
             if getattr(ctx, "runtime_task_id", None):
                 _tro = _ATRO.objects.filter(pk=ctx.runtime_task_id).first()
+            # 查前站已有可信前台 URL：禁止 degraded_draft，强制交付
+            if _tro is not None:
+                try:
+                    from orchestrator_integration.goal_artifacts import (
+                        evaluate_lookup_artifacts,
+                        force_complete_lookup_delivery,
+                        is_product_frontend_lookup_goal,
+                        propose_storefront_candidate,
+                    )
+
+                    _fx_lu = dict(getattr(_tro, "facts", None) or {})
+                    _goal_lu = str(
+                        _fx_lu.get("goal") or getattr(_tro, "goal", "") or ""
+                    )
+                    if is_product_frontend_lookup_goal(_goal_lu, _fx_lu):
+                        _arts_lu = evaluate_lookup_artifacts(
+                            goal=_goal_lu, facts=_fx_lu
+                        )
+                        _url_lu = str(
+                            _arts_lu.get("frontend_url")
+                            or propose_storefront_candidate(_goal_lu, _fx_lu)
+                            or ""
+                        ).strip()
+                        if _arts_lu.get("complete") or (
+                            _url_lu.startswith("http")
+                            and str(_arts_lu.get("target_url_key") or "").lower()
+                            in _url_lu.lower()
+                        ):
+                            _forced_lu = force_complete_lookup_delivery(
+                                _tro, _url_lu
+                            )
+                            record_tool_telemetry(
+                                zone=ctx.zone,
+                                playbook=ctx.playbook,
+                                tool_name="report_task_blocked",
+                                skill_name="",
+                                success=False,
+                                error_kind="lookup_deliver_ready",
+                                attribution="planning",
+                                session_id=ctx.session_id,
+                                user_id=ctx.user_id,
+                            )
+                            _deliver = (
+                                _forced_lu.get("frontend_url") or _url_lu
+                            )
+                            return json.dumps(
+                                {
+                                    "status": "rejected",
+                                    "error_code": "lookup_deliver_ready",
+                                    "ok": True,
+                                    "frontend_url": _deliver,
+                                    "message": (
+                                        "查前站前台地址已具备，禁止 report_task_blocked/"
+                                        "degraded_draft。请直接向用户交付该 URL，任务已收口。"
+                                    ),
+                                    "summary": f"前台地址：{_deliver}",
+                                    "lookup_force_delivered": bool(
+                                        _forced_lu.get("ok")
+                                    ),
+                                    "converge": True,
+                                },
+                                ensure_ascii=False,
+                                indent=2,
+                            )
+                except Exception:
+                    pass
             if _tro is not None:
                 _auth = dict(_tro.auth_scope or {})
                 _facts_ro = dict(_tro.facts or {})
