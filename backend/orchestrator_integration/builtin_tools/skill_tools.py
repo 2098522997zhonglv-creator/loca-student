@@ -2387,6 +2387,65 @@ def get_skill_tools(
                             skill_name=skill_name or "",
                             command=command or "",
                         )
+                        if _pref.get("soft_reject") and not _pref.get("block"):
+                            # 已有前台证据：拒本次脚本但不 halt，逼模型改去 assert
+                            try:
+                                from orchestrator_integration.failure_logging import (
+                                    log_failure_detail as _log_fd_soft,
+                                )
+
+                                _log_fd_soft(
+                                    kind=str(
+                                        _pref.get("blocker_code")
+                                        or "lookup_deliver_required"
+                                    ),
+                                    tool="execute_skill_script",
+                                    skill=skill_name or "",
+                                    task_id=str(
+                                        getattr(_task, "public_task_id", "") or ""
+                                    ),
+                                    stage=str(
+                                        getattr(_ctx, "current_stage", "")
+                                        or getattr(_task, "current_stage", "")
+                                        or ""
+                                    ),
+                                    reasons=list(_pref.get("reasons") or []),
+                                    recovery=str(_pref.get("recovery") or ""),
+                                    command=command or "",
+                                    extra={
+                                        "candidate": _pref.get(
+                                            "candidate_frontend_url"
+                                        )
+                                        or "",
+                                        "soft_reject": True,
+                                    },
+                                )
+                            except Exception:
+                                pass
+                            return _json.dumps(
+                                {
+                                    "status": "rejected",
+                                    "execution_status": "rejected",
+                                    "reason": _pref.get("blocker_code")
+                                    or "lookup_deliver_required",
+                                    "root_cause": _pref.get("root_cause")
+                                    or "lookup_deliver_required",
+                                    "retryable": True,
+                                    "summary": "；".join(
+                                        _pref.get("reasons") or []
+                                    )[:400]
+                                    or "前台已具备，请交付而非继续浏览",
+                                    "recovery": _pref.get("recovery") or "",
+                                    "candidate_frontend_url": _pref.get(
+                                        "candidate_frontend_url"
+                                    )
+                                    or "",
+                                    "loop_guard": _pref,
+                                    "converge": False,
+                                    "soft_reject": True,
+                                },
+                                ensure_ascii=False,
+                            )
                         if _pref.get("block"):
                             try:
                                 from orchestrator_integration.failure_logging import (
