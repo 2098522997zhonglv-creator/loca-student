@@ -1668,10 +1668,68 @@ def preflight_stage_capabilities(
                     "recovery": _lookup_recovery,
                     "candidate_frontend_url": candidate,
                 }
+            _key = str(arts.get("target_url_key") or "").lower()
+            _front = str(arts.get("frontend_url") or "").strip()
+            _lookup_ready = bool(
+                arts.get("complete")
+                or arts.get("matched_ok")
+                or (_front.startswith("http") and _key and _key in _front.lower())
+            )
+            _deliver_url = candidate or _front
+            _deliver_recovery = (
+                (
+                    f"前台地址已具备：{_deliver_url}。"
+                    "禁止再枚举/换站/打开首页。"
+                    "请立即 assert_task_postcondition 交付该 URL"
+                    "（附 FINAL_URL/TITLE/HTTP 证据），然后结束。"
+                )
+                if _deliver_url
+                else _lookup_recovery
+            )
+
+            def _soft_deliver(*, reasons: list) -> Dict[str, Any]:
+                # soft_reject：拒本次脚本但不 unique-block，留给模型改去 assert
+                return {
+                    "ok": False,
+                    "block": False,
+                    "soft_reject": True,
+                    "blocker_code": "lookup_deliver_required",
+                    "wait_kind": "lookup_deliver_required",
+                    "root_cause": "lookup_deliver_required",
+                    "reasons": list(reasons or []),
+                    "recovery": _deliver_recovery,
+                    "candidate_frontend_url": _deliver_url,
+                }
+
             if enumerating:
                 site_bit = ""
                 if enum_info.get("sites"):
                     site_bit = f"sites={enum_info.get('sites')}; "
+                # 已有前台证据 → soft 拒并逼交付；仅有候选 → soft 拒并逼单次 goto
+                # 避免 unique block 在「答案已在手」时掐死整轮
+                if _lookup_ready and _deliver_url:
+                    return _soft_deliver(
+                        reasons=[
+                            "前台候选已核验，禁止再枚举多销售站。",
+                            f"{site_bit}检测到 {host_n} 个主机/站点；请直接交付。",
+                        ]
+                    )
+                if candidate:
+                    return {
+                        "ok": False,
+                        "block": False,
+                        "soft_reject": True,
+                        "blocker_code": "lookup_mapping_required",
+                        "wait_kind": "lookup_mapping_required",
+                        "root_cause": "lookup_mapping_required",
+                        "reasons": [
+                            "禁止一次脚本枚举多个销售站主机猜测前台地址。",
+                            f"{site_bit}检测到 {host_n} 个主机/站点；"
+                            f"target_url_key={arts.get('target_url_key') or '?'}。",
+                        ],
+                        "recovery": _lookup_recovery,
+                        "candidate_frontend_url": candidate,
+                    }
                 return {
                     "ok": False,
                     "block": True,
@@ -1704,6 +1762,14 @@ def preflight_stage_capabilities(
                         "recovery": _lookup_recovery,
                         "candidate_frontend_url": candidate,
                     }
+            # 已核验后禁止跳首页/换站空转：soft 拒，逼交付
+            if gotoish and _lookup_ready and not justified:
+                return _soft_deliver(
+                    reasons=[
+                        "前台 url_key 页已入账，禁止再打开站点首页或其他主机。",
+                        f"请交付：{_deliver_url or arts.get('target_url_key') or '?'}",
+                    ]
+                )
             # 以下仅在产物未完成时约束单次 goto / 换站
             if not arts.get("complete"):
                 # 已有单一候选时，禁止改跳到另一个销售站 -web（换站盲探）
@@ -1755,8 +1821,8 @@ def preflight_stage_capabilities(
                         "ok": False,
                         "block": True,
                         "blocker_code": "lookup_mapping_required",
-                        "wait_kind": "lookup_mapping_required",
                         "root_cause": "lookup_mapping_required",
+                        "wait_kind": "lookup_mapping_required",
                         "reasons": [
                             "跨工具查前站地址：仅允许打开「含目标 url_key 的非后台」候选页。",
                             f"当前 target_url_key={arts.get('target_url_key') or '?'}；"

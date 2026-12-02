@@ -457,10 +457,13 @@ class LookupAdminBanTests(SimpleTestCase):
             command=cmd,
         )
         self.assertFalse(out.get("ok"), out)
-        self.assertEqual(out.get("blocker_code"), "lookup_mapping_required")
+        # 已有 matched 证据：soft 拒枚举，逼交付，不 unique-block
+        self.assertTrue(out.get("soft_reject"), out)
+        self.assertFalse(out.get("block"), out)
+        self.assertEqual(out.get("blocker_code"), "lookup_deliver_required")
         recovery = str(out.get("recovery") or "")
+        self.assertIn("assert_task_postcondition", recovery)
         self.assertIn("-web.local.bomiv.com", recovery)
-        self.assertIn(key[:40], recovery)
         self.assertRegex(
             recovery,
             r"(foreverygift|doldols)-test-svg-cut-1110-web",
@@ -540,11 +543,16 @@ class LookupAdminBanTests(SimpleTestCase):
             facts = {
                 "goal": self._goal(),
                 "readonly_verify": True,
-                # 模拟假 custom 页已入账 → arts.complete=True 的旧绕过路径
+                # 真实品牌站已入账 → soft 拒枚举并引导交付
                 "frontend_url": (
-                    f"https://custom-test-svg-cut-1110-web.local.bomiv.com/{key}"
+                    f"https://foreverygift-test-svg-cut-1110-web.local.bomiv.com/{key}"
                 ),
                 "matched_url_key": key,
+                "discovery_evidence": {
+                    "storefront_web_hosts": [
+                        "foreverygift-test-svg-cut-1110-web.local.bomiv.com",
+                    ]
+                },
             }
 
         out = preflight_stage_capabilities(
@@ -554,7 +562,11 @@ class LookupAdminBanTests(SimpleTestCase):
             command=cmd,
         )
         self.assertFalse(out.get("ok"), out)
-        self.assertEqual(out.get("blocker_code"), "lookup_mapping_required")
+        self.assertTrue(out.get("soft_reject"), out)
+        self.assertFalse(out.get("block"), out)
+        self.assertEqual(out.get("blocker_code"), "lookup_deliver_required")
+        self.assertIn("assert_task_postcondition", str(out.get("recovery") or ""))
+        self.assertIn("foreverygift-test-svg-cut-1110-web", str(out.get("recovery")))
 
     def test_propose_candidate_prefers_brand_over_custom(self):
         from orchestrator_integration.goal_artifacts import (
@@ -585,6 +597,47 @@ class LookupAdminBanTests(SimpleTestCase):
         cand = propose_storefront_candidate(self._goal(), facts)
         self.assertIn("foreverygift-test-svg-cut-1110-web.local.bomiv.com/", cand)
         self.assertNotIn("custom-test-svg-cut", cand)
+
+    def test_preflight_soft_rejects_root_drift_after_frontend(self):
+        from orchestrator_integration.execution_loop_control import (
+            preflight_stage_capabilities,
+        )
+
+        key = (
+            "Personalized-Oil-Painting-Style-Photo-Rechargeable-Dimmable-"
+            "Touch-Control-LED-Night-Light-with-Name-and-Year-Engagement-"
+            "Wedding-Gift-for-Couple"
+        )
+        front = (
+            f"https://foreverygift-test-svg-cut-1110-web.local.bomiv.com/{key}"
+        )
+
+        class T:
+            pk = 13
+            goal = self._goal()
+            current_stage = "verify_deliver"
+            auth_scope = {"readonly_verify": True, "allow_actions": ["navigate"]}
+            facts = {
+                "goal": self._goal(),
+                "readonly_verify": True,
+                "frontend_url": front,
+                "matched_url_key": key,
+            }
+
+        out = preflight_stage_capabilities(
+            T(),
+            stage_id="verify_deliver",
+            skill_name="playwright-skill",
+            command=(
+                "await page.goto('https://foreverygift-test-svg-cut-1110-web"
+                ".local.bomiv.com/', { waitUntil: 'domcontentloaded' });"
+            ),
+        )
+        self.assertFalse(out.get("ok"), out)
+        self.assertTrue(out.get("soft_reject"), out)
+        self.assertFalse(out.get("block"), out)
+        self.assertEqual(out.get("blocker_code"), "lookup_deliver_required")
+        self.assertIn("assert_task_postcondition", str(out.get("recovery") or ""))
 
     def test_preflight_blocks_custom_web_goto_even_with_url_key(self):
         from orchestrator_integration.execution_loop_control import (
