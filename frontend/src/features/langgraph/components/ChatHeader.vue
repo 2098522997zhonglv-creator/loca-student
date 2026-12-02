@@ -265,19 +265,19 @@ defineExpose({
 
 <style scoped>
 .chat-header-container {
-  background-color: rgba(255, 255, 255, 0.92);
+  background-color: rgba(255, 255, 255, 0.94);
   border-bottom: 1px solid rgba(15, 61, 56, 0.07);
-  backdrop-filter: blur(8px);
+  backdrop-filter: blur(10px);
   z-index: 1;
 }
 
 .chat-header {
-  padding: 12px 16px;
+  padding: 10px 16px;
   display: flex;
   justify-content: flex-end;
   align-items: center;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
 }
 
 .chat-title {
@@ -290,10 +290,20 @@ defineExpose({
 
 .chat-actions {
   display: flex;
-  gap: 8px;
+  gap: 6px;
   align-items: center;
   flex-wrap: wrap;
   min-width: 0;
+}
+
+.chat-actions :deep(.arco-btn-text) {
+  border-radius: 8px;
+  color: #35524a;
+}
+
+.chat-actions :deep(.arco-btn-text:hover) {
+  background: rgba(15, 118, 110, 0.08);
+  color: #0f3d38;
 }
 
 @media (max-width: 900px) {
@@ -341,14 +351,16 @@ defineExpose({
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 10px;
-  background-color: rgba(15, 118, 110, 0.06);
+  padding: 5px 12px;
+  background-color: rgba(15, 118, 110, 0.07);
+  border: 1px solid rgba(15, 118, 110, 0.08);
   border-radius: 999px;
   font-size: 12px;
 }
 
 .kb-icon {
-  font-size: 14px;
+  font-size: 13px;
+  opacity: 0.85;
 }
 
 .toggle-label {

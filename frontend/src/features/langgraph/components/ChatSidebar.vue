@@ -1,9 +1,16 @@
 <template>
   <div class="chat-sidebar">
     <div class="sidebar-header">
-      <!-- 未选中任何对话时:新对话和全选在同一行,各占一半 -->
+      <div class="sidebar-brand">
+        <span class="sidebar-mark" aria-hidden="true" />
+        <div class="sidebar-brand-text">
+          <div class="sidebar-title">会话</div>
+          <div class="sidebar-sub">{{ sessions.length ? `${sessions.length} 条记录` : '开始新对话' }}</div>
+        </div>
+      </div>
+
       <div v-if="selectedSessions.length === 0" class="header-row">
-        <a-button type="primary" style="flex: 1; margin-right: 8px;" @click="$emit('create-new-chat')">
+        <a-button type="primary" class="btn-new" @click="$emit('create-new-chat')">
           <template #icon>
             <icon-plus />
           </template>
@@ -11,7 +18,7 @@
         </a-button>
         <a-button
           v-if="sessions.length > 0"
-          style="flex: 1;"
+          class="btn-select"
           @click="toggleSelectAll"
         >
           <template #icon>
@@ -20,23 +27,19 @@
           {{ text.selectAll }}
         </a-button>
       </div>
-      
-      <!-- 选中对话后:新对话在第一行,全选/批量删除在第二行 -->
+
       <template v-else>
         <div class="header-row">
-          <a-button type="primary" block style="width: 100%;" @click="$emit('create-new-chat')">
+          <a-button type="primary" class="btn-new btn-new--full" @click="$emit('create-new-chat')">
             <template #icon>
               <icon-plus />
             </template>
             {{ text.newChat }}
           </a-button>
         </div>
-        <div class="header-row" style="margin-top: 12px;">
+        <div class="header-row header-row--bulk">
           <a-space>
-            <a-button
-              size="small"
-              @click="toggleSelectAll"
-            >
+            <a-button size="small" @click="toggleSelectAll">
               <template #icon>
                 <icon-close-circle />
               </template>
@@ -65,15 +68,22 @@
       <div
         v-for="session in sessions"
         :key="session.id"
-        :class="['chat-history-item', session.id === currentSessionId ? 'active' : '']"
+        :class="[
+          'chat-history-item',
+          session.id === currentSessionId ? 'active' : '',
+          selectedSessions.includes(session.id) ? 'is-checked' : '',
+        ]"
       >
-        <a-checkbox 
+        <a-checkbox
           v-model="selectedSessions"
           :value="session.id"
           class="history-item-checkbox"
           @click.stop
         />
-        <div class="history-item-content" @click="editingSessionId !== session.id && $emit('switch-session', session.id)">
+        <div
+          class="history-item-content"
+          @click="editingSessionId !== session.id && $emit('switch-session', session.id)"
+        >
           <div class="history-item-info">
             <template v-if="editingSessionId === session.id">
               <a-input
@@ -84,25 +94,33 @@
                 @blur="handleSaveRename(session.id)"
                 @keydown.esc="cancelRename"
                 @click.stop
-                style="width: 100%; margin-bottom: 4px;"
+                class="rename-input"
               />
             </template>
             <template v-else>
-              <div class="history-item-title">{{ session.title || text.untitledChat }}</div>
+              <div class="history-item-title" :title="session.title || text.untitledChat">
+                {{ session.title || text.untitledChat }}
+              </div>
             </template>
-            <div class="history-item-time">{{ formatTime(session.lastTime) }}</div>
+            <div class="history-item-meta">
+              <span class="history-item-time">{{ formatTime(session.lastTime) }}</span>
+              <span v-if="session.messageCount" class="history-item-count">{{ session.messageCount }} 条</span>
+            </div>
           </div>
         </div>
-        <div v-if="selectedSessions.length === 0 && editingSessionId !== session.id" class="history-item-actions">
-          <a-space :size="4">
+        <div
+          v-if="selectedSessions.length === 0 && editingSessionId !== session.id"
+          class="history-item-actions"
+        >
+          <a-space :size="0">
             <a-button type="text" size="mini" @click.stop="startRename(session)">
               <template #icon>
-                <icon-edit style="color: #4e5969;" />
+                <icon-edit />
               </template>
             </a-button>
-            <a-button type="text" size="mini" @click.stop="$emit('delete-session', session.id)">
+            <a-button type="text" size="mini" status="danger" @click.stop="$emit('delete-session', session.id)">
               <template #icon>
-                <icon-delete style="color: #f53f3f;" />
+                <icon-delete />
               </template>
             </a-button>
           </a-space>
@@ -178,26 +196,20 @@ const emit = defineEmits<{
   'rename-session': [id: string, title: string];
 }>();
 
-// 选中的会话列表
 const selectedSessions = ref<string[]>([]);
-
-// 编辑会话标题相关状态
 const editingSessionId = ref<string | null>(null);
 const editingTitle = ref<string>('');
 
-// 进入编辑模式
 const startRename = (session: ChatSession) => {
   editingSessionId.value = session.id;
   editingTitle.value = session.title;
 };
 
-// 取消编辑
 const cancelRename = () => {
   editingSessionId.value = null;
   editingTitle.value = '';
 };
 
-// 保存重命名
 const handleSaveRename = (id: string) => {
   if (!editingSessionId.value) return;
   const newTitle = editingTitle.value.trim();
@@ -208,24 +220,18 @@ const handleSaveRename = (id: string) => {
   editingTitle.value = '';
 };
 
-
-// 计算是否全选
 const isAllSelected = computed(() => {
   return props.sessions.length > 0 && selectedSessions.value.length === props.sessions.length;
 });
 
-// 全选/取消全选
 const toggleSelectAll = () => {
   if (isAllSelected.value || selectedSessions.value.length > 0) {
-    // 取消全选
     selectedSessions.value = [];
   } else {
-    // 全选
     selectedSessions.value = props.sessions.map(session => session.id);
   }
 };
 
-// 批量删除处理
 const handleBatchDelete = () => {
   if (selectedSessions.value.length === 0) {
     Message.warning(text.value.selectBeforeDelete);
@@ -247,7 +253,6 @@ const handleBatchDelete = () => {
   });
 };
 
-// 格式化时间显示
 const formatTime = (date: Date) => {
   if (!date || !(date instanceof Date) || isNaN(date.getTime()) || date.getTime() === 0) {
     return text.value.unknownTime;
@@ -258,72 +263,149 @@ const formatTime = (date: Date) => {
   const yesterday = new Date(today);
   yesterday.setDate(yesterday.getDate() - 1);
 
+  const hh = date.getHours().toString().padStart(2, '0');
+  const mm = date.getMinutes().toString().padStart(2, '0');
+
   if (date >= today) {
-    return `${text.value.today} ${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`;
-  } else if (date >= yesterday) {
-    return `${text.value.yesterday} ${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`;
-  } else {
-    if (isEnglish.value) {
-      return `${date.getMonth() + 1}/${date.getDate()} ${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`;
-    }
-    return `${date.getMonth() + 1}月${date.getDate()}日 ${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`;
+    return `${hh}:${mm}`;
   }
+  if (date >= yesterday) {
+    return `${text.value.yesterday} ${hh}:${mm}`;
+  }
+  if (isEnglish.value) {
+    return `${date.getMonth() + 1}/${date.getDate()} ${hh}:${mm}`;
+  }
+  return `${date.getMonth() + 1}月${date.getDate()}日 ${hh}:${mm}`;
 };
 </script>
 
 <style scoped>
 .chat-sidebar {
-  width: 260px;
-  background-color: #ffffff;
+  width: 272px;
+  flex-shrink: 0;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(247, 250, 249, 0.94) 100%);
   border-right: 1px solid rgba(15, 61, 56, 0.07);
   display: flex;
   flex-direction: column;
+  min-height: 0;
 }
 
 .sidebar-header {
-  padding: 14px;
+  padding: 14px 12px 12px;
   border-bottom: 1px solid rgba(15, 61, 56, 0.07);
+}
+
+.sidebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 0 2px;
+}
+
+.sidebar-mark {
+  width: 9px;
+  height: 9px;
+  border-radius: 3px;
+  background: linear-gradient(135deg, #0f766e, #14b8a6);
+  box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.14);
+  flex-shrink: 0;
+}
+
+.sidebar-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f3d38;
+  letter-spacing: 0.02em;
+  line-height: 1.2;
+}
+
+.sidebar-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: #7a9089;
 }
 
 .header-row {
   display: flex;
   align-items: center;
+  gap: 8px;
   width: 100%;
+}
+
+.header-row--bulk {
+  margin-top: 10px;
+}
+
+.btn-new {
+  flex: 1.35;
+  border-radius: 10px !important;
+  font-weight: 600;
+  background: linear-gradient(135deg, #0f766e, #0d9488) !important;
+  border: none !important;
+  box-shadow: 0 6px 14px rgba(15, 118, 110, 0.18);
+}
+
+.btn-new--full {
+  flex: 1;
+  width: 100%;
+}
+
+.btn-select {
+  flex: 1;
+  border-radius: 10px !important;
+  color: #35524a !important;
+  background: rgba(15, 61, 56, 0.04) !important;
+  border: 1px solid transparent !important;
+}
+
+.btn-select:hover {
+  background: rgba(15, 118, 110, 0.08) !important;
+  border-color: rgba(15, 118, 110, 0.12) !important;
 }
 
 .chat-history-list {
   flex: 1;
   overflow-y: auto;
-  padding: 10px;
+  padding: 10px 8px 16px;
+  overscroll-behavior: contain;
 }
 
 .empty-history {
-  padding: 16px;
-  color: #6f857e;
+  padding: 28px 16px;
+  color: #7a9089;
   text-align: center;
   font-size: 13px;
 }
 
 .chat-history-item {
-  padding: 10px 12px;
-  border-radius: 10px;
-  margin-bottom: 6px;
+  padding: 10px 8px 10px 10px;
+  border-radius: 12px;
+  margin-bottom: 4px;
   display: flex;
   justify-content: space-between;
   align-items: center;
-  transition: background-color 0.16s ease;
+  gap: 4px;
+  border: 1px solid transparent;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
 }
 
 .chat-history-item:hover {
-  background-color: rgba(15, 118, 110, 0.06);
+  background-color: rgba(15, 118, 110, 0.05);
 }
 
 .chat-history-item.active {
-  background-color: rgba(15, 118, 110, 0.12);
+  background-color: rgba(15, 118, 110, 0.1);
+  border-color: rgba(15, 118, 110, 0.12);
+}
+
+.chat-history-item.is-checked:not(.active) {
+  background-color: rgba(15, 61, 56, 0.04);
 }
 
 .history-item-checkbox {
-  margin-right: 8px;
+  margin-right: 6px;
   flex-shrink: 0;
 }
 
@@ -335,35 +417,54 @@ const formatTime = (date: Date) => {
   cursor: pointer;
 }
 
-.history-item-icon {
-  font-size: 16px;
-  color: #4e5969;
-  margin-right: 8px;
-}
-
 .history-item-info {
   flex: 1;
   min-width: 0;
 }
 
 .history-item-title {
-  font-size: 14px;
-  font-weight: 500;
-  color: #1d2129;
-  margin-bottom: 2px;
-  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 550;
+  color: #1e293b;
+  margin-bottom: 3px;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
+}
+
+.chat-history-item.active .history-item-title {
+  color: #0f3d38;
+  font-weight: 650;
+}
+
+.history-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .history-item-time {
-  font-size: 12px;
-  color: #86909c;
+  font-size: 11px;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+}
+
+.history-item-count {
+  font-size: 11px;
+  color: #a8b8b2;
+}
+
+.rename-input {
+  width: 100%;
+  margin-bottom: 4px;
 }
 
 .history-item-actions {
   opacity: 0;
-  transition: opacity 0.2s;
+  transition: opacity 0.16s ease;
   flex-shrink: 0;
 }
 

@@ -77,7 +77,7 @@
       </a-layout-sider>
       <a-layout-content class="content">
         <!-- 对话页 keep-alive：切到其它列表再回来时不销毁，避免 SSE abort 把后端编排停掉 -->
-        <div class="content-frame">
+        <div class="content-frame" :class="{ 'is-chat': isChatPage }">
           <router-view v-slot="{ Component, route: viewRoute }">
             <keep-alive :include="['LangGraphChat']">
               <component
@@ -114,6 +114,7 @@ function viewCacheKey(viewRoute: { name?: string | symbol | null; fullPath: stri
 const testCaseActiveView = ref<'list' | 'mindmap'>('list')
 provide('testCaseActiveView', testCaseActiveView)
 const isTestCaseManagementPage = computed(() => route.name === 'TestCaseManagement')
+const isChatPage = computed(() => route.name === 'LangGraphChat' || route.path.startsWith('/langgraph-chat'))
 const projectSelectPlaceholder = computed(() => {
   if (projectStore.loading) return '加载项目中…'
   if (projectStore.error) return '无法加载项目'
@@ -264,7 +265,11 @@ async function logout() {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  max-width: min(520px, 46vw);
+  max-width: min(560px, 48vw);
+  padding: 4px 8px 4px 10px;
+  border-radius: 12px;
+  background: rgba(15, 61, 56, 0.035);
+  border: 1px solid rgba(15, 61, 56, 0.05);
 }
 
 .project-hint {
@@ -279,19 +284,24 @@ async function logout() {
 }
 
 .project-label {
-  font-size: 12px;
-  color: var(--theme-text-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #7a9089;
   white-space: nowrap;
 }
 
 .project-select {
-  width: 220px;
+  width: 240px;
 }
 
 .project-select :deep(.arco-select-view-single) {
   border-radius: 10px;
-  background: #f7faf9;
+  background: #fff;
   border-color: transparent;
+  font-weight: 600;
+  color: #0f3d38;
 }
 
 .project-select :deep(.arco-select-view-single:hover),
@@ -379,22 +389,22 @@ async function logout() {
 }
 
 .nav {
-  padding: 16px 10px 28px;
+  padding: 14px 10px 28px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
 }
 
 .nav-group {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
 }
 
 .nav-title {
-  padding: 0 12px 6px;
-  font-size: 11px;
-  letter-spacing: 0.1em;
+  padding: 0 12px 5px;
+  font-size: 10px;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
   color: #8aa098;
 }
@@ -407,10 +417,10 @@ async function logout() {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 9px 12px;
+  padding: 8px 12px;
   border-radius: 10px;
   color: #3d5a52;
-  font-size: 14px;
+  font-size: 13.5px;
   font-family: inherit;
   cursor: pointer;
   transition: background 0.16s ease, color 0.16s ease;
@@ -478,6 +488,19 @@ async function logout() {
   overflow: auto;
   box-shadow: 0 10px 28px rgba(15, 61, 56, 0.04);
   animation: rise-in 0.35s ease both;
+}
+
+.content-frame.is-chat {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  background: rgba(255, 255, 255, 0.55);
+}
+
+.content-frame.is-chat > * {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
 }
 
 @keyframes rise-in {

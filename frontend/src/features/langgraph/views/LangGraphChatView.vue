@@ -2810,19 +2810,23 @@ export default {
 .chat-layout {
   display: flex;
   height: 100%;
-  min-height: calc(100vh - 92px);
-  background: #f7faf9;
+  min-height: 0;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.55), rgba(247, 250, 249, 0.9));
   border-radius: 18px;
   overflow: hidden;
 }
 
 .chat-container {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
   height: 100%;
-  background: #f7faf9;
+  background:
+    radial-gradient(720px 280px at 100% 0%, rgba(126, 224, 200, 0.12), transparent 55%),
+    #f7faf9;
   overflow: hidden;
   position: relative;
 }
