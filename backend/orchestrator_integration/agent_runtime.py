@@ -1734,54 +1734,75 @@ def advance_task_stage(
     )
     if strategy == "task_orchestrator_v1" and isinstance(facts0.get("task_plan"), dict):
         # 独立 savepoint：推进失败必须回滚，禁止 fallback 到 stage_plan 在烂事务上续写
-        from django.db import transaction
+        from django.db import close_old_connections, transaction
 
-        sp = None
-        try:
-            from orchestrator_integration.task_orchestrator.node_runtime import (
-                advance_orchestrator_on_task,
-                apply_remount_to_context,
-            )
+        from orchestrator_integration.task_orchestrator.node_runtime import (
+            advance_orchestrator_on_task,
+            apply_remount_to_context,
+        )
 
-            joined = "\n".join(str(x) for x in (tool_results or []) if x)
-            hard_fail = any(
-                m in joined
-                for m in ("前置SQL失败", "不支持的步骤类型", "已阻止执行")
-            ) and not any(
-                k in joined for k in ("record_id", "execution_id", "终态")
-            )
-            sp = transaction.savepoint()
-            orch = advance_orchestrator_on_task(
-                task,
-                tool_results=tool_results,
-                force=force,
-                failed=hard_fail,
-            )
-            transaction.savepoint_commit(sp)
+        joined = "\n".join(str(x) for x in (tool_results or []) if x)
+        hard_fail = any(
+            m in joined
+            for m in ("前置SQL失败", "不支持的步骤类型", "已阻止执行")
+        ) and not any(
+            k in joined for k in ("record_id", "execution_id", "终态")
+        )
+        # SQLite 并发：database is locked 时回滚 savepoint 并短重试
+        last_err = None
+        for attempt in range(4):
             sp = None
-            if orch.get("remount_skills"):
-                apply_remount_to_context(orch.get("remount_skills") or [])
-            return orch
-        except Exception as orch_err:
-            import logging
+            try:
+                sp = transaction.savepoint()
+                orch = advance_orchestrator_on_task(
+                    task,
+                    tool_results=tool_results,
+                    force=force,
+                    failed=hard_fail,
+                )
+                transaction.savepoint_commit(sp)
+                sp = None
+                if orch.get("remount_skills"):
+                    apply_remount_to_context(orch.get("remount_skills") or [])
+                return orch
+            except Exception as orch_err:
+                last_err = orch_err
+                if sp is not None:
+                    try:
+                        transaction.savepoint_rollback(sp)
+                    except Exception:
+                        pass
+                msg = str(orch_err).lower()
+                locked = (
+                    "database is locked" in msg
+                    or "database is busy" in msg
+                    or "current transaction is no longer usable" in msg
+                    or "can't execute queries until the end" in msg
+                )
+                if locked and attempt < 3:
+                    try:
+                        close_old_connections()
+                    except Exception:
+                        pass
+                    import time as _time
 
-            if sp is not None:
-                try:
-                    transaction.savepoint_rollback(sp)
-                except Exception:
-                    pass
-            logging.getLogger("orchestrator_integration").error(
-                "orchestrator advance failed (rolled back, no stage_plan fallback): %s",
-                orch_err,
-                exc_info=True,
-            )
-            return {
-                "advanced": False,
-                "current_stage": str(getattr(task, "current_stage", "") or ""),
-                "reason": "orchestrator_advance_failed",
-                "error": str(orch_err)[:500],
-                "halt_recommended": True,
-            }
+                    _time.sleep(0.08 * (attempt + 1))
+                    continue
+                break
+        import logging
+
+        logging.getLogger("orchestrator_integration").error(
+            "orchestrator advance failed (rolled back, no stage_plan fallback): %s",
+            last_err,
+            exc_info=True,
+        )
+        return {
+            "advanced": False,
+            "current_stage": str(getattr(task, "current_stage", "") or ""),
+            "reason": "orchestrator_advance_failed",
+            "error": str(last_err)[:500] if last_err else "",
+            "halt_recommended": True,
+        }
 
     stages_raw = list(task.stage_plan or [])
     if len(stages_raw) <= 1:

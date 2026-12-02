@@ -749,13 +749,31 @@ def effective_tools_without_business_progress(task) -> int:
 
 
 def _save_facts(task, facts: Dict[str, Any]) -> None:
+    """持久化 facts；SQLite locked 时重试，禁止吞掉 OperationalError 污染外层 atomic。"""
+    import time
+
+    from django.db import OperationalError, close_old_connections
+
     task.facts = facts
-    try:
-        type(task).objects.filter(pk=task.pk).update(
-            facts=facts, updated_at=timezone.now()
-        )
-    except Exception:
-        pass
+    last_exc: Optional[BaseException] = None
+    for attempt in range(5):
+        try:
+            type(task).objects.filter(pk=task.pk).update(
+                facts=facts, updated_at=timezone.now()
+            )
+            return
+        except OperationalError as exc:
+            last_exc = exc
+            msg = str(exc).lower()
+            if "locked" not in msg and "busy" not in msg:
+                raise
+            close_old_connections()
+            time.sleep(0.05 * (attempt + 1))
+        except Exception:
+            # 非锁类：不静默吞掉导致外层事务半残
+            raise
+    if last_exc is not None:
+        raise last_exc
 
 
 def browser_timeout_reconcile_hint(skill_name: str = "") -> str:

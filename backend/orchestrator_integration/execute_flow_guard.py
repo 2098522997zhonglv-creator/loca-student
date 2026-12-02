@@ -3450,6 +3450,88 @@ def absorb_discovery_into_facts(
                 disc["last_page_rows"] = rows_count
             changed = True
 
+    # 查前台地址：从 FINAL_URL / PRODUCT_LINK_EVIDENCE 入账非后台 frontend_url
+    try:
+        from orchestrator_integration.goal_artifacts import (
+            evaluate_lookup_artifacts,
+            extract_target_url_key,
+            is_admin_url,
+            is_product_frontend_lookup_goal,
+            pick_frontend_url,
+        )
+
+        goal_text = str(out.get("goal") or "")
+        if is_product_frontend_lookup_goal(goal_text, out):
+            cand_urls: List[str] = []
+            if page_url:
+                cand_urls.append(page_url)
+            # PRODUCT_LINK_EVIDENCE: { "page_url": "https://..." }
+            for m in re.finditer(
+                r'(?i)(?:PRODUCT_LINK_EVIDENCE|page_url|canonical|og_url)'
+                r'["\s:=]+(https?://[^\s"\'<>]+)',
+                blob,
+            ):
+                cand_urls.append(m.group(1).rstrip(".,;）)'\""))
+            # PROBE RESULTS 行内 FINAL_URL=
+            for m in re.finditer(r"(?i)FINAL_URL=(\S+)", blob):
+                cand_urls.append(m.group(1).rstrip(".,;）)'\""))
+            target_key = extract_target_url_key(goal_text, out)
+            picked = ""
+            for u in cand_urls:
+                if not u.startswith("http") or is_admin_url(u):
+                    continue
+                if target_key and target_key.lower() not in u.lower():
+                    continue
+                picked = u
+                break
+            if not picked:
+                # 无 key 命中时仍可取第一个非后台 URL（后续由 evaluate 校验）
+                for u in cand_urls:
+                    if u.startswith("http") and not is_admin_url(u):
+                        picked = u
+                        break
+            if picked:
+                if disc.get("frontend_url") != picked:
+                    disc["frontend_url"] = picked
+                    changed = True
+                if out.get("frontend_url") != picked:
+                    out["frontend_url"] = picked
+                    out["product_url"] = picked
+                    changed = True
+                matched = {"url_key": target_key} if target_key else {}
+                if target_key and target_key.lower() in picked.lower():
+                    matched["url_key"] = target_key
+                arts = evaluate_lookup_artifacts(
+                    goal=goal_text,
+                    facts={**out, "frontend_url": picked, "discovery_evidence": disc},
+                    ids={"frontend_url": picked, "url_key": target_key},
+                )
+                biz = {
+                    "matched_product": arts.get("matched_product") or matched,
+                    "frontend_url": arts.get("frontend_url") or picked,
+                    "target_url_key": arts.get("target_url_key") or target_key,
+                    "status": arts.get("status") or "partial",
+                    "note": "工具 succeeded ≠ 业务产物完成；前台 URL 已入账",
+                }
+                if arts.get("complete"):
+                    biz["status"] = "complete"
+                out["business_artifacts"] = biz
+                out["target_url_key"] = biz.get("target_url_key") or ""
+                changed = True
+            # 确保已有 frontend_url 时同步 business_artifacts
+            elif pick_frontend_url({}, {**out, "discovery_evidence": disc}):
+                arts = evaluate_lookup_artifacts(goal=goal_text, facts=out)
+                out["business_artifacts"] = {
+                    "matched_product": arts.get("matched_product") or {},
+                    "frontend_url": arts.get("frontend_url") or "",
+                    "target_url_key": arts.get("target_url_key") or "",
+                    "status": arts.get("status") or "missing",
+                    "note": "工具 succeeded ≠ 业务产物完成",
+                }
+                changed = True
+    except Exception:
+        pass
+
     if changed:
         disc["updated_at"] = _utcnow_iso()
         if skill_name:
