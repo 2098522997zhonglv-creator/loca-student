@@ -206,6 +206,87 @@ class CaseExecutionBrowserOneshotTests(SimpleTestCase):
         self.assertIn("https://sso.example/api/login", tr.summary)
 
 
+class FunctionalListSurvivesUiQueryTests(SimpleTestCase):
+    def setUp(self):
+        p = patch("testcases.models.TestCaseModule.objects")
+        self.addCleanup(p.stop)
+        p.start().filter.return_value.first.return_value = None
+
+    def test_ui_automation_failure_keeps_functional_list(self):
+        from orchestrator_integration.execute_flow_guard import absorb_discovery_into_facts
+
+        facts = _list({}, 35, [584, 585, 586], "op-ok")
+        facts = absorb_discovery_into_facts(
+            facts,
+            json.dumps({"status": "error", "message": "请求参数有误或处理失败"}),
+            command="python ui_automation_tools.py --action get_testcases --project_id 1 --module_id 35",
+            skill_name="ui-automation",
+            tool_succeeded=False,
+            operation_id="op-ui-fail",
+            stage_id="query_cases",
+        )
+        disc = facts.get("discovery_evidence") or {}
+        self.assertTrue(disc.get("list_query_ok"))
+        self.assertFalse(disc.get("list_query_failed"))
+        self.assertEqual(disc.get("list_case_ids"), [584, 585, 586])
+        self.assertEqual(disc.get("list_operation_id"), "op-ok")
+        self.assertNotEqual(
+            (facts.get("checkpoint_evidence") or {}).get("query_cases", {}).get("status"),
+            "failed",
+        )
+
+    def test_first_list_failure_still_fails_checkpoint(self):
+        from orchestrator_integration.execute_flow_guard import absorb_discovery_into_facts
+
+        facts = absorb_discovery_into_facts(
+            {},
+            "业务拒绝，不得记为成功",
+            command="python loca_stude_tools.py --action get_testcases --project_id 1 --module_id 35",
+            tool_succeeded=False,
+            operation_id="op-fail",
+            stage_id="query_cases",
+        )
+        self.assertTrue((facts.get("discovery_evidence") or {}).get("list_query_failed"))
+
+
+class CaseExecutionStageBudgetTests(SimpleTestCase):
+    def _task(self, facts):
+        from unittest.mock import MagicMock
+
+        task = MagicMock()
+        task.pk = 188
+        task.current_stage = "run_or_browser"
+        task.auth_scope = {}
+        task.budget = {"completed_business_steps": 0, "used_tool_actions": 0}
+        task.facts = facts
+        return task
+
+    def test_browser_steps_with_new_pages_are_not_stalled(self):
+        from orchestrator_integration.execution_loop_control import note_tool_outcome
+
+        task = self._task(
+            {
+                "discovery_evidence": {
+                    "list_query_ok": True,
+                    "list_case_ids": [584],
+                    "list_operation_id": "op-ok",
+                }
+            }
+        )
+        for i in range(10):
+            disc = dict(task.facts.get("discovery_evidence") or {})
+            disc["page_observations"] = [{"url": f"https://h/{j}"} for j in range(i + 1)]
+            disc["last_page_url"] = f"https://h/{i}"
+            task.facts = {**dict(task.facts), "discovery_evidence": disc}
+            out = note_tool_outcome(
+                task,
+                skill_name="playwright-skill",
+                command=f"await page.goto('https://h/{i}')",
+                status="succeeded",
+            )
+            self.assertFalse(out.get("block"), out)
+
+
 class ResolveTargetModuleTests(SimpleTestCase):
     def test_anaphora_and_explicit_refs(self):
         from orchestrator_integration.target_module_resolution import (
