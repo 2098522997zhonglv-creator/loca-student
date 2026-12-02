@@ -249,6 +249,59 @@ class FunctionalListSurvivesUiQueryTests(SimpleTestCase):
         self.assertTrue((facts.get("discovery_evidence") or {}).get("list_query_failed"))
 
 
+class DetailRereadDuringExecuteTests(SimpleTestCase):
+    def test_failed_reread_does_not_block_browser_stage(self):
+        from orchestrator_integration.execute_flow_guard import absorb_discovery_into_facts
+
+        facts = {
+            "discovery_evidence": {
+                "list_query_ok": True,
+                "list_case_ids": [584],
+                "list_operation_id": "op-list",
+                "detail_reads": [584],
+                "detail_operation_ids": ["d-ok"],
+            }
+        }
+        out = absorb_discovery_into_facts(
+            facts,
+            "命令失败 exit_code=1\nprojects/None/testcases/584/",
+            command="python loca_stude_tools.py --action get_testcase_detail --case_id 584",
+            tool_succeeded=False,
+            operation_id="d-fail",
+            stage_id="run_or_browser",
+        )
+        self.assertFalse(out.get("detail_read_failed"))
+        self.assertEqual(
+            (out.get("discovery_evidence") or {}).get("detail_reads"), [584]
+        )
+
+    def test_first_detail_failure_still_blocks_query_stage(self):
+        from orchestrator_integration.execute_flow_guard import absorb_discovery_into_facts
+
+        out = absorb_discovery_into_facts(
+            {"discovery_evidence": {"list_query_ok": True, "list_case_ids": [584]}},
+            "业务拒绝，不得记为成功",
+            command="--action get_testcase_detail --project_id 1 --case_id 584",
+            tool_succeeded=False,
+            operation_id="d-fail",
+            stage_id="query_cases",
+        )
+        self.assertEqual(
+            (out.get("detail_read_failed") or {}).get("blocker_code"),
+            "detail_read_failed",
+        )
+
+    def test_non_numeric_project_pk_is_validation_error(self):
+        from rest_framework.exceptions import ValidationError
+
+        from testcases.views import coerce_project_pk
+
+        self.assertIsNone(coerce_project_pk(None))
+        self.assertEqual(coerce_project_pk("1"), 1)
+        with self.assertRaises(ValidationError):
+            coerce_project_pk("None")
+
+
 class CaseExecutionStageBudgetTests(SimpleTestCase):
     def _task(self, facts):
         from unittest.mock import MagicMock

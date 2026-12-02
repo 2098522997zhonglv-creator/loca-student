@@ -254,6 +254,8 @@ def get_testcases(project_id: int, module_id: int):
 
 def get_testcase_detail(project_id: int, case_id: int):
     """获取用例详情"""
+    if project_id is None or case_id is None:
+        return {"error": "get_testcase_detail 需要同时提供 --project_id 和 --case_id"}
     url = f"{_base_url()}/api/projects/{project_id}/testcases/{case_id}/"
     try:
         resp = requests.get(url, headers=_headers())

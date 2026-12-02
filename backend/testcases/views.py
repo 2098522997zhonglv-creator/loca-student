@@ -65,6 +65,20 @@ def _normalize_media_url(url: str) -> str:
     return f"{media_url}/{url}"
 
 
+def coerce_project_pk(project_pk):
+    """URL 里的 project_pk 必须是数字。缺失返回 None；'None' 等非法值返回 400，避免 500。"""
+    if project_pk in (None, ""):
+        return None
+    text = str(project_pk).strip()
+    if not text.isdigit():
+        from rest_framework.exceptions import ValidationError
+
+        raise ValidationError(
+            {"project_id": f"project_id 必须是数字，收到 {text!r}"}
+        )
+    return int(text)
+
+
 class TestCaseViewSet(viewsets.ModelViewSet):
     """
     用例视图集，处理用例的 CRUD 操作，并支持嵌套创建/更新用例步骤。
@@ -110,7 +124,7 @@ class TestCaseViewSet(viewsets.ModelViewSet):
         根据 URL 中的 project_pk 过滤用例。
         确保只返回指定项目下的用例。
         """
-        project_pk = self.kwargs.get("project_pk")
+        project_pk = coerce_project_pk(self.kwargs.get("project_pk"))
         if project_pk:
             project = get_object_or_404(Project, pk=project_pk)
             # 权限类 IsProjectMemberForTestCase 已经检查了用户是否是此项目的成员，
@@ -130,7 +144,7 @@ class TestCaseViewSet(viewsets.ModelViewSet):
         """
         在创建用例时，自动关联项目和创建人。
         """
-        project_pk = self.kwargs.get("project_pk")
+        project_pk = coerce_project_pk(self.kwargs.get("project_pk"))
         project = get_object_or_404(Project, pk=project_pk)
         # 权限类 IsProjectMemberForTestCase 已经确保用户是项目成员
         serializer.save(creator=self.request.user, project=project)
