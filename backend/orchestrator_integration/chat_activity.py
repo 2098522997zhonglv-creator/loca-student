@@ -39,13 +39,21 @@ def normalize_user_message(message: Any) -> Any:
 
 
 def runtime_git_head() -> str:
-    """短 git sha，便于日志确认机器跑的是哪一版（有缓存）。"""
+    """短 git sha：优先进程启动时冻结的 RUNTIME_GIT_HEAD（与 tool_telemetry 一致）。
+
+    避免「磁盘已 pull 到新 commit、但 Daphne 未重启」时 LLM_CHAT 与工具遥测 git 错位，
+    误判现场已跑上新代码。
+    """
     global _GIT_HEAD_CACHE
     if _GIT_HEAD_CACHE:
         return _GIT_HEAD_CACHE
     try:
         from django.conf import settings
 
+        frozen = str(getattr(settings, "RUNTIME_GIT_HEAD", "") or "").strip()
+        if frozen and frozen != "unknown":
+            _GIT_HEAD_CACHE = frozen
+            return _GIT_HEAD_CACHE
         root = Path(settings.BASE_DIR).resolve().parent
         out = subprocess.check_output(
             ["git", "rev-parse", "--short", "HEAD"],

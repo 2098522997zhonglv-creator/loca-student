@@ -753,12 +753,17 @@ def _save_facts(task, facts: Dict[str, Any]) -> None:
     """持久化 facts；SQLite locked 时重试，禁止吞掉 OperationalError 污染外层 atomic。"""
     import time
 
-    from django.db import OperationalError, close_old_connections
+    from django.db import OperationalError, close_old_connections, connection, transaction
 
     task.facts = facts
     last_exc: Optional[BaseException] = None
-    for attempt in range(5):
+    for attempt in range(6):
         try:
+            if getattr(connection, "needs_rollback", False):
+                try:
+                    transaction.rollback()
+                except Exception:
+                    close_old_connections()
             type(task).objects.filter(pk=task.pk).update(
                 facts=facts, updated_at=timezone.now()
             )
@@ -768,10 +773,28 @@ def _save_facts(task, facts: Dict[str, Any]) -> None:
             msg = str(exc).lower()
             if "locked" not in msg and "busy" not in msg:
                 raise
+            try:
+                if getattr(connection, "needs_rollback", False):
+                    transaction.rollback()
+            except Exception:
+                pass
             close_old_connections()
-            time.sleep(0.05 * (attempt + 1))
-        except Exception:
-            # 非锁类：不静默吞掉导致外层事务半残
+            time.sleep(0.08 * (attempt + 1))
+        except Exception as exc:
+            # 外层 atomic 已被锁污染：尽量回滚连接后再抛，供上层 savepoint 重试
+            msg = str(exc).lower()
+            if (
+                "can't execute queries until the end" in msg
+                or "current transaction is no longer usable" in msg
+            ):
+                last_exc = exc
+                try:
+                    transaction.rollback()
+                except Exception:
+                    pass
+                close_old_connections()
+                time.sleep(0.08 * (attempt + 1))
+                continue
             raise
     if last_exc is not None:
         raise last_exc
@@ -1515,12 +1538,21 @@ def preflight_stage_capabilities(
         from orchestrator_integration.goal_artifacts import (
             command_has_justified_storefront_goto,
             command_targets_admin,
+            count_enumerated_hosts,
             evaluate_lookup_artifacts,
             is_product_frontend_lookup_goal,
             propose_storefront_candidate,
         )
 
-        goal_text = str(facts.get("goal") or getattr(task, "goal", "") or "")
+        goal_text = str(
+            facts.get("goal") or getattr(task, "goal", "") or ""
+        ).strip()
+        if goal_text and not str(facts.get("goal") or "").strip():
+            facts["goal"] = goal_text
+            try:
+                _save_facts(task, facts)
+            except Exception:
+                pass
         if is_product_frontend_lookup_goal(goal_text, facts):
             arts = evaluate_lookup_artifacts(goal=goal_text, facts=facts)
             if not arts.get("complete"):
@@ -1532,16 +1564,24 @@ def preflight_stage_capabilities(
                 justified = command_has_justified_storefront_goto(
                     command or "", goal=goal_text, facts=facts
                 )
-                # 多站点 for 循环枚举：一次脚本内多个不同 host
-                from urllib.parse import urlparse as _urlparse
-
-                hosts = {
-                    _urlparse(u).netloc
-                    for u in re.findall(r"https?://[^\s'\"\\)]+", command or [])
-                    if u
-                }
-                enumerating = len(hosts) >= 3
-                if adminish and (gotoish or re.search(r"(?i)frames|left\.php|菜单", command or "")):
+                # 含数组字面量/字符串拼接的多主机枚举（不只完整 https://）
+                host_n = count_enumerated_hosts(command or "")
+                enumerating = host_n >= 2 and not justified
+                _lookup_recovery = (
+                    (
+                        f"请直接打开并核验前台候选：{candidate}"
+                        if candidate
+                        else (
+                            "先 knowledge_search 销售站 -web 域名（禁止把 mc-/sale- "
+                            "臆造成 -web），再拼 url_key 单次 goto。"
+                        )
+                    )
+                    + " console.log FINAL_URL/TITLE/HTTP；不要再进后台或枚举多主机。"
+                )
+                if adminish and (
+                    gotoish
+                    or re.search(r"(?i)frames|left\.php|菜单|goods\.php", command or "")
+                ):
                     return {
                         "ok": False,
                         "block": True,
@@ -1553,14 +1593,7 @@ def preflight_stage_capabilities(
                             f"target_url_key={arts.get('target_url_key') or '?'}；"
                             "后台页不能作为 verify_deliver 证据。",
                         ],
-                        "recovery": (
-                            (
-                                f"请直接打开并核验前台候选：{candidate}"
-                                if candidate
-                                else "按知识库 -web 域名规则 + url_key 拼前台 URL 后单次 goto 核验。"
-                            )
-                            + " console.log FINAL_URL/TITLE/HTTP；不要再进后台。"
-                        ),
+                        "recovery": _lookup_recovery,
                         "candidate_frontend_url": candidate,
                     }
                 if enumerating and not arts.get("matched_ok"):
@@ -1572,12 +1605,10 @@ def preflight_stage_capabilities(
                         "root_cause": "lookup_mapping_required",
                         "reasons": [
                             "禁止一次脚本枚举多个销售站主机猜测前台地址。",
-                            f"当前 target_url_key={arts.get('target_url_key') or '?'}。",
+                            f"检测到 {host_n} 个主机；"
+                            f"target_url_key={arts.get('target_url_key') or '?'}。",
                         ],
-                        "recovery": (
-                            f"只核验一个有依据的候选 URL"
-                            + (f"：{candidate}" if candidate else "（域名规则 + url_key）。")
-                        ),
+                        "recovery": _lookup_recovery,
                         "candidate_frontend_url": candidate,
                     }
                 if gotoish and not justified and not arts.get("matched_ok"):
@@ -1592,17 +1623,17 @@ def preflight_stage_capabilities(
                             f"当前 target_url_key={arts.get('target_url_key') or '?'}；"
                             "禁止无依据枚举或转向 login/后台。",
                         ],
-                        "recovery": (
-                            (
-                                f"使用候选并核验：{candidate}"
-                                if candidate
-                                else "从知识库提取 -web 域名规则后，拼 url_key 打开一个前台 URL。"
-                            )
-                        ),
+                        "recovery": _lookup_recovery,
                         "candidate_frontend_url": candidate,
                     }
-    except Exception:
-        pass
+    except Exception as _lookup_pref_err:
+        import logging as _logging
+
+        _logging.getLogger(__name__).warning(
+            "lookup preflight failed (not skipped silently): %s",
+            _lookup_pref_err,
+            exc_info=True,
+        )
     # 浏览器技能未挂载
     if (skill_name or "") in {"playwright-skill", "playwright-cli", "browser-use"}:
         live = authorized_skill_names(task)

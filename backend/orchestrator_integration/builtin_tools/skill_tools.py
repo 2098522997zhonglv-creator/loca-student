@@ -2346,7 +2346,12 @@ def get_skill_tools(
                                 ensure_ascii=False,
                             )
                     except Exception as _pref_err:
-                        logger.debug("stage capability preflight skipped: %s", _pref_err)
+                        logger.warning(
+                            "[execute_skill_script] stage capability preflight error "
+                            "(continuing without block): %s",
+                            _pref_err,
+                            exc_info=True,
+                        )
                     _auth = authorize_tool_call(
                         auth_scope=getattr(_task, "auth_scope", None) or {},
                         skill_name=skill_name or "",
