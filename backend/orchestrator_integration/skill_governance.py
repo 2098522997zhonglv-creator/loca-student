@@ -38,7 +38,8 @@ _SKILL_AFFINITY: dict[str, frozenset[str]] = {
 }
 
 _WRITE_INTENT_RE = re.compile(
-    r"写入|保存|落库|入库|生成|创建|添加|新建|删除|更新|确认写入|同意写入"
+    r"写入|保存|落库|入库|生成|创建|添加|新建|删除|更新|修改|编辑|新增|"
+    r"确认写入|同意写入"
 )
 
 
