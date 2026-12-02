@@ -57,6 +57,7 @@ _ROOT_CAUSE_PRIORITY = {
     "action_not_allowed": 95,
     "action_denied": 95,
     "lookup_mapping_required": 92,
+    "lookup_admin_explore_forbidden": 93,
     "data_conflict": 94,
     "degraded_draft": 93,
     "draft_human_handoff": 93,
@@ -1509,37 +1510,97 @@ def preflight_stage_capabilities(
                 ),
                 "auth": verdict,
             }
-    # 前站查询：未建立商品映射前，拒绝盲目枚举猜测 URL
+    # 前站查询：禁止后台空转；仅允许「含 url_key 的非后台」单次核验
     try:
         from orchestrator_integration.goal_artifacts import (
+            command_has_justified_storefront_goto,
+            command_targets_admin,
             evaluate_lookup_artifacts,
             is_product_frontend_lookup_goal,
+            propose_storefront_candidate,
         )
 
-        if is_product_frontend_lookup_goal(str(facts.get("goal") or ""), facts):
-            arts = evaluate_lookup_artifacts(
-                goal=str(facts.get("goal") or ""), facts=facts
-            )
-            guessing = bool(
-                re.search(r"(?i)page\.goto\s*\(|location\.href\s*=", command or "")
-            ) and not arts.get("complete")
-            if guessing and not arts.get("matched_ok"):
-                return {
-                    "ok": False,
-                    "block": True,
-                    "blocker_code": "lookup_mapping_required",
-                    "wait_kind": "lookup_mapping_required",
-                    "root_cause": "lookup_mapping_required",
-                    "reasons": [
-                        "跨工具查前站地址：须先确认商品与前站路径映射，再验证一个有依据的候选 URL。",
-                        f"当前 target_url_key={arts.get('target_url_key') or '?'}；"
-                        "禁止在映射未建立时枚举猜测地址或转向 login。",
-                    ],
-                    "recovery": (
-                        "从知识库/环境配置提取域名规则与 url_key 定位方式；"
-                        "仅当规则不足时用已授权只读查询精确搜索商品，再打开一个匹配的前站 URL。"
-                    ),
+        goal_text = str(facts.get("goal") or getattr(task, "goal", "") or "")
+        if is_product_frontend_lookup_goal(goal_text, facts):
+            arts = evaluate_lookup_artifacts(goal=goal_text, facts=facts)
+            if not arts.get("complete"):
+                candidate = propose_storefront_candidate(goal_text, facts)
+                adminish = command_targets_admin(command or "")
+                gotoish = bool(
+                    re.search(r"(?i)page\.goto\s*\(|location\.href\s*=", command or "")
+                )
+                justified = command_has_justified_storefront_goto(
+                    command or "", goal=goal_text, facts=facts
+                )
+                # 多站点 for 循环枚举：一次脚本内多个不同 host
+                from urllib.parse import urlparse as _urlparse
+
+                hosts = {
+                    _urlparse(u).netloc
+                    for u in re.findall(r"https?://[^\s'\"\\)]+", command or [])
+                    if u
                 }
+                enumerating = len(hosts) >= 3
+                if adminish and (gotoish or re.search(r"(?i)frames|left\.php|菜单", command or "")):
+                    return {
+                        "ok": False,
+                        "block": True,
+                        "blocker_code": "lookup_admin_explore_forbidden",
+                        "wait_kind": "lookup_admin_explore_forbidden",
+                        "root_cause": "lookup_admin_explore_forbidden",
+                        "reasons": [
+                            "查前台地址：禁止在 /_site_admin 或 goods.php 后台空转探索。",
+                            f"target_url_key={arts.get('target_url_key') or '?'}；"
+                            "后台页不能作为 verify_deliver 证据。",
+                        ],
+                        "recovery": (
+                            (
+                                f"请直接打开并核验前台候选：{candidate}"
+                                if candidate
+                                else "按知识库 -web 域名规则 + url_key 拼前台 URL 后单次 goto 核验。"
+                            )
+                            + " console.log FINAL_URL/TITLE/HTTP；不要再进后台。"
+                        ),
+                        "candidate_frontend_url": candidate,
+                    }
+                if enumerating and not arts.get("matched_ok"):
+                    return {
+                        "ok": False,
+                        "block": True,
+                        "blocker_code": "lookup_mapping_required",
+                        "wait_kind": "lookup_mapping_required",
+                        "root_cause": "lookup_mapping_required",
+                        "reasons": [
+                            "禁止一次脚本枚举多个销售站主机猜测前台地址。",
+                            f"当前 target_url_key={arts.get('target_url_key') or '?'}。",
+                        ],
+                        "recovery": (
+                            f"只核验一个有依据的候选 URL"
+                            + (f"：{candidate}" if candidate else "（域名规则 + url_key）。")
+                        ),
+                        "candidate_frontend_url": candidate,
+                    }
+                if gotoish and not justified and not arts.get("matched_ok"):
+                    return {
+                        "ok": False,
+                        "block": True,
+                        "blocker_code": "lookup_mapping_required",
+                        "wait_kind": "lookup_mapping_required",
+                        "root_cause": "lookup_mapping_required",
+                        "reasons": [
+                            "跨工具查前站地址：仅允许打开「含目标 url_key 的非后台」候选页。",
+                            f"当前 target_url_key={arts.get('target_url_key') or '?'}；"
+                            "禁止无依据枚举或转向 login/后台。",
+                        ],
+                        "recovery": (
+                            (
+                                f"使用候选并核验：{candidate}"
+                                if candidate
+                                else "从知识库提取 -web 域名规则后，拼 url_key 打开一个前台 URL。"
+                            )
+                        ),
+                        "candidate_frontend_url": candidate,
+                    }
     except Exception:
         pass
     # 浏览器技能未挂载
