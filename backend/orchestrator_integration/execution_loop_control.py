@@ -1616,84 +1616,79 @@ def preflight_stage_capabilities(
                 pass
         if is_product_frontend_lookup_goal(goal_text, facts):
             arts = evaluate_lookup_artifacts(goal=goal_text, facts=facts)
+            candidate = propose_storefront_candidate(
+                goal_text, facts, command=command or ""
+            )
+            adminish = command_targets_admin(command or "")
+            gotoish = bool(
+                re.search(
+                    r"(?i)page\.goto\s*\(|location\.href\s*=|"
+                    r"(?:page|context)\.request\.get|request\.get\s*\(",
+                    command or "",
+                )
+            )
+            justified = command_has_justified_storefront_goto(
+                command or "", goal=goal_text, facts=facts
+            )
+            enum_info = command_enumerates_storefronts(
+                command or "", goal=goal_text, facts=facts
+            )
+            host_n = int(enum_info.get("host_count") or 0)
+            # 多主机一律禁止：即便产物已 complete / 每条都含 url_key
+            enumerating = bool(enum_info.get("enumerating"))
+            _lookup_recovery = (
+                (
+                    f"请直接打开并核验前台候选（仅 1 个主机，禁止 sites[] for 循环）："
+                    f"{candidate}"
+                    if candidate
+                    else (
+                        "先 knowledge_search 销售站 -web 域名（禁止把 mc-/sale- "
+                        "臆造成 -web，禁止 test1-web/custom-web），再拼 url_key 单次 goto。"
+                    )
+                )
+                + " console.log FINAL_URL/TITLE/HTTP；不要再进后台或枚举多主机。"
+            )
+            # 后台 / 多站枚举：即使查前站产物已 complete 也必须拦
+            if adminish and (
+                gotoish
+                or re.search(r"(?i)frames|left\.php|菜单|goods\.php", command or "")
+            ):
+                return {
+                    "ok": False,
+                    "block": True,
+                    "blocker_code": "lookup_admin_explore_forbidden",
+                    "wait_kind": "lookup_admin_explore_forbidden",
+                    "root_cause": "lookup_admin_explore_forbidden",
+                    "reasons": [
+                        "查前台地址：禁止在 /_site_admin 或 goods.php 后台空转探索。",
+                        f"target_url_key={arts.get('target_url_key') or '?'}；"
+                        "后台页不能作为 verify_deliver 证据。",
+                    ],
+                    "recovery": _lookup_recovery,
+                    "candidate_frontend_url": candidate,
+                }
+            if enumerating:
+                site_bit = ""
+                if enum_info.get("sites"):
+                    site_bit = f"sites={enum_info.get('sites')}; "
+                return {
+                    "ok": False,
+                    "block": True,
+                    "blocker_code": "lookup_mapping_required",
+                    "wait_kind": "lookup_mapping_required",
+                    "root_cause": "lookup_mapping_required",
+                    "reasons": [
+                        "禁止一次脚本枚举多个销售站主机猜测前台地址。",
+                        f"{site_bit}检测到 {host_n} 个主机/站点；"
+                        f"target_url_key={arts.get('target_url_key') or '?'}。",
+                    ],
+                    "recovery": _lookup_recovery,
+                    "candidate_frontend_url": candidate,
+                }
+            # 以下仅在产物未完成时约束单次 goto / 换站
             if not arts.get("complete"):
-                candidate = propose_storefront_candidate(
-                    goal_text, facts, command=command or ""
-                )
-                adminish = command_targets_admin(command or "")
-                gotoish = bool(
-                    re.search(
-                        r"(?i)page\.goto\s*\(|location\.href\s*=|"
-                        r"page\.request\.get|request\.get\s*\(",
-                        command or "",
-                    )
-                )
-                justified = command_has_justified_storefront_goto(
-                    command or "", goal=goal_text, facts=facts
-                )
-                enum_info = command_enumerates_storefronts(
-                    command or "", goal=goal_text, facts=facts
-                )
-                host_n = int(enum_info.get("host_count") or 0)
-                # 多主机一律禁止：即便每条 URL 都含 url_key 也不算 justified
-                enumerating = bool(enum_info.get("enumerating"))
-                _lookup_recovery = (
-                    (
-                        f"请直接打开并核验前台候选（仅 1 个主机，禁止 sites[] for 循环）："
-                        f"{candidate}"
-                        if candidate
-                        else (
-                            "先 knowledge_search 销售站 -web 域名（禁止把 mc-/sale- "
-                            "臆造成 -web，禁止 test1-web），再拼 url_key 单次 goto。"
-                        )
-                    )
-                    + " console.log FINAL_URL/TITLE/HTTP；不要再进后台或枚举多主机。"
-                )
-                if adminish and (
-                    gotoish
-                    or re.search(r"(?i)frames|left\.php|菜单|goods\.php", command or "")
-                ):
-                    return {
-                        "ok": False,
-                        "block": True,
-                        "blocker_code": "lookup_admin_explore_forbidden",
-                        "wait_kind": "lookup_admin_explore_forbidden",
-                        "root_cause": "lookup_admin_explore_forbidden",
-                        "reasons": [
-                            "查前台地址：禁止在 /_site_admin 或 goods.php 后台空转探索。",
-                            f"target_url_key={arts.get('target_url_key') or '?'}；"
-                            "后台页不能作为 verify_deliver 证据。",
-                        ],
-                        "recovery": _lookup_recovery,
-                        "candidate_frontend_url": candidate,
-                    }
-                # 多主机枚举一律拦：即使 facts 已有 matched_url_key（matched_ok）
-                # 也不允许 cands[]/sites[] 多站探测绕过
-                if enumerating:
-                    site_bit = ""
-                    if enum_info.get("sites"):
-                        site_bit = f"sites={enum_info.get('sites')}; "
-                    return {
-                        "ok": False,
-                        "block": True,
-                        "blocker_code": "lookup_mapping_required",
-                        "wait_kind": "lookup_mapping_required",
-                        "root_cause": "lookup_mapping_required",
-                        "reasons": [
-                            "禁止一次脚本枚举多个销售站主机猜测前台地址。",
-                            f"{site_bit}检测到 {host_n} 个主机/站点；"
-                            f"target_url_key={arts.get('target_url_key') or '?'}。",
-                        ],
-                        "recovery": _lookup_recovery,
-                        "candidate_frontend_url": candidate,
-                    }
                 # 已有单一候选时，禁止改跳到另一个销售站 -web（换站盲探）
-                if (
-                    gotoish
-                    and candidate
-                    and not enumerating
-                    and not arts.get("matched_ok")
-                ):
+                if gotoish and candidate and not enumerating:
                     try:
                         from orchestrator_integration.goal_artifacts import (
                             normalize_bomiv_host,
@@ -1708,7 +1703,6 @@ def preflight_stage_capabilities(
                             for h in (enum_info.get("hosts") or [])
                             if str(h).endswith("-web.local.bomiv.com")
                         ]
-                        # 命令里写死的 -web 主机
                         for raw in re.findall(
                             r"(?i)\b([a-z0-9._-]+-web\.local\.bomiv\.com)\b",
                             command or "",

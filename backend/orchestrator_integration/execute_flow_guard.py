@@ -3467,9 +3467,28 @@ def absorb_discovery_into_facts(
             evaluate_lookup_artifacts,
             extract_target_url_key,
             is_admin_url,
+            is_non_storefront_host,
+            is_plausible_sales_web_host,
             is_product_frontend_lookup_goal,
+            normalize_bomiv_host,
             pick_frontend_url,
         )
+        from urllib.parse import urlparse as _urlparse_lookup
+
+        def _lookup_url_ok(u: str) -> bool:
+            if not u.startswith("http") or is_admin_url(u):
+                return False
+            try:
+                host = normalize_bomiv_host(_urlparse_lookup(u).netloc or "")
+            except Exception:
+                return False
+            if is_non_storefront_host(host):
+                return False
+            if host.endswith("-web.local.bomiv.com") and not is_plausible_sales_web_host(
+                host, ""
+            ):
+                return False
+            return True
 
         goal_text = str(out.get("goal") or "")
         if is_product_frontend_lookup_goal(goal_text, out):
@@ -3489,16 +3508,16 @@ def absorb_discovery_into_facts(
             target_key = extract_target_url_key(goal_text, out)
             picked = ""
             for u in cand_urls:
-                if not u.startswith("http") or is_admin_url(u):
+                if not _lookup_url_ok(u):
                     continue
                 if target_key and target_key.lower() not in u.lower():
                     continue
                 picked = u
                 break
             if not picked:
-                # 无 key 命中时仍可取第一个非后台 URL（后续由 evaluate 校验）
+                # 无 key 命中时仍可取第一个可信非后台 URL（后续由 evaluate 校验）
                 for u in cand_urls:
-                    if u.startswith("http") and not is_admin_url(u):
+                    if _lookup_url_ok(u):
                         picked = u
                         break
             if picked:
