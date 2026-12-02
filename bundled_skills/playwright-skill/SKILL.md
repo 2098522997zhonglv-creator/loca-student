@@ -28,6 +28,12 @@ description: 浏览器自动化执行工具。用于执行 Web 页面测试、�
 
 动作与预期必须拆开节点（如「上传」+「预览断言」）。工具 `succeeded` ≠ 业务通过。结果未知时先回查，不重放加购/下单。
 
+## Playwright ≠ Puppeteer
+
+- **禁止**使用 Puppeteer API `request.redirectChain()`（Playwright 没有该方法）。
+- 需要重定向链时：用 `request.redirectedFrom()` / `redirectedTo()` 回溯，或 `helpers.redirectChain(request)`。
+- 核对只读页面时记录：HTTP 状态、`page.url()` 最终地址、`page.title()`；不要猜测加购/登录。
+
 ## ⚠️ 强制规则：先获取页面结构，再操作元素
 
 **禁止猜测选择器！禁止通过截图识别元素！**

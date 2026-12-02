@@ -399,6 +399,28 @@ def public_progress_view(task) -> Dict[str, Any]:
         retry_state = "timeout_reconcile_pending"
     elif facts.get("halt_agent_loop"):
         retry_state = "halted"
+    biz_exp = int(
+        chk.get("checkpoint_total") or snap["expected_business_steps"] or 0
+    )
+    biz_done_raw = int(
+        chk.get("checkpoint_passed")
+        if chk.get("checkpoint_total")
+        else snap["completed_business_steps"]
+    )
+    # 未完全完成时禁止展示满分（避免 2/2 +「未完全完成」并存）
+    if (
+        not success_visible
+        and (
+            chk.get("incomplete")
+            or st == "blocked"
+            or facts.get("data_conflict")
+        )
+        and biz_exp > 0
+        and biz_done_raw >= biz_exp
+    ):
+        biz_done = max(0, biz_exp - 1)
+    else:
+        biz_done = biz_done_raw
     return {
         "task_id": getattr(task, "public_task_id", None) or str(getattr(task, "pk", "")),
         "status": st,
@@ -414,27 +436,9 @@ def public_progress_view(task) -> Dict[str, Any]:
         "incomplete": bool(chk["incomplete"]),
         "success_visible": success_visible,
         "business_progress": {
-            # 与 evidence 检查点通过数同源（禁止 2/3 进度 vs 通过3 并存）
-            "completed": int(
-                chk.get("checkpoint_passed")
-                if chk.get("checkpoint_total")
-                else snap["completed_business_steps"]
-            ),
-            "expected": int(
-                chk.get("checkpoint_total")
-                or snap["expected_business_steps"]
-                or 0
-            ),
-            "text": (
-                f"{int(chk.get('checkpoint_passed') if chk.get('checkpoint_total') else snap['completed_business_steps'])}"
-                f"/"
-                f"{int(chk.get('checkpoint_total') or snap['expected_business_steps'] or 0)}"
-                if (
-                    chk.get("checkpoint_total")
-                    or snap["expected_business_steps"]
-                )
-                else f"{snap['completed_business_steps']}/-"
-            ),
+            "completed": biz_done,
+            "expected": biz_exp,
+            "text": (f"{biz_done}/{biz_exp}" if biz_exp else f"{biz_done}/-"),
             "source": "structured_results_checkpoint",
         },
         "tool_budget": {

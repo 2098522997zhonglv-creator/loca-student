@@ -835,23 +835,36 @@ def detect_affiliation_conflict(
             "或详情 case 不在成功列表中时记硬冲突。"
         ),
     }
-    # 硬冲突：列表项声明与详情不一致
+    # 列表项「权威声明」：仅 payload 显式给出的 per-case module_id；
+    # 查询父模块回填的 map 不算声明（见 absorb 的 inferred_from_query_scope）。
+    inferred_map = dict(ctx.get("case_module_inferred") or {})
+    declared_is_inferred = (
+        detail_case is not None
+        and str(detail_case) in inferred_map
+        and declared is not None
+        and int(inferred_map.get(str(detail_case)) or -1) == int(declared)
+    )
+    # 硬冲突：列表项真实声明与详情不一致（推断填充不算）
     if (
         declared is not None
         and detail_module is not None
         and int(declared) != int(detail_module)
+        and not declared_is_inferred
     ):
         conflicts.append(
             f"case_id={detail_case} 列表声明 module_id={declared}，"
             f"详情返回 module_id={detail_module}"
         )
-    # 父子口径：查询父模块 ≠ 详情归属，但 case 在成功列表内 → 记 descendants，不硬冲突
+    # 父子口径：查询父模块 ≠ 详情归属
+    # - case 在成功列表内 → soft descendants
+    # - 仅有查询范围推断声明 → soft（平台父子过滤合法）
+    # - 否则硬冲突
     elif (
         expected_module not in (None, "")
         and detail_module is not None
         and int(detail_module) != int(expected_module)
     ):
-        if in_list or declared is not None:
+        if in_list or declared_is_inferred or disc.get("scope_includes_descendants"):
             soft_notes.append(
                 f"父子口径：查询 module_id={expected_module}，"
                 f"case_id={detail_case} 详情归属 module_id={detail_module}"
@@ -859,11 +872,29 @@ def detect_affiliation_conflict(
             )
             soft_notes.append("scope_includes_descendants=true")
         else:
-            conflicts.append(
-                f"module_id 冲突：查询上下文 module_id={expected_module}，"
-                f"详情 case_id={detail_case} 返回 module_id={detail_module}，"
-                f"且该 case 不在成功列表中"
-            )
+            # 尝试平台子树：详情模块是查询模块子孙 → soft
+            in_subtree = False
+            try:
+                from testcases.models import TestCaseModule
+
+                root = TestCaseModule.objects.filter(pk=int(expected_module)).first()
+                if root is not None:
+                    desc = set(root.get_all_descendant_ids() or [])
+                    in_subtree = int(detail_module) in desc
+            except Exception:
+                in_subtree = False
+            if in_subtree:
+                soft_notes.append(
+                    f"子树口径：module_id={detail_module} 属于查询模块 "
+                    f"{expected_module} 的子孙；不记硬冲突"
+                )
+                soft_notes.append("scope_includes_descendants=true")
+            else:
+                conflicts.append(
+                    f"module_id 冲突：查询上下文 module_id={expected_module}，"
+                    f"详情 case_id={detail_case} 返回 module_id={detail_module}，"
+                    f"且该 case 不在成功列表/子树中"
+                )
     if (
         expected_project not in (None, "")
         and detail_project is not None
@@ -2622,43 +2653,92 @@ def absorb_discovery_into_facts(
         if cmd_ctx.get("module_id") is not None:
             new_mid = int(cmd_ctx["module_id"])
             if frozen_module is not None and int(frozen_module) != new_mid:
-                drift = {
-                    "blocker_code": "query_target_drift",
-                    "soft": False,
-                    "conflicts": [
-                        (
-                            f"查询目标漂移：已冻结 module_id={frozen_module}，"
-                            f"本次命令改用 module_id={new_mid}；"
-                            "禁止静默换目标，须续接原任务或用户明确纠正。"
+                # 子树核对 / 复用证据：子模块核对 ≠ 目标漂移
+                child_of_frozen = False
+                try:
+                    from testcases.models import TestCaseModule
+
+                    root = TestCaseModule.objects.filter(pk=int(frozen_module)).first()
+                    if root is not None:
+                        child_of_frozen = int(new_mid) in set(
+                            root.get_all_descendant_ids() or []
                         )
-                    ],
-                    "frozen_module_id": int(frozen_module),
-                    "attempted_module_id": new_mid,
-                    "list_operation_id": disc.get("list_operation_id") or "",
-                    "modules_operation_id": disc.get("modules_operation_id") or "",
-                }
-                out["data_conflict"] = drift
-                disc["last_conflict"] = drift
-                disc["query_target_drift"] = drift
-                out = update_checkpoint_evidence(
-                    out,
-                    stage_id=stage_id
-                    or ("query_case_list" if is_list_cases else "query_modules"),
-                    status="blocked",
-                    evidence={
-                        "conflict": drift,
-                        "op_kind": "list_cases" if is_list_cases else "list_modules",
-                        "operation_id": op_id,
-                        "summary": drift["conflicts"][0][:200],
-                    },
-                    reason="query_target_drift",
+                except Exception:
+                    child_of_frozen = False
+                verify_only = bool(
+                    disc.get("scope_includes_descendants")
+                    or disc.get("list_query_ok")
+                    or out.get("data_conflict")
+                    or re.search(
+                        r"(?i)核对|冲突|子模块|归属|descendant|verify",
+                        command or blob[:200],
+                    )
                 )
-                out["discovery_evidence"] = disc
-                out["query_context"] = ctx
-                return sync_structured_results(out, op_kind=op_kind)
-            ctx["module_id"] = new_mid
-            ctx["frozen_module_id"] = new_mid
-            changed = True
+                if child_of_frozen or (
+                    verify_only and disc.get("list_operation_id")
+                ):
+                    soft_drift = {
+                        "soft": True,
+                        "blocker_code": "",
+                        "note": (
+                            f"子树核对：冻结查询 module_id={frozen_module}，"
+                            f"本次触及子模块 {new_mid}；复用已有列表证据，"
+                            "不记 query_target_drift。"
+                        ),
+                        "frozen_module_id": int(frozen_module),
+                        "attempted_module_id": new_mid,
+                        "list_operation_id": disc.get("list_operation_id") or "",
+                    }
+                    disc["last_subtree_verify"] = soft_drift
+                    disc["scope_includes_descendants"] = True
+                    out["discovery_evidence"] = disc
+                    out["query_context"] = ctx
+                    changed = True
+                else:
+                    drift = {
+                        "blocker_code": "query_target_drift",
+                        "soft": False,
+                        "conflicts": [
+                            (
+                                f"查询目标漂移：已冻结 module_id={frozen_module}，"
+                                f"本次命令改用 module_id={new_mid}；"
+                                "禁止静默换目标，须续接原任务或用户明确纠正。"
+                            )
+                        ],
+                        "frozen_module_id": int(frozen_module),
+                        "attempted_module_id": new_mid,
+                        "list_operation_id": disc.get("list_operation_id") or "",
+                        "modules_operation_id": disc.get("modules_operation_id") or "",
+                    }
+                    out["data_conflict"] = drift
+                    disc["last_conflict"] = drift
+                    disc["query_target_drift"] = drift
+                    out = update_checkpoint_evidence(
+                        out,
+                        stage_id=stage_id
+                        or ("query_case_list" if is_list_cases else "query_modules"),
+                        status="blocked",
+                        evidence={
+                            "conflict": drift,
+                            "op_kind": "list_cases" if is_list_cases else "list_modules",
+                            "operation_id": op_id,
+                            "summary": drift["conflicts"][0][:200],
+                        },
+                        reason="query_target_drift",
+                    )
+                    out["discovery_evidence"] = disc
+                    out["query_context"] = ctx
+                    return sync_structured_results(out, op_kind=op_kind)
+            if frozen_module is None or int(frozen_module) == int(new_mid):
+                ctx["module_id"] = new_mid
+                ctx["frozen_module_id"] = new_mid
+                changed = True
+            else:
+                # 子树核对路径：保留冻结父模块作为查询范围
+                ctx["module_id"] = int(frozen_module)
+                ctx.setdefault("frozen_module_id", int(frozen_module))
+                ctx["last_verified_child_module_id"] = new_mid
+                changed = True
         if cmd_ctx.get("project_id") is not None:
             new_pid = int(cmd_ctx["project_id"])
             if frozen_project is not None and int(frozen_project) != new_pid:
@@ -2898,20 +2978,26 @@ def absorb_discovery_into_facts(
                 changed = True
             else:
                 cmap = dict(ctx.get("case_module_map") or {})
+                inferred = dict(ctx.get("case_module_inferred") or {})
                 descendant_hits = 0
                 for cid in list_cases:
                     key = str(cid)
                     if key in pairs:
                         cmap[key] = int(pairs[key])
+                        inferred.pop(key, None)  # 载荷显式声明优先
                         if mid is not None and int(pairs[key]) != int(mid):
                             descendant_hits += 1
                     elif mid is not None and key not in cmap:
+                        # 仅记录查询范围推断，不得当作列表权威声明
+                        inferred[key] = int(mid)
                         cmap[key] = int(mid)
                 ctx["case_module_map"] = cmap
-                if descendant_hits:
+                ctx["case_module_inferred"] = inferred
+                if descendant_hits or inferred:
                     ctx["scope_includes_descendants"] = True
                     disc["scope_includes_descendants"] = True
-                    disc["descendant_case_count"] = descendant_hits
+                    if descendant_hits:
+                        disc["descendant_case_count"] = descendant_hits
                 first = list_cases[0]
                 disc["list_case_ids"] = list_cases[:50]
                 disc["first_case_id"] = first

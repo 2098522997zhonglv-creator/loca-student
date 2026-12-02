@@ -192,7 +192,12 @@ def assert_case_module_affiliation(
     )
     if not conflict:
         return None
+    # 父子/子树软口径：列表可含子孙模块，不得当成硬冲突拦续跑
+    if conflict.get("soft") and not conflict.get("conflicts"):
+        return None
     bits = list(conflict.get("conflicts") or [])[:3]
+    if not bits:
+        return None
     return "data_conflict：" + ("；".join(bits) if bits else "列表与详情归属不一致")
 
 

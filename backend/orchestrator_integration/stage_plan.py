@@ -356,6 +356,10 @@ def infer_auth_scope(message: str) -> Dict[str, Any]:
             "禁止发布",
             "禁止删除",
             "禁止加购",
+            "不要加购",
+            "勿加购",
+            "别加购",
+            "不需要加购",
             "禁止下单",
             "禁止支付",
             "不要登录",
@@ -410,6 +414,23 @@ def infer_auth_scope(message: str) -> Dict[str, Any]:
         scope_flags = {"readonly_verify": True, "forbid_case_execution": True}
     else:
         scope_flags = {}
+    # 否定优先：不要加购 / 不要下单 / 不要支付 —— 先解析禁止，再谈允许
+    deny_cart = any(
+        k in text
+        for k in (
+            "不要加购",
+            "禁止加购",
+            "勿加购",
+            "别加购",
+            "不需要加购",
+            "不加购",
+            "不要加入购物车",
+            "禁止加入购物车",
+            "勿加入购物车",
+            "不要加购物车",
+            "禁止加购物车",
+        )
+    )
     if any(
         k in text
         for k in (
@@ -421,7 +442,7 @@ def infer_auth_scope(message: str) -> Dict[str, Any]:
             "add to cart",
             "add_to_cart",
         )
-    ) and "禁止加购" not in text and "不要加购" not in text:
+    ) and not deny_cart:
         allow.append("add_to_cart")
     if any(k in text for k in ("上传", "传图", "Upload Photo", "upload")) and not any(
         k in text for k in ("禁止上传", "不要上传", "勿上传")
@@ -469,6 +490,8 @@ def infer_auth_scope(message: str) -> Dict[str, Any]:
         k in text
         for k in ("不要登录", "禁止登录", "不登录", "勿登录", "无需登录", "只读")
     )
+    if deny_cart:
+        deny.append("add_to_cart")
     if deny_order:
         deny.append("submit_order")
     if deny_pay:
@@ -523,7 +546,12 @@ def infer_auth_scope(message: str) -> Dict[str, Any]:
     deliver = []
     if any(k in text for k in ("订单号", "order_sn", "oid")):
         deliver.append("order_sn")
-    if any(k in text for k in ("购物车", "cart", "加购")):
+    # 「不要加购」含「加购」子串：不得因否定短语误加入 cart 交付物
+    if (
+        any(k in text for k in ("购物车", "cart", "加购", "加入购物车"))
+        and not deny_cart
+        and "add_to_cart" in allow
+    ):
         deliver.append("cart_id")
     method = ""
     if any(k in text for k in ("真实文件选择", "原生", "filechooser", "文件选择器")):
