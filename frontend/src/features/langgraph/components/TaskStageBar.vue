@@ -1,11 +1,28 @@
 <template>
   <div v-if="visible" class="task-stage-bar" :class="statusClass">
     <div class="task-stage-bar__head">
-      <span class="task-stage-bar__label">{{ statusLabel }}</span>
-      <span v-if="currentStage" class="task-stage-bar__current">{{ currentStage }}</span>
-      <span v-if="budgetLabel" class="task-stage-bar__budget">{{ budgetLabel }}</span>
+      <div class="task-stage-bar__status">
+        <span class="task-stage-bar__pulse" aria-hidden="true" />
+        <span class="task-stage-bar__label">{{ statusLabel }}</span>
+      </div>
+      <div class="task-stage-bar__chips">
+        <span v-if="phaseChip" class="chip">{{ phaseChip }}</span>
+        <span v-if="bizChip" class="chip chip--biz">{{ bizChip }}</span>
+        <span v-if="toolChip" class="chip">{{ toolChip }}</span>
+        <span v-if="modelChip" class="chip">{{ modelChip }}</span>
+        <span v-if="currentStageLabel" class="chip chip--stage">{{ currentStageLabel }}</span>
+      </div>
+      <button
+        v-if="hasDetails"
+        type="button"
+        class="task-stage-bar__toggle"
+        @click="expanded = !expanded"
+      >
+        {{ expanded ? '收起详情' : '展开详情' }}
+      </button>
     </div>
-    <ol v-if="stages.length" class="task-stage-bar__list">
+
+    <ol v-if="stages.length" class="task-stage-bar__list" aria-label="任务阶段">
       <li
         v-for="(s, idx) in stages"
         :key="s.stage_id || idx"
@@ -15,39 +32,69 @@
           'is-done': isDone(s.stage_id),
         }"
       >
-        <span class="dot" />
-        <span class="name">{{ s.stage_id }}</span>
+        <span class="dot" aria-hidden="true" />
+        <span class="name">{{ stageLabel(s.stage_id) }}</span>
       </li>
     </ol>
-    <p v-if="waitLabel" class="task-stage-bar__wait">{{ waitLabel }}</p>
-    <p v-if="evidenceText" class="task-stage-bar__evidence">已采集：{{ evidenceText }}</p>
-    <p v-if="businessArtifactText" class="task-stage-bar__artifacts">{{ businessArtifactText }}</p>
-    <p v-if="toolCallText" class="task-stage-bar__tools">调用：{{ toolCallText }}</p>
-    <p v-if="runtimeMeta" class="task-stage-bar__runtime">{{ runtimeMeta }}</p>
-    <p v-if="retryState" class="task-stage-bar__retry">重试：{{ retryStateLabel }}</p>
-    <p v-if="blockReason" class="task-stage-bar__block">{{ blockReason }}</p>
-    <p v-if="recoveryHint" class="task-stage-bar__recovery">恢复：{{ recoveryHint }}</p>
-    <ul v-if="blockerTags.length" class="task-stage-bar__codes">
-      <li
-        v-for="tag in blockerTags"
-        :key="`${tag.role}-${tag.code}-${tag.step || ''}`"
-        :class="{
-          'is-root': tag.role === 'root_cause',
-          'is-stop': tag.role === 'stop_condition',
-          'is-affected': tag.role === 'affected_acceptance',
-        }"
-      >
-        <span v-if="tag.role === 'root_cause'" class="role">主阻塞</span>
-        <span v-else-if="tag.role === 'stop_condition'" class="role">停止条件</span>
-        <span v-else-if="tag.role === 'affected_acceptance'" class="role">受影响验收</span>
-        {{ tag.code }}<template v-if="tag.step"> · {{ tag.step }}</template>
-      </li>
-    </ul>
+
+    <div v-if="frontendUrl" class="task-stage-bar__deliver">
+      <span class="deliver-label">前台地址</span>
+      <a
+        class="deliver-url"
+        :href="frontendUrl"
+        target="_blank"
+        rel="noopener noreferrer"
+        :title="frontendUrl"
+      >{{ shortUrl(frontendUrl) }}</a>
+    </div>
+
+    <p v-if="waitLabel && waitLabel !== statusLabel" class="task-stage-bar__wait">{{ waitLabel }}</p>
+    <p v-if="primaryEvidence" class="task-stage-bar__evidence">{{ primaryEvidence }}</p>
+
+    <div v-if="expanded && hasDetails" class="task-stage-bar__details">
+      <p v-if="evidenceText && evidenceText !== primaryEvidence" class="detail-line">
+        <span class="detail-k">证据</span>{{ evidenceText }}
+      </p>
+      <p v-if="businessArtifactText" class="detail-line">
+        <span class="detail-k">产物</span>{{ businessArtifactText }}
+      </p>
+      <p v-if="toolCallText" class="detail-line">
+        <span class="detail-k">调用</span>{{ toolCallText }}
+      </p>
+      <p v-if="runtimeMeta" class="detail-line detail-line--meta">
+        <span class="detail-k">运行</span>{{ runtimeMeta }}
+      </p>
+      <p v-if="retryState" class="detail-line">
+        <span class="detail-k">重试</span>{{ retryStateLabel }}
+      </p>
+      <p v-if="blockReason" class="detail-line detail-line--warn">
+        <span class="detail-k">原因</span>{{ blockReason }}
+      </p>
+      <p v-if="recoveryHint" class="detail-line detail-line--hint">
+        <span class="detail-k">恢复</span>{{ recoveryHint }}
+      </p>
+      <ul v-if="blockerTags.length" class="task-stage-bar__codes">
+        <li
+          v-for="tag in blockerTags"
+          :key="`${tag.role}-${tag.code}-${tag.step || ''}`"
+          :class="{
+            'is-root': tag.role === 'root_cause',
+            'is-stop': tag.role === 'stop_condition',
+            'is-affected': tag.role === 'affected_acceptance',
+          }"
+        >
+          <span v-if="tag.role === 'root_cause'" class="role">主阻塞</span>
+          <span v-else-if="tag.role === 'stop_condition'" class="role">停止条件</span>
+          <span v-else-if="tag.role === 'affected_acceptance'" class="role">受影响验收</span>
+          {{ tag.code }}<template v-if="tag.step"> · {{ tag.step }}</template>
+        </li>
+      </ul>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 import { isNoopCompletedTask } from '../utils/streamUiHelpers';
 
 export interface StageItem {
@@ -62,7 +109,6 @@ export interface EffectiveConfig {
   max_tool_actions?: number;
   used_tool_actions?: number;
   config_version?: number;
-  /** tool_prep = 工具准备/权限检查；business_exec = 业务执行 */
   progress_phase?: string;
   phase_label?: string;
   wait_kind?: string;
@@ -86,7 +132,22 @@ export interface EffectiveConfig {
   runtime_instance_id?: string;
   no_progress_threshold?: number;
   retry_state?: string;
+  business_artifacts?: Record<string, unknown>;
 }
+
+const STAGE_LABELS: Record<string, string> = {
+  fetch_conditions: '采集条件',
+  check_executable: '可执行检查',
+  verify_deliver: '核验交付',
+  deliver: '交付',
+  query_cases: '查询用例',
+  query_modules: '查询模块',
+  execute: '执行',
+  run_or_browser: '浏览器核验',
+  summarize: '汇总',
+  kb_rules: '知识规则',
+  tool_prep: '工具准备',
+};
 
 const props = defineProps<{
   taskStatus?: string;
@@ -96,6 +157,7 @@ const props = defineProps<{
   effectiveConfig?: EffectiveConfig | null;
 }>();
 
+const expanded = ref(false);
 const stages = computed(() => props.stagePlan || []);
 
 const visible = computed(
@@ -109,28 +171,55 @@ const visible = computed(
   )
 );
 
-const budgetLabel = computed(() => {
+function stageLabel(id?: string) {
+  const key = String(id || '').trim();
+  return STAGE_LABELS[key] || key || '—';
+}
+
+const currentStageLabel = computed(() =>
+  props.currentStage ? stageLabel(props.currentStage) : '',
+);
+
+const phaseChip = computed(() => {
+  const cfg = props.effectiveConfig;
+  if (!cfg) return '';
+  if (cfg.phase_label) return String(cfg.phase_label);
+  const done = Number(cfg.completed_business_steps ?? 0);
+  const used = Number(cfg.used_tool_actions ?? 0);
+  if (cfg.progress_phase === 'tool_prep' || (done <= 0 && used > 0)) {
+    return '工具准备';
+  }
+  if (cfg.progress_phase === 'business_exec' || done > 0) return '业务执行';
+  return '';
+});
+
+const bizChip = computed(() => {
   const cfg = props.effectiveConfig;
   if (!cfg) return '';
   const done = Number(cfg.completed_business_steps ?? 0);
   const exp = Number(cfg.expected_business_steps ?? 0);
+  if (!exp && done <= 0) return '';
+  return `业务 ${done}/${exp || '—'}`;
+});
+
+const toolChip = computed(() => {
+  const cfg = props.effectiveConfig;
+  if (!cfg) return '';
   const used = Number(cfg.used_tool_actions ?? 0);
   const maxA = Number(cfg.max_tool_actions ?? 0);
-  const modelUsed = Number((cfg as { used_model_calls?: number }).used_model_calls ?? 0);
-  const modelMax = Number((cfg as { max_model_calls?: number }).max_model_calls ?? 0);
-  if (!exp && !maxA && !modelMax) return '';
-  const phase =
-    cfg.phase_label ||
-    (cfg.progress_phase === 'tool_prep'
-      ? '工具准备/权限检查'
-      : done <= 0 && used > 0
-        ? '工具准备/权限检查'
-        : '');
-  const bits = [`业务检查点 ${done}/${exp || '—'}`];
-  if (maxA || used) bits.push(`工具调用 ${used}/${maxA || '—'}`);
-  if (modelMax || modelUsed) bits.push(`模型步骤 ${modelUsed}/${modelMax || '—'}`);
-  const core = bits.join(' · ');
-  return phase ? `${phase} · ${core}` : core;
+  if (!maxA && !used) return '';
+  return `工具 ${used}/${maxA || '—'}`;
+});
+
+const modelChip = computed(() => {
+  const cfg = props.effectiveConfig as
+    | (EffectiveConfig & { used_model_calls?: number; max_model_calls?: number })
+    | null;
+  if (!cfg) return '';
+  const used = Number(cfg.used_model_calls ?? 0);
+  const maxA = Number(cfg.max_model_calls ?? 0);
+  if (!maxA && !used) return '';
+  return `模型 ${used}/${maxA || '—'}`;
 });
 
 const statusClass = computed(() => {
@@ -152,7 +241,6 @@ const statusLabel = computed(() => {
   if (s === 'completed' || s === 'task_completed') return props.acceptance?.test_result === 'failed' ? '已交付 · 用例未通过' : '已完成';
   if ((s === 'blocked' || s === 'task_blocked') && wait) return wait;
   if (s === 'blocked' || s === 'task_blocked') return '未完全完成';
-  // 护栏已停但业务态尚未翻到 blocked：仍展示等待文案，避免假「执行中」
   if (
     wait
     && [
@@ -174,6 +262,8 @@ const statusLabel = computed(() => {
       'same_call_no_evidence',
       'no_progress_wall_clock',
       'orchestrator_advance_failed',
+      'lookup_unverified',
+      'lookup_verify_required',
     ].includes(waitKind)
   ) {
     return wait;
@@ -201,6 +291,18 @@ const evidenceText = computed(() => {
   return '';
 });
 
+/** 首屏只展示精简证据，完整原文进展开区 */
+const primaryEvidence = computed(() => {
+  const raw = evidenceText.value;
+  if (!raw) return '';
+  // 抽取检查点摘要优先
+  const ck = raw.match(/检查点证据[^；;]*/);
+  const shot = raw.match(/截图落盘确认[^；;]*/);
+  const bits = [ck?.[0], shot?.[0]].filter(Boolean) as string[];
+  if (bits.length) return bits.join(' · ');
+  return raw.length > 96 ? `${raw.slice(0, 96)}…` : raw;
+});
+
 const toolCallText = computed(() => {
   const fromCfg = props.effectiveConfig?.tool_call_summary;
   if (fromCfg && typeof fromCfg === 'object' && fromCfg.text) {
@@ -213,13 +315,33 @@ const toolCallText = computed(() => {
   return '';
 });
 
-const businessArtifactText = computed(() => {
+const businessArtifact = computed(() => {
   const raw = (props.effectiveConfig as { business_artifacts?: Record<string, unknown> } | null)
     ?.business_artifacts
     || (props.acceptance as { business_artifacts?: Record<string, unknown> } | null)
       ?.business_artifacts
     || null;
-  if (!raw || typeof raw !== 'object') return '';
+  return raw && typeof raw === 'object' ? raw : null;
+});
+
+const frontendUrl = computed(() => {
+  const url = String(businessArtifact.value?.frontend_url || '').trim();
+  return url.startsWith('http') ? url : '';
+});
+
+function shortUrl(url: string) {
+  try {
+    const u = new URL(url);
+    const path = u.pathname.length > 48 ? `${u.pathname.slice(0, 48)}…` : u.pathname;
+    return `${u.host}${path}`;
+  } catch {
+    return url.length > 72 ? `${url.slice(0, 72)}…` : url;
+  }
+}
+
+const businessArtifactText = computed(() => {
+  const raw = businessArtifact.value;
+  if (!raw) return '';
   const url = String(raw.frontend_url || '').trim();
   const key = String(raw.target_url_key || '').trim();
   const status = String(raw.status || '').trim();
@@ -233,7 +355,7 @@ const businessArtifactText = computed(() => {
   if (url) bits.push(`前台URL=${url}`);
   if (status) bits.push(`产物=${status}`);
   if (!bits.length) return '';
-  return `业务产物 ${bits.join(' · ')}（工具成功≠产物完成）`;
+  return `${bits.join(' · ')}（工具成功≠产物完成）`;
 });
 
 const runtimeMeta = computed(() => {
@@ -282,7 +404,6 @@ const blockerTags = computed(() => {
     const c = String(code || '').trim();
     const key = `${role}:${c}:${step}`;
     if (!c || seen.has(key)) return;
-    // 主阻塞码不要再以受影响验收重复出现
     if (role === 'affected_acceptance' && seen.has(`root_cause:${c}:`)) return;
     seen.add(key);
     tags.push({ code: c, role, step: step || undefined });
@@ -336,13 +457,25 @@ const blockerTags = computed(() => {
   return tags;
 });
 
+const hasDetails = computed(() =>
+  Boolean(
+    (evidenceText.value && evidenceText.value !== primaryEvidence.value)
+      || businessArtifactText.value
+      || toolCallText.value
+      || runtimeMeta.value
+      || retryState.value
+      || blockReason.value
+      || recoveryHint.value
+      || blockerTags.value.length,
+  ),
+);
+
 function isDone(stageId: string): boolean {
   const ids = stages.value.map((s) => s.stage_id);
   const cur = props.currentStage || '';
   const curIdx = ids.indexOf(cur);
   const idx = ids.indexOf(stageId);
   if (curIdx < 0 || idx < 0) return false;
-  // 仅 completed 且业务进度已满时才全亮；缺证据不得伪装全通过
   if (props.taskStatus === 'completed' || props.taskStatus === 'task_completed') {
     const cfg = props.effectiveConfig;
     const done = Number(cfg?.completed_business_steps ?? -1);
@@ -355,118 +488,264 @@ function isDone(stageId: string): boolean {
 
 <style scoped>
 .task-stage-bar {
-  margin: 0 16px 8px;
-  padding: 8px 12px;
-  border-radius: 8px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  background: linear-gradient(180deg, rgba(248, 250, 252, 0.95), rgba(241, 245, 249, 0.9));
-  font-size: 12px;
+  margin: 0 16px 10px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(15, 61, 56, 0.08);
+  background:
+    linear-gradient(145deg, rgba(255, 255, 255, 0.96), rgba(243, 248, 246, 0.92));
+  box-shadow: 0 8px 22px rgba(15, 61, 56, 0.04);
+  font-size: 12.5px;
   color: #334155;
 }
+
 .task-stage-bar.is-ok {
-  border-color: rgba(16, 185, 129, 0.35);
-  background: rgba(236, 253, 245, 0.9);
+  border-color: rgba(16, 185, 129, 0.32);
+  background: linear-gradient(145deg, rgba(236, 253, 245, 0.98), rgba(209, 250, 229, 0.45));
 }
+
 .task-stage-bar.is-blocked {
   border-color: rgba(245, 158, 11, 0.4);
-  background: rgba(255, 251, 235, 0.95);
+  background: linear-gradient(145deg, rgba(255, 251, 235, 0.98), rgba(254, 243, 199, 0.5));
 }
+
 .task-stage-bar.is-cancel {
-  border-color: rgba(148, 163, 184, 0.5);
+  border-color: rgba(148, 163, 184, 0.45);
 }
+
+.task-stage-bar.is-running .task-stage-bar__pulse {
+  background: #0f766e;
+  box-shadow: 0 0 0 0 rgba(15, 118, 110, 0.45);
+  animation: pulse-dot 1.4s ease-out infinite;
+}
+
+.task-stage-bar.is-ok .task-stage-bar__pulse {
+  background: #10b981;
+}
+
+.task-stage-bar.is-blocked .task-stage-bar__pulse {
+  background: #f59e0b;
+}
+
+@keyframes pulse-dot {
+  0% { box-shadow: 0 0 0 0 rgba(15, 118, 110, 0.4); }
+  70% { box-shadow: 0 0 0 8px rgba(15, 118, 110, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(15, 118, 110, 0); }
+}
+
 .task-stage-bar__head {
   display: flex;
   align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.task-stage-bar__status {
+  display: inline-flex;
+  align-items: center;
   gap: 8px;
-  margin-bottom: 6px;
 }
+
+.task-stage-bar__pulse {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #94a3b8;
+  flex-shrink: 0;
+}
+
 .task-stage-bar__label {
+  font-weight: 700;
+  font-size: 13px;
+  color: #0f3d38;
+  letter-spacing: 0.01em;
+}
+
+.task-stage-bar__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(15, 61, 56, 0.06);
+  color: #4a635c;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.chip--biz {
+  background: rgba(15, 118, 110, 0.12);
+  color: #0b5f59;
   font-weight: 600;
-  letter-spacing: 0.02em;
 }
-.task-stage-bar__current {
-  color: #64748b;
+
+.chip--stage {
+  background: rgba(37, 99, 235, 0.1);
+  color: #1d4ed8;
 }
-.task-stage-bar__budget {
+
+.task-stage-bar__toggle {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: #0f766e;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 6px;
   margin-left: auto;
-  color: #64748b;
-  font-variant-numeric: tabular-nums;
 }
-.task-stage-bar__wait {
-  margin: 0 0 4px;
-  color: #b45309;
-  font-weight: 600;
+
+.task-stage-bar__toggle:hover {
+  background: rgba(15, 118, 110, 0.08);
 }
-.task-stage-bar__evidence {
-  margin: 0 0 4px;
-  color: #334155;
-  line-height: 1.4;
-}
-.task-stage-bar__tools {
-  margin: 0 0 4px;
-  color: #475569;
-  line-height: 1.4;
-}
-.task-stage-bar__runtime {
-  margin: 0 0 4px;
-  color: #64748b;
-  font-variant-numeric: tabular-nums;
-}
-.task-stage-bar__retry {
-  margin: 0 0 4px;
-  color: #9a3412;
-}
-.task-stage-bar__recovery {
-  margin: 0 0 4px;
-  color: #92400e;
-}
+
 .task-stage-bar__list {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px 12px;
+  gap: 8px 14px;
   list-style: none;
-  margin: 0;
+  margin: 0 0 8px;
   padding: 0;
 }
+
 .task-stage-bar__item {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   color: #94a3b8;
 }
+
 .task-stage-bar__item .dot {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: #cbd5e1;
 }
+
 .task-stage-bar__item.is-current {
   color: #0f172a;
   font-weight: 600;
 }
+
 .task-stage-bar__item.is-current .dot {
-  background: #2563eb;
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18);
+  background: #0f766e;
+  box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.18);
 }
+
 .task-stage-bar__item.is-done {
   color: #059669;
 }
+
 .task-stage-bar__item.is-done .dot {
   background: #10b981;
 }
-.task-stage-bar__block {
-  margin: 6px 0 0;
+
+.task-stage-bar__deliver {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(15, 118, 110, 0.06);
+  border: 1px solid rgba(15, 118, 110, 0.1);
+  min-width: 0;
+}
+
+.deliver-label {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: #0b5f59;
+  letter-spacing: 0.04em;
+}
+
+.deliver-url {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #0f766e;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.deliver-url:hover {
+  text-decoration: underline;
+}
+
+.task-stage-bar__wait {
+  margin: 0 0 6px;
   color: #b45309;
+  font-weight: 600;
   line-height: 1.4;
 }
+
+.task-stage-bar__evidence {
+  margin: 0;
+  color: #475569;
+  line-height: 1.45;
+}
+
+.task-stage-bar__details {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed rgba(15, 61, 56, 0.12);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.detail-line {
+  margin: 0;
+  line-height: 1.45;
+  color: #475569;
+  word-break: break-word;
+}
+
+.detail-line--meta {
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+}
+
+.detail-line--warn {
+  color: #b45309;
+}
+
+.detail-line--hint {
+  color: #92400e;
+}
+
+.detail-k {
+  display: inline-block;
+  min-width: 2.5em;
+  margin-right: 6px;
+  font-weight: 700;
+  color: #0f3d38;
+  font-size: 11px;
+}
+
 .task-stage-bar__codes {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   list-style: none;
-  margin: 6px 0 0;
+  margin: 2px 0 0;
   padding: 0;
 }
+
 .task-stage-bar__codes li {
   font-size: 11px;
   padding: 2px 6px;
@@ -474,18 +753,22 @@ function isDone(stageId: string): boolean {
   background: rgba(245, 158, 11, 0.15);
   color: #92400e;
 }
+
 .task-stage-bar__codes li.is-root {
   background: rgba(37, 99, 235, 0.12);
   color: #1d4ed8;
 }
+
 .task-stage-bar__codes li.is-stop {
   background: rgba(245, 158, 11, 0.18);
   color: #b45309;
 }
+
 .task-stage-bar__codes li.is-affected {
   background: rgba(100, 116, 139, 0.12);
   color: #475569;
 }
+
 .task-stage-bar__codes .role {
   margin-right: 4px;
   font-weight: 600;
