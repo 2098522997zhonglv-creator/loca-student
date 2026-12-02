@@ -549,6 +549,9 @@ def evidence_progress_signature(facts: Optional[Dict[str, Any]]) -> str:
         "last_page_title": disc.get("last_page_title") or "",
         "last_page_rows": disc.get("last_page_rows"),
         "page_obs_n": len(list(disc.get("page_observations") or [])),
+        # 查前站：销售站 -web 主机入账算证据进展，避免重复 KB 被当成 0 进展
+        "storefront_web_hosts": list(disc.get("storefront_web_hosts") or [])[:20],
+        "lookup_kb_search_count": int(facts.get("lookup_kb_search_count") or 0),
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
@@ -738,17 +741,20 @@ def _facts(task) -> Dict[str, Any]:
 
 
 def effective_tools_without_business_progress(task) -> int:
-    """无业务进展时的工具消耗：facts 计数与 budget.used 取较大值。
+    """无业务进展时的非准备类工具消耗。
 
-    旧会话可能没有 tools_since 埋点，仍可用 used_tool_actions 触发阻塞。
+    优先用 tools_since_business_progress（已排除 tool_prep）；
+    兜底用 used_tool_actions 减去已登记 prep，避免把读说明/扩权算进无进展。
     """
     facts = _facts(task)
     tools_since = int(facts.get("tools_since_business_progress") or 0)
     budget = dict(getattr(task, "budget", None) or {})
     biz_done = int(budget.get("completed_business_steps") or 0)
     used = int(budget.get("used_tool_actions") or 0)
+    prep = int(facts.get("prep_tool_calls") or 0)
+    used_non_prep = max(0, used - prep)
     if biz_done <= 0:
-        return max(tools_since, used)
+        return max(tools_since, used_non_prep)
     return tools_since
 
 
@@ -760,6 +766,7 @@ def _save_facts(task, facts: Dict[str, Any]) -> None:
 
     task.facts = facts
     last_exc: Optional[BaseException] = None
+    manager = getattr(type(task), "objects", None)
     for attempt in range(6):
         try:
             if getattr(connection, "needs_rollback", False):
@@ -767,9 +774,13 @@ def _save_facts(task, facts: Dict[str, Any]) -> None:
                     transaction.rollback()
                 except Exception:
                     close_old_connections()
-            type(task).objects.filter(pk=task.pk).update(
-                facts=facts, updated_at=timezone.now()
-            )
+            if manager is not None and hasattr(manager, "filter"):
+                manager.filter(pk=task.pk).update(
+                    facts=facts, updated_at=timezone.now()
+                )
+            elif hasattr(task, "save"):
+                # 测试替身 / 非 ORM 任务：直接 save
+                task.save(update_fields=["facts"])
             return
         except OperationalError as exc:
             last_exc = exc
@@ -1268,13 +1279,43 @@ def note_tool_outcome(
     return {"ok": True, "tools_since_business_progress": tools_since, "fingerprint": fp}
 
 
+def _is_timeout_reconcile_read(command: str = "") -> bool:
+    """超时后仅允许这些只读核对；page.goto / inspect_form 导航不算核对完成。"""
+    blob = (command or "").lower()
+    markers = (
+        "page_info",
+        "page.url",
+        "page.title",
+        "screenshot",
+        "current_url",
+        "wait_for_load",
+        "content()",
+        "title()",
+        "console.log('final_url'",
+        'console.log("final_url"',
+        "console.log(`final_url",
+        "final_url:",
+        "http_status",
+    )
+    if any(m in blob for m in markers):
+        # 含 goto/fill/click 的「顺带 title」仍不算纯核对
+        if re.search(
+            r"(?i)page\.goto\s*\(|location\.href\s*=|fill\s*\(|click\s*\(|"
+            r"inspect_form|run_form_test|add_to_cart",
+            blob,
+        ):
+            return False
+        return True
+    return False
+
+
 def preflight_side_effect_after_timeout(
     task,
     *,
     skill_name: str = "",
     command: str = "",
 ) -> Dict[str, Any]:
-    """执行前：若有未核超时，禁止重做可能副作用的动作。"""
+    """执行前：若有未核超时，禁止除只读核对外的任何浏览器/脚本动作（含 page.goto）。"""
     if task is None:
         return {"ok": True}
     facts = _facts(task)
@@ -1282,10 +1323,7 @@ def preflight_side_effect_after_timeout(
     if not isinstance(pending, dict) or not pending:
         return {"ok": True}
 
-    from orchestrator_integration.resume_execution import is_side_effect_command
-
-    if not is_side_effect_command(skill_name or "", command or ""):
-        # 只读核对（page_info 等）放行，并可清 pending 由调用方在成功后处理
+    if _is_timeout_reconcile_read(command or ""):
         return {
             "ok": True,
             "reconcile_read_allowed": True,
@@ -1303,11 +1341,16 @@ def preflight_side_effect_after_timeout(
         "message": (
             "上一轮浏览器/工具调用已超时，结果未知"
             + ("（可能已产生页面副作用）" if side_unknown else "")
-            + "；核对当前页面/登录态/表单状态前，禁止重复填写、点击登录或提交。"
+            + "；请先用持久会话只读核对 page.url / title / 截图，"
+            "确认状态后再决定是否重试；禁止直接 page.goto / inspect_form / 填写提交。"
             + (f" {hint}" if hint else "")
         ),
         "recovery": hint
-        or "用持久会话只读检查页面状态；确认失败后再有界重试。",
+        or (
+            "用持久会话执行：console.log(await page.url()); "
+            "console.log(await page.title()); 或 screenshot；"
+            "确认失败后再单次有界重试。"
+        ),
         "pending": pending,
         "result_status": "unknown",
     }
@@ -1317,17 +1360,7 @@ def clear_timeout_reconcile_if_inspect(task, *, command: str = "") -> None:
     """只读核对命令成功后可清除 pending（由调用方在 succeeded 时调用）。"""
     if task is None:
         return
-    blob = (command or "").lower()
-    inspect_markers = (
-        "page_info",
-        "page.url",
-        "screenshot",
-        "current_url",
-        "wait_for_load",
-        "content()",
-        "title()",
-    )
-    if not any(m in blob for m in inspect_markers):
+    if not _is_timeout_reconcile_read(command or ""):
         return
     facts = _facts(task)
     if facts.pop("pending_timeout_reconcile", None) is not None:

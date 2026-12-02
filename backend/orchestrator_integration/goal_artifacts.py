@@ -188,6 +188,18 @@ def merge_kb_storefront_into_facts(
             urls.append(u)
     disc["urls"] = urls[-40:]
     out["discovery_evidence"] = disc
+    # 结构化候选：有 url_key 时直接拼一个有依据的前台 URL，供后续单次验证
+    try:
+        cand = propose_storefront_candidate(
+            str(out.get("goal") or ""), out
+        )
+        if cand:
+            disc["proposed_storefront_url"] = cand
+            out["discovery_evidence"] = disc
+            if not str(out.get("proposed_storefront_url") or "").strip():
+                out["proposed_storefront_url"] = cand
+    except Exception:
+        pass
     prev = str(out.get("kb_context") or "")
     host_line = " ".join(hosts)
     if host_line not in prev:

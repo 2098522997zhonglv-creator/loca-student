@@ -1800,12 +1800,19 @@ def advance_task_stage(
                         _conn2.ensure_connection()
                     except Exception:
                         pass
-                    # 刷新 task 实例，避免挂着已关闭连接上的缓存状态
+                    # 用 pk 重绑 task，避免挂着已关闭连接上的脏实例
                     try:
-                        task.refresh_from_db()
+                        pk = getattr(task, "pk", None)
+                        if pk is not None:
+                            task = AgentTask.objects.get(pk=pk)
+                        else:
+                            task.refresh_from_db()
                     except Exception:
                         try:
                             close_old_connections()
+                            from django.db import connection as _conn3
+
+                            _conn3.ensure_connection()
                             task.refresh_from_db()
                         except Exception:
                             pass
@@ -1827,13 +1834,18 @@ def advance_task_stage(
             _msg = str(last_err)[:500] if last_err else "unknown"
             _closed = "closed database" in _msg.lower()
             log_failure_detail(
-                kind="orchestrator_advance_failed",
+                kind=(
+                    "orchestrator_advance_deferred"
+                    if _closed
+                    else "orchestrator_advance_failed"
+                ),
                 tool="advance_task_stage",
                 task_id=str(getattr(task, "public_task_id", "") or ""),
                 stage=str(getattr(task, "current_stage", "") or ""),
                 reasons=[_msg],
                 recovery=(
-                    "请求被 Daphne 中断导致 DB 连接关闭：请重新发送同一任务或「继续」；"
+                    "请求被 Daphne 中断导致 DB 连接关闭：阶段未写入；"
+                    "下一轮工具结果或「继续」会用新连接重试推进，"
                     "勿在未恢复前宣称阶段已推进。"
                     if _closed
                     else (
@@ -1847,12 +1859,20 @@ def advance_task_stage(
             )
         except Exception:
             pass
+        _msg_l = str(last_err or "").lower()
+        _closed_final = "closed database" in _msg_l
+        # closed-db：可恢复，不建议立刻 unique halt（浏览器工具可能仍在跑）
         return {
             "advanced": False,
             "current_stage": str(getattr(task, "current_stage", "") or ""),
-            "reason": "orchestrator_advance_failed",
+            "reason": (
+                "orchestrator_advance_deferred"
+                if _closed_final
+                else "orchestrator_advance_failed"
+            ),
             "error": str(last_err)[:500] if last_err else "",
-            "halt_recommended": True,
+            "halt_recommended": not _closed_final,
+            "retryable": _closed_final,
         }
 
     stages_raw = list(task.stage_plan or [])

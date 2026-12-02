@@ -86,10 +86,20 @@ class ExecutionLoopControlAcceptance(TestCase):
             skill_name="playwright-skill",
             command="node run.js click submit",
         )
+        blocked_goto = preflight_side_effect_after_timeout(
+            task,
+            skill_name="playwright-skill",
+            command="await page.goto('https://foreverygift-x-web.local.bomiv.com/k')",
+        )
         allowed_read = preflight_side_effect_after_timeout(
             task,
             skill_name="playwright-skill",
             command="node run.js page_info",
+        )
+        allowed_title = preflight_side_effect_after_timeout(
+            task,
+            skill_name="playwright-skill",
+            command="console.log(await page.url()); console.log(await page.title());",
         )
         self._record(
             "ELC-V1-timeout-reconcile",
@@ -97,10 +107,13 @@ class ExecutionLoopControlAcceptance(TestCase):
             and plan.get("allow_replay") is False
             and "持久会话" in (plan.get("hint") or "")
             and blocked.get("block_execute") is True
+            and blocked_goto.get("block_execute") is True
             and allowed_read.get("ok") is True
+            and allowed_title.get("ok") is True
             and bool((task.facts or {}).get("pending_timeout_reconcile")),
             f"plan_reconcile={plan.get('must_reconcile')} "
             f"block_side={blocked.get('block_execute')} "
+            f"block_goto={blocked_goto.get('block_execute')} "
             f"read_ok={allowed_read.get('ok')}",
         )
 
@@ -214,10 +227,18 @@ class ExecutionLoopControlAcceptance(TestCase):
         )
         task.refresh_from_db()
         reused = try_reuse_readonly_inspect(task, plan)
+        # 同阶段空转可由 same_stage 阈值或同调用无证据看门狗终止（均禁止继续烧）
+        stalled = last.get("blocker_code") in {
+            "no_business_progress_threshold",
+            "no_evidence_progress",
+        } and last.get("wait_kind") in {
+            "same_stage_no_progress",
+            "same_call_no_evidence",
+            "no_progress_wall_clock",
+        }
         self._record(
             "ELC-V5-same-stage-inspect-reuse",
-            last.get("blocker_code") == "no_business_progress_threshold"
-            and last.get("wait_kind") == "same_stage_no_progress"
+            stalled
             and task.status == "blocked"
             and bool(facts.get("halt_agent_loop"))
             and isinstance(reused, dict)

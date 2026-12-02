@@ -3779,6 +3779,7 @@ class AgentLoopStreamAPIView(View):
                     )
                 _progress_t0 = time.monotonic()
                 _step_t0 = _progress_t0
+                _step_done_for = 0  # 同一 step 只发一次权威 step_done
                 _progress_task_id = (
                     getattr(runtime_task, "public_task_id", "")
                     if runtime_task is not None
@@ -3793,6 +3794,48 @@ class AgentLoopStreamAPIView(View):
                     if runtime_task is not None
                     else ""
                 )
+                try:
+                    from django.conf import settings as _prog_settings
+
+                    _progress_git = str(
+                        getattr(_prog_settings, "RUNTIME_GIT_HEAD", "") or ""
+                    )
+                    _progress_rt = str(
+                        getattr(_prog_settings, "RUNTIME_INSTANCE_ID", "") or ""
+                    )
+                except Exception:
+                    _progress_git = ""
+                    _progress_rt = ""
+                # 任务卡记录执行实例，便于跨重启对照
+                if runtime_task is not None:
+                    try:
+
+                        def _stamp_runner():
+                            runtime_task.refresh_from_db(fields=["facts"])
+                            fx = dict(runtime_task.facts or {})
+                            prev_rt = str(fx.get("runner_instance_id") or "")
+                            fx["runner_instance_id"] = _progress_rt
+                            fx["runner_git"] = _progress_git
+                            if prev_rt and prev_rt != _progress_rt:
+                                fx["runner_instance_switched"] = {
+                                    "from": prev_rt,
+                                    "to": _progress_rt,
+                                    "git": _progress_git,
+                                }
+                                logger.warning(
+                                    "TASK_PROGRESS phase=runner_switch "
+                                    "task=%s from=%s to=%s git=%s",
+                                    _progress_task_id,
+                                    prev_rt,
+                                    _progress_rt,
+                                    _progress_git,
+                                )
+                            runtime_task.facts = fx
+                            runtime_task.save(update_fields=["facts"])
+
+                        await sync_to_async(_stamp_runner)()
+                    except Exception as _stamp_err:
+                        logger.debug("runner stamp skipped: %s", _stamp_err)
                 logger.info(
                     "AgentLoopStreamAPI: starting astream thread=%s tools=%s",
                     _invoke_thread_id,
@@ -3800,11 +3843,13 @@ class AgentLoopStreamAPIView(View):
                 )
                 logger.info(
                     "TASK_PROGRESS phase=astream_start task=%s stage=%s "
-                    "session=%s tools=%s",
+                    "session=%s tools=%s git=%s runtime=%s",
                     _progress_task_id,
                     _progress_stage,
                     session_id,
                     len(tools),
+                    _progress_git,
+                    _progress_rt,
                 )
 
                 # 14. 步骤跟踪状态
@@ -4095,12 +4140,14 @@ class AgentLoopStreamAPIView(View):
                                                 logger.info(
                                                     "TASK_PROGRESS phase=step_start "
                                                     "task=%s stage=%s step=%s tools=%s "
-                                                    "wall_s=%.1f",
+                                                    "wall_s=%.1f git=%s runtime=%s",
                                                     _progress_task_id,
                                                     _progress_stage,
                                                     step_count,
                                                     tool_names_in_step,
                                                     time.monotonic() - _progress_t0,
+                                                    _progress_git,
+                                                    _progress_rt,
                                                 )
 
                                     elif node_name == "tools" and isinstance(
@@ -4133,6 +4180,10 @@ class AgentLoopStreamAPIView(View):
                                                         )
 
                                                         def _absorb_kb_tool():
+                                                            from orchestrator_integration.execution_loop_control import (
+                                                                evidence_progress_signature,
+                                                            )
+
                                                             t = agent_runtime.task
                                                             t.refresh_from_db(
                                                                 fields=["facts"]
@@ -4141,11 +4192,7 @@ class AgentLoopStreamAPIView(View):
                                                                 dict(t.facts or {}),
                                                                 str(content)[:6000],
                                                             )
-                                                            t.facts = fx
-                                                            t.save(
-                                                                update_fields=["facts"]
-                                                            )
-                                                            return len(
+                                                            hosts = (
                                                                 (
                                                                     fx.get(
                                                                         "discovery_evidence"
@@ -4156,6 +4203,35 @@ class AgentLoopStreamAPIView(View):
                                                                 )
                                                                 or []
                                                             )
+                                                            # -web 入账 → 证据签名推进，清零无证据进展计数
+                                                            if hosts:
+                                                                sig = evidence_progress_signature(
+                                                                    fx
+                                                                )
+                                                                if sig != str(
+                                                                    fx.get(
+                                                                        "last_evidence_signature"
+                                                                    )
+                                                                    or ""
+                                                                ):
+                                                                    fx[
+                                                                        "last_evidence_signature"
+                                                                    ] = sig
+                                                                    from django.utils import (
+                                                                        timezone as _tz,
+                                                                    )
+
+                                                                    fx[
+                                                                        "last_evidence_progress_at"
+                                                                    ] = _tz.now().isoformat()
+                                                                    fx[
+                                                                        "tools_since_evidence_progress"
+                                                                    ] = 0
+                                                            t.facts = fx
+                                                            t.save(
+                                                                update_fields=["facts"]
+                                                            )
+                                                            return len(hosts)
 
                                                         _host_n = await sync_to_async(
                                                             _absorb_kb_tool
@@ -4295,11 +4371,12 @@ class AgentLoopStreamAPIView(View):
                                                 if agent_runtime and agent_runtime.task is not None:
                                                     from orchestrator_integration.runtime_progress import progress_event
                                                     yield create_sse_data(await sync_to_async(progress_event)(agent_runtime.task.pk))
-                                        # 步骤完成
-                                        if step_count > 0:
+                                        # 步骤完成：同一 step 只落一次权威耗时（tools 节点可能重复推送）
+                                        if step_count > 0 and step_count != _step_done_for:
                                             _step_ms = (
                                                 time.monotonic() - _step_t0
                                             ) * 1000.0
+                                            _step_done_for = step_count
                                             _tool_names_done = [
                                                 tc.get("name", "unknown")
                                                 if isinstance(tc, dict)
@@ -4325,13 +4402,16 @@ class AgentLoopStreamAPIView(View):
                                             logger.info(
                                                 "TASK_PROGRESS phase=step_done "
                                                 "task=%s stage=%s step=%s tools=%s "
-                                                "step_ms=%.0f wall_s=%.1f",
+                                                "step_ms=%.0f wall_s=%.1f "
+                                                "git=%s runtime=%s",
                                                 _progress_task_id,
                                                 _progress_stage,
                                                 step_count,
                                                 _tool_names_done,
                                                 _step_ms,
                                                 time.monotonic() - _progress_t0,
+                                                _progress_git,
+                                                _progress_rt,
                                             )
                                             yield create_sse_data(
                                                 {
@@ -4340,7 +4420,20 @@ class AgentLoopStreamAPIView(View):
                                                     "step_ms": int(_step_ms),
                                                     "tools": _tool_names_done,
                                                     "stage": _progress_stage,
+                                                    "git": _progress_git,
+                                                    "runtime": _progress_rt,
                                                 }
+                                            )
+                                        elif step_count > 0 and step_count == _step_done_for:
+                                            logger.info(
+                                                "TASK_PROGRESS phase=step_done_dup_skipped "
+                                                "task=%s step=%s wall_s=%.1f "
+                                                "git=%s runtime=%s",
+                                                _progress_task_id,
+                                                step_count,
+                                                time.monotonic() - _progress_t0,
+                                                _progress_git,
+                                                _progress_rt,
                                             )
                                         # 授权/无进展唯一阻塞：立即停 astream，禁止再烧模型轮次
                                         try:
