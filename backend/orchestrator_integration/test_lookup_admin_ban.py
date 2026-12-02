@@ -222,6 +222,88 @@ class LookupAdminBanTests(SimpleTestCase):
         self.assertFalse(out.get("ok"), out)
         self.assertEqual(out.get("blocker_code"), "lookup_mapping_required")
 
+    def test_preflight_blocks_sites_for_loop_and_recovers_first_site(self):
+        from orchestrator_integration.execution_loop_control import (
+            preflight_stage_capabilities,
+        )
+        from orchestrator_integration.goal_artifacts import (
+            propose_storefront_candidate,
+        )
+
+        key = (
+            "Personalized-Oil-Painting-Style-Photo-Rechargeable-Dimmable-"
+            "Touch-Control-LED-Night-Light-with-Name-and-Year-Engagement-"
+            "Wedding-Gift-for-Couple"
+        )
+        cmd = (
+            f"const key = '{key}';\n"
+            "const branch = 'test-svg-cut-1110';\n"
+            "const sites = ['foreverygift', 'doldols', 'insgifts', "
+            "'getnamenecklace', 'bycute'];\n"
+            "for (const s of sites) {\n"
+            "  const url = `https://${s}-${branch}-web.local.bomiv.com/${key}`;\n"
+            "  await page.goto(url, { waitUntil: 'domcontentloaded' });\n"
+            "}\n"
+        )
+
+        class T:
+            pk = 5
+            goal = self._goal()
+            current_stage = "check_executable"
+            auth_scope = {"readonly_verify": True, "allow_actions": ["navigate"]}
+            facts = {"goal": self._goal(), "readonly_verify": True}
+
+        out = preflight_stage_capabilities(
+            T(),
+            stage_id="check_executable",
+            skill_name="playwright-skill",
+            command=cmd,
+        )
+        self.assertFalse(out.get("ok"), out)
+        self.assertEqual(out.get("blocker_code"), "lookup_mapping_required")
+        recovery = str(out.get("recovery") or "")
+        self.assertIn("foreverygift-test-svg-cut-1110-web.local.bomiv.com", recovery)
+        self.assertNotIn("test1-web", recovery)
+        cand = propose_storefront_candidate(
+            self._goal(), {"goal": self._goal()}, command=cmd
+        )
+        self.assertIn("foreverygift-test-svg-cut-1110-web.local.bomiv.com/", cand)
+
+    def test_preflight_allows_single_site_template_goto(self):
+        from orchestrator_integration.execution_loop_control import (
+            preflight_stage_capabilities,
+        )
+
+        key = (
+            "Personalized-Oil-Painting-Style-Photo-Rechargeable-Dimmable-"
+            "Touch-Control-LED-Night-Light-with-Name-and-Year-Engagement-"
+            "Wedding-Gift-for-Couple"
+        )
+        cmd = (
+            f"const key = '{key}';\n"
+            "const branch = 'test-svg-cut-1110';\n"
+            "const sites = ['foreverygift'];\n"
+            "const s = sites[0];\n"
+            "const url = `https://${s}-${branch}-web.local.bomiv.com/${key}`;\n"
+            "await page.goto(url, { waitUntil: 'domcontentloaded' });\n"
+            "console.log('FINAL_URL:', page.url());\n"
+        )
+
+        class T:
+            pk = 6
+            goal = self._goal()
+            current_stage = "check_executable"
+            auth_scope = {"readonly_verify": True, "allow_actions": ["navigate"]}
+            facts = {"goal": self._goal(), "readonly_verify": True}
+
+        out = preflight_stage_capabilities(
+            T(),
+            stage_id="check_executable",
+            skill_name="playwright-skill",
+            command=cmd,
+        )
+        self.assertTrue(out.get("ok"), out)
+
     def test_shortest_path_bans_admin(self):
         from orchestrator_integration.goal_artifacts import shortest_path_hint_for_goal
 
