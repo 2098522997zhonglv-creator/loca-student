@@ -5726,46 +5726,64 @@ class AgentLoopStreamAPIView(View):
                                         factual_blocked_reply_from_task,
                                     )
 
-                                    final_response_corrected = True
-                                    final_ai_text = factual_blocked_reply_from_task(
-                                        _closure_task
+                                    _reply_facts = dict(
+                                        getattr(_closure_task, "facts", None) or {}
                                     )
-                                    await _persist_corrected_final_message(
-                                        agent,
-                                        invoke_config,
-                                        original_final_ai_text,
-                                        final_ai_text,
-                                        "AgentLoopStreamAPI",
+                                    _reply_acc = (
+                                        acceptance if isinstance(acceptance, dict) else {}
                                     )
-                                    yield create_sse_data(
-                                        {
-                                            "type": "final_answer",
-                                            "content": final_ai_text,
-                                            "response_locale": (
-                                                _response_locale
-                                                if "_response_locale" in locals()
-                                                else "zh-CN"
-                                            ),
-                                            "message_kind": "final",
-                                        }
-                                    )
-                                    logger.warning(
-                                        "AgentLoopStreamAPI: forced factual block reply "
-                                        "session=%s code=%s",
-                                        session_id,
+                                    _reply_code = (
                                         (
-                                            (
-                                                getattr(_closure_task, "facts", None)
-                                                or {}
-                                            ).get("unique_blocker")
-                                            or {}
+                                            _reply_facts.get("unique_blocker") or {}
                                         ).get("blocker_code")
-                                        or (
-                                            acceptance.get("unique_blocker_code")
-                                            if isinstance(acceptance, dict)
-                                            else ""
-                                        ),
+                                        or _reply_acc.get("unique_blocker_code")
+                                        or _reply_acc.get("root_cause")
+                                        or _reply_acc.get("primary_blocker")
+                                        or ""
                                     )
+                                    if (
+                                        not _reply_code
+                                        and str(
+                                            _reply_facts.get("business_check_status")
+                                            or ""
+                                        )
+                                        == "passed"
+                                    ):
+                                        logger.warning(
+                                            "AgentLoopStreamAPI: skip nameless block "
+                                            "reply session=%s business_check=passed",
+                                            session_id,
+                                        )
+                                    else:
+                                        final_response_corrected = True
+                                        final_ai_text = factual_blocked_reply_from_task(
+                                            _closure_task
+                                        )
+                                        await _persist_corrected_final_message(
+                                            agent,
+                                            invoke_config,
+                                            original_final_ai_text,
+                                            final_ai_text,
+                                            "AgentLoopStreamAPI",
+                                        )
+                                        yield create_sse_data(
+                                            {
+                                                "type": "final_answer",
+                                                "content": final_ai_text,
+                                                "response_locale": (
+                                                    _response_locale
+                                                    if "_response_locale" in locals()
+                                                    else "zh-CN"
+                                                ),
+                                                "message_kind": "final",
+                                            }
+                                        )
+                                        logger.warning(
+                                            "AgentLoopStreamAPI: forced factual block reply "
+                                            "session=%s code=%s",
+                                            session_id,
+                                            _reply_code or "blocked_without_code",
+                                        )
                                 except Exception as _fact_err:
                                     logger.warning(
                                         "AgentLoopStreamAPI: factual block reply failed: %s",

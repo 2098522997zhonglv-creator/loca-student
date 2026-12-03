@@ -683,6 +683,15 @@ def _finish_call_record(task_id, call_id, name, args, result, duration_ms, outsi
     if loop_guard_blocked:
         task.status = "blocked"
         task.error_message = "no_progress_loop: repeated SCREENSHOT_DIR probe"
+        facts["halt_agent_loop"] = True
+        facts["halt_agent_loop_reason"] = "no_progress_loop"
+        facts["unique_blocker"] = {
+            "blocker_code": "no_progress_loop",
+            "role": "root_cause",
+            "reasons": ["重复探测截图目录，没有新的业务证据"],
+            "recovery": "停止重复截图探测，改做当前检查点要求的页面操作后再「继续」。",
+        }
+        task.facts = facts
     task.save(
         update_fields=[
             "facts",

@@ -463,13 +463,31 @@ async function getPageStructure(page) {
       value: el.type === 'password' ? '***' : (clip(el.value, 40) || null)
     }));
 
-    const buttons = Array.from(document.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]'))
-      .slice(0, 12)
-      .map(el => ({
-      text: clip(el.innerText || el.value, 40) || null,
-      type: el.type || null,
-      selector: getSelector(el)
-    }));
+    const buttonNodes = Array.from(document.querySelectorAll(
+      'button, input[type="submit"], input[type="button"], [role="button"], .el-button'
+    ));
+    const iconNodes = Array.from(document.querySelectorAll(
+      'i[title], i[aria-label], svg[aria-label], [class*="el-icon"][title], [class*="el-icon"][aria-label]'
+    ));
+    const seen = new Set();
+    const buttons = [];
+    for (const el of buttonNodes.concat(iconNodes)) {
+      if (seen.has(el) || buttons.length >= 18) continue;
+      seen.add(el);
+      const title = clip(el.getAttribute('title') || el.getAttribute('aria-label'), 40);
+      const text = clip(el.innerText || el.value, 40);
+      const cls = clip(typeof el.className === 'string' ? el.className : '', 80);
+      const icon = /delete|remove|edit|plus|add|close|删除|编辑|添加|新增/.test(`${cls} ${title}`)
+        ? (title || cls)
+        : '';
+      if (!text && !title && !icon) continue;
+      buttons.push({
+        text: text || title || icon,
+        title: title || null,
+        type: el.type || el.tagName.toLowerCase(),
+        selector: getSelector(el),
+      });
+    }
 
     const links = Array.from(document.querySelectorAll('a[href]')).slice(0, 8).map(el => ({
       text: clip(el.innerText, 40) || null,
@@ -522,7 +540,9 @@ async function describePageForAI(page) {
   if (structure.buttons.length > 0) {
     desc += `### Buttons (${structure.buttons.length})\n`;
     structure.buttons.forEach(b => {
-      desc += `- "${b.text || 'no text'}": selector="${b.selector}"\n`;
+      desc += `- "${b.text || 'no text'}": selector="${b.selector}"`;
+      if (b.title && b.title !== b.text) desc += ` title="${b.title}"`;
+      desc += '\n';
     });
     desc += '\n';
   }
@@ -534,10 +554,46 @@ async function describePageForAI(page) {
     });
   }
 
-  if (desc.length > 2200) {
-    desc = desc.slice(0, 2200) + `\n…[页面描述已截断，原长 ${desc.length} 字符]`;
+  if (desc.length > 2800) {
+    desc = desc.slice(0, 2800) + `\n…[页面描述已截断，原长 ${desc.length} 字符]`;
   }
   return desc;
+}
+
+/**
+ * Element Plus 下拉：点可见的 select 外壳，再点可见选项，并核对回显。
+ * 不要计算坐标，也不要点隐藏的原生 input。
+ */
+async function selectOption(page, label, optionText) {
+  const name = String(label || '').trim();
+  const option = String(optionText || '').trim();
+  const item = page.locator('.el-form-item').filter({ hasText: name }).first();
+  const wrapper = item.locator('.el-select__wrapper, .el-select').first();
+  await wrapper.click({ timeout: 8000 });
+  const choice = page.locator('.el-select-dropdown:visible .el-select-dropdown__item')
+    .filter({ hasText: option })
+    .first();
+  await choice.click({ timeout: 8000 });
+  const shown = String(await wrapper.innerText()).replace(/\s+/g, ' ').trim();
+  if (!shown.includes(option)) {
+    throw new Error(`selectOption 回显不含「${option}」，当前为「${shown.slice(0, 80)}」`);
+  }
+  return { label: name, option, shown: shown.slice(0, 120) };
+}
+
+/**
+ * 按可见文字、title 或 aria-label 点按钮。不要用鼠标坐标。
+ */
+async function clickButton(page, text) {
+  const label = String(text || '').trim();
+  const byText = page.locator(
+    'button:visible, [role="button"]:visible, .el-button:visible'
+  ).filter({ hasText: label }).first();
+  const target = (await byText.count().catch(() => 0))
+    ? byText
+    : page.locator(`[title="${label}"]:visible, [aria-label="${label}"]:visible`).first();
+  await target.click({ timeout: 8000 });
+  return { text: label, clicked: true };
 }
 
 /**
@@ -613,6 +669,8 @@ module.exports = {
   getPageText,
   getPageStructure,
   describePageForAI,
+  selectOption,
+  clickButton,
   installRedirectChainCompat,
   redirectChain,
 };

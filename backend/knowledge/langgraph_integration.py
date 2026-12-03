@@ -788,6 +788,16 @@ def create_knowledge_tool(
                         f"（阈值={similarity_threshold}, top_k={top_k}, 向量点数={points}）。"
                         "可尝试换关键词，或降低相似度阈值后重试；若刚同步文档请先重建索引。"
                     )
+                try:
+                    from orchestrator_integration.behavior_memory import (
+                        product_center_page_guide,
+                    )
+
+                    guide = product_center_page_guide(query)
+                    if guide and guide not in empty_msg:
+                        empty_msg = guide + "\n\n" + empty_msg
+                except Exception:
+                    pass
                 # 负缓存：同条件空结果不重复烧检索
                 try:
                     import hashlib
@@ -837,6 +847,16 @@ def create_knowledge_tool(
                 )
 
             result_text = "\n\n".join(formatted_results)
+            try:
+                from orchestrator_integration.behavior_memory import (
+                    product_center_page_guide,
+                )
+
+                guide = product_center_page_guide(query)
+                if guide and guide not in result_text:
+                    result_text = guide + "\n\n" + result_text
+            except Exception:
+                pass
             logger.info(f"知识库工具返回 {len(search_results)} 个结果")
 
             try:

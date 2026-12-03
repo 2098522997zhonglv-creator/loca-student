@@ -66,6 +66,35 @@ class ToolResult:
         return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
+def format_auto_capture(observation: Dict[str, Any]) -> str:
+    """把非 GET 写请求、预览接口和 Element Plus 提示收成短文本。"""
+    if not isinstance(observation, dict):
+        return ""
+    lines: List[str] = []
+    for row in list(observation.get("responses") or [])[-6:]:
+        if not isinstance(row, dict):
+            continue
+        if not row.get("write") and row.get("action") not in {"preview", "write"}:
+            continue
+        lines.append(
+            " ".join(
+                part
+                for part in (
+                    str(row.get("method") or ""),
+                    str(row.get("http_status") or ""),
+                    str(row.get("url") or ""),
+                    str(row.get("message") or row.get("body_excerpt") or ""),
+                )
+                if part
+            )[:240]
+        )
+    for msg in list(observation.get("ui_messages") or [])[:4]:
+        lines.append(f"toast: {str(msg)[:160]}")
+    for err in list(observation.get("form_errors") or [])[:4]:
+        lines.append(f"form_error: {str(err)[:160]}")
+    return "\n".join(lines)
+
+
 def new_operation_id() -> str:
     return uuid.uuid4().hex[:16]
 
@@ -495,6 +524,7 @@ def classify_skill_output(
     browser_observations = [d["browser_observation"] for d in documents if isinstance(d.get("browser_observation"), dict)]
     if browser_observations:
         structured_data["browser_observation"] = browser_observations[-1]
+        structured_data["auto_capture"] = format_auto_capture(browser_observations[-1])
         business_documents.extend(
             r
             for r in browser_observations[-1].get("responses", [])

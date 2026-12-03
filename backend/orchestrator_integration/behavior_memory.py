@@ -45,6 +45,39 @@ PRODUCT_CENTER_PITFALLS = (
 )
 
 
+PRODUCT_CENTER_PAGE_GUIDE = (
+    "stdGoods 编辑页：新增属性组要点「属性组」标题同一行的文字按钮「新增」，"
+    "用 helpers.clickButton(page, \"新增\")，不要点属性项行里的加号。"
+    "删除属性项、添加属性项是该行右侧的图标（title 或 aria-label 为「删除」「添加」），"
+    "describePageForAI 会列出这些 i/svg；用 helpers.clickButton(page, \"删除\")，"
+    "不要算 (x, y)，也不要点隐藏 input。"
+    "下拉用 helpers.selectOption(page, 表单项文字, 选项文字)，"
+    "它会点 .el-select__wrapper 再点可见的 .el-select-dropdown__item，并核对回显。"
+    "保存用 helpers.clickButton(page, \"保存\")。写请求和 .el-message、"
+    ".el-form-item__error 由工具自动捕获，看返回里的 auto_capture，"
+    "不要再手写 MutationObserver 或劫持 fetch/XHR。"
+    "goods-preview 预览页：不要傻等 innerText。"
+    "定制属性是否生效，看自动捕获里的预览/保存接口 body 是否包含刚保存的属性名和值，"
+    "或页面控件回显（下拉已选文字、输入框 value）。canvas 数量只说明画布画出来了。"
+)
+
+
+def product_center_page_guide(query: str) -> str:
+    text = (query or "").lower()
+    keys = (
+        "stdgoods",
+        "goods-preview",
+        "属性组",
+        "属性项",
+        "商品中心",
+        "定制属性",
+        "常规品",
+    )
+    if not any(key.lower() in text for key in keys):
+        return ""
+    return "【商品中心测试文档】\n" + PRODUCT_CENTER_PAGE_GUIDE
+
+
 def product_center_pitfalls_for_query(query: str) -> str:
     text = query or ""
     keys = ("商品", "常规品", "定制", "预览", "goods", "stdGoods", "goods-preview")

@@ -175,6 +175,26 @@ class TaskStateClosureTests(TestCase):
         self.assertGreaterEqual(out["count"], 1)
         self.assertEqual(task.status, "blocked")
 
+    def test_blocked_without_code_gets_a_blocker_code(self):
+        from orchestrator_integration.task_state_closure import close_task_after_stream
+
+        task = self._task(status="blocked", completed=0)
+        task.facts = {
+            **(task.facts or {}),
+            "business_check_status": "passed",
+        }
+        task.save(update_fields=["facts", "updated_at"])
+        result = close_task_after_stream(task)
+        task.refresh_from_db()
+        self.assertEqual(result["status"], "blocked")
+        code = str(
+            ((task.facts or {}).get("unique_blocker") or {}).get("blocker_code")
+            or (task.acceptance or {}).get("unique_blocker_code")
+            or ""
+        )
+        self.assertTrue(code)
+        self.assertNotEqual(code, "None")
+
     def test_normalize_aliases(self):
         from orchestrator_integration.task_state_closure import normalize_status
 

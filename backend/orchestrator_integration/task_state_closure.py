@@ -1427,6 +1427,37 @@ def close_task_after_stream(
             or {"ok": False, "reasons": ["stream_ended_without_terminal"]},
         )
 
+    if st == "blocked":
+        facts_keep = dict(getattr(task, "facts", None) or {})
+        unique_keep = dict(facts_keep.get("unique_blocker") or {})
+        if not unique_keep.get("blocker_code"):
+            err = str(getattr(task, "error_message", "") or "")
+            if err.startswith("no_progress_loop"):
+                code = "no_progress_loop"
+            elif "orchestrator_advance_failed" in err:
+                code = "orchestrator_advance_failed"
+            elif chk.get("incomplete"):
+                code = "incomplete_checkpoints"
+            else:
+                code = "blocked_without_code"
+            biz = str(facts_keep.get("business_check_status") or "")
+            reasons = list(chk.get("reasons") or [])
+            if biz == "passed":
+                reasons.append("单次脚本业务检查已通过，任务仍有未收口项")
+            elif biz:
+                reasons.append(f"business_check_status={biz}")
+            if err:
+                reasons.append(err[:240])
+            return _block_task(
+                task,
+                blocker_code=code,
+                reasons=reasons or ["任务已阻塞，但原先没有记录阻塞码"],
+                recovery=(
+                    "发送「继续」按剩余检查点推进。"
+                    "没有断言的探测脚本不能当作业务通过。"
+                ),
+                acceptance=acceptance,
+            )
     return {
         "action": "keep",
         "status": normalize_status(st),

@@ -986,6 +986,17 @@ def record_step_result(
             f"no_progress_loop: fingerprint repeated {streak} times "
             f"(limit {max_np})"
         )[:2000]
+        facts["halt_agent_loop"] = True
+        facts["halt_agent_loop_reason"] = "no_progress_loop"
+        facts["unique_blocker"] = {
+            "blocker_code": "no_progress_loop",
+            "role": "root_cause",
+            "reasons": [
+                f"同一无进展指纹已重复 {streak} 次（上限 {max_np}）"
+            ],
+            "recovery": "更换页面操作或缩小目标后再发送「继续」，不要原样重试。",
+        }
+        update_fields["facts"] = facts
         task.status = "blocked"
 
     AgentTask.objects.filter(pk=task.pk).update(**update_fields)
@@ -1131,8 +1142,37 @@ def apply_acceptance(task, acceptance: Dict[str, Any]) -> Dict[str, Any]:
                     "ignored": True,
                     "error_code": "duplicate_completion",
                 }
+        facts_row = dict(row.facts or {})
+        if not ok:
+            blockers = [
+                b for b in (acceptance.get("blockers") or []) if isinstance(b, dict)
+            ]
+            code = str(
+                acceptance.get("unique_blocker_code")
+                or acceptance.get("root_cause")
+                or acceptance.get("primary_blocker")
+                or (blockers[0].get("blocker_code") if blockers else "")
+                or "acceptance_failed"
+            )
+            acceptance["unique_blocker_code"] = code
+            acceptance["root_cause"] = acceptance.get("root_cause") or code
+            prev = dict(facts_row.get("unique_blocker") or {})
+            if not prev.get("blocker_code"):
+                facts_row["unique_blocker"] = {
+                    "blocker_code": code,
+                    "role": "root_cause",
+                    "reasons": [
+                        str(item)
+                        for item in (acceptance.get("reasons") or [])
+                        if item
+                    ][:4],
+                    "recovery": str(acceptance.get("recovery") or ""),
+                }
+                facts_row["halt_agent_loop"] = True
+                facts_row["halt_agent_loop_reason"] = code
         AgentTask.objects.filter(pk=row.pk).exclude(status__in=terminal).update(
             acceptance=acceptance or {},
+            facts=facts_row,
             status=status,
             completed_at=timezone.now() if ok else None,
             error_message=""
@@ -1144,6 +1184,7 @@ def apply_acceptance(task, acceptance: Dict[str, Any]) -> Dict[str, Any]:
         )
         task.status = status
         task.acceptance = acceptance or {}
+        task.facts = facts_row
     evt = append_event(
         task,
         "task_completed" if ok else "task_blocked",

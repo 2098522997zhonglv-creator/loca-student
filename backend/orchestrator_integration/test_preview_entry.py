@@ -66,9 +66,12 @@ class PreviewEntryTests(SimpleTestCase):
         audit = build_browser_execution_audit("", output, tool_call_success=True)
         names = {row["name"]: row for row in audit["assertions"]}
         self.assertTrue(names["preview_product_id"]["passed"])
+        self.assertEqual(names["preview_product_id"]["source"], "observed")
         self.assertEqual(names["canvas_rendered"]["actual"], 3)
         self.assertTrue(names["canvas_rendered"]["passed"])
-        self.assertTrue(audit["business_check_passed"])
+        self.assertIsNone(audit["business_check_passed"])
+        self.assertEqual(audit["business_check_reason"], "exploring_no_assertion")
+        self.assertEqual(audit["business_check_status"], "pending")
         self.assertIn("不能单独判定预览失败", audit["image_probe_note"])
         shot_only = build_browser_execution_audit(
             "await page.screenshot({path: 'preview.png'})",
