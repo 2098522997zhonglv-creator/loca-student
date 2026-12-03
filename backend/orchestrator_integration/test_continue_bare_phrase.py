@@ -160,6 +160,12 @@ class BareContinuePhraseTests(unittest.TestCase):
 
         self.assertEqual(named_task_id("959ddc5d7c5d"), "959ddc5d7c5d")
         self.assertEqual(named_task_id("继续"), "")
+        from orchestrator_integration.turn_context import requested_task_id
+
+        self.assertEqual(
+            requested_task_id("task_id:959ddc5d7c5d 继续执行"),
+            "959ddc5d7c5d",
+        )
         prior = PriorTaskContext(
             task_pk=3,
             public_task_id="959ddc5d7c5d",
@@ -175,6 +181,13 @@ class BareContinuePhraseTests(unittest.TestCase):
         )
         self.assertNotEqual(rel, TURN_AMBIGUOUS)
         self.assertTrue(should_preserve_execution(prior, rel))
+        labeled = classify_turn_relation(
+            "task_id:959ddc5d7c5d 继续执行",
+            prior,
+            open_count=10,
+            resume_task_id="959ddc5d7c5d",
+        )
+        self.assertEqual(labeled, TURN_CONTINUE)
 
 
 

@@ -229,6 +229,7 @@ class ExecutionEvidenceContractTests(SimpleTestCase):
             self.assertTrue(facts["halt_agent_loop"])
             hint = format_resume_plan_hint({"captcha_wait": facts["captcha_wait"]})
             self.assertIn("不要重新登录", hint)
+            self.assertIn("about:blank", hint)
 
     def test_duplicate_write_notice_names_existing_object(self):
         from orchestrator_integration.execution_evidence import duplicate_write_notice

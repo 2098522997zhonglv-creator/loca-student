@@ -198,6 +198,9 @@ def _task_waiting_captcha(task) -> bool:
 
 
 _TASK_ID_RE = re.compile(r"^[0-9a-f]{8,32}$", re.I)
+_TASK_ID_LABELED_RE = re.compile(
+    r"(?i)(?:task[_\s-]*id|任务\s*id|任务号)\s*[:：=]\s*([0-9a-f]{8,32})"
+)
 
 
 def named_task_id(message: str) -> str:
@@ -205,6 +208,23 @@ def named_task_id(message: str) -> str:
     text = (message or "").strip()
     if _TASK_ID_RE.fullmatch(text):
         return text
+    return ""
+
+
+def requested_task_id(message: str) -> str:
+    """整句 id，或 task_id:xxxx 这种显式标注。句中多个不同 id 时不猜测。"""
+    text = (message or "").strip()
+    bare = named_task_id(text)
+    if bare:
+        return bare
+    labeled = _TASK_ID_LABELED_RE.findall(text)
+    unique = []
+    for item in labeled:
+        key = item.lower()
+        if key not in unique:
+            unique.append(item)
+    if len(unique) == 1:
+        return unique[0]
     return ""
 
 
@@ -439,7 +459,7 @@ def classify_turn_relation(
     if not prior:
         return TURN_NONE
     if resume_task_id and (
-        named_task_id(text) == str(resume_task_id)
+        requested_task_id(text).lower() == str(resume_task_id).lower()
         or (prior.waiting_captcha and looks_like_captcha_reply(text))
     ):
         if prior.is_executable_stage or prior.waiting_captcha or prior.status in {

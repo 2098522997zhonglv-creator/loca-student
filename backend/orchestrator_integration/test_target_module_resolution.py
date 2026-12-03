@@ -190,8 +190,8 @@ class CaseExecutionBrowserOneshotTests(SimpleTestCase):
                         "method": "POST",
                         "http_status": 200,
                         "success": False,
-                        "error_code": "200",
-                        "message": "",
+                        "error_code": "40101",
+                        "message": "登录失败",
                     }
                 ]
             }
@@ -204,6 +204,28 @@ class CaseExecutionBrowserOneshotTests(SimpleTestCase):
         )
         self.assertEqual(tr.error_code, "business_rejected")
         self.assertIn("https://sso.example/api/login", tr.summary)
+        ok_obs = {
+            "browser_observation": {
+                "responses": [
+                    {
+                        "url": "https://login.dingtalk.com/oauth2/login_with_qr",
+                        "method": "POST",
+                        "http_status": 200,
+                        "success": False,
+                        "error_code": "200",
+                        "message": "",
+                    }
+                ]
+            }
+        }
+        ok = classify_skill_output(
+            text="URL_AFTER>>> http://uc.example/login\n" + json.dumps(ok_obs),
+            exit_code=0,
+            skill_name="playwright-skill",
+            command="await page.click('授权登录')",
+        )
+        self.assertNotEqual(ok.error_code, "business_rejected")
+        self.assertEqual(ok.status, "succeeded")
 
 
 class FunctionalListSurvivesUiQueryTests(SimpleTestCase):
