@@ -77,15 +77,61 @@ class ParentDescendantNotHardConflictTests(SimpleTestCase):
             tool_succeeded=True,
             operation_id="detail-op",
         )
-        conflict = facts2.get("data_conflict") or {}
-        self.assertTrue(conflict.get("conflicts"))
-        self.assertFalse(conflict.get("soft"))
-        # 成功列表不得被改写成失败
+        self.assertFalse(facts2.get("data_conflict"))
+        skipped = (facts2.get("discovery_evidence") or {}).get("skipped_cases") or []
+        self.assertTrue(skipped)
+        self.assertEqual(skipped[-1].get("case_id"), 80)
+        # 成功列表不得被改写成失败，任务也不因单条冲突熔断
         disc = facts2.get("discovery_evidence") or {}
         self.assertTrue(disc.get("list_query_ok"))
         self.assertFalse(disc.get("list_query_failed"))
-        self.assertEqual(conflict.get("list_operation_id"), "list-op")
-        self.assertEqual(conflict.get("detail_operation_id"), "detail-op")
+
+    def test_descendant_module_is_not_data_conflict(self):
+        from unittest.mock import MagicMock, patch
+
+        from orchestrator_integration.execute_flow_guard import (
+            detect_affiliation_conflict,
+        )
+
+        root = MagicMock()
+        root.pk = 35
+        root.get_all_descendant_ids.return_value = [35, 39]
+        child = MagicMock()
+        child.pk = 39
+        child.parent = root
+
+        def _filter(pk=None):
+            qs = MagicMock()
+            if pk == 35:
+                qs.first.return_value = root
+                qs.select_related.return_value.first.return_value = root
+            else:
+                qs.first.return_value = child
+                qs.select_related.return_value.first.return_value = child
+            return qs
+
+        facts = {
+            "query_context": {
+                "module_id": 35,
+                "project_id": 1,
+                "case_module_map": {"596": 35},
+            },
+            "discovery_evidence": {
+                "list_query_ok": True,
+                "list_case_ids": [596, 584, 613],
+            },
+        }
+        with patch(
+            "testcases.models.TestCaseModule.objects"
+        ) as objects:
+            objects.filter.side_effect = _filter
+            conflict = detect_affiliation_conflict(
+                facts,
+                '{"case_id":596,"module_id":39,"project_id":1}',
+                command="--action get_testcase_detail --case_id 596",
+            )
+        self.assertTrue(conflict.get("soft"), conflict)
+        self.assertFalse(conflict.get("conflicts"))
 
 
 class ModuleTotalVsSampledTests(SimpleTestCase):

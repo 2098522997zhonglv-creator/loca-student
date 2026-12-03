@@ -251,13 +251,18 @@ def get_testcases(project_id: int, module_id: int):
         for item in data:
             if not isinstance(item, dict):
                 continue
-            rows.append({
+            real_module = item.get("module_id")
+            if isinstance(real_module, dict):
+                real_module = real_module.get("id") or real_module.get("module_id")
+            row = {
                 "id": item.get("id"),
                 "case_id": item.get("id"),
                 "title": item.get("name") or item.get("title") or "",
-                "module_id": module_id,
                 "status": item.get("review_status") or item.get("status") or "",
-            })
+            }
+            if real_module not in (None, ""):
+                row["module_id"] = real_module
+            rows.append(row)
         total = len(rows)
         return {
             "module_id": module_id,

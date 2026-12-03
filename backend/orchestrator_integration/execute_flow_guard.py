@@ -796,6 +796,35 @@ def extract_case_affiliation(text: str, case_id: Any = None) -> Dict[str, Any]:
     }
 
 
+def detail_module_under_ancestor(detail_module, ancestor_module) -> bool:
+    """详情模块是查询/声明模块自己或子孙时，属于该模块回归范围。"""
+    if detail_module in (None, "") or ancestor_module in (None, ""):
+        return False
+    try:
+        detail_id = int(detail_module)
+        ancestor_id = int(ancestor_module)
+    except (TypeError, ValueError):
+        return False
+    if detail_id == ancestor_id:
+        return True
+    try:
+        from testcases.models import TestCaseModule
+
+        root = TestCaseModule.objects.filter(pk=ancestor_id).first()
+        if root is not None and detail_id in set(root.get_all_descendant_ids() or []):
+            return True
+        node = TestCaseModule.objects.filter(pk=detail_id).select_related("parent").first()
+        seen = set()
+        while node is not None and node.pk not in seen:
+            if int(node.pk) == ancestor_id:
+                return True
+            seen.add(node.pk)
+            node = getattr(node, "parent", None)
+    except Exception:
+        return False
+    return False
+
+
 def detect_affiliation_conflict(
     facts: Optional[Dict[str, Any]],
     text: str,
@@ -872,17 +901,28 @@ def detect_affiliation_conflict(
         and declared is not None
         and int(inferred_map.get(str(detail_case)) or -1) == int(declared)
     )
-    # 硬冲突：列表项真实声明与详情不一致（推断填充不算）
+    # 硬冲突：列表项真实声明与详情不一致（推断填充不算）。
+    # 详情模块是声明模块或查询模块的子孙时，仍属该回归范围。
     if (
         declared is not None
         and detail_module is not None
         and int(declared) != int(detail_module)
         and not declared_is_inferred
     ):
-        conflicts.append(
-            f"case_id={detail_case} 列表声明 module_id={declared}，"
-            f"详情返回 module_id={detail_module}"
-        )
+        under_declared = detail_module_under_ancestor(detail_module, declared)
+        under_query = detail_module_under_ancestor(detail_module, expected_module)
+        if under_declared or under_query:
+            soft_notes.append(
+                f"子孙模块：case_id={detail_case} 详情 module_id={detail_module} "
+                f"属于列表/查询模块 {declared if under_declared else expected_module}，"
+                "不记 data_conflict"
+            )
+            soft_notes.append("scope_includes_descendants=true")
+        else:
+            conflicts.append(
+                f"case_id={detail_case} 列表声明 module_id={declared}，"
+                f"详情返回 module_id={detail_module}"
+            )
     # 父子口径：查询父模块 ≠ 详情归属
     # - case 在成功列表内 → soft descendants
     # - 仅有查询范围推断声明 → soft（平台父子过滤合法）
@@ -911,7 +951,9 @@ def detect_affiliation_conflict(
                     in_subtree = int(detail_module) in desc
             except Exception:
                 in_subtree = False
-            if in_subtree:
+            if in_subtree or detail_module_under_ancestor(
+                detail_module, expected_module
+            ):
                 soft_notes.append(
                     f"子树口径：module_id={detail_module} 属于查询模块 "
                     f"{expected_module} 的子孙；不记硬冲突"
@@ -981,6 +1023,8 @@ def detect_affiliation_conflict(
         "affiliation_policy": policy,
         "affiliation_notes": soft_notes[:4],
         "raw_excerpt": (blob or "")[:500],
+        "skip_case": detail_case is not None,
+        "block_task": detail_case is None,
     }
 
 
@@ -1226,7 +1270,12 @@ def absorb_batch_sub_results_into_facts(
             )
             # 冲突检测（soft 父子口径不计入失败）
             conflict = detect_affiliation_conflict(out, text, command=cmd)
-            if isinstance(conflict, dict) and conflict.get("conflicts") and not conflict.get("soft"):
+            if (
+                isinstance(conflict, dict)
+                and conflict.get("conflicts")
+                and not conflict.get("soft")
+                and not conflict.get("skip_case")
+            ):
                 fail_n += 1
                 entry["status"] = "data_conflict"
                 entry["conflict"] = conflict
@@ -3397,8 +3446,28 @@ def absorb_discovery_into_facts(
                 "detail_command": (command or "")[:240],
             }
             changed = True
-    if isinstance(conflict, dict) and conflict.get("conflicts") and not conflict.get("soft"):
-        # 硬冲突：保留 list_query_ok / detail_reads / operation_id，阻塞详情检查点
+    if (
+        isinstance(conflict, dict)
+        and conflict.get("conflicts")
+        and not conflict.get("soft")
+        and conflict.get("skip_case")
+    ):
+        skipped = list(disc.get("skipped_cases") or [])
+        skipped.append(
+            {
+                "case_id": conflict.get("detail_case_id"),
+                "summary": "；".join(conflict.get("conflicts") or [])[:240],
+                "operation_id": op_id,
+                "at": _utcnow_iso(),
+            }
+        )
+        disc["skipped_cases"] = skipped[-20:]
+        disc["list_query_failed"] = False
+        out["last_case_skip"] = skipped[-1]
+        out["discovery_evidence"] = disc
+        changed = True
+    elif isinstance(conflict, dict) and conflict.get("conflicts") and not conflict.get("soft"):
+        # 没有可跳过的单条用例时，才阻塞详情检查点
         if not conflict.get("detail_operation_id") and op_id:
             conflict["detail_operation_id"] = op_id
             if isinstance(conflict.get("detail_affiliation"), dict):

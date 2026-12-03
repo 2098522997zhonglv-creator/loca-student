@@ -195,6 +195,8 @@ def assert_case_module_affiliation(
     # 父子/子树软口径：列表可含子孙模块，不得当成硬冲突拦续跑
     if conflict.get("soft") and not conflict.get("conflicts"):
         return None
+    if conflict.get("skip_case"):
+        return None
     bits = list(conflict.get("conflicts") or [])[:3]
     if not bits:
         return None
