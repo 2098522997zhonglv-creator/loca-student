@@ -79,6 +79,51 @@ class BrowserExecutionAuditTests(SimpleTestCase):
             )
             self.assertFalse(unresolved["tool_call_success"])
             self.assertFalse(unresolved["business_check_passed"])
+            self.assertEqual(audit["business_check_reason"], "exploring_no_assertion")
+            self.assertEqual(audit["business_check_status"], "pending")
+            self.assertEqual(passed["business_check_reason"], "assertions_passed")
+
+    def test_remote_image_url_is_not_a_local_screenshot(self):
+        from orchestrator_integration.failure_logging import (
+            build_browser_execution_audit,
+        )
+        from orchestrator_integration.tool_result import classify_skill_output
+
+        output = (
+            "shot 'https://cdn.example.cloudfront.net/preview.png'\n"
+            "页面不存在\n"
+        )
+        audit = build_browser_execution_audit(
+            "await page.goto('https://shop.example/missing')",
+            output,
+            tool_call_success=True,
+        )
+        self.assertEqual(len(audit["screenshots"]), 1)
+        self.assertTrue(audit["screenshots"][0]["remote"])
+        self.assertEqual(audit["screenshots"][0]["skipped"], "remote_url")
+        self.assertIsNone(audit["screenshots"][0]["exists"])
+        self.assertEqual(audit["business_check_reason"], "exploring_no_assertion")
+        probed = classify_skill_output(
+            text=output,
+            exit_code=0,
+            skill_name="playwright-skill",
+            command="await page.goto('https://shop.example/missing')",
+        )
+        self.assertNotEqual(probed.error_code, "business_rejected")
+        self.assertEqual(probed.status, "succeeded")
+
+    def test_builtin_tool_name_is_not_a_skill_block(self):
+        from orchestrator_integration.builtin_tools.skill_tools import (
+            explain_builtin_not_skill,
+        )
+
+        note = explain_builtin_not_skill(
+            "knowledge_search", ["playwright-skill", "loca-stude"]
+        )
+        self.assertIn("内置工具名", note)
+        self.assertIn("playwright-skill", note)
+        self.assertIn("不要", note)
+        self.assertEqual(explain_builtin_not_skill("playwright-skill"), "")
 
     def test_browser_stage_is_not_kb_qa(self):
         from orchestrator_integration.execution_loop_control import (

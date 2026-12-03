@@ -932,6 +932,32 @@ def enhance_reconcile_for_browser(
     return out
 
 
+_TIMEOUT_WRITE_MARKERS = (
+    "fill(",
+    ".fill",
+    "type(",
+    "press(",
+    "setinputfiles",
+    "set_input_files",
+    "submit",
+    "checkout",
+    "add_to_cart",
+    "create_",
+    "update_",
+    "delete_",
+    "publish",
+    "upload",
+    "execute_testcase",
+    "request.post",
+)
+
+
+def _timeout_may_have_written(command: str) -> bool:
+    """只读搜索或普通点击超时不必单独插一轮对账。填写、提交、保存才强制核对。"""
+    blob = (command or "").lower()
+    return any(marker in blob for marker in _TIMEOUT_WRITE_MARKERS)
+
+
 def note_tool_outcome(
     task,
     *,
@@ -1094,16 +1120,20 @@ def note_tool_outcome(
             )
 
             side_effect = is_side_effect_command(skill_name or "", command or "")
-            facts["pending_timeout_reconcile"] = {
-                "skill_name": skill_name,
-                "fingerprint": fp,
-                "result_status": "unknown",
-                "side_effect_unknown": bool(side_effect),
-                "command_preview": (command or "")[:240],
-                "updated_at": timezone.now().isoformat(),
-                "hint": browser_timeout_reconcile_hint(skill_name)
-                or "超时结果先核对，禁止盲目重放副作用动作。",
-            }
+            wrote = _timeout_may_have_written(command or "")
+            if wrote:
+                facts["pending_timeout_reconcile"] = {
+                    "skill_name": skill_name,
+                    "fingerprint": fp,
+                    "result_status": "unknown",
+                    "side_effect_unknown": bool(side_effect),
+                    "command_preview": (command or "")[:240],
+                    "updated_at": timezone.now().isoformat(),
+                    "hint": browser_timeout_reconcile_hint(skill_name)
+                    or "超时结果先核对，禁止盲目重放副作用动作。",
+                }
+            else:
+                facts.pop("pending_timeout_reconcile", None)
         _save_facts(task, facts)
         if streak >= MAX_IDENTICAL_FAILURES:
             list_reject = bool(

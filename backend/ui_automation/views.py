@@ -4,7 +4,8 @@
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
-from django_filters.rest_framework import DjangoFilterBackend
+import django_filters
+from django_filters.rest_framework import DjangoFilterBackend, FilterSet
 from rest_framework.filters import SearchFilter, OrderingFilter
 from django.db.models.deletion import ProtectedError
 from django.db import transaction
@@ -572,12 +573,23 @@ class UiPageStepsDetailedViewSet(viewsets.ModelViewSet):
         return Response({'message': '批量更新成功'})
 
 
+class UiTestCaseFilter(FilterSet):
+    """未知的功能模块 ID 返回空列表，而不是 400。"""
+
+    project = django_filters.NumberFilter(field_name="project_id")
+    module = django_filters.NumberFilter(field_name="module_id")
+
+    class Meta:
+        model = UiTestCase
+        fields = ["project", "module", "level", "status"]
+
+
 class UiTestCaseViewSet(viewsets.ModelViewSet):
     """测试用例管理视图"""
     queryset = UiTestCase.objects.select_related('project', 'module', 'creator')
     serializer_class = UiTestCaseSerializer
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
-    filterset_fields = ['project', 'module', 'level', 'status']
+    filterset_class = UiTestCaseFilter
     search_fields = ['name']
     ordering_fields = ['name', 'level', 'created_at']
     ordering = ['-created_at']

@@ -294,8 +294,14 @@ class _PlaywrightNodeProcess:
                 "Playwright persistent process not started"
             )
         if self._proc.poll() is not None:
+            logger.info(
+                "[persistent_playwright] process already exited code=%s reason=not_running skill=%s",
+                self._proc.returncode,
+                self.skill_dir,
+            )
             raise PlaywrightPersistentSessionError(
-                "Playwright persistent process is not running"
+                "Playwright persistent process is not running "
+                f"code={self._proc.returncode}"
             )
 
     def request(
@@ -328,7 +334,7 @@ class _PlaywrightNodeProcess:
         try:
             resp = q.get(timeout=timeout_seconds)
         except queue.Empty:
-            self.terminate(graceful=False)
+            self.terminate(graceful=False, reason="request_timeout")
             raise TimeoutError(
                 f"Playwright persistent request timed out after {timeout_seconds}s"
             )
@@ -381,14 +387,27 @@ class _PlaywrightNodeProcess:
         }}, ensure_ascii=False)
         return output
 
-    def terminate(self, graceful: bool = True) -> None:
+    def terminate(self, graceful: bool = True, reason: str = "") -> None:
+        why = reason or ("graceful_close" if graceful else "forced_close")
         if self._proc is None:
             self._join_io_threads()
+            logger.info(
+                "[persistent_playwright] Node.js process already absent reason=%s skill=%s",
+                why,
+                self.skill_dir,
+            )
             return
 
         if self._proc.poll() is not None:
+            code = self._proc.returncode
             self._proc = None
             self._join_io_threads()
+            logger.info(
+                "[persistent_playwright] Node.js process already exited code=%s reason=%s skill=%s",
+                code,
+                why,
+                self.skill_dir,
+            )
             return
 
         if graceful:
@@ -414,13 +433,21 @@ class _PlaywrightNodeProcess:
             except Exception:
                 pass
 
+        code = self._proc.poll()
+        returncode = self._proc.returncode if self._proc else None
         self._proc = None
         self._join_io_threads()
         # Drop pending responses so large payloads can be GC'ed promptly.
         with self._pending_lock:
             self._pending.clear()
         self._stderr_tail.clear()
-        logger.info(f"[persistent_playwright] Node.js process terminated: {self.skill_dir}")
+        logger.info(
+            "[persistent_playwright] Node.js process terminated reason=%s code=%s poll=%s skill=%s",
+            why,
+            returncode,
+            code,
+            self.skill_dir,
+        )
 
     def _join_io_threads(self) -> None:
         for th in (self._stdout_thread, self._stderr_thread):
@@ -515,7 +542,9 @@ class PlaywrightSessionManager:
             if entry is None or os.path.abspath(entry.skill_dir) != skill_dir_abs:
                 if entry is not None:
                     try:
-                        entry.proc.terminate(graceful=True)
+                        entry.proc.terminate(
+                            graceful=True, reason="replaced_by_new_process"
+                        )
                     except Exception:
                         pass
                 entry = _SessionEntry(
@@ -598,18 +627,18 @@ class PlaywrightSessionManager:
                 if (now - entry.last_used_monotonic) > self.idle_timeout_seconds:
                     expired.append(key)
         for key in expired:
-            self.close_session(key)
+            self.close_session(key, reason="idle_timeout")
 
-    def close_session(self, session_key: str) -> None:
+    def close_session(self, session_key: str, reason: str = "close_session") -> None:
         with self._lock:
             entry = self._entries.pop(session_key, None)
         if entry is None:
             return
         try:
-            entry.proc.terminate(graceful=True)
+            entry.proc.terminate(graceful=True, reason=reason)
         except Exception:
             try:
-                entry.proc.terminate(graceful=False)
+                entry.proc.terminate(graceful=False, reason=reason)
             except Exception:
                 pass
 

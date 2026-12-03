@@ -99,6 +99,8 @@ _DISCOVERY_HARD_REJECT_RE = re.compile(
     r"业务拒绝，不得记为成功|业务失败，不得记为成功",
     re.I,
 )
+# 探路脚本里的「不存在」不是业务拒绝；余额不足、权限不足才是。
+_HARD_BUSINESS_REJECT_RE = _DISCOVERY_HARD_REJECT_RE
 # 「已存在」仅在缺少明确成功字段时作为拒绝兜底（R02）
 _EXISTS_REJECT_RE = re.compile(r"已存在|already exists", re.I)
 _DISCOVERY_ACTION_RE = re.compile(
@@ -698,12 +700,20 @@ def classify_skill_output(
     # R02：明确 success 时不把「已存在」当失败；文本拒绝仅作兜底
     if structured_status != "succeeded":
         reject_hit = False
+        browser_probe = "playwright" in (skill_name or "").lower()
+        has_assertion_payload = '"assertions"' in raw or "'assertions'" in raw
         if is_discovery_command(command):
             reject_hit = bool(_DISCOVERY_HARD_REJECT_RE.search(raw))
         else:
             reject_hit = bool(
                 _BUSINESS_REJECT_RE.search(raw) or _EXISTS_REJECT_RE.search(raw)
             )
+        probe_wrote = bool(
+            re.search(r"fill\s*\(|type\s*\(|submit|setInputFiles", command or "", re.I)
+        )
+        hard_reject = bool(_HARD_BUSINESS_REJECT_RE.search(raw))
+        if browser_probe and not has_assertion_payload and not hard_reject and not probe_wrote:
+            reject_hit = False
         if reject_hit:
             structured_data["reject_diagnostics"] = {
                 **_cmd_meta,

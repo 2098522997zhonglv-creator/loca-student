@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import re
+import traceback
 import uuid
 from datetime import timedelta
 from typing import Any, Dict, List, Optional, Tuple
@@ -1818,6 +1819,13 @@ def advance_task_stage(
         )
         # SQLite 并发：database is locked 时回滚 savepoint 并短重试
         last_err = None
+        last_tb = ""
+        try:
+            from django.db import close_old_connections as _close_before_advance
+
+            _close_before_advance()
+        except Exception:
+            pass
         for attempt in range(4):
             sp = None
             try:
@@ -1839,6 +1847,7 @@ def advance_task_stage(
                 return orch
             except Exception as orch_err:
                 last_err = orch_err
+                last_tb = traceback.format_exc()
                 if sp is not None:
                     try:
                         transaction.savepoint_rollback(sp)
@@ -1897,9 +1906,9 @@ def advance_task_stage(
         import logging
 
         logging.getLogger("orchestrator_integration").error(
-            "orchestrator advance failed (rolled back, no stage_plan fallback): %s",
+            "orchestrator advance failed (rolled back, no stage_plan fallback): %s\n%s",
             last_err,
-            exc_info=True,
+            last_tb or "traceback_unavailable",
         )
         try:
             from orchestrator_integration.failure_logging import log_failure_detail
@@ -1928,6 +1937,7 @@ def advance_task_stage(
                 ),
                 extra={
                     "exc_type": type(last_err).__name__ if last_err else "",
+                    "traceback": (last_tb or "")[:2000],
                 },
             )
         except Exception:

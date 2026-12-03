@@ -117,6 +117,31 @@ class ExecutionLoopControlAcceptance(TestCase):
             f"read_ok={allowed_read.get('ok')}",
         )
 
+    def test_readonly_click_timeout_does_not_force_reconcile(self):
+        from orchestrator_integration.execution_loop_control import (
+            note_tool_outcome,
+            preflight_side_effect_after_timeout,
+        )
+
+        task = self._task()
+        note_tool_outcome(
+            task,
+            skill_name="playwright-skill",
+            command="await page.getByText('搜索').click()",
+            status="unknown",
+            error_code="timeout_unknown",
+            summary="Timeout 30000ms exceeded",
+        )
+        task.refresh_from_db()
+        self.assertIsNone((task.facts or {}).get("pending_timeout_reconcile"))
+        nxt = preflight_side_effect_after_timeout(
+            task,
+            skill_name="playwright-skill",
+            command="await page.getByText('常规品').click()",
+        )
+        self.assertTrue(nxt.get("ok"))
+        self.assertFalse(nxt.get("block_execute"))
+
     def test_v2_identical_failure_cap(self):
         """同类失败连续达上限 → 停止循环并记录恢复条件。"""
         from orchestrator_integration.execution_loop_control import (

@@ -201,6 +201,30 @@ async function main() {
         getExtraHeadersFromEnv: () => null,
       };
     }
+    helpers.clickTableAction = async (page, rowKeyword, btnText) => {
+      const row = page.locator('tr').filter({ hasText: String(rowKeyword || '') }).first();
+      await row.hover({ timeout: 4000 }).catch(() => {});
+      const btn = row.getByText(String(btnText || ''), { exact: false }).first();
+      await btn.click({ force: true, timeout: 8000 });
+    };
+  }
+
+  function watchContextPages(context) {
+    if (!context || context.__locaPageWatch) return;
+    context.__locaPageWatch = true;
+    const logCount = (why, page) => {
+      let count = 0;
+      try {
+        count = (context.pages() || []).length;
+      } catch (_) {
+        count = -1;
+      }
+      serverLog('[page_event]', why, 'count=' + count, pageUrl(page));
+    };
+    context.on('page', (page) => {
+      logCount('open', page);
+      page.on('close', () => logCount('close', page));
+    });
   }
 
   function getContextOptionsWithHeaders(options = {}) {
@@ -307,6 +331,9 @@ async function main() {
 
     if (!state.context) {
       state.context = await state.browser.newContext(getContextOptionsWithHeaders({}));
+      watchContextPages(state.context);
+    } else {
+      watchContextPages(state.context);
     }
 
     if (!state.page || (typeof state.page.isClosed === 'function' && state.page.isClosed())) {
@@ -560,14 +587,18 @@ state.page = page;
 
           const result = await runUserCode(code);
           await pruneUntrackedResources();
-          const pageUrl = state.page && typeof state.page.url === 'function' ? state.page.url() : null;
+          const openPages = state.context && typeof state.context.pages === 'function'
+            ? (state.context.pages() || []).map((item) => pageUrl(item))
+            : [];
+          serverLog('[pages_after_exec]', openPages.join(' | ') || '-');
+          const currentPageUrl = state.page && typeof state.page.url === 'function' ? state.page.url() : null;
           send({
             id,
             ok: !!result.ok,
             stdout: result.stdout || [],
             stderr: result.stderr || [],
             error: result.error,
-            state: { pageUrl },
+            state: { pageUrl: currentPageUrl },
           });
           return;
         }

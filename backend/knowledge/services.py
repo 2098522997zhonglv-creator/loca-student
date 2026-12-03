@@ -1824,6 +1824,12 @@ class VectorStoreManager:
             except Exception as e:
                 logger.error(f"❌ 嵌入服务 {embedding_service} 初始化失败: {str(e)}")
                 raise
+        else:
+            logger.info(
+                "嵌入模型复用，跳过连通性测试 service=%s model=%s",
+                config.embedding_service,
+                config.model_name,
+            )
 
         return self._embeddings_cache[cache_key]
 

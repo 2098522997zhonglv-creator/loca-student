@@ -153,6 +153,12 @@ def _json_objects(text: str) -> List[Dict[str, Any]]:
     return found
 
 
+def _remote_artifact_path(path: str) -> bool:
+    """网页图片地址不是本地截图，不能拿去 stat，更不能下载。"""
+    lowered = (path or "").strip().lower()
+    return lowered.startswith(("http://", "https://", "//"))
+
+
 def build_browser_execution_audit(
     command: str = "",
     output: str = "",
@@ -169,6 +175,17 @@ def build_browser_execution_audit(
         if raw_path in seen:
             continue
         seen.add(raw_path)
+        if _remote_artifact_path(raw_path):
+            shots.append({
+                "path": raw_path[:240],
+                "exists": None,
+                "bytes": 0,
+                "remote": True,
+                "skipped": "remote_url",
+            })
+            if len(shots) >= 8:
+                break
+            continue
         candidates = [raw_path]
         if screenshot_dir:
             base = os.path.basename(raw_path.replace("\\", "/"))
@@ -182,16 +199,40 @@ def build_browser_execution_audit(
                 size = os.path.getsize(candidate)
                 resolved = candidate
                 break
-        shots.append({"path": resolved, "exists": exists, "bytes": size})
+        shots.append({
+            "path": resolved,
+            "exists": exists,
+            "bytes": size,
+            "remote": False,
+        })
         if len(shots) >= 8:
             break
     stdout = redact_secrets(output or "")
     unresolved = execution_is_unresolved(output)
     assertions = [] if unresolved else parse_business_assertions(output)
     passed = (not unresolved) and business_assertions_passed(assertions)
+    failed_names = [
+        str(item.get("name") or "")
+        for item in assertions
+        if item.get("passed") is False and item.get("name")
+    ]
+    if unresolved:
+        check_reason = "unresolved_execution"
+    elif not assertions:
+        check_reason = "exploring_no_assertion"
+    elif passed:
+        check_reason = "assertions_passed"
+    else:
+        check_reason = "assertion_failed:" + ",".join(failed_names[:6])
     return {
         "tool_call_success": bool(tool_call_success) and not unresolved,
         "business_check_passed": passed,
+        "business_check_reason": check_reason,
+        "business_check_status": (
+            "failed"
+            if unresolved or failed_names
+            else ("passed" if passed else "pending")
+        ),
         "assertions": assertions,
         "screenshots": shots,
         "stdout_excerpt": stdout[:800],
