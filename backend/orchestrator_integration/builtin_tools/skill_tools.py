@@ -907,6 +907,9 @@ def _collect_skill_artifacts(
     return collected
 
 
+_ARG_CORRECTED_ONCE: set[tuple[str, str]] = set()
+
+
 def _playwright_needs_batch_hint(command: str) -> bool:
     """小步脚本或固定等待时提醒合并成带断言的一段。"""
     text = command or ""
@@ -1634,12 +1637,14 @@ def _finalize_skill_result(
                         and _playwright_needs_batch_hint(command or "")
                     ):
                         extra_notices.append(
-                            "脚本未抛错只表示 tool_call_success；"
-                            "business_check_passed 需要输出断言标记 ASSERT_OK。"
-                            "把填写、保存、列表核对、刷新复核放进同一段脚本，"
-                            "用元素或文案出现作为完成条件。"
-                            "找不到页面时输出 page_not_found，"
-                            "不要对未定义句柄继续操作。"
+                            "把读取当前值、修改、保存、刷新、复验写进同一段脚本。"
+                            "每条断言输出 JSON："
+                            '{"assertions":[{"name":"group_count","expected":5,'
+                            '"actual":5,"passed":true}]}，'
+                            "并带上截图路径。不要只打印 STEP1_ASSERT_OK。"
+                            "验证码出现时先截图确认文件存在，再停止等待用户输入。"
+                            "创建前先读列表：已有同名对象就更新或复用，不要再新增。"
+                            "找不到页面时输出 page_not_found。"
                         )
                 except Exception:
                     pass
@@ -3307,6 +3312,27 @@ def get_skill_tools(
 
             if result.returncode != 0:
                 output = f"命令执行失败 (退出码: {result.returncode})\n{output}"
+                try:
+                    from orchestrator_integration.execution_evidence import (
+                        correct_skill_arguments,
+                    )
+
+                    corrected = correct_skill_arguments(command or "", output)
+                    retry_key = (skill_name or "", command or "")
+                    if corrected and retry_key not in _ARG_CORRECTED_ONCE:
+                        _ARG_CORRECTED_ONCE.add(retry_key)
+                        logger.info(
+                            "[execute_skill_script] 参数已按脚本 schema 纠正一次: %s",
+                            corrected[:240],
+                        )
+                        return _execute_single_skill_script(
+                            skill_name,
+                            corrected,
+                            session_id,
+                            raw_script=raw_script,
+                        )
+                except Exception:
+                    pass
 
             logger.info(
                 f"[execute_skill_script] 执行完成, returncode={result.returncode}, output_len={len(output)}"

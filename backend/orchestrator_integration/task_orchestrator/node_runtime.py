@@ -926,6 +926,20 @@ def orch_node_acceptance(
         return {"ok": False, "reason": "prepare_incomplete", "stage_id": sid}
 
     if sid in {"run_or_browser", "execute", "execute_testcase"}:
+        try:
+            from orchestrator_integration.execution_evidence import (
+                acceptance_from_records,
+                collect_execution_records,
+            )
+
+            structured = acceptance_from_records(
+                sid, collect_execution_records(attempts)
+            )
+            if structured is not None:
+                structured.setdefault("ids", ids)
+                return structured
+        except Exception:
+            pass
         if ids.get("record_id") or ids.get("execution_id") or ids.get(
             "task_execution_id"
         ):
@@ -1239,9 +1253,35 @@ def orch_node_acceptance(
                     "ids": ids,
                 }
         if sid in {"deliver"} and all_blob.strip():
+            try:
+                from orchestrator_integration.execution_evidence import (
+                    acceptance_from_records,
+                    collect_execution_records,
+                )
+
+                structured = acceptance_from_records(
+                    sid, collect_execution_records(attempts)
+                )
+                if structured is not None:
+                    structured.setdefault("ids", ids)
+                    return structured
+            except Exception:
+                pass
+            compact_blob = (all_blob or "").replace(" ", "")
+            if (
+                '"reference_content":true' in compact_blob
+                and "execution_audit" not in all_blob
+                and "browser_observation" not in all_blob
+            ):
+                return {
+                    "ok": False,
+                    "reason": "knowledge_not_page_evidence",
+                    "stage_id": sid,
+                    "ids": ids,
+                }
             return {
-                "ok": True,
-                "reason": "browser_node_output",
+                "ok": False,
+                "reason": "missing_business_assertions",
                 "stage_id": sid,
                 "ids": ids,
             }

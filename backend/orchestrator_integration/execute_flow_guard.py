@@ -272,7 +272,30 @@ def is_premature_blocked(
 
 
 def has_execute_run_evidence(tool_results: Optional[Sequence[Any]]) -> bool:
-    joined = _join_texts(tool_results)
+    texts = [str(x) for x in (tool_results or []) if x]
+    try:
+        from orchestrator_integration.execution_evidence import (
+            collect_execution_records,
+            page_records,
+        )
+
+        pages = page_records(collect_execution_records(texts))
+        if any(row.get("status") in {"passed", "failed"} for row in pages):
+            return True
+    except Exception:
+        pages = []
+    actionable: List[str] = []
+    for text in texts:
+        compact = text.replace(" ", "")
+        reference_only = (
+            '"reference_content":true' in compact
+            and "execution_audit" not in text
+            and "browser_observation" not in text
+        )
+        if reference_only:
+            continue
+        actionable.append(text)
+    joined = _join_texts(actionable)
     if _RUN_RE.search(joined):
         return True
     # execution_id/record_id + 终态/断言：含业务失败的完整执行证据

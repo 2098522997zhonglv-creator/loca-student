@@ -238,8 +238,23 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
     data = dict(result.get("data") or {})
     obs = data.get("browser_observation")
     if isinstance(obs, dict):
-        writes = obs.get("cart_writes_started", 0)
-        responses = [x for x in obs.get("responses", []) if x.get("action") == "cart" and x.get("method") != "GET"]
+        writes = obs.get("writes_started", obs.get("cart_writes_started", 0))
+        responses = [
+            x
+            for x in obs.get("responses", [])
+            if str(x.get("method") or "").upper() in {"POST", "PUT", "PATCH", "DELETE"}
+        ]
+        data["side_effects"] = [
+            {
+                "method": x.get("method"),
+                "url": x.get("url"),
+                "status": x.get("http_status"),
+                "object_hint": (x.get("request_values") or [""])[0]
+                if isinstance(x.get("request_values"), list) and x.get("request_values")
+                else "",
+            }
+            for x in responses[:12]
+        ]
         data["side_effect_possible"] = bool(writes > len(responses))
     result["data"] = data
     facts = dict(task.facts or {})
@@ -356,6 +371,40 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
                 in {"succeeded", "success", "ok"},
                 operation_id=str(result.get("operation_id") or call_id or ""),
             )
+        try:
+            from orchestrator_integration.execution_evidence import (
+                apply_record_to_facts,
+                collect_execution_records,
+                duplicate_write_notice,
+            )
+
+            rows = collect_execution_records(
+                [json.dumps(result, ensure_ascii=False)],
+                command=str(args.get("command") or args.get("script") or ""),
+            )
+            page_rows = [
+                row
+                for row in rows
+                if row.get("source") in {"browser", "executor"} and row.get("status")
+            ]
+            if page_rows:
+                notice = duplicate_write_notice(facts, page_rows[-1])
+                facts = apply_record_to_facts(
+                    facts,
+                    page_rows[-1],
+                    stage_id=str(getattr(task, "current_stage", "") or ""),
+                    step_id=str(call_id or ""),
+                )
+                data = dict(result.get("data") or {})
+                data["execution_evidence"] = page_rows[-1]
+                if notice:
+                    data["next_action"] = notice
+                result["data"] = data
+                if page_rows[-1].get("status") == "waiting_captcha":
+                    task.status = "blocked"
+                    task.error_message = "waiting_user_captcha"
+        except Exception:
+            pass
         task.facts = facts
         # 单步只读入账后同步预算：通过数=证据数=唯一检查点
         try:
