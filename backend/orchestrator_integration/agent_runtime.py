@@ -1765,6 +1765,59 @@ def stage_acceptance_heuristic(
     return {"ok": ok, "reason": reason, "stage_id": sid}
 
 
+def ensure_sqlite_connection_for_write():
+    """推进写库前做真探活。
+
+    close_old_connections() 在 atomic 内会因为 autocommit 已关闭而直接关掉
+    SQLite 句柄，随后 savepoint() 报 Cannot operate on a closed database。
+    健康的外层事务只做 SELECT 1，不关连接。
+    已经死掉的外层事务先标成 closed_in_transaction，让外层 Atomic.__exit__
+    不再对关闭的句柄发 SQL，然后抛出 closed database，调用方必须在事务外重试。
+    """
+    from django.db import close_old_connections, connection
+    from django.db.utils import OperationalError
+
+    conn = connection
+
+    def _probe() -> None:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT 1")
+
+    if conn.in_atomic_block:
+        dead = bool(
+            conn.closed_in_transaction
+            or conn.needs_rollback
+            or conn.connection is None
+        )
+        if not dead:
+            try:
+                _probe()
+                return
+            except Exception:
+                dead = True
+        conn.needs_rollback = True
+        conn.closed_in_transaction = True
+        try:
+            if conn.connection is not None:
+                conn._close()
+        except Exception:
+            pass
+        raise OperationalError("Cannot operate on a closed database.")
+
+    close_old_connections()
+    try:
+        conn.ensure_connection()
+        _probe()
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        close_old_connections()
+        conn.ensure_connection()
+        _probe()
+
+
 def advance_task_stage(
     task,
     *,
@@ -1797,7 +1850,7 @@ def advance_task_stage(
     )
     if strategy == "task_orchestrator_v1" and isinstance(facts0.get("task_plan"), dict):
         # 独立 savepoint：推进失败必须回滚，禁止 fallback 到 stage_plan 在烂事务上续写
-        from django.db import close_old_connections, transaction
+        from django.db import transaction
 
         from orchestrator_integration.task_orchestrator.node_runtime import (
             advance_orchestrator_on_task,
@@ -1825,27 +1878,35 @@ def advance_task_stage(
         ) and not any(
             k in joined for k in ("record_id", "execution_id", "终态")
         )
-        # SQLite 并发：database is locked 时回滚 savepoint 并短重试
+        # 短事务：探活在 atomic 之外。死掉的外层事务不能在里面重连。
         last_err = None
         last_tb = ""
-        try:
-            from django.db import close_old_connections as _close_before_advance
-
-            _close_before_advance()
-        except Exception:
-            pass
         for attempt in range(4):
-            sp = None
             try:
-                sp = transaction.savepoint()
-                orch = advance_orchestrator_on_task(
-                    task,
-                    tool_results=tool_results,
-                    force=force,
-                    failed=hard_fail,
-                )
-                transaction.savepoint_commit(sp)
-                sp = None
+                ensure_sqlite_connection_for_write()
+            except Exception as probe_err:
+                last_err = probe_err
+                last_tb = traceback.format_exc()
+                break
+            try:
+                with transaction.atomic():
+                    sp = transaction.savepoint()
+                    try:
+                        orch = advance_orchestrator_on_task(
+                            task,
+                            tool_results=tool_results,
+                            force=force,
+                            failed=hard_fail,
+                        )
+                        if sp is not None:
+                            transaction.savepoint_commit(sp)
+                    except Exception:
+                        if sp is not None:
+                            try:
+                                transaction.savepoint_rollback(sp)
+                            except Exception:
+                                pass
+                        raise
                 if orch.get("remount_skills"):
                     apply_remount_to_context(orch.get("remount_skills") or [])
                 _align_origin_to_db()
@@ -1856,11 +1917,6 @@ def advance_task_stage(
             except Exception as orch_err:
                 last_err = orch_err
                 last_tb = traceback.format_exc()
-                if sp is not None:
-                    try:
-                        transaction.savepoint_rollback(sp)
-                    except Exception:
-                        pass
                 msg = str(orch_err).lower()
                 locked = (
                     "database is locked" in msg
@@ -1872,25 +1928,6 @@ def advance_task_stage(
                 )
                 if locked and attempt < 3:
                     try:
-                        from django.db import connection as _conn
-
-                        if getattr(_conn, "needs_rollback", False):
-                            transaction.rollback()
-                    except Exception:
-                        pass
-                    try:
-                        close_old_connections()
-                    except Exception:
-                        pass
-                    # Daphne 杀请求后连接已关：强制拿新连接再试
-                    try:
-                        from django.db import connection as _conn2
-
-                        _conn2.ensure_connection()
-                    except Exception:
-                        pass
-                    # 用 pk 重绑 task，避免挂着已关闭连接上的脏实例
-                    try:
                         pk = getattr(task, "pk", None)
                         if pk is not None:
                             task = AgentTask.objects.get(pk=pk)
@@ -1898,10 +1935,7 @@ def advance_task_stage(
                             task.refresh_from_db()
                     except Exception:
                         try:
-                            close_old_connections()
-                            from django.db import connection as _conn3
-
-                            _conn3.ensure_connection()
+                            ensure_sqlite_connection_for_write()
                             task.refresh_from_db()
                         except Exception:
                             pass

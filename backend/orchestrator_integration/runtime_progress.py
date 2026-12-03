@@ -224,10 +224,236 @@ def start_call(task_id, call_id, name, args):
             time.sleep(0.02 * (attempt + 1))
 
 
-@transaction.atomic
 def finish_call(task_id, call_id, name, args, result, duration_ms):
-    from .models import AgentTask, AgentStep
-    from .agent_runtime import advance_task_stage, append_event, finalize_cancel
+    """工具收尾与阶段推进分成两段短事务。
+
+    推进若包在本函数的 atomic 里，advance_task_stage 的 savepoint 就嵌在外层
+    事务中；一旦连接被关掉，savepoint 会打在已关闭的 SQLite 上。
+    先提交本步事实，再在事务外推进，最后用另一段短事务写入步骤。
+    """
+    outside = {}
+    recorded = _finish_call_record(
+        task_id, call_id, name, args, result, duration_ms, outside
+    )
+    if not outside.get("defer"):
+        return recorded
+    from .models import AgentStep, AgentTask
+    from .agent_runtime import advance_task_stage
+
+    task = AgentTask.objects.get(pk=outside["task_pk"])
+    adv = advance_task_stage(task, tool_results=[outside["tool_json"]])
+    with transaction.atomic():
+        task = AgentTask.objects.select_for_update().get(pk=outside["task_pk"])
+        step = AgentStep.objects.select_for_update().get(pk=outside["step_pk"])
+        result = outside["result"]
+        _note_advance_failure(task, result, adv, outside["call_id"])
+        task.save(
+            update_fields=[
+                "facts",
+                "budget",
+                "current_stage",
+                "plan_version",
+                "status",
+                "error_message",
+                "lease_owner",
+                "lease_expires_at",
+                "updated_at",
+            ]
+        )
+        return _persist_finished_step(
+            task,
+            step,
+            result,
+            name=outside["name"],
+            call_id=outside["call_id"],
+            duration_ms=outside["duration_ms"],
+            loop_guard_blocked=outside["loop_guard_blocked"],
+            state=outside["state"],
+        )
+
+
+def _note_advance_failure(task, result, adv, call_id):
+    if not isinstance(adv, dict) or adv.get("reason") not in {
+        "orchestrator_advance_failed",
+        "orchestrator_advance_deferred",
+    }:
+        return
+    err = str(adv.get("error") or "orchestrator advance failed")[:400]
+    deferred = (
+        adv.get("reason") == "orchestrator_advance_deferred"
+        or bool(adv.get("retryable"))
+        or "closed database" in err.lower()
+    )
+    data = dict(result.get("data") or {})
+    data["next_action"] = (
+        (
+            "编排推进因 DB 连接关闭已推迟（阶段未写入）；"
+            "工具结果仍会入账，下一轮或「继续」将用新连接重试推进。"
+        )
+        if deferred
+        else (
+            "编排状态推进失败并已回滚；勿继续假装阶段已推进。"
+            "请「继续」前核对数据库锁/事务，再重试推进。"
+        )
+    )
+    data["orchestrator_advance_error"] = err
+    result["data"] = data
+    facts = dict(task.facts or {})
+    facts["orchestrator_advance_error"] = {
+        "error": err,
+        "at": timezone.now().isoformat(),
+        "step_id": call_id,
+        "deferred": deferred,
+    }
+    if deferred:
+        facts["orchestrator_advance_deferred"] = True
+        facts.pop("halt_agent_loop", None)
+        facts.pop("halt_agent_loop_reason", None)
+    else:
+        facts["halt_agent_loop"] = True
+        facts["halt_agent_loop_reason"] = "orchestrator_advance_failed"
+        facts["unique_blocker"] = {
+            "blocker_code": "orchestrator_advance_failed",
+            "wait_kind": "orchestrator_advance_failed",
+            "role": "root_cause",
+            "reasons": [err],
+            "recovery": (
+                "编排推进已回滚；核对 SQLite 锁/并发写后发送「继续」。"
+                "禁止在状态未写入时假装进入下一阶段。"
+            ),
+        }
+        if str(getattr(task, "status", "") or "") == "running":
+            task.status = "blocked"
+            task.error_message = f"orchestrator_advance_failed: {err}"[:500]
+    task.facts = facts
+
+
+def _persist_finished_step(
+    task,
+    step,
+    result,
+    *,
+    name,
+    call_id,
+    duration_ms,
+    loop_guard_blocked,
+    state,
+):
+    from .models import AgentTask
+    from .agent_runtime import append_event, finalize_cancel
+
+    if state and task.current_stage != "fetch_conditions":
+        from .task_orchestrator.node_runtime import apply_remount_to_context
+
+        apply_remount_to_context(["playwright-skill"])
+    step.status = {"needs_confirmation": "awaiting_approval"}.get(
+        result.get("status"), result.get("status") or "unknown"
+    )
+    op_id = str(result.get("operation_id") or call_id or "").strip()
+    step.operation_id = op_id
+    if op_id and not result.get("operation_id"):
+        result["operation_id"] = op_id
+    step.structured_result = result
+    step.tool_output_summary = str(result.get("summary") or "")[:2000]
+    step.duration_ms = duration_ms
+    evidence = {
+        **(result.get("evidence") or {}),
+        "tool_call_id": call_id,
+        "operation_id": op_id,
+        "output_ref": result.get("output_ref") or "",
+    }
+    try:
+        from orchestrator_integration.evidence_store import store_tool_output_evidence
+        from orchestrator_integration.result_evidence_delivery import (
+            classify_claim_level,
+        )
+
+        claim = classify_claim_level(
+            tool_name=name or "",
+            step_status=step.status or "",
+            structured=result,
+            evidence=evidence,
+        )
+        evidence["claim_level"] = claim
+        full_text = ""
+        data_blob = result.get("data") if isinstance(result.get("data"), dict) else {}
+        if isinstance(data_blob.get("raw_text"), str) and data_blob.get("raw_text"):
+            full_text = data_blob["raw_text"]
+        else:
+            try:
+                full_text = json.dumps(result, ensure_ascii=False)[:32000]
+            except Exception:
+                full_text = str(result.get("summary") or "")
+        stored = store_tool_output_evidence(
+            task,
+            step=step,
+            tool_name=name or "",
+            summary=str(result.get("summary") or "")[:2000],
+            full_text=full_text,
+            structured={**result, "operation_id": op_id},
+            claim_type=claim,
+        )
+        if stored.get("ok"):
+            evidence["output_ref"] = stored.get("output_ref") or evidence.get("output_ref")
+            evidence["evidence_id"] = stored.get("evidence_id")
+            evidence["content_hash"] = stored.get("content_hash")
+            result = dict(result)
+            result["output_ref"] = evidence["output_ref"]
+            result["operation_id"] = op_id
+            claim = classify_claim_level(
+                tool_name=name or "",
+                step_status=step.status or "",
+                structured=result,
+                evidence=evidence,
+            )
+            evidence["claim_level"] = claim
+            result["claim_level"] = claim
+            step.structured_result = result
+        elif op_id and not evidence.get("output_ref"):
+            evidence["output_ref"] = f"op://{op_id}"
+            result = dict(result)
+            result["output_ref"] = evidence["output_ref"]
+            result["operation_id"] = op_id
+            step.structured_result = result
+    except Exception:
+        if op_id and not evidence.get("output_ref"):
+            evidence["output_ref"] = f"op://{op_id}"
+            result = dict(result)
+            result["output_ref"] = evidence["output_ref"]
+            result["operation_id"] = op_id
+            step.structured_result = result
+    step.evidence = evidence
+    step.save()
+    append_event(
+        task,
+        "step_result",
+        step_id=call_id,
+        status=step.status,
+        payload={
+            "tool_name": name,
+            "operation_id": step.operation_id,
+            "stage": task.current_stage,
+        },
+    )
+    if loop_guard_blocked:
+        AgentTask.objects.filter(pk=task.pk).update(
+            status="blocked", error_message=task.error_message
+        )
+        append_event(
+            task,
+            "task_blocked",
+            status="blocked",
+            step_id=call_id,
+            payload={"blocker_code": "no_progress_repeated_probe"},
+        )
+    if task.status == "cancelling":
+        finalize_cancel(task)
+    return result
+
+
+@transaction.atomic
+def _finish_call_record(task_id, call_id, name, args, result, duration_ms, outside):
+    from .models import AgentStep, AgentTask
 
     task = AgentTask.objects.select_for_update().get(pk=task_id)
     step = AgentStep.objects.filter(task=task, step_id=call_id).first()
@@ -451,64 +677,9 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
             data["next_action"] = notice
         _sync_test_progress(task, state)
     elif not loop_guard_blocked and not captcha_hold:
-        # Existing UI/API plans still use the existing acceptance predicates.
-        adv = advance_task_stage(
-            task, tool_results=[json.dumps(result, ensure_ascii=False)]
-        )
-        if isinstance(adv, dict) and adv.get("reason") in {
-            "orchestrator_advance_failed",
-            "orchestrator_advance_deferred",
-        }:
-            err = str(adv.get("error") or "orchestrator advance failed")[:400]
-            deferred = (
-                adv.get("reason") == "orchestrator_advance_deferred"
-                or bool(adv.get("retryable"))
-                or "closed database" in err.lower()
-            )
-            data["next_action"] = (
-                (
-                    "编排推进因 DB 连接关闭已推迟（阶段未写入）；"
-                    "工具结果仍会入账，下一轮或「继续」将用新连接重试推进。"
-                )
-                if deferred
-                else (
-                    "编排状态推进失败并已回滚；勿继续假装阶段已推进。"
-                    "请「继续」前核对数据库锁/事务，再重试推进。"
-                )
-            )
-            data["orchestrator_advance_error"] = err
-            result["data"] = data
-            facts = dict(task.facts or {})
-            from django.utils import timezone as _tz
-
-            facts["orchestrator_advance_error"] = {
-                "error": err,
-                "at": _tz.now().isoformat(),
-                "step_id": call_id,
-                "deferred": deferred,
-            }
-            if deferred:
-                # 不 unique-halt：允许本轮工具收尾与同会话恢复
-                facts["orchestrator_advance_deferred"] = True
-                facts.pop("halt_agent_loop", None)
-                facts.pop("halt_agent_loop_reason", None)
-            else:
-                facts["halt_agent_loop"] = True
-                facts["halt_agent_loop_reason"] = "orchestrator_advance_failed"
-                facts["unique_blocker"] = {
-                    "blocker_code": "orchestrator_advance_failed",
-                    "wait_kind": "orchestrator_advance_failed",
-                    "role": "root_cause",
-                    "reasons": [err],
-                    "recovery": (
-                        "编排推进已回滚；核对 SQLite 锁/并发写后发送「继续」。"
-                        "禁止在状态未写入时假装进入下一阶段。"
-                    ),
-                }
-                if str(getattr(task, "status", "") or "") == "running":
-                    task.status = "blocked"
-                    task.error_message = f"orchestrator_advance_failed: {err}"[:500]
-            task.facts = facts
+        # 推进放到本事务提交之后，避免 savepoint 嵌在这个 atomic 里。
+        outside["defer"] = True
+        outside["tool_json"] = json.dumps(result, ensure_ascii=False)
     if loop_guard_blocked:
         task.status = "blocked"
         task.error_message = "no_progress_loop: repeated SCREENSHOT_DIR probe"
@@ -525,105 +696,26 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
             "updated_at",
         ]
     )
-    if state and task.current_stage != "fetch_conditions":
-        from .task_orchestrator.node_runtime import apply_remount_to_context
-        apply_remount_to_context(["playwright-skill"])
-    step.status = {"needs_confirmation": "awaiting_approval"}.get(result.get("status"), result.get("status") or "unknown")
-    op_id = str(result.get("operation_id") or call_id or "").strip()
-    step.operation_id = op_id
-    # 结构化结果写入 operation_id，供验收台账归一化
-    if op_id and not result.get("operation_id"):
-        result["operation_id"] = op_id
-    step.structured_result = result
-    step.tool_output_summary = str(result.get("summary") or "")[:2000]
-    step.duration_ms = duration_ms
-    evidence = {
-        **(result.get("evidence") or {}),
-        "tool_call_id": call_id,
-        "operation_id": op_id,
-        "output_ref": result.get("output_ref") or "",
-    }
-    # 成功只读查询：把调用 ID + 结构化结果持久化为可追溯证据（无需截图/文件）
-    try:
-        from orchestrator_integration.evidence_store import store_tool_output_evidence
-        from orchestrator_integration.result_evidence_delivery import (
-            classify_claim_level,
-        )
-
-        claim = classify_claim_level(
-            tool_name=name or "",
-            step_status=step.status or "",
-            structured=result,
-            evidence=evidence,
-        )
-        evidence["claim_level"] = claim
-        full_text = ""
-        data_blob = result.get("data") if isinstance(result.get("data"), dict) else {}
-        if isinstance(data_blob.get("raw_text"), str) and data_blob.get("raw_text"):
-            full_text = data_blob["raw_text"]
-        else:
-            try:
-                full_text = json.dumps(result, ensure_ascii=False)[:32000]
-            except Exception:
-                full_text = str(result.get("summary") or "")
-        stored = store_tool_output_evidence(
-            task,
-            step=step,
-            tool_name=name or "",
-            summary=str(result.get("summary") or "")[:2000],
-            full_text=full_text,
-            structured={**result, "operation_id": op_id},
-            claim_type=claim,
-        )
-        if stored.get("ok"):
-            evidence["output_ref"] = stored.get("output_ref") or evidence.get("output_ref")
-            evidence["evidence_id"] = stored.get("evidence_id")
-            evidence["content_hash"] = stored.get("content_hash")
-            result = dict(result)
-            result["output_ref"] = evidence["output_ref"]
-            result["operation_id"] = op_id
-            # 入库后重新分级（此前无 ref 时 verified 会被降）
-            claim = classify_claim_level(
-                tool_name=name or "",
-                step_status=step.status or "",
-                structured=result,
-                evidence=evidence,
-            )
-            evidence["claim_level"] = claim
-            result["claim_level"] = claim
-            step.structured_result = result
-        elif op_id and not evidence.get("output_ref"):
-            # 存储失败时仍可用 operation_id 作为可追溯引用
-            evidence["output_ref"] = f"op://{op_id}"
-            result = dict(result)
-            result["output_ref"] = evidence["output_ref"]
-            result["operation_id"] = op_id
-            step.structured_result = result
-    except Exception:
-        if op_id and not evidence.get("output_ref"):
-            evidence["output_ref"] = f"op://{op_id}"
-            result = dict(result)
-            result["output_ref"] = evidence["output_ref"]
-            result["operation_id"] = op_id
-            step.structured_result = result
-    step.evidence = evidence
-    step.save()
-    append_event(task, "step_result", step_id=call_id, status=step.status,
-                 payload={"tool_name": name, "operation_id": step.operation_id, "stage": task.current_stage})
-    if loop_guard_blocked:
-        AgentTask.objects.filter(pk=task.pk).update(
-            status="blocked", error_message=task.error_message
-        )
-        append_event(
-            task,
-            "task_blocked",
-            status="blocked",
-            step_id=call_id,
-            payload={"blocker_code": "no_progress_repeated_probe"},
-        )
-    if task.status == "cancelling":
-        finalize_cancel(task)
-    return result
+    if outside.get("defer"):
+        outside["task_pk"] = task.pk
+        outside["step_pk"] = step.pk
+        outside["result"] = result
+        outside["name"] = name
+        outside["call_id"] = call_id
+        outside["duration_ms"] = duration_ms
+        outside["loop_guard_blocked"] = loop_guard_blocked
+        outside["state"] = state
+        return result
+    return _persist_finished_step(
+        task,
+        step,
+        result,
+        name=name,
+        call_id=call_id,
+        duration_ms=duration_ms,
+        loop_guard_blocked=loop_guard_blocked,
+        state=state,
+    )
 
 
 def progress_event(task_id):

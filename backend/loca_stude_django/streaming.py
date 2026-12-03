@@ -11,6 +11,15 @@ SSE 流式响应工具。
 策略：
 - 已有 running loop（典型 ASGI/Daphne）→ 原生 async StreamingHttpResponse
 - 无 running loop（典型同步 WSGI 视图）→ 线程泵转同步迭代器
+
+连接生命周期（Django ASGIHandler）：
+视图 return StreamingHttpResponse 时不会发 request_finished。
+request_finished 在响应 close() 里，而 close() 要等 send_response 把整个
+async 流发完才调用。因此「返回流对象」本身不会关掉 SQLite。
+会关掉连接的是：流式循环里 sync_to_async(thread_sensitive=False) 换了线程
+之后，又在已死的 atomic() 上 savepoint；或在 atomic 内调用
+close_old_connections()（autocommit 已关，Django 会直接 close 句柄）。
+阶段推进必须在短事务里，并且先做 SELECT 1 探活。
 """
 
 import asyncio
