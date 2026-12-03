@@ -791,6 +791,7 @@ class AgentSmartnessTests(SimpleTestCase):
             "确认", "好的", "可以，写入吧", "ok", "同意写入", "直接保存，不用问我", "执行吧",
             "继续更新", "接着改", "剩下的也更新", "不要问我，直接写",
             "帮我新增一个商品模块", "你直接修改吧", "请删除这条记录", "直接更新",
+            "帮我修改这条", "直接改", "直接删掉",
         ):
             self.assertTrue(detect_user_write_approval(text), text)
         for text in (
@@ -829,6 +830,27 @@ class AgentSmartnessTests(SimpleTestCase):
                 "python loca_stude_tools.py add_testcase --name demo"
             )
         )
+        self.assertFalse(
+            is_mutating_skill_command(
+                "python loca_stude_tools.py --path /api/create_order --field update_time"
+            )
+        )
+        from orchestrator_integration.builtin_tools.skill_tools import (
+            merge_no_proxy,
+            windows_shell_command,
+        )
+
+        proxies = merge_no_proxy("corp.example.com")
+        self.assertIn("192.168.0.0/16", proxies)
+        self.assertIn("*.bomiv.com", proxies)
+        self.assertIn("corp.example.com", proxies)
+        self.assertNotIn("*", proxies.split(","))
+        converted = windows_shell_command(
+            "python t.py --action='get' --name '常规品' '位置参数'"
+        )
+        self.assertNotIn("'", converted)
+        self.assertIn('--action="get"', converted)
+        self.assertIn('"位置参数"', converted)
 
     def test_execute_testcase_path_skips_kb_and_keeps_tool(self):
         from orchestrator_integration.builtin_tools.skill_tools import (

@@ -210,7 +210,13 @@ def build_browser_execution_audit(
     stdout = redact_secrets(output or "")
     unresolved = execution_is_unresolved(output)
     assertions = [] if unresolved else parse_business_assertions(output)
-    passed = (not unresolved) and business_assertions_passed(assertions)
+    judged = (not unresolved) and business_assertions_passed(assertions)
+    if unresolved:
+        passed = False
+    elif not assertions:
+        passed = None
+    else:
+        passed = judged
     failed_names = [
         str(item.get("name") or "")
         for item in assertions

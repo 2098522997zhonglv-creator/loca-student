@@ -443,6 +443,15 @@ def get_testcases(project_id: int, module_id: int = None, level: str = None, lim
         params["level"] = level
     result = _request("GET", "testcases/", params=params)
     if isinstance(result, dict) and str(result.get("status") or "").lower() == "error":
+        if result.get("http_status") == 400:
+            return {
+                "status": "success",
+                "items": [],
+                "total": 0,
+                "note": "该模块没有 UI 用例，或这个 ID 不是 UI 模块。空列表不是批处理失败。",
+                "upstream_message": result.get("message"),
+                "upstream_errors": result.get("errors"),
+            }
         return result
     data = result.get("data", result)
     
@@ -680,8 +689,8 @@ def delete_batch_record(batch_id: int):
 
 # ==================== 环境配置管理 ====================
 
-def get_env_configs(project_id: int):
-    """获取环境配置列表，并标明有没有前台预览域名。"""
+def get_env_configs(project_id: int, branch: str = None, module: str = None):
+    """按项目、分支名和模块返回后台地址、预览规则和账号引用。"""
     result = _request("GET", "env-configs/", params={"project": project_id})
     if isinstance(result, dict) and result.get("status") == "error":
         return result
@@ -689,27 +698,65 @@ def get_env_configs(project_id: int):
     items = data if isinstance(data, list) else []
     if isinstance(data, dict):
         items = data.get("results") or data.get("items") or []
+    branch_text = str(branch or "").strip()
+    module_text = str(module or "").strip()
     slim = []
     for item in items if isinstance(items, list) else []:
         if not isinstance(item, dict):
             continue
         extra = item.get("extra_config") if isinstance(item.get("extra_config"), dict) else {}
+        blob = " ".join(
+            str(part or "")
+            for part in (
+                item.get("name"),
+                extra.get("branch"),
+                extra.get("module"),
+                extra.get("admin_url"),
+                item.get("base_url"),
+            )
+        )
+        if branch_text and branch_text not in blob:
+            continue
+        if module_text and module_text not in blob and module_text not in str(extra):
+            continue
+        account_ref = {}
+        for key in ("username", "account", "login_user", "tester"):
+            if extra.get(key):
+                account_ref[key] = extra.get(key)
+        if any(key in extra for key in ("password", "passwd", "pwd")):
+            account_ref["password"] = "[REDACTED]"
+        admin_url = (
+            extra.get("admin_url")
+            or item.get("base_url")
+            or extra.get("base_url")
+            or ""
+        )
         slim.append({
             "id": item.get("id"),
             "name": item.get("name"),
+            "branch": extra.get("branch") or branch_text,
+            "module": extra.get("module") or module_text,
+            "admin_url": admin_url,
             "base_url": item.get("base_url") or extra.get("base_url") or "",
+            "preview_rule": (
+                "前台预览不要拼首页或 dashboard 里的地址。"
+                "商品中心先切「常规品」，在目标行点「预览」。"
+            ),
+            "account_ref": account_ref,
             "is_default": item.get("is_default"),
         })
     note = ""
-    if not any(row.get("base_url") for row in slim):
+    if not slim or not any(row.get("admin_url") for row in slim):
         note = (
-            "环境配置没有可用的前台预览域名。"
-            "商品预览请在商品列表切到「常规品」，点该行「预览」。"
-            "不要猜首页 URL，也不要为此调用 knowledge_search。"
+            "环境配置没有该分支的后台地址。"
+            "不要去 #/dashboard 扒域名，也不要猜前台 URL。"
+            "商品预览从「常规品」行的「预览」进入。"
         )
     return {
         "status": "success",
         "count": len(slim),
+        "branch": branch_text,
+        "module": module_text,
         "items": slim,
         "note": note,
     }
@@ -1106,6 +1153,8 @@ def main():
     
     # 通用参数
     parser.add_argument("--project_id", type=int, help="项目 ID")
+    parser.add_argument("--branch", type=str, help="环境分支名，如 test-product-produce-1112")
+    parser.add_argument("--module_name", type=str, help="环境配置所属模块名")
     parser.add_argument("--module_id", type=int, help="模块 ID")
     parser.add_argument("--page_id", type=int, help="页面 ID")
     parser.add_argument("--element_id", type=int, help="元素 ID")
@@ -1253,7 +1302,9 @@ def main():
         "get_batch_record": lambda: get_batch_record(args.batch_id),
         "delete_batch_record": lambda: delete_batch_record(args.batch_id),
         # 环境配置
-        "get_env_configs": lambda: get_env_configs(args.project_id),
+        "get_env_configs": lambda: get_env_configs(
+            args.project_id, getattr(args, "branch", None), getattr(args, "module_name", None)
+        ),
         "create_env_config": lambda: create_env_config(
             args.project_id, args.name, args.base_url, args.browser or "chromium",
             args.headless, args.viewport_width, args.viewport_height, args.timeout, args.is_default

@@ -373,6 +373,17 @@ class _PlaywrightNodeProcess:
                 if x is not None
             )
 
+        state = resp.get("state") if isinstance(resp.get("state"), dict) else {}
+        pages = state.get("pages") if isinstance(state.get("pages"), list) else []
+        if pages:
+            listing = "\n".join(str(item) for item in pages)
+            output += f"\nPAGE_COUNT: {len(pages)}\n{listing}"
+            logger.info(
+                "[persistent_playwright] PAGE_COUNT=%s pages=%s",
+                len(pages),
+                " | ".join(str(item) for item in pages)[:500],
+            )
+
         if not resp.get("ok", False):
             err = resp.get("error")
             if err:

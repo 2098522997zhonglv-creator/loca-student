@@ -207,6 +207,74 @@ async function main() {
       const btn = row.getByText(String(btnText || ''), { exact: false }).first();
       await btn.click({ force: true, timeout: 8000 });
     };
+    helpers.openGoodsRow = async (page, options = {}) => {
+      const tab = String(options.tab || '');
+      const keyword = String(options.keyword || options.id || '');
+      const button = String(options.button || options.action || '预览');
+      if (tab) {
+        await page.getByText(tab, { exact: false }).first().click({ timeout: 8000 });
+      }
+      if (keyword) {
+        const box = page.locator(
+          'input[placeholder*="搜索"], input[placeholder*="商品"], .el-input__inner',
+        ).first();
+        await box.fill(keyword);
+        await page.getByRole('button', { name: /搜索|查询/ }).first()
+          .click({ timeout: 5000 })
+          .catch(() => box.press('Enter'));
+      }
+      const row = page.locator('tr').filter({ hasText: keyword || button }).first();
+      await row.hover({ timeout: 4000 }).catch(() => {});
+      const popupPromise = page.context().waitForEvent('page', { timeout: 8000 }).catch(() => null);
+      await row.getByText(button, { exact: false }).first().click({ force: true, timeout: 8000 });
+      const popup = await popupPromise;
+      const active = popup || page;
+      try { await active.waitForLoadState('domcontentloaded', { timeout: 8000 }); } catch (_) {}
+      return {
+        url: typeof active.url === 'function' ? active.url() : '',
+        opened_tab: !!popup,
+        page_count: (page.context().pages() || []).length,
+      };
+    };
+    helpers.loginWithPassword = async (page, options = {}) => {
+      const loginUrl = String(options.loginUrl || options.url || '');
+      if (loginUrl && !String(page.url() || '').includes(loginUrl)) {
+        await page.goto(loginUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
+      }
+      const username = String(options.username || '');
+      const password = String(options.password || '');
+      if (username) {
+        await page.locator('#username, input[name="username"], input[name="account"]').first().fill(username);
+      }
+      if (password) {
+        await page.locator('#password, input[name="password"], input[type="password"]').first().fill(password);
+      }
+      const agree = String(options.agreeText || '同意');
+      const agreeBtn = page.getByText(agree, { exact: false }).first();
+      if (await agreeBtn.count().catch(() => 0)) {
+        await agreeBtn.click({ timeout: 3000 }).catch(() => {});
+      }
+      await page.locator(
+        'button[type="submit"], button:has-text("登录"), button:has-text("授权"), button:has-text("同意")',
+      ).first().click({ timeout: 8000 });
+      return { url: page.url(), cookie_reuse: true };
+    };
+  }
+
+  function instrumentPageClose(page) {
+    if (!page || page.__locaCloseWatch) return;
+    page.__locaCloseWatch = true;
+    if (typeof page.close === 'function') {
+      const orig = page.close.bind(page);
+      page.close = async (...args) => {
+        const stack = String(new Error('page.close').stack || '')
+          .split('\n')
+          .slice(1, 4)
+          .join(' | ');
+        serverLog('[page_close_reason]', 'call', pageUrl(page), stack);
+        return orig(...args);
+      };
+    }
   }
 
   function watchContextPages(context) {
@@ -221,9 +289,16 @@ async function main() {
       }
       serverLog('[page_event]', why, 'count=' + count, pageUrl(page));
     };
+    const attach = (page) => {
+      instrumentPageClose(page);
+      page.on('close', () => logCount('close', page));
+    };
+    try {
+      (context.pages() || []).forEach(attach);
+    } catch (_) {}
     context.on('page', (page) => {
       logCount('open', page);
-      page.on('close', () => logCount('close', page));
+      attach(page);
     });
   }
 
@@ -302,6 +377,14 @@ async function main() {
       const contextTasks = (contexts || []).map(async (ctx) => {
         try {
           if (state.context && ctx === state.context) return;
+          const urls = ((typeof ctx.pages === 'function' ? ctx.pages() : []) || [])
+            .map((item) => pageUrl(item))
+            .join(' ');
+          if (/stdGoods|goods-preview|\/custom\//i.test(urls)) {
+            serverLog('[prune_keep_context]', urls);
+            return;
+          }
+          serverLog('[prune_close_context]', urls || '(empty)');
           await safeClose(ctx);
         } catch (e) {
           serverLog('[pruneUntrackedResources]', e?.stack || e?.message || String(e));
@@ -419,9 +502,9 @@ await (async () => {
 ${code}
 })();
 } finally {
-state.browser = browser;
-state.context = context;
-state.page = page;
+if (browser) state.browser = browser;
+if (context) state.context = context;
+if (page) state.page = page;
 }
 `
     );
@@ -452,6 +535,7 @@ state.page = page;
         await Promise.race([userRun, timed]);
       } finally {
         clearTimeout(deadline);
+        adoptOpenedPages();
       }
       return { ok: true, stdout: captured.stdout, stderr: captured.stderr };
     } catch (e) {
@@ -586,11 +670,17 @@ state.page = page;
           }
 
           const result = await runUserCode(code);
+          const beforePrune = state.context && typeof state.context.pages === 'function'
+            ? (state.context.pages() || []).length
+            : 0;
           await pruneUntrackedResources();
           const openPages = state.context && typeof state.context.pages === 'function'
             ? (state.context.pages() || []).map((item) => pageUrl(item))
             : [];
-          serverLog('[pages_after_exec]', openPages.join(' | ') || '-');
+          if (openPages.length < beforePrune) {
+            serverLog('[tabs_dropped]', 'before=' + beforePrune, 'after=' + openPages.length);
+          }
+          serverLog('[pages_after_exec]', 'PAGE_COUNT=' + openPages.length, openPages.join(' | ') || '-');
           const currentPageUrl = state.page && typeof state.page.url === 'function' ? state.page.url() : null;
           send({
             id,
@@ -598,7 +688,7 @@ state.page = page;
             stdout: result.stdout || [],
             stderr: result.stderr || [],
             error: result.error,
-            state: { pageUrl: currentPageUrl },
+            state: { pageUrl: currentPageUrl, pages: openPages, pageCount: openPages.length },
           });
           return;
         }

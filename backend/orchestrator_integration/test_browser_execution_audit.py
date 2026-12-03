@@ -51,7 +51,7 @@ class BrowserExecutionAuditTests(SimpleTestCase):
                 tool_call_success=True,
             )
             self.assertTrue(audit["tool_call_success"])
-            self.assertFalse(audit["business_check_passed"])
+            self.assertIsNone(audit["business_check_passed"])
             self.assertIn("SAVE_CLICKED", audit["stdout_excerpt"])
             by_name = {
                 os.path.basename(row["path"]): row for row in audit["screenshots"]
