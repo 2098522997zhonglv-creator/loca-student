@@ -197,6 +197,8 @@ def build_resume_plan(task) -> Dict[str, Any]:
                 "remaining_stages": remaining_stages,
                 "side_effect_idempotency_keys": side_effect_keys,
                 "frozen_query_target": _frozen_query_target_from_task(task),
+                "captcha_wait": facts.get("captcha_wait") or {},
+                "write_ledger": facts.get("write_ledger") or [],
             }
         ),
         "frozen_query_target": _frozen_query_target_from_task(task),
@@ -313,6 +315,30 @@ def format_resume_plan_hint(plan: Dict[str, Any]) -> str:
     if keys:
         lines.append(
             f"- 已成功副作用幂等键 {len(set(keys))} 个：相同键再次调用应跳过/返回原证据。"
+        )
+    captcha = plan.get("captcha_wait") or {}
+    if isinstance(captcha, dict) and (
+        captcha.get("page_url") or captcha.get("screenshot")
+    ):
+        lines.append(
+            "- 停在验证码等待：页面 "
+            + str(captcha.get("page_url") or "当前登录页")
+            + "，截图 "
+            + str(captcha.get("screenshot") or "")
+            + "。用户给出验证码后只继续这一登录步，不要重新登录。"
+        )
+    writes = [
+        row
+        for row in (plan.get("write_ledger") or [])
+        if isinstance(row, dict) and row.get("success")
+    ]
+    if writes:
+        last = writes[-1]
+        lines.append(
+            "- 已核对写入 "
+            + f"{last.get('method')} {last.get('url')} "
+            + f"对象 {last.get('object_hint') or '-'}。"
+            "恢复时先确认该写入是否生效，再决定复用、更新或新建。"
         )
     if len(lines) == 1:
         lines.append("- 无已保存步骤；按当前阶段正常执行。")

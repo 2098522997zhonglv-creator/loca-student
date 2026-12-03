@@ -20,6 +20,10 @@ function isCartUrl(url) {
   return /\/carts?(?:\/|$|\?)/i.test(url);
 }
 
+function isWriteMethod(method) {
+  return /^(POST|PUT|PATCH|DELETE)$/.test(method || '');
+}
+
 function summarizeResponse(url, method, status, body, requestBody) {
   const data = body && typeof body.data === 'object' && body.data || {};
   const error = body?.error;
@@ -39,7 +43,9 @@ function summarizeResponse(url, method, status, body, requestBody) {
   let path = url;
   try { path = new URL(url).origin + new URL(url).pathname; } catch (_) {}
   return {
-    url: path, method, http_status: status, action: isCartUrl(url) ? 'cart' : 'request',
+    url: path, method, http_status: status,
+    action: isCartUrl(url) ? 'cart' : (isWriteMethod(method) ? 'write' : 'request'),
+    write: isWriteMethod(method),
     success: rejected ? false : (body?.success === true ? true : null),
     retryable: rejected ? (status === 429 || status >= 500) : false,
     error_code: String(error?.status || error?.code || (rejected ? (bodyCode ?? status) : '')),
@@ -90,16 +96,21 @@ async function startObservation(context, page) {
   }
   let writesStarted = 0;
   const onRequest = request => {
-    if (isCartUrl(request.url()) && /^(POST|PUT|PATCH|DELETE)$/.test(request.method())) writesStarted++;
+    const type = request.resourceType();
+    if (type === 'document') return;
+    if (!isWriteMethod(request.method())) return;
+    if (!isCartUrl(request.url()) && !/^(xhr|fetch)$/.test(type)) return;
+    writesStarted++;
   };
   const onResponse = response => {
     const request = response.request();
     const method = request.method(), url = response.url();
-    if (request.resourceType() === 'document') {
+    const type = request.resourceType();
+    if (type === 'document') {
       responses.push({ url, method, http_status: response.status(), action: 'navigation' });
       return;
     }
-    if (!isCartUrl(url) && !/^(POST|PUT|PATCH|DELETE)$/.test(method)) return;
+    if (!isCartUrl(url) && !(isWriteMethod(method) && /^(xhr|fetch)$/.test(type))) return;
     pending.push((async () => {
       let body, requestBody;
       try { body = await response.json(); } catch (_) { return; }
@@ -120,7 +131,10 @@ async function startObservation(context, page) {
     context.off('request', onRequest);
     context.off('response', onResponse);
     await Promise.allSettled(pending);
-    const observation = { responses, screenshots, cart_writes_started: writesStarted, page_url: page?.url?.() || '' };
+    const observation = {
+      responses, screenshots, page_url: page?.url?.() || '',
+      writes_started: writesStarted, cart_writes_started: writesStarted,
+    };
     try {
       Object.assign(observation, await page.evaluate(() => ({
         title: document.title, ready: document.readyState,
@@ -145,4 +159,4 @@ async function startObservation(context, page) {
   };
 }
 
-module.exports = { startObservation, summarizeResponse, valuesFromBody, isCartUrl };
+module.exports = { startObservation, summarizeResponse, valuesFromBody, isCartUrl, isWriteMethod };

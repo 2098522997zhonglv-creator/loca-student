@@ -1004,10 +1004,26 @@ def evaluate_post_condition(
             reasons.append("执行区门禁拒绝")
         if "needs_confirmation" in joined and "create_ui" in joined.lower():
             pass
-        # 超时且无执行记录不得通过（只读不套用执行超时门槛）
+        # 超时且无执行记录不得通过（只读不套用执行超时门槛）。
+        # 脚本里的 waitForTimeout 是固定等待，不是执行器超时。
+        real_exec_timeout = re.search(
+            r"命令执行超时|TimeoutError|timed out after \d+", joined, re.I
+        )
+        script_wait_only = bool(re.search(r"waitForTimeout", joined)) and not real_exec_timeout
+        try:
+            from orchestrator_integration.execution_evidence import (
+                collect_execution_records,
+                page_records,
+            )
+
+            page_ran = bool(page_records(collect_execution_records(tool_results)))
+        except Exception:
+            page_ran = False
         if (
             not readonly_verify
-            and re.search(r"timeout|超时", joined, re.I)
+            and (real_exec_timeout or re.search(r"timeout|超时", joined, re.I))
+            and not script_wait_only
+            and not page_ran
             and not re.search(
                 r"execution_id|终态|get_execution_records", joined, re.I
             )
