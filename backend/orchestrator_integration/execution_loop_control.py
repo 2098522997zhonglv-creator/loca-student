@@ -1135,7 +1135,16 @@ def note_tool_outcome(
             else:
                 facts.pop("pending_timeout_reconcile", None)
         _save_facts(task, facts)
-        if streak >= MAX_IDENTICAL_FAILURES:
+        from orchestrator_integration.execute_flow_guard import (
+            is_recoverable_cli_param_error,
+        )
+
+        paramish = is_recoverable_cli_param_error(
+            "\n".join(part for part in (summary, command) if part)
+        )
+        # 参数错误至少给模型两轮自愈；第三次仍相同才熔断。
+        failure_limit = 3 if paramish else MAX_IDENTICAL_FAILURES
+        if streak >= failure_limit:
             list_reject = bool(
                 code == "business_rejected"
                 and re.search(r"(?i)get_testcases|list_testcases", command or "")

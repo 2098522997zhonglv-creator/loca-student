@@ -2313,6 +2313,21 @@ def backfill_discovery_from_agent_steps(task) -> Dict[str, Any]:
     return out
 
 
+_CLI_PARAM_ERROR_RE = re.compile(
+    r"(?i)unrecognized arguments|the following arguments are required|"
+    r"invalid choice:|error: argument |"
+    r"需要同时提供\s*--project_id|缺少\s*--?project_id|"
+    r"usage:\s+\S*loca_stude_tools|exit(?:_code)?[=:\s]+2\b"
+)
+# 第 1、2 次参数错误只把报错还给模型；第 3 次仍失败才熔断。
+_CLI_PARAM_BLOCK_AFTER = 3
+
+
+def is_recoverable_cli_param_error(blob: str) -> bool:
+    """缺参、参数名不对这类 argparse 错误，模型看到报错后可以改命令。"""
+    return bool(_CLI_PARAM_ERROR_RE.search(blob or ""))
+
+
 def absorb_discovery_into_facts(
     facts: Optional[Dict[str, Any]],
     text: str,
@@ -2478,57 +2493,76 @@ def absorb_discovery_into_facts(
             )
             cid = found[0] if found else None
         if biz_failed:
-            fails = list(disc.get("detail_read_failures") or [])
-            fails.append(
-                {
-                    "case_id": cid,
-                    "op_kind": "detail_case",
-                    "operation_id": op_id,
-                    "summary": "业务失败，不得记为成功",
-                    "command": (command or "")[:200],
-                    "skill_name": skill_name or "",
-                    "stage_id": stage_id or "query_case_list",
-                    "at": _utcnow_iso(),
-                }
-            )
-            disc["detail_read_failures"] = fails[-20:]
-            already_read = cid is not None and str(cid) in {
-                str(x) for x in (disc.get("detail_reads") or [])
-            }
-            executing = caller_stage in {
-                "run_or_browser",
-                "execute",
-                "execute_testcase",
-            }
-            # 执行阶段补读详情失败，或该用例详情此前已成功：只记账，不打断浏览器执行
-            if executing or already_read:
+            param_error = is_recoverable_cli_param_error(blob)
+            param_errs = list(disc.get("detail_param_errors") or [])
+            if param_error:
+                param_errs.append(
+                    {
+                        "case_id": cid,
+                        "operation_id": op_id,
+                        "summary": "参数错误，先返回报错供模型改命令",
+                        "command": (command or "")[:200],
+                        "at": _utcnow_iso(),
+                    }
+                )
+                disc["detail_param_errors"] = param_errs[-8:]
+            if param_error and len(param_errs) < _CLI_PARAM_BLOCK_AFTER:
                 out.pop("detail_read_failed", None)
                 disc["updated_at"] = _utcnow_iso()
                 out["discovery_evidence"] = disc
                 changed = True
             else:
-                out["detail_read_failed"] = {
-                    "blocker_code": "detail_read_failed",
-                    "case_id": cid,
-                    "operation_id": op_id,
-                    "summary": "详情读取业务失败，不得记为成功",
-                }
-                out = update_checkpoint_evidence(
-                    out,
-                    stage_id=stage_id or "query_case_list",
-                    status="failed",
-                    evidence={
+                fails = list(disc.get("detail_read_failures") or [])
+                fails.append(
+                    {
+                        "case_id": cid,
                         "op_kind": "detail_case",
-                        "object_id": str(cid) if cid is not None else "",
                         "operation_id": op_id,
-                        "summary": "详情业务失败，不得记为成功",
-                        "detail_read_failures": disc["detail_read_failures"][-3:],
-                    },
-                    reason="detail_read_failed",
+                        "summary": "业务失败，不得记为成功",
+                        "command": (command or "")[:200],
+                        "skill_name": skill_name or "",
+                        "stage_id": stage_id or "query_case_list",
+                        "at": _utcnow_iso(),
+                    }
                 )
-                disc["updated_at"] = _utcnow_iso()
-                out["discovery_evidence"] = disc
-                changed = True
+                disc["detail_read_failures"] = fails[-20:]
+                already_read = cid is not None and str(cid) in {
+                    str(x) for x in (disc.get("detail_reads") or [])
+                }
+                executing = caller_stage in {
+                    "run_or_browser",
+                    "execute",
+                    "execute_testcase",
+                }
+                # 执行阶段补读详情失败，或该用例详情此前已成功：只记账，不打断浏览器执行
+                if executing or already_read:
+                    out.pop("detail_read_failed", None)
+                    disc["updated_at"] = _utcnow_iso()
+                    out["discovery_evidence"] = disc
+                    changed = True
+                else:
+                    out["detail_read_failed"] = {
+                        "blocker_code": "detail_read_failed",
+                        "case_id": cid,
+                        "operation_id": op_id,
+                        "summary": "详情读取业务失败，不得记为成功",
+                    }
+                    out = update_checkpoint_evidence(
+                        out,
+                        stage_id=stage_id or "query_case_list",
+                        status="failed",
+                        evidence={
+                            "op_kind": "detail_case",
+                            "object_id": str(cid) if cid is not None else "",
+                            "operation_id": op_id,
+                            "summary": "详情业务失败，不得记为成功",
+                            "detail_read_failures": disc["detail_read_failures"][-3:],
+                        },
+                        reason="detail_read_failed",
+                    )
+                    disc["updated_at"] = _utcnow_iso()
+                    out["discovery_evidence"] = disc
+                    changed = True
             # 失败详情不入成功账，继续吸收列表/模块等其它字段
         elif cid is not None:
             prior_fields = (
@@ -3042,41 +3076,58 @@ def absorb_discovery_into_facts(
                 disc["list_query_failed"] = False
                 changed = True
             else:
-                disc["list_query_failed"] = True
-                disc["list_query_ok"] = False
-                if op_id:
-                    disc["list_failed_operation_id"] = op_id
-                fails = list(disc.get("list_query_failures") or [])
-                fails.append(
-                    {
+                param_error = is_recoverable_cli_param_error(blob)
+                param_errs = list(disc.get("list_param_errors") or [])
+                if param_error:
+                    param_errs.append(
+                        {
+                            "operation_id": op_id,
+                            "summary": "参数错误，先返回报错供模型改命令",
+                            "at": _utcnow_iso(),
+                        }
+                    )
+                    disc["list_param_errors"] = param_errs[-8:]
+                if param_error and len(param_errs) < _CLI_PARAM_BLOCK_AFTER:
+                    disc["list_query_failed"] = False
+                    disc["updated_at"] = _utcnow_iso()
+                    out["discovery_evidence"] = disc
+                    changed = True
+                else:
+                    disc["list_query_failed"] = True
+                    disc["list_query_ok"] = False
+                    if op_id:
+                        disc["list_failed_operation_id"] = op_id
+                    fails = list(disc.get("list_query_failures") or [])
+                    fails.append(
+                        {
+                            "operation_id": op_id,
+                            "summary": "业务失败，不得记为成功",
+                            "at": _utcnow_iso(),
+                        }
+                    )
+                    disc["list_query_failures"] = fails[-10:]
+                    fail_ev = {
+                        "op_kind": "list_cases",
                         "operation_id": op_id,
-                        "summary": "业务失败，不得记为成功",
-                        "at": _utcnow_iso(),
+                        "list_operation_id": op_id,
+                        "summary": "用例列表业务拒绝，不得标通过",
                     }
-                )
-                disc["list_query_failures"] = fails[-10:]
-                fail_ev = {
-                    "op_kind": "list_cases",
-                    "operation_id": op_id,
-                    "list_operation_id": op_id,
-                    "summary": "用例列表业务拒绝，不得标通过",
-                }
-                out = update_checkpoint_evidence(
-                    out,
-                    stage_id=stage_id or "query_case_list",
-                    status="failed",
-                    evidence=fail_ev,
-                    reason="list_query_failed",
-                )
-                # 旧合并节点同步失败态
-                out = update_checkpoint_evidence(
-                    out,
-                    stage_id="query_cases",
-                    status="failed",
-                    evidence=fail_ev,
-                    reason="list_query_failed",
-                )
-                changed = True
+                    out = update_checkpoint_evidence(
+                        out,
+                        stage_id=stage_id or "query_case_list",
+                        status="failed",
+                        evidence=fail_ev,
+                        reason="list_query_failed",
+                    )
+                    # 旧合并节点同步失败态
+                    out = update_checkpoint_evidence(
+                        out,
+                        stage_id="query_cases",
+                        status="failed",
+                        evidence=fail_ev,
+                        reason="list_query_failed",
+                    )
+                    changed = True
         elif is_list_cases and not biz_failed and list_cases:
             # 列表证据冻结：已成功入账后，非主列表调用不得改写 list_operation_id / 首条 ID
             primary_list_cmd = bool(
