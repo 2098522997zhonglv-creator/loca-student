@@ -5416,6 +5416,7 @@ class AgentLoopStreamAPIView(View):
                                     mark_kb_qa_budget_complete,
                                     should_complete_kb_qa_from_knowledge,
                                     task_has_knowledge_hits,
+                                    task_has_live_browser_execution,
                                 )
 
                                 _orig_reply = str(
@@ -5436,7 +5437,12 @@ class AgentLoopStreamAPIView(View):
                                     )
                                     or ""
                                 )
-                                _can_deliver_kb = bool(_orig_reply) and (
+                                _can_deliver_kb = (
+                                    not task_has_live_browser_execution(
+                                        _closure_task
+                                    )
+                                    and bool(_orig_reply)
+                                    and (
                                     bool(
                                         (closure_result or {}).get(
                                             "kb_qa_skill_auth_dismissed"
@@ -5472,6 +5478,7 @@ class AgentLoopStreamAPIView(View):
                                             == "kb_qa"
                                         )
                                     )
+                                )
                                 )
                                 if _can_deliver_kb:
                                     _dismiss2 = await sync_to_async(
