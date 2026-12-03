@@ -164,6 +164,66 @@ class AdvanceSavepointTests(TestCase):
         self.assertEqual(out.get("current_stage"), "fetch_conditions")
         self.assertEqual(task.current_stage, "fetch_conditions")
 
+    def test_finish_call_advances_after_its_atomic_exits(self):
+        from django.db import connection
+
+        from orchestrator_integration.runtime_progress import finish_call, start_call
+
+        task = self._task()
+        before = len(connection.atomic_blocks)
+        seen = {}
+
+        def _spy(bound, tool_results=None, force=False):
+            seen["depth"] = len(connection.atomic_blocks)
+            seen["in_atomic"] = connection.in_atomic_block
+            return {
+                "advanced": False,
+                "current_stage": bound.current_stage,
+                "reason": "stage_not_accepted",
+            }
+
+        start_call(task.pk, "call-adv-1", "loca-stude", {"command": "get_modules"})
+        with patch(
+            "orchestrator_integration.agent_runtime.advance_task_stage",
+            side_effect=_spy,
+        ):
+            finish_call(
+                task.pk,
+                "call-adv-1",
+                "loca-stude",
+                {"command": "get_modules"},
+                {"status": "succeeded", "summary": "ok", "data": {}},
+                duration_ms=10,
+            )
+        self.assertEqual(seen.get("depth"), before)
+        self.assertTrue(seen.get("in_atomic"))
+
+    def test_dead_atomic_probe_does_not_savepoint(self):
+        from django.db.utils import OperationalError as DBOp
+
+        from orchestrator_integration.agent_runtime import (
+            ensure_sqlite_connection_for_write,
+        )
+
+        class _Dead:
+            in_atomic_block = True
+            closed_in_transaction = True
+            needs_rollback = False
+            connection = object()
+
+            def _close(self):
+                self.closed = True
+                self.connection = None
+
+        dead = _Dead()
+        with patch("django.db.connection", dead):
+            with self.assertRaises(DBOp) as ctx:
+                ensure_sqlite_connection_for_write()
+        self.assertIn("closed database", str(ctx.exception).lower())
+        self.assertTrue(dead.closed_in_transaction)
+        self.assertTrue(dead.needs_rollback)
+        self.assertIsNone(dead.connection)
+
     def test_any_https_not_enough_for_lookup_fetch(self):
         from orchestrator_integration.task_orchestrator.node_runtime import (
             orch_node_acceptance,

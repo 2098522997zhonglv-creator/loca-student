@@ -1445,18 +1445,15 @@ def _finalize_skill_result(
                                     ) or [absorb_blob]
                                     from django.db import transaction as _tx
 
-                                    _sp = _tx.savepoint()
-                                    try:
+                                    from orchestrator_integration.agent_runtime import (
+                                        ensure_sqlite_connection_for_write,
+                                    )
+
+                                    ensure_sqlite_connection_for_write()
+                                    with _tx.atomic():
                                         orch = advance_orchestrator_on_task(
                                             task, tool_results=_results
                                         )
-                                        _tx.savepoint_commit(_sp)
-                                    except Exception:
-                                        try:
-                                            _tx.savepoint_rollback(_sp)
-                                        except Exception:
-                                            pass
-                                        raise
                                     if orch.get("remount_skills"):
                                         apply_remount_to_context(
                                             orch.get("remount_skills") or []
@@ -1479,12 +1476,6 @@ def _finalize_skill_result(
                                     "_orch_advance_failed",
                                     str(orch_adv_err)[:400],
                                 )
-                                try:
-                                    from django.db import close_old_connections
-
-                                    close_old_connections()
-                                except Exception:
-                                    pass
                             # 冲突 / 详情上限：保留已推进检查点，登记唯一阻塞
                             _block_payload = None
                             if isinstance(conflict, dict) and conflict:
