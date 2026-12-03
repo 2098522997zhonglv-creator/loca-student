@@ -120,6 +120,27 @@ class ResumeTargetBindingTests(TestCase):
             resume_task_id="677be2a2c783",
         )
         self.assertEqual(decision.action, ResumeAction.RESUME)
+        from orchestrator_integration.models import AgentTask
+        from orchestrator_integration.turn_context import latest_paused_captcha_task
+
+        self.assertTrue(looks_like_captcha_reply("5821"))
+        self.assertTrue(looks_like_captcha_reply("验证码 5821"))
+        other = AgentTask.objects.create(
+            session=chat,
+            user=user,
+            public_task_id="otheropen000001",
+            goal="另一个未完成任务",
+            status="running",
+            current_stage="query_cases",
+            facts={},
+        )
+        self.assertNotEqual(other.public_task_id, task.public_task_id)
+        found = latest_paused_captcha_task(
+            session_id=chat.session_id, user_id=user.id
+        )
+        self.assertIsNotNone(found)
+        self.assertEqual(found.public_task_id, task.public_task_id)
+        self.assertEqual(found.session_id, chat.session_id)
 
     def test_stream_close_keeps_captcha_wait_paused(self):
         from orchestrator_integration.task_state_closure import close_task_after_stream

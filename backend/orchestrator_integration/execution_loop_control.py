@@ -1474,6 +1474,47 @@ def _is_timeout_reconcile_read(command: str = "") -> bool:
     return False
 
 
+_CAPTCHA_NAV_RE = re.compile(
+    r"page\.goto|page\.reload|location\.href|window\.location|browser\.newPage|context\.newPage",
+    re.I,
+)
+
+
+def captcha_resume_navigation_block(
+    task,
+    *,
+    command: str = "",
+) -> Dict[str, Any]:
+    """验证码已回传时，禁止刷新或重新打开登录页。"""
+    if task is None:
+        return {"ok": True}
+    facts = _facts(task)
+    wait = facts.get("captcha_wait")
+    if not isinstance(wait, dict) or not wait.get("resume_in_place"):
+        return {"ok": True}
+    if not _CAPTCHA_NAV_RE.search(command or ""):
+        wait = dict(wait)
+        if re.search(r"loginAdminViaUC|loginWithPassword|\.fill\(|clickButton\(", command or "", re.I):
+            wait["resume_submitted"] = True
+            facts["captcha_wait"] = wait
+            try:
+                task.facts = facts
+                task.save(update_fields=["facts", "updated_at"])
+            except Exception:
+                pass
+        return {"ok": True}
+    return {
+        "ok": False,
+        "block_execute": True,
+        "blocker_code": "captcha_keep_page",
+        "message": (
+            "验证码还在当前页上。禁止 page.goto、reload 或新开页面。"
+            "请在现有 page 填写用户名、密码和用户刚发来的验证码，然后点击登录。"
+        ),
+        "recovery": "沿用当前浏览器会话，不要刷新登录页。",
+    }
+
+
 def preflight_side_effect_after_timeout(
     task,
     *,

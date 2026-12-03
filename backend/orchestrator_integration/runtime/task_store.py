@@ -231,9 +231,15 @@ class TaskStore:
                 facts.get("captcha_wait")
                 or str(blocker.get("blocker_code") or "") == "waiting_user_captcha"
             ):
-                # 用户已经回来继续这一登录步。停环标记清掉，验证码页面状态保留。
+                # 用户已经回来继续这一登录步。停环标记清掉，页面保持不动。
                 facts["halt_agent_loop"] = False
                 facts.pop("halt_agent_loop_reason", None)
+                wait = dict(facts.get("captcha_wait") or {})
+                wait["resume_in_place"] = True
+                wait["resume_submitted"] = False
+                facts["captcha_wait"] = wait
+                if str(blocker.get("blocker_code") or "") == "waiting_user_captcha":
+                    facts.pop("unique_blocker", None)
                 if str(getattr(task, "status", "") or "") in {"blocked", "paused"}:
                     task.status = "running"
                     task.error_message = ""

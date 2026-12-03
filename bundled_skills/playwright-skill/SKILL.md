@@ -48,7 +48,7 @@ description: 浏览器自动化执行工具。用于执行 Web 页面测试、�
 - 下拉用 `helpers.selectOption(page, "表单项文字", "选项文字")`，它会点 `.el-select__wrapper` 和可见的 `.el-select-dropdown__item` 并核对回显。
 - 保存用 `helpers.clickButton(page, "保存")`。非 GET 接口的 method/url/status/body，以及 `.el-message`、`.el-form-item__error`，工具会放进 `auto_capture`。不要再写 MutationObserver 或劫持 fetch/XHR。
 - goods-preview：用自动捕获的接口 body 或控件回显确认定制属性，不要傻等 `innerText`。canvas 数量不能代替属性值。
-- 账号按域名隔离。`uc.netflying.net` / `ps-local-test` 只用本轮给出的后台账号，并调用 `helpers.loginAdminViaUC(page, adminUrl, username, password)`：先「前往授权」，再「账号登录」，提交后看返回的 `http_status` 和 `login_body`。不要在钉钉扫码页直接 `fill('#username')`。callie 前台（`-web`）和 `wangXIang2020.php` 各用各的账号；老后台出现验证码就停下等用户。知识库里的其他环境账号不能覆盖本轮账号。
+- 账号按域名隔离。`uc.netflying.net` / `ps-local-test` 只用本轮给出的后台账号，并调用 `helpers.loginAdminViaUC(page, adminUrl, username, password)`：先「前往授权」，再「账号登录」，提交后看返回的 `http_status` 和 `login_body`。不要在钉钉扫码页直接 `fill('#username')`。callie 前台（`-web`）和 `wangXIang2020.php` 各用各的账号。环境探测先跳过带验证码的站点，继续不需要验证码的用例；只有当前用例提交登录被验证码拦住时才截图暂停。用户回验证码后留在当前 page 填写，禁止 `page.goto` 或刷新。知识库里的其他环境账号不能覆盖本轮账号。
 - `inspect_form` 只用于前台商品定制页。当前是登录页或后台列表时它会立刻返回，不要拿列表 URL 去等表单。
 - 继续执行其他用例时，只从已锁定模块里还没跑过的用例往下做，不要并发把多个模块的用例列表全拉回来。
 

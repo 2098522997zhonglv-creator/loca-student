@@ -220,6 +220,36 @@ class ExecutionEvidenceContractTests(SimpleTestCase):
             )
             # 文件名不含 captcha 时，用 stdout 和命令里的 captcha。
             text = text.replace("CAPTCHA image saved", "验证码已截图 captcha.png")
+            record = collect_execution_records([text])[-1]
+            self.assertEqual(record["captcha_mode"], "defer")
+            self.assertNotEqual(record["status"], "waiting_captcha")
+            facts = apply_record_to_facts({}, record, stage_id="run_or_browser", step_id="probe")
+            self.assertFalse(facts.get("halt_agent_loop"))
+            self.assertTrue(facts.get("captcha_deferred"))
+
+    def test_login_submit_captcha_pauses_with_screenshot(self):
+        from orchestrator_integration.execution_evidence import (
+            apply_record_to_facts,
+            captcha_pause_event,
+            collect_execution_records,
+        )
+        from orchestrator_integration.resume_execution import format_resume_plan_hint
+        from orchestrator_integration.task_orchestrator.node_runtime import (
+            orch_node_acceptance,
+        )
+
+        with tempfile.NamedTemporaryFile(suffix=".png") as handle:
+            handle.write(b"\x89PNG\r\n\x1a\n" + b"x" * 32)
+            handle.flush()
+            text = _browser_result(
+                assertions=[],
+                shot=handle.name,
+                stdout=(
+                    "请输入验证码\n"
+                    "await helpers.loginWithPassword(page, {loginUrl, username, password}); "
+                    "await page.click('text=登录')"
+                ),
+            )
             node = orch_node_acceptance("run_or_browser", [text])
             self.assertFalse(node["ok"])
             self.assertEqual(node["reason"], "waiting_user_captcha")
@@ -228,8 +258,18 @@ class ExecutionEvidenceContractTests(SimpleTestCase):
             self.assertTrue(facts["captcha_wait"]["screenshot_exists"])
             self.assertTrue(facts["halt_agent_loop"])
             hint = format_resume_plan_hint({"captcha_wait": facts["captcha_wait"]})
-            self.assertIn("不要重新登录", hint)
-            self.assertIn("about:blank", hint)
+            self.assertIn("禁止 page.goto", hint)
+            self.assertNotIn("about:blank", hint)
+            task = type("T", (), {
+                "facts": facts,
+                "public_task_id": "4141d884e9b6",
+                "session": type("S", (), {"session_id": "regml_1112"})(),
+            })()
+            event = captcha_pause_event(task)
+            self.assertEqual(event["task_id"], "4141d884e9b6")
+            self.assertEqual(event["session_id"], "regml_1112")
+            self.assertTrue(event["image_data_url"].startswith("data:image/"))
+            self.assertTrue(event["attachments"])
 
     def test_duplicate_write_notice_names_existing_object(self):
         from orchestrator_integration.execution_evidence import duplicate_write_notice

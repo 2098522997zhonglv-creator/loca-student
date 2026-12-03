@@ -835,9 +835,18 @@ def close_task_after_stream(
 
     facts_now = dict(getattr(task, "facts", None) or {})
     blocker_now = dict(facts_now.get("unique_blocker") or {})
-    if facts_now.get("captcha_wait") or str(
+    _captcha_wait = dict(facts_now.get("captcha_wait") or {})
+    _captcha_code = str(
         blocker_now.get("blocker_code") or blocker_now.get("wait_kind") or ""
-    ) == "waiting_user_captcha":
+    )
+    _captcha_still_blocking = (
+        bool(_captcha_wait)
+        and not _captcha_wait.get("resume_submitted")
+    ) or (
+        _captcha_code == "waiting_user_captcha"
+        and str(facts_now.get("halt_agent_loop_reason") or "") == "waiting_user_captcha"
+    )
+    if _captcha_still_blocking:
         if st != "paused":
             task.status = "paused"
             task.error_message = "waiting_user_captcha"
