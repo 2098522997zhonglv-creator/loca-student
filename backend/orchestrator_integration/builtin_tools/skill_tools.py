@@ -569,8 +569,8 @@ def _skill_read_trailer(skill_name: str) -> str:
 
         extra = "\n" + PRODUCT_CENTER_PITFALLS
     return (
-        "\n\n【已记录阅读】本任务已读过此技能，不要再次 read_skill_content。"
-        "直接 execute_skill_script。"
+        "\n\n【已记录阅读】已在本轮前文加载过，请直接按前述内容执行。"
+        "不要再调用 read_skill_content。"
         + extra
     )
 
@@ -593,18 +593,20 @@ def _mark_skill_content_read(skill_name: str) -> bool:
         from orchestrator_integration.telemetry_context import get_telemetry_context
 
         ctx = get_telemetry_context()
-        key = str(
-            getattr(ctx, "session_id", "")
-            or getattr(ctx, "runtime_task_id", "")
-            or ""
-        )
-        seen_mem = _SESSION_SKILLS_READ.get(key) or set()
-        already = bool(key) and skill_name in seen_mem
-        if key:
+        keys = []
+        if getattr(ctx, "session_id", ""):
+            keys.append("s:" + str(ctx.session_id))
+        if getattr(ctx, "runtime_task_id", None):
+            keys.append("t:" + str(ctx.runtime_task_id))
+        commission = getattr(ctx, "commission", None)
+        if commission is not None and getattr(commission, "task_id", ""):
+            keys.append("c:" + str(commission.task_id))
+        already = any(skill_name in (_SESSION_SKILLS_READ.get(key) or ()) for key in keys)
+        for key in keys:
             bucket = _SESSION_SKILLS_READ.setdefault(key, set())
             bucket.add(skill_name)
-            if len(_SESSION_SKILLS_READ) > 200:
-                _SESSION_SKILLS_READ.pop(next(iter(_SESSION_SKILLS_READ)))
+        if len(_SESSION_SKILLS_READ) > 200:
+            _SESSION_SKILLS_READ.pop(next(iter(_SESSION_SKILLS_READ)))
 
         close_old_connections()
         task = None
@@ -2732,9 +2734,8 @@ def get_skill_tools(
             already = _mark_skill_content_read(skill_name)
             if already:
                 return (
-                    f"本任务已读过 {skill_name}。"
+                    f"已在本轮前文加载过 {skill_name}，请直接按前述内容执行。"
                     "不要再调用 read_skill_content。"
-                    "直接 execute_skill_script。"
                     + _skill_reread_hint(skill_name)
                 )
 
@@ -3331,6 +3332,8 @@ def get_skill_tools(
             api_key, key_source = _resolve_skill_runtime_api_key(current_user_id)
             if backend_url:
                 env["LOCA_STUDE_BACKEND_URL"] = backend_url
+            if current_project_id:
+                env["LOCA_STUDE_PROJECT_ID"] = str(current_project_id)
             if api_key:
                 env["LOCA_STUDE_API_KEY"] = api_key
                 logger.info(

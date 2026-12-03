@@ -259,6 +259,19 @@ def get_testcases(project_id: int, module_id: int):
         }
 
 
+def resolve_project_id(explicit):
+    """命令没写 --project_id 时，用执行器注入的 LOCA_STUDE_PROJECT_ID。"""
+    if explicit not in (None, ""):
+        try:
+            return int(explicit)
+        except (TypeError, ValueError):
+            return explicit
+    raw = (os.environ.get("LOCA_STUDE_PROJECT_ID") or "").strip()
+    if raw.isdigit():
+        return int(raw)
+    return None
+
+
 def get_testcase_detail(project_id: int, case_id: int):
     """获取用例详情"""
     if project_id is None or case_id is None:
@@ -890,7 +903,12 @@ ACTIONS = {
 def main():
     parser = argparse.ArgumentParser(description="loca_stude 测试管理平台工具")
     parser.add_argument("--action", required=True, choices=ACTIONS.keys(), help="要执行的操作")
-    parser.add_argument("--project_id", type=int, help="项目ID")
+    parser.add_argument(
+        "--project_id",
+        type=int,
+        default=None,
+        help="项目ID；省略时读取环境变量 LOCA_STUDE_PROJECT_ID",
+    )
     parser.add_argument("--module_id", type=int, help="模块ID")
     parser.add_argument("--parent_id", type=int, help="父模块ID")
     parser.add_argument("--case_id", type=int, help="用例ID")
@@ -912,7 +930,13 @@ def main():
     parser.add_argument("--test_type", help="测试类型 (smoke/functional/boundary/exception/permission/security/compatibility)", default="functional")
     parser.add_argument("--is_optimization", action="store_true", help="是否为优化操作（自动设置状态为optimization_pending_review）")
     parser.add_argument("--page", type=int, default=1, help="页码")
-    parser.add_argument("--page_size", type=int, default=20, help="每页数量")
+    parser.add_argument(
+        "--page_size",
+        "--limit",
+        type=int,
+        default=20,
+        help="每页数量（--limit 与 --page_size 相同）",
+    )
     parser.add_argument("--search", help="搜索关键词")
     parser.add_argument("--status", help="文件状态过滤 (available/processing/broken/deleted)")
     parser.add_argument("--extension", help="文件扩展名过滤，如 .pdf")
@@ -924,6 +948,7 @@ def main():
     parser.add_argument("--auto_delete_zero_refs", help="引用为0时自动删除 (true/false)")
 
     args = parser.parse_args()
+    args.project_id = resolve_project_id(args.project_id)
     result = ACTIONS[args.action](args)
     print(json.dumps(result, indent=2, ensure_ascii=False))
 

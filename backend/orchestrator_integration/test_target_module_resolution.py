@@ -313,6 +313,63 @@ class DetailRereadDuringExecuteTests(SimpleTestCase):
             "detail_read_failed",
         )
 
+    def test_param_error_allows_two_retries_before_detail_block(self):
+        from orchestrator_integration.execute_flow_guard import absorb_discovery_into_facts
+
+        command = "python loca_stude_tools.py --action get_testcase_detail --case_id 584"
+        blob = "error: the following arguments are required: --project_id"
+        facts = {"discovery_evidence": {"list_query_ok": True, "list_case_ids": [584]}}
+        for _ in range(2):
+            facts = absorb_discovery_into_facts(
+                facts,
+                blob,
+                command=command,
+                tool_succeeded=False,
+                operation_id="d-param",
+                stage_id="query_cases",
+            )
+            self.assertFalse(facts.get("detail_read_failed"))
+            self.assertFalse(
+                (facts.get("discovery_evidence") or {}).get("detail_read_failures")
+            )
+        facts = absorb_discovery_into_facts(
+            facts,
+            blob,
+            command=command,
+            tool_succeeded=False,
+            operation_id="d-param-3",
+            stage_id="query_cases",
+        )
+        self.assertEqual(
+            (facts.get("detail_read_failed") or {}).get("blocker_code"),
+            "detail_read_failed",
+        )
+        self.assertEqual(
+            len((facts.get("discovery_evidence") or {}).get("detail_param_errors") or []),
+            3,
+        )
+
+    def test_limit_alias_and_project_id_env(self):
+        import importlib.util
+        from pathlib import Path
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "bundled_skills"
+            / "loca_stude_skills"
+            / "loca_stude_tools.py"
+        )
+        spec = importlib.util.spec_from_file_location("loca_stude_tools_params", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod.resolve_project_id(None), None)
+        with patch.dict("os.environ", {"LOCA_STUDE_PROJECT_ID": "35"}, clear=False):
+            self.assertEqual(mod.resolve_project_id(None), 35)
+        self.assertEqual(mod.resolve_project_id("7"), 7)
+        text = path.read_text(encoding="utf-8")
+        self.assertIn('"--page_size"', text)
+        self.assertIn('"--limit"', text)
+
     def test_non_numeric_project_pk_is_validation_error(self):
         from rest_framework.exceptions import ValidationError
 
