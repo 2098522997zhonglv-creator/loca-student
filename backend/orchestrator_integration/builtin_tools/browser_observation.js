@@ -30,7 +30,7 @@ function summarizeResponse(url, method, status, body, requestBody) {
   const bodyCode = body?.code ?? body?.errcode ?? body?.errno ?? body?.status;
   const okCode = [0, 200, '0', '200', 'ok', 'OK', 'success', 'SUCCESS'].includes(bodyCode);
   const errorSet = !!error && error !== 0 && error !== '0' && !(typeof error === 'object' && !Object.keys(error).length);
-  const rejected = status >= 400 || body?.success === false || (errorSet && body?.success !== true && !okCode);
+  const rejected = status >= 400 || (!okCode && (body?.success === false || (errorSet && body?.success !== true)));
   const identifiers = {};
   const visit = (node, depth = 0) => {
     if (!node || typeof node !== 'object' || depth > 6) return;

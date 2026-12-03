@@ -228,6 +228,22 @@ def _walk_collect_ids(obj: Any, found: Dict[str, str], depth: int = 0) -> None:
             _walk_collect_ids(item, found, depth + 1)
 
 
+def _browser_response_counts(row: Any) -> bool:
+    """2xx 且业务码 0/200 的旁路请求不是整段脚本的业务拒绝。"""
+    if not isinstance(row, dict) or row.get("success") is None:
+        return False
+    if row.get("success") is not False:
+        return True
+    code = str(row.get("error_code") or "").strip().lower()
+    try:
+        http_ok = 200 <= int(row.get("http_status")) < 300
+    except (TypeError, ValueError):
+        http_ok = False
+    if http_ok and code in {"0", "200", "ok", "success"}:
+        return False
+    return True
+
+
 def _structured_business_status(payload: Dict[str, Any]) -> Optional[str]:
     """尊重明确业务字段；返回 failed/succeeded/cancelled/skipped/unknown 或 None。"""
     if not isinstance(payload, dict):
@@ -464,7 +480,11 @@ def classify_skill_output(
     browser_observations = [d["browser_observation"] for d in documents if isinstance(d.get("browser_observation"), dict)]
     if browser_observations:
         structured_data["browser_observation"] = browser_observations[-1]
-        business_documents.extend(r for r in browser_observations[-1].get("responses", []) if isinstance(r, dict) and r.get("success") is not None)
+        business_documents.extend(
+            r
+            for r in browser_observations[-1].get("responses", [])
+            if _browser_response_counts(r)
+        )
     structured_data["execution_status"] = "failed" if code not in (None, 0) else "succeeded"
     execution = next((d["runtime_execution"] for d in reversed(documents) if isinstance(d.get("runtime_execution"), dict)), None)
     if execution:

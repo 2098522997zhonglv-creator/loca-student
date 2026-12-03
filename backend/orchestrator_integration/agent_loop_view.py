@@ -1592,10 +1592,10 @@ class AgentLoopStreamAPIView(View):
                     captcha_resume_target,
                     is_bare_continue_phrase,
                     looks_like_captcha_reply,
-                    named_task_id,
+                    requested_task_id,
                 )
 
-                _named_id = named_task_id(user_message or "")
+                _named_id = requested_task_id(user_message or "")
                 if _named_id and not resume_task_id:
                     from orchestrator_integration.runtime.task_store import TaskStore
 
@@ -2397,8 +2397,19 @@ class AgentLoopStreamAPIView(View):
                         build_resume_plan,
                     )
 
-                    _rplan = build_resume_plan(_prior_task)
-                    _rhint = (_rplan or {}).get("hint") or ""
+                    def _resume_hint_from_task():
+                        from orchestrator_integration.models import AgentTask
+
+                        row = AgentTask.objects.filter(
+                            pk=getattr(_prior_task, "task_pk", None)
+                            or getattr(_prior_task, "pk", None)
+                        ).first()
+                        plan = build_resume_plan(row or _prior_task)
+                        return (plan or {}).get("hint") or ""
+
+                    _rhint = await sync_to_async(
+                        _resume_hint_from_task, thread_sensitive=False
+                    )()
                     if _rhint:
                         intent_hint = (
                             f"{intent_hint}\n\n{_rhint}" if intent_hint else _rhint
@@ -3185,8 +3196,23 @@ class AgentLoopStreamAPIView(View):
                             if prev_g:
                                 facts["granted_auxiliary"] = sorted(prev_g)
                             runtime_task.facts = facts
-                            if _orch_plan.current_node:
-                                runtime_task.current_stage = _orch_plan.current_node
+                            existing_stage = str(runtime_task.current_stage or "")
+                            plan_node = str(_orch_plan.current_node or "")
+                            # 续跑已经停在 run_or_browser / 验证码时，不能被新计划退回 query_cases
+                            keep_stage = _turn_relation in {
+                                "continue",
+                                "supplement",
+                                "correct",
+                            } and bool(existing_stage)
+                            if plan_node and not keep_stage:
+                                runtime_task.current_stage = plan_node
+                            elif keep_stage and plan_node and plan_node != existing_stage:
+                                logger.info(
+                                    "AgentLoopStreamAPI: keep stage=%s plan_node=%s task=%s",
+                                    existing_stage,
+                                    plan_node,
+                                    getattr(runtime_task, "public_task_id", ""),
+                                )
                             runtime_task.save(
                                 update_fields=["facts", "current_stage", "updated_at"]
                             )

@@ -329,7 +329,8 @@ def format_resume_plan_hint(plan: Dict[str, Any]) -> str:
             + str(captcha.get("page_url") or "当前登录页")
             + "，截图 "
             + str(captcha.get("screenshot") or "")
-            + "。用户给出验证码后只继续这一登录步，不要重新登录。"
+            + "。若当前页是 about:blank，只打开这个页面地址，不要打开后台列表，也不要改查别的用例。"
+            + "不要重新登录。验证码发回后只提交这一登录步。"
         )
     writes = [
         row
