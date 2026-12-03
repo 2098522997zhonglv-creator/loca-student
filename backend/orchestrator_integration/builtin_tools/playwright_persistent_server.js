@@ -241,9 +241,35 @@ async function main() {
     serverLog('[resetBrowserState] done');
   }
 
-  async function pruneUntrackedResources() {
-    // User code may open extra pages/contexts that are not assigned back to state.
+  function pageUrl(target) {
     try {
+      return typeof target?.url === 'function' ? String(target.url() || '') : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function adoptOpenedPages() {
+    // 点击「定制设置」会打开新标签。脚本里的 page 仍指向列表页时，把工作页留住。
+    if (!state.context || typeof state.context.pages !== 'function') return;
+    const pages = (state.context.pages() || []).filter(
+      (item) => !(typeof item.isClosed === 'function' && item.isClosed()),
+    );
+    if (!pages.length) return;
+    const work = pages.filter((item) => /stdGoods|goods-preview|\/custom\//i.test(pageUrl(item)));
+    const pool = work.length ? work : pages;
+    const pick = pool[pool.length - 1];
+    if (pick) state.page = pick;
+    serverLog(
+      '[adoptOpenedPages]',
+      pages.map((item) => pageUrl(item)).join(' | '),
+    );
+  }
+
+  async function pruneUntrackedResources() {
+    // 同一上下文里脚本打开的标签要保留。只丢掉额外的 browser context。
+    try {
+      adoptOpenedPages();
       if (!state.browser || (typeof state.browser.isConnected === 'function' && !state.browser.isConnected())) {
         return;
       }
@@ -251,18 +277,7 @@ async function main() {
         typeof state.browser.contexts === 'function' ? state.browser.contexts() : [];
       const contextTasks = (contexts || []).map(async (ctx) => {
         try {
-          if (state.context && ctx === state.context) {
-            const pages = typeof ctx.pages === 'function' ? ctx.pages() : [];
-            const pageTasks = [];
-            for (const p of pages || []) {
-              if (state.page && p === state.page) {
-                continue;
-              }
-              pageTasks.push(safeClose(p));
-            }
-            await Promise.all(pageTasks);
-            return;
-          }
+          if (state.context && ctx === state.context) return;
           await safeClose(ctx);
         } catch (e) {
           serverLog('[pruneUntrackedResources]', e?.stack || e?.message || String(e));

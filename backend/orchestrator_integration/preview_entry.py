@@ -18,6 +18,10 @@ _FAILED_ENTRY_RE = re.compile(
     re.I,
 )
 _ADMIN_LIST_RE = re.compile(r"goods-list|admin/index\.html", re.I)
+_WORK_URL_RE = re.compile(
+    r"(?:FINAL_URL|ACT_URL|page_url)\s*[:\"']+\s*(https?://[^\s\"'\\]+)",
+    re.I,
+)
 
 
 def extract_preview_entry(text: str) -> Dict[str, str]:
@@ -90,6 +94,21 @@ def absorb_navigation_facts(
             "reason": "",
         }
         return facts
+    work = _WORK_URL_RE.search(blob)
+    if work and re.search(r"stdGoods|goods-preview|/custom/", work.group(1), re.I):
+        url = work.group(1)
+        product = re.search(r"[?&]id=(\d+)", url)
+        facts["active_page"] = {
+            "url": url,
+            "product_id": product.group(1) if product else "",
+            "source": "opened_tab",
+        }
+        facts["recovery_position"] = {
+            "stage": stage,
+            "page_url": url,
+            "product_id": product.group(1) if product else "",
+            "reason": "",
+        }
     if _GOTO_RE.search(command or "") and _FAILED_ENTRY_RE.search(output or ""):
         facts["navigation_guess_blocked"] = {
             "reason": "entry_not_found",
@@ -102,6 +121,17 @@ def absorb_navigation_facts(
             "reason": "entry_not_found",
         }
     return facts
+
+
+def active_page_notice(output: str) -> str:
+    match = _WORK_URL_RE.search(output or "")
+    if not match or not re.search(r"stdGoods|goods-preview|/custom/", match.group(1), re.I):
+        return ""
+    return (
+        "工作页已打开："
+        + match.group(1)
+        + "。下一脚本沿用这个标签页里的 page，不要回到商品列表重新找入口。"
+    )
 
 
 def navigation_notice(output: str) -> str:
@@ -131,17 +161,28 @@ def remember_check_status(
         tool_label = "unknown"
     else:
         tool_label = "failed"
+    judged_failed = [
+        row
+        for row in assertions
+        if row.get("expected") not in (None, "") and not row.get("passed")
+    ]
     facts["tool_execution_status"] = tool_label
-    facts["business_check_status"] = "passed" if business_passed else "failed"
+    if business_passed:
+        facts["business_check_status"] = "passed"
+    elif judged_failed:
+        facts["business_check_status"] = "failed"
+    elif facts.get("business_check_status") != "passed":
+        facts["business_check_status"] = "pending"
     facts["business_assertions"] = list(assertions or [])[:12]
     position = dict(facts.get("recovery_position") or {})
     if stage:
         position["stage"] = stage
-    if tool_label != "succeeded" or not business_passed:
-        position.setdefault(
-            "reason",
-            "tool_unknown" if tool_label == "unknown" else "business_check_failed",
-        )
+    if tool_label == "unknown":
+        position["reason"] = "tool_unknown"
+    elif judged_failed:
+        position["reason"] = "business_check_failed"
+    elif position.get("reason") in {"business_check_failed", "tool_unknown"} and business_passed:
+        position["reason"] = ""
     if position:
         facts["recovery_position"] = position
     return facts

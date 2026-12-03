@@ -3273,12 +3273,16 @@ def get_skill_tools(
                                 "然后同一轮内继续带同一 session_id 完成加购/校验。"
                             )
                         from orchestrator_integration.preview_entry import (
+                            active_page_notice,
                             navigation_notice,
                         )
 
                         _nav_note = navigation_notice(result_output)
+                        _page_note = active_page_notice(result_output)
                         if _nav_note:
                             result_output = f"{result_output}\n{_nav_note}"
+                        if _page_note:
+                            result_output = f"{result_output}\n{_page_note}"
                         result_output = (
                             f'[PERSISTENT_SESSION] session_id={session_id}\n'
                             f'[SCREENSHOT_DIR] {screenshots_dir}\n'
