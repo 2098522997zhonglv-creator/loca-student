@@ -856,10 +856,18 @@ def _find_named_file(root_dir: str, candidate: str) -> Optional[str]:
         return joined_path
 
     basename = os.path.basename(normalized_candidate)
-    if not basename:
+    if not basename or "://" in candidate:
         return None
 
+    started = time.monotonic()
     for current_root, dirs, files in os.walk(root_dir):
+        if time.monotonic() - started > 3:
+            logger.info(
+                "[artifact] walk capped after 3s root=%s name=%s",
+                root_dir,
+                basename,
+            )
+            return None
         dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "node_modules")]
         if basename in files:
             full_path = os.path.join(current_root, basename)
@@ -896,6 +904,9 @@ def _collect_skill_artifacts(
             add_file(full_path)
 
     for candidate in _extract_artifact_candidates(output_text):
+        lowered = candidate.lower()
+        if lowered.startswith(("http://", "https://", "//")) or "://" in candidate:
+            continue
         if candidate.startswith("/media/"):
             continue
         if os.path.isabs(candidate):
@@ -921,6 +932,33 @@ def _playwright_needs_batch_hint(command: str) -> bool:
     return ops < 3
 
 
+_BUILTIN_TOOL_NAMES = frozenset({
+    "knowledge_search",
+    "execute_skill_script",
+    "read_skill_content",
+    "request_tool_expansion",
+    "assert_task_postcondition",
+    "report_task_blocked",
+    "request_skill_authorization",
+    "request_executor_heal",
+})
+
+
+def explain_builtin_not_skill(skill_name: str, available: list | None = None) -> str:
+    """内置工具名被当成 Skill 时，只返回纠偏，不进入授权阻塞。"""
+    name = (skill_name or "").strip()
+    if name not in _BUILTIN_TOOL_NAMES:
+        return ""
+    listed = ", ".join(str(item) for item in (available or []) if item)
+    listed = listed or "（当前未列出，请使用已挂载的 loca-stude / api-automation / ui-automation / playwright-skill）"
+    return (
+        f"错误: {name} 是内置工具名，不是 Skill。"
+        f"可用 Skill: {listed}。"
+        "查资料请直接调用 knowledge_search；没有知识库时改用 loca-stude、api-automation 或 ui-automation。"
+        "不要把内置工具名传给 read_skill_content，也不要因此申请扩权或停止任务。"
+    )
+
+
 def _finalize_skill_result(
     result_output: str,
     *,
@@ -933,13 +971,32 @@ def _finalize_skill_result(
     duration_ms: float = 0.0,
     structured: bool = True,
 ) -> str:
+    _span_t = time.perf_counter()
+    _spans: dict[str, int] = {}
+
+    def _span(name: str) -> None:
+        nonlocal _span_t
+        now = time.perf_counter()
+        _spans[name] = int((now - _span_t) * 1000)
+        _span_t = now
+
+    def _log_spans(where: str) -> None:
+        logger.info(
+            "[execute_skill_script] SKILL_FINALIZE_SPAN where=%s skill=%s %s",
+            where,
+            skill_name,
+            " ".join(f"{key}={value}" for key, value in _spans.items()) or "-",
+        )
+
     artifacts = _collect_skill_artifacts(
         result_output,
         skill_dir=skill_dir,
         artifacts_dir=artifacts_dir,
         artifacts_before=artifacts_before,
     )
+    _span("collect_artifacts")
     compact = compact_skill_tool_output(result_output)
+    _span("compact")
 
     # FR01：结构化 ToolResult（保留 artifacts 给前端下载）
     if structured:
@@ -953,6 +1010,7 @@ def _finalize_skill_result(
                 skill_name=skill_name,
                 command=command or "",
             )
+            _span("classify")
             from orchestrator_integration.failure_logging import (
                 execution_is_unresolved,
             )
@@ -1073,6 +1131,22 @@ def _finalize_skill_result(
                 # 中间件路径会设 active_tool_call_id 并由 finish_call 记 AgentStep；
                 # 无论是否已有 call_id，都必须把发现结果写入检查点证据（此前因此漏账）。
                 if ctx.runtime_task_id:
+                    try:
+                        from django.db import close_old_connections, connection
+
+                        close_old_connections()
+                        logger.info(
+                            "[execute_skill_script] db_ready_before_ledger "
+                            "usable=%s vendor=%s",
+                            connection.is_usable(),
+                            connection.vendor,
+                        )
+                    except Exception as _db_ready_err:
+                        logger.info(
+                            "[execute_skill_script] db_ready_before_ledger failed: %s",
+                            _db_ready_err,
+                        )
+                    _span("db_ready")
                     try:
                         from orchestrator_integration.agent_runtime import (
                             record_step_result,
@@ -1607,6 +1681,7 @@ def _finalize_skill_result(
             orch_fail = getattr(tr, "_orch_advance_failed", None)
             if orch_fail:
                 extra_notices.append(f"阶段推进失败：{orch_fail}")
+            _span("ledger")
             if "playwright" in (skill_name or ""):
                 try:
                     from orchestrator_integration.failure_logging import (
@@ -1660,6 +1735,9 @@ def _finalize_skill_result(
                                     assertions=list(audit.get("assertions") or []),
                                     stage=str(_task_audit.current_stage or ""),
                                 )
+                                _facts_audit["business_check_reason"] = audit.get(
+                                    "business_check_reason"
+                                )
                                 _task_audit.facts = _facts_audit
                                 _task_audit.save(update_fields=["facts", "updated_at"])
                     except Exception:
@@ -1669,13 +1747,17 @@ def _finalize_skill_result(
                         f"bytes={row.get('bytes')}"
                         for row in (audit.get("screenshots") or [])
                     )
+                    _span("audit")
                     logger.info(
                         "[execute_skill_script] SCRIPT_AUDIT skill=%s "
-                        "tool_call_success=%s business_check_passed=%s shots=%s "
-                        "stdout=%s",
+                        "tool_call_success=%s business_check_passed=%s "
+                        "business_check_reason=%s business_check_status=%s "
+                        "shots=%s stdout=%s",
                         skill_name,
                         audit.get("tool_call_success"),
                         audit.get("business_check_passed"),
+                        audit.get("business_check_reason"),
+                        audit.get("business_check_status"),
                         shot_bits or "-",
                         str(audit.get("stdout_excerpt") or "")[:500],
                     )
@@ -1690,8 +1772,11 @@ def _finalize_skill_result(
                             '"actual":5,"passed":true}]}，'
                             "并带上截图路径。不要只打印 STEP1_ASSERT_OK。"
                             "验证码出现时先截图确认文件存在，再停止等待用户输入。"
-                            "商品预览从商品行的「预览」进入；入口 404 或 retryable=no 后不要再猜 URL。"
-                            "外部图片地址未命中不能单独判定预览失败。"
+                            "商品列表查常规品要先点「常规品」Tab，默认「所见所得品」搜不到常规商品。"
+                            "行内「定制设置」默认隐藏，用 helpers.clickTableAction(page, 行关键字, '定制设置')，"
+                            "或 hover 后再 force 点击。"
+                            "商品预览从该行「预览」进入；入口 404 或 retryable=no 后不要再猜 URL。"
+                            "外部图片地址未命中不能单独判定预览失败，审计不会下载网页图片。"
                             "创建前先读列表：已有同名对象就更新或复用，不要再新增。"
                             "找不到页面时输出 page_not_found。"
                         )
@@ -1738,10 +1823,13 @@ def _finalize_skill_result(
                             summary=str(pending.get("summary") or "")[:500],
                             stage_id=str(pending.get("stage_id") or ""),
                         )
+                        _span("record_step")
             except Exception:
                 pass
+            _log_spans("return")
             return final_text
         except Exception as exc:
+            _log_spans("adapt_failed")
             logger.debug("ToolResult 适配失败，回退原文: %s", exc)
 
     if not artifacts:
@@ -2441,6 +2529,20 @@ def get_skill_tools(
         from skills.models import Skill
 
         logger.info(f"[read_skill_content] skill_name={skill_name}")
+        builtin_note = explain_builtin_not_skill(skill_name)
+        if builtin_note:
+            try:
+                names = list(
+                    Skill.objects.filter(is_active=True).values_list("name", flat=True)[:40]
+                )
+                builtin_note = explain_builtin_not_skill(skill_name, names)
+            except Exception:
+                pass
+            logger.info(
+                "[read_skill_content] 内置工具名不是 Skill，不进入授权阻塞: %s",
+                skill_name,
+            )
+            return builtin_note
         # 已有唯一授权阻塞：立刻收敛，禁止再读其它 Skill 说明烧上下文
         try:
             from orchestrator_integration.execution_loop_control import (
@@ -2502,6 +2604,43 @@ def get_skill_tools(
 
             if not skill.skill_content:
                 return f"错误: Skill '{skill_name}' 没有 SKILL.md 内容"
+
+            try:
+                from django.db import close_old_connections
+                from orchestrator_integration.models import AgentTask as _ATSeen
+                from orchestrator_integration.telemetry_context import (
+                    get_telemetry_context as _gtc_seen,
+                )
+
+                close_old_connections()
+                _ctx_seen = _gtc_seen()
+                _task_seen = None
+                if getattr(_ctx_seen, "runtime_task_id", None):
+                    _task_seen = _ATSeen.objects.filter(
+                        pk=_ctx_seen.runtime_task_id
+                    ).first()
+                if _task_seen is not None:
+                    _facts_seen = dict(_task_seen.facts or {})
+                    seen = [
+                        str(item)
+                        for item in (_facts_seen.get("skills_content_read") or [])
+                        if item
+                    ]
+                    if skill_name in seen:
+                        return (
+                            f"本任务已读过 {skill_name}。"
+                            "不要再调用 read_skill_content。"
+                            "直接 execute_skill_script。"
+                        )
+                    seen.append(skill_name)
+                    _facts_seen["skills_content_read"] = seen[-12:]
+                    _task_seen.facts = _facts_seen
+                    _task_seen.save(update_fields=["facts", "updated_at"])
+            except Exception as seen_err:
+                logger.info(
+                    "[read_skill_content] 已读标记失败，仍返回正文: %s",
+                    seen_err,
+                )
 
             return skill.skill_content
 
@@ -4320,11 +4459,16 @@ def get_skill_tools(
                 indent=2,
             )
             _record_result_snippet(out)
+            backup_failures = list(batch_summary.get("backup_failures") or [])
+            primary_covers_errors = bool(
+                batch_summary.get("continue_on_primary")
+            ) and error_count <= len(backup_failures)
+            batch_reported_ok = bool(batch_summary.get("ok")) or primary_covers_errors
             _emit_telemetry(
                 tool_name="execute_skill_script",
                 skill_name="batch",
-                success=bool(batch_summary.get("ok")),
-                error_kind="" if batch_summary.get("ok") else "batch_partial_error",
+                success=batch_reported_ok,
+                error_kind="" if batch_reported_ok else "batch_partial_error",
                 result_text=out[:800],
             )
             _release_batch_reservation()

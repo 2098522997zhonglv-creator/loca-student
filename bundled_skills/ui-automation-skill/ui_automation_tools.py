@@ -77,19 +77,24 @@ def _request(method: str, endpoint: str, data: dict = None, params: dict = None)
         message = str(e)
         try:
             error_data = resp.json() if resp is not None else {}
+            errors = None
             if isinstance(error_data, dict):
+                errors = error_data.get("errors")
                 message = str(
                     error_data.get("message")
                     or error_data.get("detail")
                     or message
                 )
+                if errors:
+                    message = f"{message} fields={json.dumps(errors, ensure_ascii=False)[:800]}"
         except Exception:
-            pass
+            errors = None
         return {
             "status": "error",
             "http_status": getattr(resp, "status_code", None),
             "url": url,
             "params": params or {},
+            "errors": errors,
             "message": message,
         }
     except Exception as e:
@@ -676,9 +681,38 @@ def delete_batch_record(batch_id: int):
 # ==================== 环境配置管理 ====================
 
 def get_env_configs(project_id: int):
-    """获取环境配置列表"""
+    """获取环境配置列表，并标明有没有前台预览域名。"""
     result = _request("GET", "env-configs/", params={"project": project_id})
-    return result.get("data", result)
+    if isinstance(result, dict) and result.get("status") == "error":
+        return result
+    data = result.get("data", result) if isinstance(result, dict) else result
+    items = data if isinstance(data, list) else []
+    if isinstance(data, dict):
+        items = data.get("results") or data.get("items") or []
+    slim = []
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        extra = item.get("extra_config") if isinstance(item.get("extra_config"), dict) else {}
+        slim.append({
+            "id": item.get("id"),
+            "name": item.get("name"),
+            "base_url": item.get("base_url") or extra.get("base_url") or "",
+            "is_default": item.get("is_default"),
+        })
+    note = ""
+    if not any(row.get("base_url") for row in slim):
+        note = (
+            "环境配置没有可用的前台预览域名。"
+            "商品预览请在商品列表切到「常规品」，点该行「预览」。"
+            "不要猜首页 URL，也不要为此调用 knowledge_search。"
+        )
+    return {
+        "status": "success",
+        "count": len(slim),
+        "items": slim,
+        "note": note,
+    }
 
 
 def create_env_config(project_id: int, name: str, base_url: str = None, browser: str = "chromium",
