@@ -825,6 +825,39 @@ def close_task_after_stream(
             "acceptance": getattr(task, "acceptance", None) or acceptance,
         }
 
+    facts_now = dict(getattr(task, "facts", None) or {})
+    blocker_now = dict(facts_now.get("unique_blocker") or {})
+    if facts_now.get("captcha_wait") or str(
+        blocker_now.get("blocker_code") or blocker_now.get("wait_kind") or ""
+    ) == "waiting_user_captcha":
+        if st != "paused":
+            task.status = "paused"
+            task.error_message = "waiting_user_captcha"
+            task.lease_owner = ""
+            task.lease_expires_at = None
+            try:
+                task.save(
+                    update_fields=[
+                        "status",
+                        "error_message",
+                        "lease_owner",
+                        "lease_expires_at",
+                        "updated_at",
+                    ]
+                )
+            except Exception:
+                pass
+        return {
+            "action": "waiting_user_captcha",
+            "status": "paused",
+            "acceptance": getattr(task, "acceptance", None) or acceptance,
+            "blocker_code": "waiting_user_captcha",
+            "recovery": (
+                "把验证码发回这个 task_id，从当前登录页和浏览器会话继续。"
+                "不要新开任务，也不要重新登录。"
+            ),
+        }
+
     # 已 blocked：保持根因，禁止流结束用 evidence_gate/missing_evidence 覆盖
     if st == "blocked":
         # kb_qa + 知识命中 + 非必需 Skill 授权阻塞：撤销后继续正常收口/交答
