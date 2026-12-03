@@ -732,6 +732,14 @@ def record_step_result(
     summary: str = "",
     stage_id: str = "",
 ) -> Any:
+    from django.db import close_old_connections, connection
+
+    close_old_connections()
+    try:
+        connection.ensure_connection()
+    except Exception:
+        close_old_connections()
+        connection.ensure_connection()
     from orchestrator_integration.models import AgentStep, AgentTask
 
     # RC08/RC10：终态任务拒绝迟到步骤写入（不复活）

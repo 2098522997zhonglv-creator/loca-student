@@ -117,10 +117,48 @@ async function requiredCheck(page, bindings) {
   } finally { context.off('request', count); context.off('response', onResponse); }
 }
 
+async function goodsRowAction(page, plan) {
+  const tab = String(plan.tab || '');
+  const keyword = String(plan.keyword || plan.id || '');
+  const button = String(plan.button || plan.row_action || '预览');
+  if (tab) {
+    await page.getByText(tab, { exact: false }).first().click({ timeout: 8000 });
+  }
+  if (keyword) {
+    const box = page.locator(
+      'input[placeholder*="搜索"], input[placeholder*="商品"], .el-input__inner',
+    ).first();
+    await box.fill(keyword);
+    await page.getByRole('button', { name: /搜索|查询/ }).first()
+      .click({ timeout: 5000 })
+      .catch(() => box.press('Enter'));
+  }
+  const row = page.locator('tr').filter({ hasText: keyword || button }).first();
+  await row.hover({ timeout: 4000 }).catch(() => {});
+  const popupPromise = page.context().waitForEvent('page', { timeout: 8000 }).catch(() => null);
+  await row.getByText(button, { exact: false }).first().click({ force: true, timeout: 8000 });
+  const popup = await popupPromise;
+  const active = popup || page;
+  try { await active.waitForLoadState('domcontentloaded', { timeout: 8000 }); } catch (_) {}
+  return {
+    url: typeof active.url === 'function' ? active.url() : '',
+    opened_tab: !!popup,
+    page_count: (page.context().pages() || []).length,
+    button,
+    keyword,
+    tab,
+  };
+}
+
 async function execute(page, plan) {
   const started = Date.now();
   const result = {action:plan.action, status:'needs_binding', rows:[], steps:[], duration_ms:0};
   try {
+    if (plan.action === 'goods_row_action') {
+      result.goods_row = await goodsRowAction(page, plan);
+      result.status = 'completed';
+      return result;
+    }
     if (plan.action === 'inspect_form') {
       await page.goto(plan.url,{waitUntil:'domcontentloaded'});
       await page.waitForFunction(() => [...document.querySelectorAll('input,textarea')].some(el => el.getClientRects().length && !el.readOnly && /text|textarea/.test(el.type || el.tagName.toLowerCase()))
@@ -228,4 +266,4 @@ async function execute(page, plan) {
   } finally {result.duration_ms=Date.now()-started;}
 }
 
-module.exports={execute,discover,selectExact};
+module.exports={execute,discover,selectExact,goodsRowAction};

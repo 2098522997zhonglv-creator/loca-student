@@ -206,8 +206,9 @@ _EXPLICIT_WRITE_APPROVAL_RE = re.compile(
     r"(确认|同意|允许|可以|直接)(写入|入库|落库|保存|创建|提交|执行写入|新增|修改|删除|更新|编辑)"
     r"|直接(写|存|建|保存|入库|新增|修改|删除|更新|编辑|执行)"
     r"|(继续|接着|剩下的?|其余的?)(也|都)?(更新|修改|改|编辑|写入|保存|创建|添加|新增|处理|删除)"
-    r"|(帮我|请|麻烦|给我)(直接)?(新增|创建|修改|更新|删除|编辑|写入|保存|添加)"
-    r"|你直接(新增|修改|删除|更新|编辑|写入|执行)"
+    r"|(帮我|请|麻烦|给我)(直接)?(新增|创建|修改|更新|删除|编辑|写入|保存|添加|改|删)"
+    r"|你直接(新增|修改|删除|更新|编辑|写入|执行|改|删)"
+    r"|直接(改|删)(掉|了|除)?"
 )
 
 # 内网/本地域名不走系统代理；保留 HTTP(S)_PROXY 供外网 url-reader / playwright
@@ -226,6 +227,50 @@ _SHORT_APPROVAL_RE = re.compile(
 )
 _SHORT_APPROVAL_MAX_CHARS = 20
 _WRITE_REJECT_RE = re.compile(r"不要|不用了|别写|先不|暂不|取消|不同意|不确认|不可以|不行|算了")
+
+
+def windows_shell_command(command: str) -> str:
+    """cmd.exe 不吃单引号。--arg='val'、--arg 'val' 和位置参数都转成双引号。"""
+    text = command or ""
+
+    def collapse_multiline(match: re.Match) -> str:
+        collapsed = " ".join(
+            line.strip() for line in match.group(1).split("\n") if line.strip()
+        )
+        return f'"{collapsed}"'
+
+    text = re.sub(r'"([^"]*\n[^"]*)"', collapse_multiline, text)
+
+    def convert_quotes(match: re.Match) -> str:
+        escaped = match.group(2).replace('"', '\\"')
+        return f'{match.group(1)}"{escaped}"'
+
+    text = re.sub(r"(--[\w-]+\s+)'([^']*)'", convert_quotes, text)
+    text = re.sub(r"(--[\w-]+=)'([^']*)'", convert_quotes, text)
+    text = re.sub(
+        r"(?<![\w=])'([^']*)'",
+        lambda match: '"' + match.group(1).replace('"', '\\"') + '"',
+        text,
+    )
+    return text
+
+
+def merge_no_proxy(existing: str = "") -> str:
+    """把内网段和内部域名并进 NO_PROXY，保留已有名单，不把名单收成 *。"""
+    parts = [
+        item.strip()
+        for item in f"{existing or ''},{_DEFAULT_NO_PROXY}".split(",")
+        if item.strip() and item.strip() != "*"
+    ]
+    seen: set[str] = set()
+    merged: list[str] = []
+    for item in parts:
+        key = item.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(item)
+    return ",".join(merged)
 
 
 def detect_user_write_approval(message: Optional[str]) -> bool:
@@ -326,6 +371,12 @@ def is_mutating_skill_command(
     # 去掉引号串与 --key=value / --key value，避免字段名/路径误触
     scrubbed = re.sub(r"""['"][^'"]*['"]""", " ", text)
     scrubbed = re.sub(r"(?i)--[\w-]+(?:=|\s+)[^\s]+", " ", scrubbed)
+    scrubbed = re.sub(r"/[\w./-]+", " ", scrubbed)
+    scrubbed = re.sub(
+        r"(?i)\b(?:update|create|edit)_(?:time|at|id|user|url|name|by|date)\b",
+        " ",
+        scrubbed,
+    )
     return bool(_MUTATING_FUNC_RE.search(scrubbed))
 
 
@@ -1720,6 +1771,9 @@ def _finalize_skill_result(
                                 pk=_ctx_audit.runtime_task_id
                             ).first()
                             if _task_audit is not None:
+                                from django.db import close_old_connections as _close_audit
+
+                                _close_audit()
                                 _facts_audit = absorb_navigation_facts(
                                     dict(_task_audit.facts or {}),
                                     command or "",
@@ -1762,7 +1816,7 @@ def _finalize_skill_result(
                         str(audit.get("stdout_excerpt") or "")[:500],
                     )
                     if (
-                        not audit.get("business_check_passed")
+                        audit.get("business_check_status") == "failed"
                         and _playwright_needs_batch_hint(command or "")
                     ):
                         extra_notices.append(
@@ -1773,8 +1827,9 @@ def _finalize_skill_result(
                             "并带上截图路径。不要只打印 STEP1_ASSERT_OK。"
                             "验证码出现时先截图确认文件存在，再停止等待用户输入。"
                             "商品列表查常规品要先点「常规品」Tab，默认「所见所得品」搜不到常规商品。"
-                            "行内「定制设置」默认隐藏，用 helpers.clickTableAction(page, 行关键字, '定制设置')，"
-                            "或 hover 后再 force 点击。"
+                            "商品行用 browser_plan action=goods_row_action：tab=常规品，keyword=商品ID，button=定制设置或预览。"
+                            "也可 helpers.openGoodsRow(page, {tab, keyword, button})，它会切 Tab、搜索、hover 再点，并接下新标签。"
+                            "登录用 helpers.loginWithPassword(page, {loginUrl, username, password})；同一 session_id 会复用 Cookie。"
                             "商品预览从该行「预览」进入；入口 404 或 retryable=no 后不要再猜 URL。"
                             "外部图片地址未命中不能单独判定预览失败，审计不会下载网页图片。"
                             "创建前先读列表：已有同名对象就更新或复用，不要再新增。"
@@ -3226,24 +3281,9 @@ def get_skill_tools(
             env = os.environ.copy()
             _prepend_interpreter_to_path(env)
             # 保留系统代理供外网；仅把内网/本地域名加入 NO_PROXY，避免 192.168.* 被劫持
-            _existing_no_proxy = (
+            env["NO_PROXY"] = merge_no_proxy(
                 env.get("NO_PROXY") or env.get("no_proxy") or ""
-            ).strip()
-            _parts = [
-                p.strip()
-                for p in f"{_existing_no_proxy},{_DEFAULT_NO_PROXY}".split(",")
-                if p.strip() and p.strip() != "*"
-            ]
-            # 去重且保序
-            _seen_np: set[str] = set()
-            _merged_np: list[str] = []
-            for p in _parts:
-                key = p.lower()
-                if key in _seen_np:
-                    continue
-                _seen_np.add(key)
-                _merged_np.append(p)
-            env["NO_PROXY"] = ",".join(_merged_np)
+            )
             env["no_proxy"] = env["NO_PROXY"]
             # 1) 运维配置 / 2) 当前用户有效 API Key / 3) 不注入（保留脚本默认）
             backend_url = _resolve_skill_runtime_backend_url()
@@ -3316,35 +3356,9 @@ def get_skill_tools(
 
             exec_command = command
             if platform.system() == "Windows":
-                # 处理多行字符串：将双引号内的换行符替换为空格或分号
-                def collapse_multiline(m):
-                    content = m.group(1)
-                    # 将换行替换为空格，保持代码可执行
-                    collapsed = " ".join(
-                        line.strip() for line in content.split("\n") if line.strip()
-                    )
-                    return f'"{collapsed}"'
-
-                # 匹配 "..." 形式的多行字符串
-                exec_command = re.sub(r'"([^"]*\n[^"]*)"', collapse_multiline, command)
-
-                # 单引号转双引号
-                def convert_quotes(m):
-                    param = m.group(1)
-                    value = m.group(2)
-                    escaped = value.replace('"', '\\"')
-                    return f'{param}"{escaped}"'
-
-                exec_command = re.sub(
-                    r"(--\w+\s+)'([^']*)'", convert_quotes, exec_command
-                )
-                # 兼容 --param='value'
-                exec_command = re.sub(
-                    r"(--\w+=)'([^']*)'", convert_quotes, exec_command
-                )
-
+                exec_command = windows_shell_command(command)
                 if exec_command != command:
-                    logger.info(f"[execute_skill_script] Windows 命令转换完成")
+                    logger.info("[execute_skill_script] Windows 命令转换完成")
 
             # 持久化 Playwright 会话路径
             # 仅当 session_id 存在 + skill_name == 'playwright-skill' + 命令是 run.js 调用时启用
@@ -3891,6 +3905,7 @@ def get_skill_tools(
                         result_text=priv,
                     )
                     return priv
+            _clear_auth_gate_streak()
 
             mutating_cmds = [
                 c
