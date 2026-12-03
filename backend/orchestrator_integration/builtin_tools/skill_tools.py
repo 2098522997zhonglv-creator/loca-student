@@ -1392,7 +1392,11 @@ def _finalize_skill_result(
                                 if isinstance(facts, dict)
                                 else None
                             )
-                            if isinstance(conflict, dict) and conflict:
+                            if (
+                                isinstance(conflict, dict)
+                                and conflict
+                                and not conflict.get("skip_case")
+                            ):
                                 bits = list(conflict.get("conflicts") or [])[:2]
                                 cnote = "data_conflict：" + (
                                     "；".join(bits)
@@ -1401,6 +1405,19 @@ def _finalize_skill_result(
                                 )
                                 note = (note + "；" if note else "") + cnote
                                 setattr(tr, "_cross_tool_error", cnote)
+                            skip = (
+                                facts.get("last_case_skip")
+                                if isinstance(facts, dict)
+                                else None
+                            )
+                            if isinstance(skip, dict) and skip.get("case_id") is not None:
+                                snote = (
+                                    f"跳过 case_id={skip.get('case_id')}"
+                                    f"（{skip.get('summary') or '归属不一致'}），"
+                                    "不终止任务，继续同模块其他用例"
+                                )
+                                note = (note + "；" if note else "") + snote
+                                facts.pop("last_case_skip", None)
                             detail_lim = (
                                 facts.get("detail_read_limit")
                                 if isinstance(facts, dict)
@@ -1480,7 +1497,11 @@ def _finalize_skill_result(
                                 )
                             # 冲突 / 详情上限：保留已推进检查点，登记唯一阻塞
                             _block_payload = None
-                            if isinstance(conflict, dict) and conflict:
+                            if (
+                                isinstance(conflict, dict)
+                                and conflict
+                                and not conflict.get("skip_case")
+                            ):
                                 _block_payload = {
                                     "block": True,
                                     "blocker_code": "data_conflict",
@@ -4474,31 +4495,33 @@ def get_skill_tools(
                             "batch orch advance skipped: %s", _adv_b_err
                         )
                     # 冲突单独阻塞，不回滚已推进检查点
-                    if isinstance(_facts_b.get("data_conflict"), dict):
+                    _cfl = _facts_b.get("data_conflict")
+                    if isinstance(_cfl, dict) and not _cfl.get("skip_case"):
                         try:
                             from orchestrator_integration.execution_loop_control import (
                                 apply_loop_block as _alb_batch,
+                                has_unique_blocker as _already_blocked,
                             )
 
                             _taskb.refresh_from_db()
-                            _cfl = _facts_b["data_conflict"]
-                            _alb_batch(
-                                _taskb,
-                                {
-                                    "block": True,
-                                    "blocker_code": "data_conflict",
-                                    "wait_kind": "data_conflict",
-                                    "message": "批量子结果存在列表/详情归属冲突",
-                                    "reasons": list(
-                                        _cfl.get("conflicts") or []
-                                    )[:5]
-                                    or ["data_conflict"],
-                                    "acceptance": {
-                                        "ok": False,
-                                        "root_cause": "data_conflict",
+                            if not _already_blocked(_taskb, "data_conflict"):
+                                _alb_batch(
+                                    _taskb,
+                                    {
+                                        "block": True,
+                                        "blocker_code": "data_conflict",
+                                        "wait_kind": "data_conflict",
+                                        "message": "批量子结果存在列表/详情归属冲突",
+                                        "reasons": list(
+                                            _cfl.get("conflicts") or []
+                                        )[:5]
+                                        or ["data_conflict"],
+                                        "acceptance": {
+                                            "ok": False,
+                                            "root_cause": "data_conflict",
+                                        },
                                     },
-                                },
-                            )
+                                )
                         except Exception:
                             pass
                     batch_payload["checkpoint_absorb"] = {
