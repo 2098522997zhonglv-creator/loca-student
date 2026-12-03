@@ -70,7 +70,22 @@ async function startObservation(context, page) {
   const installValidationObserver = () => {
     window.__skillValidationObserver?.disconnect();
     window.__skillValidationErrors = [];
+    window.__skillUiMessages = window.__skillUiMessages || [];
+    window.__skillFormErrors = window.__skillFormErrors || [];
+    const pushText = (bucket, text) => {
+      const message = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+      if (!message || window[bucket].includes(message)) return;
+      window[bucket].push(message);
+    };
     const scan = () => {
+      window.__skillUiMessages = window.__skillUiMessages || [];
+      window.__skillFormErrors = window.__skillFormErrors || [];
+      for (const el of document.querySelectorAll('.el-message, .el-message__content, .el-notification__content')) {
+        pushText('__skillUiMessages', el.innerText);
+      }
+      for (const el of document.querySelectorAll('.el-form-item__error')) {
+        pushText('__skillFormErrors', el.innerText);
+      }
       for (const el of document.querySelectorAll('.text-error,[aria-invalid="true"]')) {
         if (!el.offsetParent) continue;
         const field = el.matches('input,textarea') ? el : (el.closest('.attribute-item,.el-form-item,[data-field]') || el.parentElement)?.querySelector('input,textarea');
@@ -110,12 +125,21 @@ async function startObservation(context, page) {
       responses.push({ url, method, http_status: response.status(), action: 'navigation' });
       return;
     }
-    if (!isCartUrl(url) && !(isWriteMethod(method) && /^(xhr|fetch)$/.test(type))) return;
+    const previewGet = method === 'GET' && /goods|preview|attribute|custom|std/i.test(url);
+    if (!isCartUrl(url) && !(isWriteMethod(method) && /^(xhr|fetch)$/.test(type)) && !previewGet) return;
     pending.push((async () => {
-      let body, requestBody;
-      try { body = await response.json(); } catch (_) { return; }
+      let body, requestBody, rawText = '';
+      try { body = await response.json(); } catch (_) {
+        try { rawText = await response.text(); } catch (err) { rawText = ''; }
+      }
+      if (!body && !rawText) return;
       try { requestBody = request.postDataJSON(); } catch (_) {}
-      const summary = summarizeResponse(url, method, response.status(), body, requestBody);
+      const summary = body
+        ? summarizeResponse(url, method, response.status(), body, requestBody)
+        : { url, method, http_status: response.status(), write: isWriteMethod(method), action: isWriteMethod(method) ? 'write' : 'request', success: response.status() < 400 ? null : false };
+      const excerptSource = body ? JSON.stringify(body) : rawText;
+      summary.body_excerpt = String(excerptSource || '').slice(0, 240);
+      if (previewGet && !summary.write) summary.action = 'preview';
       // Capture each row before the caller can move to the next parameter row.
       // The end-of-script DOM belongs only to the last row of a batch.
       try {
@@ -156,9 +180,11 @@ async function startObservation(context, page) {
         input_values: [...document.querySelectorAll('input,textarea')]
           .filter(el => el.offsetParent && !/password|email|hidden/.test(el.type || '') && !/token|secret|card|captcha/i.test(el.name || ''))
           .map(el => String(el.value || '').slice(0, 80)).slice(0, 8),
-        validation_errors: [...document.querySelectorAll('.text-error,[role="alert"],[aria-invalid="true"]')]
+        validation_errors: [...document.querySelectorAll('.text-error,[role="alert"],[aria-invalid="true"],.el-form-item__error')]
           .filter(el => el.offsetParent).map(el => (el.innerText || el.validationMessage || '').trim())
           .filter(Boolean).slice(0, 8),
+        ui_messages: (window.__skillUiMessages || []).slice(0, 6),
+        form_errors: (window.__skillFormErrors || []).slice(0, 6),
         empty_validation_blocked: [...document.querySelectorAll('.text-error,[aria-invalid="true"]')].some(el => {
           if (!el.offsetParent) return false;
           const field = el.matches('input,textarea') ? el : (el.closest('.attribute-item,.el-form-item,[data-field]') || el.parentElement)?.querySelector('input,textarea');

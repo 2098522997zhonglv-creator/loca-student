@@ -236,6 +236,11 @@ async function main() {
         page_count: (page.context().pages() || []).length,
       };
     };
+    if (typeof helpers.selectOption !== 'function' || typeof helpers.clickButton !== 'function') {
+      const lib = requireFromSkill('./lib/helpers');
+      helpers.selectOption = lib.selectOption;
+      helpers.clickButton = lib.clickButton;
+    }
     helpers.loginWithPassword = async (page, options = {}) => {
       const loginUrl = String(options.loginUrl || options.url || '');
       if (loginUrl && !String(page.url() || '').includes(loginUrl)) {

@@ -44,6 +44,10 @@ description: 浏览器自动化执行工具。用于执行 Web 页面测试、�
 - 行内「定制设置」默认不可见。先 hover 该行，再用 force 点击；或直接 `helpers.openGoodsRow({ tab: "常规品", keyword, button: "定制设置" })` / `helpers.clickTableAction` / `browser_plan` 的 `goods_row_action`。
 - 前台预览入口是该行的「预览」。不要猜首页 URL，不要去 `#/dashboard` 扒 `dpiProxyUrl`。
 - 打开新标签后留在当前会话。后续脚本继续用 Runtime 的 `page`，不要把已打开的商品页关掉。
+- stdGoods：属性组的「新增」是标题行文字按钮，`helpers.clickButton(page, "新增")`。属性项的添加/删除是行内图标（title / aria-label），不要点隐藏 input，不要用坐标。
+- 下拉用 `helpers.selectOption(page, "表单项文字", "选项文字")`，它会点 `.el-select__wrapper` 和可见的 `.el-select-dropdown__item` 并核对回显。
+- 保存用 `helpers.clickButton(page, "保存")`。非 GET 接口的 method/url/status/body，以及 `.el-message`、`.el-form-item__error`，工具会放进 `auto_capture`。不要再写 MutationObserver 或劫持 fetch/XHR。
+- goods-preview：用自动捕获的接口 body 或控件回显确认定制属性，不要傻等 `innerText`。canvas 数量不能代替属性值。
 
 ## ⚠️ 强制规则：先获取页面结构，再操作元素
 

@@ -91,6 +91,7 @@ def parse_business_assertions(output: str = "") -> List[Dict[str, Any]]:
                     "expected": item.get("expected"),
                     "actual": item.get("actual"),
                     "passed": bool(item.get("passed")),
+                    "source": "script",
                 }
             )
     blob = output or ""
@@ -104,6 +105,7 @@ def parse_business_assertions(output: str = "") -> List[Dict[str, Any]]:
                     "expected": product_id,
                     "actual": product_id,
                     "passed": True,
+                    "source": "observed",
                 }
             )
     if not any(row.get("name") == "canvas_rendered" for row in rows):
@@ -116,15 +118,27 @@ def parse_business_assertions(output: str = "") -> List[Dict[str, Any]]:
                     "expected": ">=1",
                     "actual": count,
                     "passed": count >= 1,
+                    "source": "observed",
                 }
             )
     return rows[:12]
 
 
+def explicit_business_assertions(
+    assertions: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """页面 URL、画布数量是观察，不能代替脚本自己写的断言。"""
+    return [
+        row
+        for row in assertions
+        if isinstance(row, dict) and row.get("source") != "observed"
+    ]
+
+
 def business_assertions_passed(assertions: Sequence[Dict[str, Any]]) -> bool:
     judged = [
         row
-        for row in assertions
+        for row in explicit_business_assertions(assertions)
         if row.get("expected") not in (None, "")
         and row.get("actual") not in (None, "")
     ]
@@ -210,21 +224,22 @@ def build_browser_execution_audit(
     stdout = redact_secrets(output or "")
     unresolved = execution_is_unresolved(output)
     assertions = [] if unresolved else parse_business_assertions(output)
-    judged = (not unresolved) and business_assertions_passed(assertions)
+    explicit = explicit_business_assertions(assertions)
+    judged = (not unresolved) and business_assertions_passed(explicit)
     if unresolved:
         passed = False
-    elif not assertions:
+    elif not explicit:
         passed = None
     else:
         passed = judged
     failed_names = [
         str(item.get("name") or "")
-        for item in assertions
+        for item in explicit
         if item.get("passed") is False and item.get("name")
     ]
     if unresolved:
         check_reason = "unresolved_execution"
-    elif not assertions:
+    elif not explicit:
         check_reason = "exploring_no_assertion"
     elif passed:
         check_reason = "assertions_passed"

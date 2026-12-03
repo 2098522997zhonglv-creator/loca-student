@@ -82,6 +82,14 @@ class BrowserExecutionAuditTests(SimpleTestCase):
             self.assertEqual(audit["business_check_reason"], "exploring_no_assertion")
             self.assertEqual(audit["business_check_status"], "pending")
             self.assertEqual(passed["business_check_reason"], "assertions_passed")
+            probe = build_browser_execution_audit(
+                "await page.goto(url)",
+                "URL>>> https://admin.example/#/goods-preview?id=264370\ncanvases 2",
+                tool_call_success=True,
+            )
+            self.assertIsNone(probe["business_check_passed"])
+            self.assertEqual(probe["business_check_reason"], "exploring_no_assertion")
+            self.assertEqual(probe["business_check_status"], "pending")
 
     def test_remote_image_url_is_not_a_local_screenshot(self):
         from orchestrator_integration.failure_logging import (

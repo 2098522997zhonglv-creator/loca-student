@@ -399,12 +399,21 @@ class BehaviorMemoryTests(SimpleTestCase):
         self.assertIn("定制设置", PRODUCT_CENTER_PITFALLS)
         self.assertIn("预览", PRODUCT_CENTER_PITFALLS)
         self.assertIn("常规品", product_center_pitfalls_for_query("打开商品中心"))
+        from orchestrator_integration.behavior_memory import product_center_page_guide
+
+        guide = product_center_page_guide("stdGoods 属性组")
+        self.assertIn("商品中心测试文档", guide)
+        self.assertIn("selectOption", guide)
+        self.assertIn("auto_capture", guide)
+        self.assertIn("goods-preview", guide)
         self.assertEqual(product_center_pitfalls_for_query("查模块"), "")
         skill = Path(__file__).resolve().parents[2] / "bundled_skills" / "playwright-skill" / "SKILL.md"
         text = skill.read_text(encoding="utf-8")
         self.assertIn("常规品", text)
         self.assertIn("定制设置", text)
         self.assertIn("该行的「预览」", text)
+        self.assertIn("selectOption", text)
+        self.assertIn("clickButton", text)
 
     def test_embedding_dimension_is_process_singleton(self):
         from knowledge.services import VectorStoreManager
