@@ -1587,6 +1587,36 @@ class AgentLoopStreamAPIView(View):
                 _prior_task = None
             # 消歧只看可执行任务，避免僵尸 QA/空阶段任务把「继续」静默卡死
             _exec_open = executable_open_tasks(_open_tasks)
+            try:
+                from orchestrator_integration.turn_context import (
+                    captcha_resume_target,
+                    is_bare_continue_phrase,
+                    named_task_id,
+                )
+
+                _named_id = named_task_id(user_message or "")
+                if _named_id and not resume_task_id:
+                    resume_task_id = _named_id
+                    _named_prior = await sync_to_async(
+                        load_open_task_context, thread_sensitive=False
+                    )(
+                        session_id=session_id or "",
+                        user_id=int(request.user.id),
+                        project_id=int(project_id) if project_id else None,
+                        resume_task_id=_named_id,
+                    )
+                    if _named_prior is not None:
+                        _prior_task = _named_prior
+                elif (
+                    not resume_task_id
+                    and is_bare_continue_phrase(user_message or "")
+                ):
+                    _captcha_task = captcha_resume_target(_open_tasks)
+                    if _captcha_task is not None:
+                        resume_task_id = _captcha_task.public_task_id
+                        _prior_task = _captcha_task
+            except Exception as _bind_err:
+                logger.debug("continue target bind skipped: %s", _bind_err)
             if (
                 not resume_task_id
                 and _prior_task is not None
@@ -2322,7 +2352,6 @@ class AgentLoopStreamAPIView(View):
                     logger.debug("resume plan hint skipped: %s", _rplan_err)
             elif not _preserve_exec:
                 try:
-                    from langgraph_integration.models import ChatSession
                     from orchestrator_integration.target_module_resolution import (
                         format_target_module_hint,
                         resolve_target_module,

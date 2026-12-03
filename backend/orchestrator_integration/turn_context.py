@@ -60,6 +60,7 @@ _EXEC_STAGES = frozenset(
         "browser_interact",
         "execute",
         "execute_testcase",
+        "run_or_browser",
         "persist",
         "generate_draft",
         # 只读三检查点：阻塞后「继续」必须续接原任务，不能当僵尸 QA 开新单
@@ -86,6 +87,7 @@ _EXECUTABLE_PLAN_STAGES = frozenset(
         "verify_deliver",
         "execute",
         "execute_testcase",
+        "run_or_browser",
         "persist",
         "generate_draft",
         "query_modules",
@@ -114,6 +116,7 @@ class PriorTaskContext:
     task_scope: Dict[str, Any] = field(default_factory=dict)
     status: str = ""
     session_id: str = ""
+    waiting_captcha: bool = False
 
     @property
     def allow_actions(self) -> Set[str]:
@@ -182,7 +185,37 @@ def _task_to_prior(task, session_id: str = "") -> PriorTaskContext:
         status=str(task.status or ""),
         session_id=session_id
         or str(getattr(getattr(task, "session", None), "session_id", "") or ""),
+        waiting_captcha=_task_waiting_captcha(task),
     )
+
+
+def _task_waiting_captcha(task) -> bool:
+    facts = dict(getattr(task, "facts", None) or {})
+    if facts.get("captcha_wait"):
+        return True
+    blocker = facts.get("unique_blocker") or {}
+    return str(blocker.get("blocker_code") or "") == "waiting_user_captcha"
+
+
+_TASK_ID_RE = re.compile(r"^[0-9a-f]{8,32}$", re.I)
+
+
+def named_task_id(message: str) -> str:
+    """用户整句只回了一个 task_id 时，按这个 id 续跑，不当成新补充。"""
+    text = (message or "").strip()
+    if _TASK_ID_RE.fullmatch(text):
+        return text
+    return ""
+
+
+def captcha_resume_target(
+    tasks: Optional[List[PriorTaskContext]],
+) -> Optional[PriorTaskContext]:
+    """多个未完成任务里，验证码等待只有一条时，「继续」回到这一条。"""
+    waiting = [t for t in (tasks or []) if t is not None and t.waiting_captcha]
+    if len(waiting) == 1:
+        return waiting[0]
+    return None
 
 
 def list_open_task_contexts(
