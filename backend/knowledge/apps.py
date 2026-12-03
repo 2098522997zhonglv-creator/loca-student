@@ -18,50 +18,30 @@ class KnowledgeConfig(AppConfig):
         # 注册信号处理器
         import knowledge.signals  # noqa
 
-        # 只有在运行服务器时才执行预热，避免在迁移等命令中执行
-        if 'runserver' in sys.argv:
+        # 只有常驻服务预热嵌入客户端。migrate 会另起短命进程，不能在里面探活。
+        argv = " ".join(sys.argv)
+        serverish = any(token in argv for token in ("runserver", "daphne", "uvicorn"))
+        if serverish and "migrate" not in sys.argv:
             try:
-                # 检查数据库连接和表是否存在
                 with connection.cursor() as cursor:
                     cursor.execute("SELECT 1 FROM knowledge_knowledgebase LIMIT 1;")
-                
-                # 预热向量存储缓存（在后台线程中执行，避免阻塞启动）
                 import threading
-                thread = threading.Thread(target=self.warmup_vector_stores)
-                thread.daemon = True
+                thread = threading.Thread(target=self.warmup_embeddings, daemon=True)
                 thread.start()
             except OperationalError:
-                # 数据库或表不存在，跳过预热
-                logger.info("数据库或表不存在，跳过向量存储预热。")
+                logger.info("数据库或表不存在，跳过嵌入客户端预热。")
 
-    def warmup_vector_stores(self):
-        """预热向量存储缓存"""
+    def warmup_embeddings(self):
+        """进程内只构造一次 Ollama/OpenAI 嵌入客户端并探活。"""
         try:
             import time
-            # 等待Django完全启动
-            time.sleep(5)
 
-            from .models import KnowledgeBase
-            from .services import KnowledgeBaseService
+            time.sleep(2)
+            from .services import VectorStoreManager
 
-            # 获取活跃的知识库（有文档的）
-            active_kbs = KnowledgeBase.objects.filter(
-                is_active=True,
-                documents__status='completed'
-            ).distinct()[:3]  # 只预热前3个，避免启动过慢
-
-            logger.info(f"开始预热 {active_kbs.count()} 个知识库的向量存储...")
-
-            for kb in active_kbs:
-                try:
-                    service = KnowledgeBaseService(kb)
-                    # 触发向量存储初始化
-                    _ = service.vector_manager.vector_store
-                    logger.info(f"知识库 {kb.name} 预热完成")
-                except Exception as e:
-                    logger.warning(f"知识库 {kb.name} 预热失败: {e}")
-
-            logger.info("向量存储预热完成")
-
+            manager = VectorStoreManager.__new__(VectorStoreManager)
+            manager.global_config = VectorStoreManager._get_global_config()
+            manager._get_embeddings_instance()
+            logger.info("嵌入客户端已在进程内预热，后续请求复用同一实例")
         except Exception as e:
-            logger.warning(f"向量存储预热失败: {e}")
+            logger.warning(f"嵌入客户端预热失败: {e}")

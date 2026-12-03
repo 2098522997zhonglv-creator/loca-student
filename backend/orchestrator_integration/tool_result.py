@@ -42,14 +42,27 @@ class ToolResult:
         """给模型看的结构化文本：状态可计算，摘要可读。"""
         payload = self.to_dict()
         # 避免超大 stdout 塞进 data
-        raw = payload.get("data", {}).get("raw_text")
-        if isinstance(raw, str) and len(raw) > 4000:
-            payload["data"] = dict(payload["data"])
-            payload["data"]["raw_text"] = (
-                raw[:2500] + f"\n…[截断 {len(raw) - 2700} 字符]…\n" + raw[-200:]
-            )
-            if not payload.get("output_ref"):
-                payload["output_ref"] = f"inline:{self.operation_id}"
+        data = payload.get("data")
+        if isinstance(data, dict):
+            payload["data"] = dict(data)
+            raw = payload["data"].get("raw_text")
+            if isinstance(raw, str) and len(raw) > 1800:
+                payload["data"]["raw_text"] = (
+                    raw[:1200] + f"\n…[截断 {len(raw) - 1400} 字符]…\n" + raw[-200:]
+                )
+                if not payload.get("output_ref"):
+                    payload["output_ref"] = f"inline:{self.operation_id}"
+            obs = payload["data"].get("browser_observation")
+            if isinstance(obs, dict):
+                obs = dict(obs)
+                responses = obs.get("responses")
+                if isinstance(responses, list) and len(responses) > 6:
+                    obs["responses_omitted"] = len(responses) - 6
+                    obs["responses"] = responses[-6:]
+                values = obs.get("input_values")
+                if isinstance(values, list) and len(values) > 8:
+                    obs["input_values"] = values[:8]
+                payload["data"]["browser_observation"] = obs
         return json.dumps(payload, ensure_ascii=False, indent=2)
 
 

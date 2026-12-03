@@ -1471,8 +1471,26 @@ class AgentLoopStreamAPIView(View):
                 )
 
             # 5. 添加知识库工具
+            _requested_knowledge_base_id = knowledge_base_id
+            _kb_auto_mounted = False
+            if not knowledge_base_id and project_id:
+                from knowledge.langgraph_integration import (
+                    resolve_project_knowledge_base_id,
+                )
+
+                resolved_kb = await sync_to_async(resolve_project_knowledge_base_id)(
+                    project_id
+                )
+                if resolved_kb:
+                    knowledge_base_id = resolved_kb
+                    use_knowledge_base = True
+                    _kb_auto_mounted = True
             logger.info(
-                f"AgentLoopStreamAPI: 检查知识库工具 - knowledge_base_id={knowledge_base_id}, use_knowledge_base={use_knowledge_base}"
+                "AgentLoopStreamAPI: 检查知识库工具 - knowledge_base_id=%s "
+                "use_knowledge_base=%s auto=%s",
+                knowledge_base_id,
+                use_knowledge_base,
+                _kb_auto_mounted,
             )
             if knowledge_base_id and use_knowledge_base:
                 try:
@@ -1528,7 +1546,8 @@ class AgentLoopStreamAPIView(View):
                 )
 
             # 6. 意图分区 → 按区挂载 Skill 工具（非 LLM 语义选 skill）
-            kb_qa_mode = bool(knowledge_base_id and use_knowledge_base)
+            # 自动挂上的项目库只提供检索工具，不把执行任务改成知识库问答。
+            kb_qa_mode = bool(_requested_knowledge_base_id and use_knowledge_base)
             # 必须进线程：builtin_tools/langchain 首次 import 可达数秒～数十秒
             from orchestrator_integration.chat_activity import (
                 import_agent_loop_routing_deps,
@@ -3723,6 +3742,7 @@ class AgentLoopStreamAPIView(View):
             if (
                 knowledge_base_id
                 and use_knowledge_base
+                and not _kb_auto_mounted
                 and not _skip_prefetch
                 and not _kb_cache_hit
                 and _prefetch_query
@@ -3793,6 +3813,15 @@ class AgentLoopStreamAPIView(View):
                         "message": "知识库检索完成，正在生成回答…",
                     }
                 )
+
+            if not knowledge_base_id:
+                effective_prompt = (
+                    (effective_prompt or "").rstrip()
+                    + "\n\n【禁止调用 knowledge_search】本轮未挂载知识库。"
+                    "不要调用 knowledge_search，也不要把 knowledge_search 传给 "
+                    "read_skill_content。环境地址用 get_env_configs；页面操作用浏览器。"
+                )
+                logger.info("AgentLoopStreamAPI: 未挂载知识库，已在提示中禁止 knowledge_search")
 
             # 8.1 如果需要生成脚本，追加脚本生成指令
             if generate_playwright_script:
@@ -7719,7 +7748,19 @@ class AgentLoopResumeAPIView(View):
                 except Exception as e:
                     logger.warning(f"AgentLoopResumeAPI: MCP tools loading failed: {e}")
 
-                # 加载知识库工具
+                # 加载知识库工具。未指定时按项目挂载唯一/默认库，不因此改成问答模式。
+                _resume_requested_kb = knowledge_base_id
+                if not knowledge_base_id and project_id:
+                    from knowledge.langgraph_integration import (
+                        resolve_project_knowledge_base_id,
+                    )
+
+                    resolved_kb = await sync_to_async(
+                        resolve_project_knowledge_base_id
+                    )(project_id)
+                    if resolved_kb:
+                        knowledge_base_id = resolved_kb
+                        use_knowledge_base = True
                 if knowledge_base_id and use_knowledge_base:
                     try:
                         from knowledge.langgraph_integration import (
@@ -7740,7 +7781,7 @@ class AgentLoopResumeAPIView(View):
 
                 # 加载内置工具（与知识库并存，便于确认后落库）
                 # P0：按未完成任务原授权闭环重挂，禁止把「放行工具」甩给用户
-                kb_qa_mode = bool(knowledge_base_id and use_knowledge_base)
+                kb_qa_mode = bool(_resume_requested_kb and use_knowledge_base)
                 resume_probe_hint = ""
                 try:
                     from orchestrator_integration.builtin_tools import (

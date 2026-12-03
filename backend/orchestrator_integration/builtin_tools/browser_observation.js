@@ -131,8 +131,22 @@ async function startObservation(context, page) {
     context.off('request', onRequest);
     context.off('response', onResponse);
     await Promise.allSettled(pending);
+    const kept = responses.slice(-8).map(item => {
+      if (!item || typeof item !== 'object') return item;
+      const copy = { ...item };
+      if (typeof copy.message === 'string' && copy.message.length > 180) {
+        copy.message = copy.message.slice(0, 180);
+      }
+      if (Array.isArray(copy.request_values)) copy.request_values = copy.request_values.slice(0, 6);
+      if (Array.isArray(copy.previews)) copy.previews = copy.previews.slice(0, 4);
+      if (Array.isArray(copy.cart_items)) copy.cart_items = copy.cart_items.slice(0, 4);
+      return copy;
+    });
     const observation = {
-      responses, screenshots, page_url: page?.url?.() || '',
+      responses: kept,
+      responses_omitted: Math.max(0, responses.length - kept.length),
+      screenshots: screenshots.slice(0, 4),
+      page_url: page?.url?.() || '',
       writes_started: writesStarted, cart_writes_started: writesStarted,
     };
     try {
@@ -141,7 +155,7 @@ async function startObservation(context, page) {
         cart_empty: /\/(?:cart|cart\/index)\/?$/.test(location.pathname) && /(?:your\s+)?cart\s+is\s+empty|购物车(?:是)?空的|购物车为空/i.test(document.body.innerText),
         input_values: [...document.querySelectorAll('input,textarea')]
           .filter(el => el.offsetParent && !/password|email|hidden/.test(el.type || '') && !/token|secret|card|captcha/i.test(el.name || ''))
-          .map(el => String(el.value || '').slice(0, 160)).slice(0, 40),
+          .map(el => String(el.value || '').slice(0, 80)).slice(0, 8),
         validation_errors: [...document.querySelectorAll('.text-error,[role="alert"],[aria-invalid="true"]')]
           .filter(el => el.offsetParent).map(el => (el.innerText || el.validationMessage || '').trim())
           .filter(Boolean).slice(0, 8),

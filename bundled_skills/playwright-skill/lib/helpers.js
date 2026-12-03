@@ -428,7 +428,10 @@ async function detectDevServers(customPorts = []) {
  * @returns {string} 页面文本内容
  */
 async function getPageText(page) {
-  return await page.innerText('body');
+  const text = await page.innerText('body');
+  const raw = String(text || '');
+  if (raw.length <= 1200) return raw;
+  return raw.slice(0, 1200) + `\n…[页面正文已截断，原长 ${raw.length} 字符]`;
 }
 
 /**
@@ -447,30 +450,36 @@ async function getPageStructure(page) {
       return el.tagName.toLowerCase();
     };
 
-    const inputs = Array.from(document.querySelectorAll('input, textarea, select')).map(el => ({
+    const clip = (value, max) => String(value || '').replace(/\s+/g, ' ').trim().slice(0, max);
+    const inputs = Array.from(document.querySelectorAll('input, textarea, select'))
+      .filter(el => (el.type || '') !== 'hidden')
+      .slice(0, 12)
+      .map(el => ({
       type: el.type || el.tagName.toLowerCase(),
       name: el.name || null,
       id: el.id || null,
-      placeholder: el.placeholder || null,
+      placeholder: clip(el.placeholder, 40) || null,
       selector: getSelector(el),
-      value: el.type === 'password' ? '***' : (el.value || null)
+      value: el.type === 'password' ? '***' : (clip(el.value, 40) || null)
     }));
 
-    const buttons = Array.from(document.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]')).map(el => ({
-      text: el.innerText?.trim() || el.value || null,
+    const buttons = Array.from(document.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]'))
+      .slice(0, 12)
+      .map(el => ({
+      text: clip(el.innerText || el.value, 40) || null,
       type: el.type || null,
       selector: getSelector(el)
     }));
 
-    const links = Array.from(document.querySelectorAll('a[href]')).slice(0, 20).map(el => ({
-      text: el.innerText?.trim() || null,
-      href: el.href,
+    const links = Array.from(document.querySelectorAll('a[href]')).slice(0, 8).map(el => ({
+      text: clip(el.innerText, 40) || null,
+      href: clip(el.href, 120),
       selector: getSelector(el)
     }));
 
-    const headings = Array.from(document.querySelectorAll('h1, h2, h3')).map(el => ({
+    const headings = Array.from(document.querySelectorAll('h1, h2, h3')).slice(0, 6).map(el => ({
       level: el.tagName,
-      text: el.innerText?.trim()
+      text: clip(el.innerText, 80)
     }));
 
     return {
@@ -525,6 +534,9 @@ async function describePageForAI(page) {
     });
   }
 
+  if (desc.length > 2200) {
+    desc = desc.slice(0, 2200) + `\n…[页面描述已截断，原长 ${desc.length} 字符]`;
+  }
   return desc;
 }
 

@@ -38,6 +38,13 @@ description: 浏览器自动化执行工具。用于执行 Web 页面测试、�
   **禁止** `waitForNavigation` + 表单提交长时间挂死（易 timeout_unknown 空转）。
 - 查商品前台地址：优先按知识库域名规则拼前台 URL；后台 `/_site_admin` / `goods.php` 不算交付物。
 
+## 商品中心（高频暗坑）
+
+- 商品列表默认停在「所见所得品」。查常规品必须先切到「常规品」Tab，再搜索。
+- 行内「定制设置」默认不可见。先 hover 该行，再用 force 点击；或直接 `helpers.openGoodsRow({ tab: "常规品", keyword, button: "定制设置" })` / `helpers.clickTableAction` / `browser_plan` 的 `goods_row_action`。
+- 前台预览入口是该行的「预览」。不要猜首页 URL，不要去 `#/dashboard` 扒 `dpiProxyUrl`。
+- 打开新标签后留在当前会话。后续脚本继续用 Runtime 的 `page`，不要把已打开的商品页关掉。
+
 ## ⚠️ 强制规则：先获取页面结构，再操作元素
 
 **禁止猜测选择器！禁止通过截图识别元素！**

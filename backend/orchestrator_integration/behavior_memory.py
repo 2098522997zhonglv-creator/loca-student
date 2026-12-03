@@ -36,6 +36,23 @@ _CORRECTION_HINTS = (
     "搞错了",
 )
 
+# 商品中心高频暗坑。写进提示与技能正文，不依赖向量检索命中。
+PRODUCT_CENTER_PITFALLS = (
+    "商品列表默认在「所见所得品」。查常规品必须先切到「常规品」Tab 再搜索。"
+    "行内「定制设置」默认不可见，需要先 hover 再点，或用 helpers.openGoodsRow / "
+    "helpers.clickTableAction / browser_plan action=goods_row_action。"
+    "前台预览入口是该行的「预览」，不要猜首页 URL，也不要去 #/dashboard 扒域名。"
+)
+
+
+def product_center_pitfalls_for_query(query: str) -> str:
+    text = query or ""
+    keys = ("商品", "常规品", "定制", "预览", "goods", "stdGoods", "goods-preview")
+    if not any(key in text for key in keys):
+        return ""
+    return "# 商品中心操作（固定）\n" + PRODUCT_CENTER_PITFALLS
+
+
 # 高频只读工具不写入行为库，避免噪声淹没纠错/技能偏好
 _SKIP_TOOL_BEHAVIOR = frozenset(
     {
@@ -278,15 +295,16 @@ def prefetch_user_behavior_context(
     user_id: int, query: str, top_k: int = 5
 ) -> str:
     """对话前注入的账号偏好摘要；失败返回空串。"""
+    static = product_center_pitfalls_for_query(query)
     if not user_id or not (query or "").strip():
-        return ""
+        return static
     try:
         store = UserBehaviorStore()
         # 多取一些再加权截断，提高纠错命中率
         hits = rank_behavior_hits(store.search(user_id, query, top_k=max(top_k * 2, 6)))
         hits = hits[: max(1, min(int(top_k or 5), 8))]
         if not hits:
-            return ""
+            return static
         lines = [
             "# 账号行为偏好（本地向量）",
             "以下为与本轮问题相关的历史习惯/纠正（纠错已加权优先），事实仍以知识库为准：",
@@ -300,10 +318,11 @@ def prefetch_user_behavior_context(
         logger.info(
             "账号行为预检索命中 user=%s hits=%s", user_id, len(hits)
         )
-        return "\n".join(lines)
+        dynamic = "\n".join(lines)
+        return f"{static}\n\n{dynamic}" if static else dynamic
     except Exception as e:
         logger.warning("账号行为预检索异常 user=%s: %s", user_id, e)
-        return ""
+        return static
 
 
 def record_tool_call_behavior(

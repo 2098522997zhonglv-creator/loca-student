@@ -488,6 +488,51 @@ class ConversationalRAGService(KnowledgeRAGService):
             }
 
 
+def resolve_project_knowledge_base_id(project_id):
+    """未指定知识库时，按项目挂载唯一启用库，或名称中含「默认」的那一个。
+
+    多个启用库且没有唯一默认名时不猜测，调用方应禁止 knowledge_search。
+    """
+    if project_id in (None, "", 0, "0"):
+        return None
+    try:
+        pid = int(project_id)
+    except (TypeError, ValueError):
+        return None
+    from knowledge.models import KnowledgeBase
+
+    rows = list(
+        KnowledgeBase.objects.filter(project_id=pid, is_active=True)
+        .order_by("created_at")
+        .only("id", "name")[:12]
+    )
+    if not rows:
+        logger.info("项目 %s 没有启用的知识库，不挂载 knowledge_search", pid)
+        return None
+    named = [row for row in rows if "默认" in (row.name or "")]
+    if len(named) == 1:
+        chosen = named[0]
+        reason = "named_default"
+    elif len(rows) == 1:
+        chosen = rows[0]
+        reason = "only_active"
+    else:
+        logger.info(
+            "项目 %s 有 %s 个启用知识库且无唯一默认名，禁止自动挂载",
+            pid,
+            len(rows),
+        )
+        return None
+    logger.info(
+        "自动挂载项目知识库 project=%s id=%s name=%s reason=%s",
+        pid,
+        chosen.id,
+        chosen.name,
+        reason,
+    )
+    return str(chosen.id)
+
+
 def unavailable_knowledge_search_tool():
     """未配置知识库、且不在冻结授权内时的占位工具。
 
@@ -501,9 +546,10 @@ def unavailable_knowledge_search_tool():
         """知识库未配置或未授权时的说明。不要用它代替用例查询或浏览器执行。"""
         _ = query
         return (
-            "【知识库不可用】knowledge_search 不在本任务冻结授权内，且未配置知识库 ID。"
-            "请改用已授权的 loca-stude、api-automation 或 ui-automation 主路径继续；"
-            "不要因可选的知识搜索缺失而阻塞浏览器或用例执行，也不要为此申请扩权。"
+            "【禁止调用 knowledge_search】本轮未挂载知识库。"
+            "不要再调用 knowledge_search，也不要把 knowledge_search 传给 read_skill_content。"
+            "环境地址用 get_env_configs；页面操作用浏览器；用例查询用已授权的主路径。"
+            "不要因知识库缺失而阻塞执行，也不要为此申请扩权。"
         )
 
     knowledge_search.name = "knowledge_search"
