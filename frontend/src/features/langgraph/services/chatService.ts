@@ -148,6 +148,10 @@ interface StreamState {
     runtime_instance_id?: string;
     no_progress_threshold?: number;
     retry_state?: string;
+    tool_execution_status?: string;
+    business_check_status?: string;
+    business_assertions?: Array<Record<string, unknown>>;
+    recovery_position?: Record<string, unknown>;
   };
   /** RC11：任务语言 */
   responseLocale?: string;
@@ -887,7 +891,8 @@ export async function sendChatMessageStream(
               parsed.type === 'task_cancelling' ||
               parsed.type === 'task_status' ||
               parsed.type === 'step_result' ||
-              parsed.type === 'stage_changed') &&
+              parsed.type === 'stage_changed' ||
+              parsed.type === 'complete') &&
             streamSessionId &&
             activeStreams.value[streamSessionId]
           ) {
@@ -899,8 +904,9 @@ export async function sendChatMessageStream(
               parsed.type === 'task_cancelled' ||
               parsed.type === 'task_blocked' ||
               parsed.type === 'task_cancelling' ||
+              parsed.type === 'complete' ||
               (parsed.type === 'task_status'
-                && ['blocked', 'completed', 'cancelled', 'failed', 'waiting_approval'].includes(
+                && ['blocked', 'completed', 'cancelled', 'failed', 'paused', 'waiting_approval'].includes(
                   String(parsed.status || '')
                 ))
             ) {
@@ -971,10 +977,45 @@ export async function sendChatMessageStream(
                 runtime_instance_id: String(eff.runtime_instance_id || ''),
                 no_progress_threshold: Number(eff.no_progress_threshold ?? 0),
                 retry_state: String(eff.retry_state || ''),
+                tool_execution_status: String(eff.tool_execution_status || ''),
+                business_check_status: String(eff.business_check_status || ''),
+                business_assertions: Array.isArray(eff.business_assertions)
+                  ? (eff.business_assertions as Array<Record<string, unknown>>)
+                  : undefined,
+                recovery_position:
+                  eff.recovery_position && typeof eff.recovery_position === 'object'
+                    ? (eff.recovery_position as Record<string, unknown>)
+                    : undefined,
               };
               if (stream.effectiveConfig.response_locale) {
                 stream.responseLocale = stream.effectiveConfig.response_locale;
               }
+            }
+            if (
+              parsed.tool_execution_status
+              || parsed.business_check_status
+              || parsed.recovery_position
+            ) {
+              stream.effectiveConfig = {
+                ...(stream.effectiveConfig || {}),
+                tool_execution_status: String(
+                  parsed.tool_execution_status
+                  || stream.effectiveConfig?.tool_execution_status
+                  || ''
+                ),
+                business_check_status: String(
+                  parsed.business_check_status
+                  || stream.effectiveConfig?.business_check_status
+                  || ''
+                ),
+                business_assertions: Array.isArray(parsed.business_assertions)
+                  ? (parsed.business_assertions as Array<Record<string, unknown>>)
+                  : stream.effectiveConfig?.business_assertions,
+                recovery_position:
+                  parsed.recovery_position && typeof parsed.recovery_position === 'object'
+                    ? (parsed.recovery_position as Record<string, unknown>)
+                    : stream.effectiveConfig?.recovery_position,
+              };
             }
             // stage_changed 可只推业务完成数
             if (

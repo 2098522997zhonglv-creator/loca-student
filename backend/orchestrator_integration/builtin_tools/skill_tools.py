@@ -953,6 +953,18 @@ def _finalize_skill_result(
                 skill_name=skill_name,
                 command=command or "",
             )
+            from orchestrator_integration.failure_logging import (
+                execution_is_unresolved,
+            )
+
+            if execution_is_unresolved(result_output):
+                tr.status = "unknown"
+                tr.error_code = "timeout_unknown"
+                tr.retryable = False
+                tr.summary = (
+                    "结果未知：等待新页面或页面加载超过时限，或浏览器进程已结束。"
+                    "先核对当前 URL 是否已经打开目标页，再决定恢复，不要盲目重做。"
+                )
             # 脚本/工具失败：打出具体错误与代码邻域（SyntaxError 行号等）
             try:
                 _failed = (
@@ -1617,6 +1629,41 @@ def _finalize_skill_result(
                     )
                     tr.data = dict(tr.data or {})
                     tr.data["execution_audit"] = audit
+                    try:
+                        from orchestrator_integration.models import AgentTask as _ATAudit
+                        from orchestrator_integration.preview_entry import (
+                            absorb_navigation_facts,
+                            remember_check_status,
+                        )
+                        from orchestrator_integration.telemetry_context import (
+                            get_telemetry_context as _gtc_audit,
+                        )
+
+                        _ctx_audit = _gtc_audit()
+                        if getattr(_ctx_audit, "runtime_task_id", None):
+                            _task_audit = _ATAudit.objects.filter(
+                                pk=_ctx_audit.runtime_task_id
+                            ).first()
+                            if _task_audit is not None:
+                                _facts_audit = absorb_navigation_facts(
+                                    dict(_task_audit.facts or {}),
+                                    command or "",
+                                    result_output or "",
+                                    stage=str(_task_audit.current_stage or ""),
+                                )
+                                _facts_audit = remember_check_status(
+                                    _facts_audit,
+                                    tool_status=str(getattr(tr, "status", "") or ""),
+                                    business_passed=bool(
+                                        audit.get("business_check_passed")
+                                    ),
+                                    assertions=list(audit.get("assertions") or []),
+                                    stage=str(_task_audit.current_stage or ""),
+                                )
+                                _task_audit.facts = _facts_audit
+                                _task_audit.save(update_fields=["facts", "updated_at"])
+                    except Exception:
+                        pass
                     shot_bits = "; ".join(
                         f"{row.get('path')} exists={row.get('exists')} "
                         f"bytes={row.get('bytes')}"
@@ -1643,6 +1690,8 @@ def _finalize_skill_result(
                             '"actual":5,"passed":true}]}，'
                             "并带上截图路径。不要只打印 STEP1_ASSERT_OK。"
                             "验证码出现时先截图确认文件存在，再停止等待用户输入。"
+                            "商品预览从商品行的「预览」进入；入口 404 或 retryable=no 后不要再猜 URL。"
+                            "外部图片地址未命中不能单独判定预览失败。"
                             "创建前先读列表：已有同名对象就更新或复用，不要再新增。"
                             "找不到页面时输出 page_not_found。"
                         )
@@ -3171,13 +3220,40 @@ def get_skill_tools(
                     chat_id_part = current_chat_session_id or "default"
                     session_key = f"{current_user_id}_{current_project_id}_{chat_id_part}_{session_id}"
                     try:
+                        from orchestrator_integration.models import AgentTask as _ATNav
+                        from orchestrator_integration.preview_entry import (
+                            navigation_refusal,
+                        )
+                        from orchestrator_integration.telemetry_context import (
+                            get_telemetry_context as _gtc_nav,
+                        )
+
+                        _ctx_nav = _gtc_nav()
+                        if getattr(_ctx_nav, "runtime_task_id", None):
+                            _task_nav = _ATNav.objects.filter(
+                                pk=_ctx_nav.runtime_task_id
+                            ).first()
+                            _refusal = navigation_refusal(
+                                dict(getattr(_task_nav, "facts", None) or {}),
+                                command or "",
+                            )
+                            if _refusal:
+                                return _finalize_skill_result(
+                                    _refusal,
+                                    skill_dir=skill_dir,
+                                    artifacts_dir=artifacts_dir,
+                                    artifacts_before=artifacts_before,
+                                    exit_code=1,
+                                    skill_name=skill_name or "",
+                                    command=command or "",
+                                )
                         manager = _get_playwright_session_manager()
                         output = manager.execute_run_js(
                             session_key=session_key,
                             skill_dir=skill_dir,
                             run_js_args=run_js_args,
                             env=env,
-                            timeout_seconds=120,
+                            timeout_seconds=55,
                         )
                         logger.info(
                             f"[execute_skill_script] 持久化会话执行完成, session_key={session_key}"
@@ -3196,6 +3272,13 @@ def get_skill_tools(
                                 "改为定位隐藏 input[type=file] 后 setInputFiles(真实图片路径)，"
                                 "然后同一轮内继续带同一 session_id 完成加购/校验。"
                             )
+                        from orchestrator_integration.preview_entry import (
+                            navigation_notice,
+                        )
+
+                        _nav_note = navigation_notice(result_output)
+                        if _nav_note:
+                            result_output = f"{result_output}\n{_nav_note}"
                         result_output = (
                             f'[PERSISTENT_SESSION] session_id={session_id}\n'
                             f'[SCREENSHOT_DIR] {screenshots_dir}\n'
@@ -3221,7 +3304,10 @@ def get_skill_tools(
                         )
 
                         return classify_skill_output(
-                            text="错误: 命令执行超时（120秒）",
+                            text=(
+                                "结果未知：命令执行超时（55秒），浏览器进程已终止。"
+                                "先核对当前 URL 是否已经打开目标页，再决定恢复，不要盲目重做。"
+                            ),
                             skill_name=skill_name or "",
                             command=command or "",
                         ).to_tool_text()

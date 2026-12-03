@@ -312,9 +312,40 @@ async function main() {
     return '';
   }
 
+  const EXEC_DEADLINE_MS = 45000;
+  const PAGE_WAIT_MS = 15000;
+
+  function capWaitTarget(target) {
+    if (!target || target.__waitCapped) return;
+    if (typeof target.goto === 'function') {
+      const goto = target.goto.bind(target);
+      target.goto = (url, opts = {}) => goto(url, {
+        ...opts,
+        timeout: Math.min(Number(opts.timeout) || PAGE_WAIT_MS, PAGE_WAIT_MS),
+      });
+    }
+    if (typeof target.waitForEvent === 'function') {
+      const waitForEvent = target.waitForEvent.bind(target);
+      target.waitForEvent = (event, opts = {}) => waitForEvent(event, {
+        ...opts,
+        timeout: Math.min(Number(opts.timeout) || PAGE_WAIT_MS, PAGE_WAIT_MS),
+      });
+    }
+    if (typeof target.waitForLoadState === 'function') {
+      const waitForLoadState = target.waitForLoadState.bind(target);
+      target.waitForLoadState = (stateName, opts = {}) => waitForLoadState(stateName, {
+        ...opts,
+        timeout: Math.min(Number(opts.timeout) || PAGE_WAIT_MS, PAGE_WAIT_MS),
+      });
+    }
+    target.__waitCapped = true;
+  }
+
   async function runUserCode(code) {
     const captured = createCapturedConsole();
     const finishObservation = await startObservation(state.context, state.page);
+    capWaitTarget(state.page);
+    capWaitTarget(state.context);
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
     const safeProcess = Object.assign({}, process, {
@@ -353,7 +384,8 @@ state.page = page;
 `
     );
 
-      await fn(
+      let deadline;
+      const userRun = fn(
         captured.console,
         state,
         helpers,
@@ -365,6 +397,20 @@ state.page = page;
         safeProcess,
         getContextOptionsWithHeaders
       );
+      userRun.catch(() => {});
+      const timed = new Promise((_, reject) => {
+        deadline = setTimeout(
+          () => reject(new Error(
+            `execution_deadline 结果未知：等待新页面或页面加载超过 ${EXEC_DEADLINE_MS / 1000} 秒`
+          )),
+          EXEC_DEADLINE_MS,
+        );
+      });
+      try {
+        await Promise.race([userRun, timed]);
+      } finally {
+        clearTimeout(deadline);
+      }
       return { ok: true, stdout: captured.stdout, stderr: captured.stderr };
     } catch (e) {
       const msg = e?.stack || e?.message || String(e);
