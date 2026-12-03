@@ -2884,11 +2884,35 @@ def is_dismissible_kb_qa_skill_auth_block(task) -> bool:
     return should_soft_reject_kb_qa_optional_skill(task, skill_name=skill)
 
 
+def task_has_live_browser_execution(task) -> bool:
+    """用例执行或浏览器已跑过时，终答不能再改写成纯知识库问答。"""
+    if task is None:
+        return False
+    stage = str(getattr(task, "current_stage", "") or "")
+    if stage in {"run_or_browser", "execute", "execute_testcase"}:
+        return True
+    facts = _facts(task)
+    disc = facts.get("discovery_evidence")
+    if isinstance(disc, dict) and (
+        disc.get("page_observations") or disc.get("last_page_url")
+    ):
+        return True
+    for row in facts.get("tool_call_ledger") or []:
+        if not isinstance(row, dict):
+            continue
+        skill = str(row.get("skill_name") or row.get("skill") or "")
+        if "playwright" in skill:
+            return True
+    return False
+
+
 def should_complete_kb_qa_from_knowledge(
     task, *, response_text: str = ""
 ) -> bool:
     """纯问答：知识命中 + 实质终答 → 允许 completed（无冻结必需 Skill）。"""
     if task is None:
+        return False
+    if task_has_live_browser_execution(task):
         return False
     text = (response_text or "").strip()
     if len(text) < 20:

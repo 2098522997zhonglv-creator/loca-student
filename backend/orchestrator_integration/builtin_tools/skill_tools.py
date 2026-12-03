@@ -907,6 +907,17 @@ def _collect_skill_artifacts(
     return collected
 
 
+def _playwright_needs_batch_hint(command: str) -> bool:
+    """小步脚本或固定等待时提醒合并成带断言的一段。"""
+    text = command or ""
+    if "ASSERT_OK" in text or "验收通过" in text:
+        return False
+    if "waitForTimeout" in text or "pages().find" in text or "pages().filter" in text:
+        return True
+    ops = len(re.findall(r"\.(?:click|fill|goto|reload)\(", text))
+    return ops < 3
+
+
 def _finalize_skill_result(
     result_output: str,
     *,
@@ -1581,6 +1592,57 @@ def _finalize_skill_result(
             orch_fail = getattr(tr, "_orch_advance_failed", None)
             if orch_fail:
                 extra_notices.append(f"阶段推进失败：{orch_fail}")
+            if "playwright" in (skill_name or ""):
+                try:
+                    from orchestrator_integration.failure_logging import (
+                        build_browser_execution_audit,
+                    )
+
+                    shot_dir = ""
+                    shot_m = re.search(
+                        r"\[SCREENSHOT_DIR\]\s*(\S+)", result_output or ""
+                    )
+                    if shot_m:
+                        shot_dir = shot_m.group(1)
+                    audit = build_browser_execution_audit(
+                        command or "",
+                        result_output or "",
+                        screenshot_dir=shot_dir,
+                        tool_call_success=(
+                            str(getattr(tr, "status", "") or "") == "succeeded"
+                        ),
+                    )
+                    tr.data = dict(tr.data or {})
+                    tr.data["execution_audit"] = audit
+                    shot_bits = "; ".join(
+                        f"{row.get('path')} exists={row.get('exists')} "
+                        f"bytes={row.get('bytes')}"
+                        for row in (audit.get("screenshots") or [])
+                    )
+                    logger.info(
+                        "[execute_skill_script] SCRIPT_AUDIT skill=%s "
+                        "tool_call_success=%s business_check_passed=%s shots=%s "
+                        "stdout=%s",
+                        skill_name,
+                        audit.get("tool_call_success"),
+                        audit.get("business_check_passed"),
+                        shot_bits or "-",
+                        str(audit.get("stdout_excerpt") or "")[:500],
+                    )
+                    if (
+                        not audit.get("business_check_passed")
+                        and _playwright_needs_batch_hint(command or "")
+                    ):
+                        extra_notices.append(
+                            "脚本未抛错只表示 tool_call_success；"
+                            "business_check_passed 需要输出断言标记 ASSERT_OK。"
+                            "把填写、保存、列表核对、刷新复核放进同一段脚本，"
+                            "用元素或文案出现作为完成条件。"
+                            "找不到页面时输出 page_not_found，"
+                            "不要对未定义句柄继续操作。"
+                        )
+                except Exception:
+                    pass
             merged_notices: list[str] = []
             for n in list(tr.data.get("runtime_notices") or []) + extra_notices:
                 text_n = str(n or "").strip()
@@ -2402,8 +2464,12 @@ def get_skill_tools(
         """内部函数：执行单条 Skill 命令"""
         from skills.models import Skill
 
+        from orchestrator_integration.failure_logging import redact_secrets
+
         logger.info(
-            f"[execute_skill_script] skill_name={skill_name}, command={command}"
+            "[execute_skill_script] skill_name=%s, command=%s",
+            skill_name,
+            redact_secrets(command or ""),
         )
 
         try:
@@ -2954,7 +3020,15 @@ def get_skill_tools(
                     "[execute_skill_script] idempotent guard skipped: %s", _guard_err
                 )
 
-            logger.info(f"[execute_skill_script] 在目录 {skill_dir} 执行: {command}")
+            from orchestrator_integration.failure_logging import (
+                redact_secrets as _redact_cmd,
+            )
+
+            logger.info(
+                "[execute_skill_script] 在目录 %s 执行: %s",
+                skill_dir,
+                _redact_cmd(command or ""),
+            )
 
             env = os.environ.copy()
             _prepend_interpreter_to_path(env)
@@ -3167,7 +3241,20 @@ def get_skill_tools(
                             )
                         except Exception:
                             pass
-                        return f"错误: {str(e)}"
+                        err_text = str(e)
+                        if (
+                            "undefined" in err_text
+                            or "bringToFront" in err_text
+                            or "page_not_found" in err_text
+                        ):
+                            return (
+                                f"错误: {err_text}\n"
+                                "page_not_found: 本次调用没有拿到目标页。"
+                                "下一脚本从当前页重新识别 URL、标题和关键元素；"
+                                "仍然找不到就输出 page_not_found，"
+                                "不要沿用上一轮的页面变量。"
+                            )
+                        return f"错误: {err_text}"
 
             # Windows 编码处理：cmd.exe 默认使用 GBK (cp936)，需要使用系统默认编码
             import locale

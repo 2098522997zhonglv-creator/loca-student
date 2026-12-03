@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -31,8 +32,70 @@ def excerpt_text(text: str = "", *, limit: int = 900) -> str:
     return raw[:head] + "\n…[截断]…\n" + raw[-tail:]
 
 
+_FILL_SECRET_RE = re.compile(
+    r"(?i)((?:fill|type)\(\s*['\"][^'\"]*(?:user|account|password|passwd|pwd|captcha|验证码)"
+    r"[^'\"]*['\"]\s*,\s*['\"])([^'\"]*)(['\"])"
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)((?:password|passwd|pwd|captcha|验证码|token|secret)\s*[:=]\s*['\"]?)"
+    r"([^\s'\",)]+)"
+)
+_SHOT_RE = re.compile(r"""['\"]([^'\"]+\.(?:png|jpe?g|webp))['\"]""", re.I)
+_BUSINESS_MARK_RE = re.compile(
+    r"ASSERT_OK|ASSERT_PASS|BUSINESS_CHECK_PASSED|验收通过"
+)
+
+
+def redact_secrets(text: str) -> str:
+    """工具命令与脚本输出入库前去掉账号、密码、验证码字面量。"""
+    raw = text or ""
+    raw = _FILL_SECRET_RE.sub(r"\1[FILLED]\3", raw)
+    return _KV_SECRET_RE.sub(r"\1[FILLED]", raw)
+
+
 def excerpt_command(command: str = "", *, limit: int = 700) -> str:
-    return excerpt_text(command, limit=limit)
+    return excerpt_text(redact_secrets(command), limit=limit)
+
+
+def build_browser_execution_audit(
+    command: str = "",
+    output: str = "",
+    *,
+    screenshot_dir: str = "",
+    tool_call_success: bool = False,
+) -> Dict[str, Any]:
+    """脚本没抛错只说明 tool_call_success；业务验收看断言标记和截图是否落盘。"""
+    shots: list[Dict[str, Any]] = []
+    seen: set[str] = set()
+    blob = f"{command or ''}\n{output or ''}"
+    for match in _SHOT_RE.finditer(blob):
+        raw_path = match.group(1)
+        if raw_path in seen:
+            continue
+        seen.add(raw_path)
+        candidates = [raw_path]
+        if screenshot_dir:
+            base = os.path.basename(raw_path.replace("\\", "/"))
+            candidates.append(os.path.join(screenshot_dir, base))
+        resolved = raw_path
+        exists = False
+        size = 0
+        for candidate in candidates:
+            if candidate and os.path.isfile(candidate):
+                exists = True
+                size = os.path.getsize(candidate)
+                resolved = candidate
+                break
+        shots.append({"path": resolved, "exists": exists, "bytes": size})
+        if len(shots) >= 8:
+            break
+    stdout = redact_secrets(output or "")
+    return {
+        "tool_call_success": bool(tool_call_success),
+        "business_check_passed": bool(_BUSINESS_MARK_RE.search(output or "")),
+        "screenshots": shots,
+        "stdout_excerpt": stdout[:800],
+    }
 
 
 def _runtime_git() -> str:
