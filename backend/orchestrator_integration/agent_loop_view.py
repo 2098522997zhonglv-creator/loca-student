@@ -3396,6 +3396,14 @@ class AgentLoopStreamAPIView(View):
                     _eff["runtime_instance_id"] = _pv.get("runtime_instance_id") or ""
                     _eff["no_progress_threshold"] = _pv.get("no_progress_threshold") or 0
                     _eff["retry_state"] = _pv.get("retry_state") or ""
+                    _eff["tool_execution_status"] = (
+                        _pv.get("tool_execution_status") or ""
+                    )
+                    _eff["business_check_status"] = (
+                        _pv.get("business_check_status") or ""
+                    )
+                    _eff["business_assertions"] = _pv.get("business_assertions") or []
+                    _eff["recovery_position"] = _pv.get("recovery_position") or {}
                 except Exception:
                     pass
                 yield create_sse_data(
@@ -6152,6 +6160,36 @@ class AgentLoopStreamAPIView(View):
                             "blocker_code": closure_result.get("blocker_code"),
                             "recovery": closure_result.get("recovery"),
                         }
+                    try:
+                        _end_facts = dict(getattr(runtime_task, "facts", None) or {})
+                        complete_data["tool_execution_status"] = str(
+                            _end_facts.get("tool_execution_status") or ""
+                        )
+                        complete_data["business_check_status"] = str(
+                            _end_facts.get("business_check_status") or ""
+                        )
+                        complete_data["business_assertions"] = list(
+                            _end_facts.get("business_assertions") or []
+                        )[:12]
+                        complete_data["recovery_position"] = dict(
+                            _end_facts.get("recovery_position") or {}
+                        )
+                        logger.info(
+                            "STREAM_END public_task_id=%s status=%s stage=%s "
+                            "tool_execution=%s business_check=%s recovery=%s",
+                            getattr(runtime_task, "public_task_id", ""),
+                            complete_data.get("task_status") or complete_data.get("status"),
+                            getattr(runtime_task, "current_stage", ""),
+                            complete_data["tool_execution_status"] or "-",
+                            complete_data["business_check_status"] or "-",
+                            str(
+                                (complete_data["recovery_position"] or {}).get("reason")
+                                or (complete_data.get("closure") or {}).get("recovery")
+                                or "-"
+                            )[:240],
+                        )
+                    except Exception:
+                        pass
                     if generate_playwright_script:
                         complete_data["script_generation"] = {
                             "enabled": True,
@@ -6245,6 +6283,53 @@ class AgentLoopStreamAPIView(View):
                     exc_info=True,
                 )
         finally:
+            try:
+                _hang_task = None
+                if "agent_runtime" in locals() and agent_runtime is not None:
+                    _hang_task = getattr(agent_runtime, "task", None)
+                if _hang_task is None and "runtime_task" in locals():
+                    _hang_task = runtime_task
+                if _hang_task is not None:
+                    from orchestrator_integration.task_state_closure import (
+                        close_task_after_stream as _close_hanging,
+                    )
+
+                    def _close_if_still_open():
+                        _hang_task.refresh_from_db()
+                        status_now = str(getattr(_hang_task, "status", "") or "")
+                        if status_now not in {"running", "queued", "pending"}:
+                            logger.info(
+                                "STREAM_END public_task_id=%s status=%s stage=%s "
+                                "tool_execution=%s business_check=%s recovery=%s",
+                                getattr(_hang_task, "public_task_id", ""),
+                                status_now,
+                                getattr(_hang_task, "current_stage", ""),
+                                str((_hang_task.facts or {}).get("tool_execution_status") or "-"),
+                                str((_hang_task.facts or {}).get("business_check_status") or "-"),
+                                str(
+                                    ((_hang_task.facts or {}).get("recovery_position") or {}).get(
+                                        "reason"
+                                    )
+                                    or "-"
+                                )[:240],
+                            )
+                            return {"action": "already_closed", "status": status_now}
+                        return _close_hanging(_hang_task, interrupt_detected=True)
+
+                    _hang_closure = await sync_to_async(
+                        _close_if_still_open, thread_sensitive=False
+                    )()
+                    if (_hang_closure or {}).get("action") != "already_closed":
+                        logger.info(
+                            "STREAM_END public_task_id=%s action=%s status=%s "
+                            "recovery=%s",
+                            getattr(_hang_task, "public_task_id", ""),
+                            (_hang_closure or {}).get("action"),
+                            (_hang_closure or {}).get("status"),
+                            str((_hang_closure or {}).get("recovery") or "-")[:240],
+                        )
+            except Exception as _hang_err:
+                logger.warning("STREAM_END close failed: %s", _hang_err)
             if chat_activity_task is not None:
                 chat_activity_task.cancel()
                 try:

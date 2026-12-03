@@ -49,6 +49,7 @@
     </div>
 
     <p v-if="waitLabel && waitLabel !== statusLabel" class="task-stage-bar__wait">{{ waitLabel }}</p>
+    <p v-if="executionSplit" class="task-stage-bar__checks">{{ executionSplit }}</p>
     <p v-if="primaryEvidence" class="task-stage-bar__evidence">{{ primaryEvidence }}</p>
 
     <div v-if="expanded && hasDetails" class="task-stage-bar__details">
@@ -133,6 +134,10 @@ export interface EffectiveConfig {
   no_progress_threshold?: number;
   retry_state?: string;
   business_artifacts?: Record<string, unknown>;
+  tool_execution_status?: string;
+  business_check_status?: string;
+  business_assertions?: Array<Record<string, unknown>>;
+  recovery_position?: Record<string, unknown>;
 }
 
 const STAGE_LABELS: Record<string, string> = {
@@ -292,6 +297,36 @@ const evidenceText = computed(() => {
 });
 
 /** 首屏只展示精简证据，完整原文进展开区 */
+const executionSplit = computed(() => {
+  const cfg = props.effectiveConfig || {};
+  const acc = (props.acceptance || {}) as Record<string, unknown>;
+  const tool = String(cfg.tool_execution_status || acc.tool_execution_status || '');
+  const biz = String(cfg.business_check_status || acc.business_check_status || '');
+  const toolLabel: Record<string, string> = {
+    succeeded: '成功',
+    failed: '失败',
+    unknown: '结果未知',
+  };
+  const bizLabel: Record<string, string> = {
+    passed: '通过',
+    failed: '未通过',
+  };
+  const bits: string[] = [];
+  if (toolLabel[tool]) bits.push(`工具执行：${toolLabel[tool]}`);
+  if (bizLabel[biz]) bits.push(`业务检查：${bizLabel[biz]}`);
+  const assertions = cfg.business_assertions || acc.business_assertions;
+  if (Array.isArray(assertions) && assertions.length) {
+    const shown = assertions.slice(0, 4).map((row) => {
+      const name = String((row as { name?: string }).name || '断言');
+      const actual = (row as { actual?: unknown }).actual;
+      const passed = (row as { passed?: boolean }).passed ? '通过' : '未通过';
+      return `${name}=${actual ?? '-'}（${passed}）`;
+    });
+    bits.push(shown.join('，'));
+  }
+  return bits.join(' · ');
+});
+
 const primaryEvidence = computed(() => {
   const raw = evidenceText.value;
   if (!raw) return '';
@@ -459,7 +494,8 @@ const blockerTags = computed(() => {
 
 const hasDetails = computed(() =>
   Boolean(
-    (evidenceText.value && evidenceText.value !== primaryEvidence.value)
+    executionSplit.value
+    || (evidenceText.value && evidenceText.value !== primaryEvidence.value)
       || businessArtifactText.value
       || toolCallText.value
       || runtimeMeta.value
@@ -691,6 +727,12 @@ function isDone(stageId: string): boolean {
   color: #b45309;
   font-weight: 600;
   line-height: 1.4;
+}
+
+.task-stage-bar__checks {
+  margin: 0 0 6px;
+  color: #0f3d38;
+  line-height: 1.45;
 }
 
 .task-stage-bar__evidence {

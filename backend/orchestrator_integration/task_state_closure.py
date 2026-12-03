@@ -483,6 +483,14 @@ def public_progress_view(task) -> Dict[str, Any]:
         "primary_blocker": root_cause or "",
         "evidence_summary": evidence_summary,
         "tool_call_summary": tool_call_summary,
+        "tool_execution_status": str(facts.get("tool_execution_status") or ""),
+        "business_check_status": str(facts.get("business_check_status") or ""),
+        "business_assertions": list(facts.get("business_assertions") or [])[:12],
+        "recovery_position": (
+            dict(facts.get("recovery_position") or {})
+            if isinstance(facts.get("recovery_position"), dict)
+            else {}
+        ),
         "loop_guard": loop_guard,
         "runtime_git": str((loop_guard or {}).get("runtime_git") or ""),
         "runtime_instance_id": str(

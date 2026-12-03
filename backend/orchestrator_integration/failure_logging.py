@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -41,8 +42,15 @@ _KV_SECRET_RE = re.compile(
     r"([^\s'\",)]+)"
 )
 _SHOT_RE = re.compile(r"""['\"]([^'\"]+\.(?:png|jpe?g|webp))['\"]""", re.I)
-_BUSINESS_MARK_RE = re.compile(
-    r"ASSERT_OK|ASSERT_PASS|BUSINESS_CHECK_PASSED|验收通过"
+_UNRESOLVED_RE = re.compile(
+    r"execution_deadline|process exited|persistent process is not running|"
+    r"命令执行超时|结果未知",
+    re.I,
+)
+_PREVIEW_ID_RE = re.compile(r"goods-preview\?id=(\d+)", re.I)
+_CANVAS_RE = re.compile(
+    r"(?:canvases|canvas_count|canvas)\D{0,12}(\d+)",
+    re.I,
 )
 
 
@@ -55,6 +63,94 @@ def redact_secrets(text: str) -> str:
 
 def excerpt_command(command: str = "", *, limit: int = 700) -> str:
     return excerpt_text(redact_secrets(command), limit=limit)
+
+
+def execution_is_unresolved(output: str = "") -> bool:
+    """进程退出或总时限到达时，调用结果未知，不能再记成成功。"""
+    return bool(_UNRESOLVED_RE.search(output or ""))
+
+
+def parse_business_assertions(output: str = "") -> List[Dict[str, Any]]:
+    """只认带 expected/actual 的断言。截图落盘和笼统 ASSERT_OK 不算业务通过。"""
+    rows: List[Dict[str, Any]] = []
+    for obj in _json_objects(output or ""):
+        items = obj.get("assertions")
+        if not isinstance(items, list):
+            continue
+        for item in items[:12]:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if "expected" not in item or "actual" not in item or not name:
+                continue
+            if name.upper() in {"ASSERT_OK", "ASSERT_PASS", "BUSINESS_CHECK_PASSED"}:
+                continue
+            rows.append(
+                {
+                    "name": name,
+                    "expected": item.get("expected"),
+                    "actual": item.get("actual"),
+                    "passed": bool(item.get("passed")),
+                }
+            )
+    blob = output or ""
+    if not any(row.get("name") == "preview_product_id" for row in rows):
+        preview = _PREVIEW_ID_RE.search(blob)
+        if preview:
+            product_id = preview.group(1)
+            rows.append(
+                {
+                    "name": "preview_product_id",
+                    "expected": product_id,
+                    "actual": product_id,
+                    "passed": True,
+                }
+            )
+    if not any(row.get("name") == "canvas_rendered" for row in rows):
+        canvas = _CANVAS_RE.search(blob)
+        if canvas and "goods-preview" in blob:
+            count = int(canvas.group(1))
+            rows.append(
+                {
+                    "name": "canvas_rendered",
+                    "expected": ">=1",
+                    "actual": count,
+                    "passed": count >= 1,
+                }
+            )
+    return rows[:12]
+
+
+def business_assertions_passed(assertions: Sequence[Dict[str, Any]]) -> bool:
+    judged = [
+        row
+        for row in assertions
+        if row.get("expected") not in (None, "")
+        and row.get("actual") not in (None, "")
+    ]
+    if not judged:
+        return False
+    return all(bool(row.get("passed")) for row in judged)
+
+
+def _json_objects(text: str) -> List[Dict[str, Any]]:
+    found: List[Dict[str, Any]] = []
+    decoder = json.JSONDecoder()
+    index = 0
+    raw = text or ""
+    while index < len(raw) and len(found) < 20:
+        start = raw.find("{", index)
+        if start < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(raw[start:])
+        except json.JSONDecodeError:
+            index = start + 1
+            continue
+        if isinstance(obj, dict):
+            found.append(obj)
+        index = start + max(end, 1)
+    return found
 
 
 def build_browser_execution_audit(
@@ -90,11 +186,22 @@ def build_browser_execution_audit(
         if len(shots) >= 8:
             break
     stdout = redact_secrets(output or "")
+    unresolved = execution_is_unresolved(output)
+    assertions = [] if unresolved else parse_business_assertions(output)
+    passed = (not unresolved) and business_assertions_passed(assertions)
     return {
-        "tool_call_success": bool(tool_call_success),
-        "business_check_passed": bool(_BUSINESS_MARK_RE.search(output or "")),
+        "tool_call_success": bool(tool_call_success) and not unresolved,
+        "business_check_passed": passed,
+        "assertions": assertions,
         "screenshots": shots,
         "stdout_excerpt": stdout[:800],
+        "image_probe_note": (
+            "外部图片 URL 未命中不能单独判定预览失败；"
+            "图片是否加载以浏览器里的实测断言为准。"
+            if re.search(r"图片|image", output or "", re.I)
+            and re.search(r"不存在|404|not found", output or "", re.I)
+            else ""
+        ),
     }
 
 

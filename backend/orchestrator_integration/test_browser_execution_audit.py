@@ -60,10 +60,25 @@ class BrowserExecutionAuditTests(SimpleTestCase):
             self.assertGreater(by_name["after.png"]["bytes"], 0)
             self.assertFalse(by_name["missing.png"]["exists"])
 
-            passed = build_browser_execution_audit(
+            vague = build_browser_execution_audit(
                 command, output + "ASSERT_OK", tool_call_success=True
             )
+            self.assertFalse(vague["business_check_passed"])
+            passed = build_browser_execution_audit(
+                command,
+                output
+                + '{"assertions":[{"name":"group_count","expected":1,'
+                + '"actual":1,"passed":true}]}',
+                tool_call_success=True,
+            )
             self.assertTrue(passed["business_check_passed"])
+            unresolved = build_browser_execution_audit(
+                command,
+                output + "execution_deadline 结果未知",
+                tool_call_success=True,
+            )
+            self.assertFalse(unresolved["tool_call_success"])
+            self.assertFalse(unresolved["business_check_passed"])
 
     def test_browser_stage_is_not_kb_qa(self):
         from orchestrator_integration.execution_loop_control import (
