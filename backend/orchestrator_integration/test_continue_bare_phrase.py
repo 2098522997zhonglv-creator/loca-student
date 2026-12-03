@@ -116,6 +116,66 @@ class BareContinuePhraseTests(unittest.TestCase):
             classify_turn_relation("继续执行", prior, open_count=0), TURN_NEW
         )
 
+    def test_run_or_browser_is_resumable(self):
+        prior = PriorTaskContext(
+            task_pk=5,
+            public_task_id="677be2a2c783",
+            goal="执行模块用例",
+            current_stage="run_or_browser",
+            status="running",
+        )
+        self.assertTrue(prior.is_executable_stage)
+        self.assertEqual(executable_open_tasks([prior]), [prior])
+
+    def test_single_captcha_wait_wins_bare_continue(self):
+        from orchestrator_integration.turn_context import captcha_resume_target
+
+        others = PriorTaskContext(
+            task_pk=1,
+            public_task_id="9870eb54c736",
+            goal="旧任务",
+            current_stage="run_or_browser",
+            status="running",
+        )
+        captcha = PriorTaskContext(
+            task_pk=2,
+            public_task_id="677be2a2c783",
+            goal="执行模块用例",
+            current_stage="run_or_browser",
+            status="running",
+            waiting_captcha=True,
+        )
+        picked = captcha_resume_target([others, captcha])
+        self.assertEqual(picked.public_task_id, "677be2a2c783")
+        rel = classify_turn_relation(
+            "继续",
+            picked,
+            open_count=2,
+            resume_task_id=picked.public_task_id,
+        )
+        self.assertEqual(rel, TURN_CONTINUE)
+
+    def test_pasted_task_id_is_not_a_supplement(self):
+        from orchestrator_integration.turn_context import named_task_id
+
+        self.assertEqual(named_task_id("959ddc5d7c5d"), "959ddc5d7c5d")
+        self.assertEqual(named_task_id("继续"), "")
+        prior = PriorTaskContext(
+            task_pk=3,
+            public_task_id="959ddc5d7c5d",
+            goal="执行模块用例",
+            current_stage="run_or_browser",
+            status="blocked",
+        )
+        rel = classify_turn_relation(
+            "959ddc5d7c5d",
+            prior,
+            open_count=8,
+            resume_task_id="959ddc5d7c5d",
+        )
+        self.assertNotEqual(rel, TURN_AMBIGUOUS)
+        self.assertTrue(should_preserve_execution(prior, rel))
+
 
 
 if __name__ == "__main__":

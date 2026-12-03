@@ -195,6 +195,16 @@ class TaskStore:
 
             plan = build_resume_plan(task)
             facts = dict(task.facts or {})
+            blocker = dict(facts.get("unique_blocker") or {})
+            if (
+                facts.get("captcha_wait")
+                or str(blocker.get("blocker_code") or "") == "waiting_user_captcha"
+            ):
+                # 用户已经回来继续这一登录步。停环标记清掉，验证码页面状态保留。
+                facts["halt_agent_loop"] = False
+                facts.pop("halt_agent_loop_reason", None)
+                if str(getattr(task, "status", "") or "") == "blocked":
+                    task.status = "running"
             facts["resume_plan"] = {
                 "must_reconcile": plan.get("must_reconcile"),
                 "completed_count": len(plan.get("completed_steps") or []),
