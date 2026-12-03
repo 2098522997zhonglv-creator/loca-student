@@ -508,19 +508,19 @@ def apply_record_to_facts(
     facts["write_ledger"] = writes[-40:]
     if record.get("status") == "failed":
         failed = [row for row in (record.get("assertions") or []) if not row.get("passed")]
-        facts["unique_blocker"] = {
-            "blocker_code": "assertion_failed",
-            "wait_kind": "assertion_failed",
-            "role": "root_cause",
-            "reasons": [
-                f"{row.get('name')}: 期望 {row.get('expected')} 实际 {row.get('actual')}"
-                for row in failed[:5]
-            ]
-            or ["浏览器断言未通过"],
-            "recovery": "沿用当前浏览器会话，只重试失败断言；先核对截图和写请求是否已经生效。",
-            "assertions": failed[:5],
-            "evidence": record.get("evidence") or [],
-        }
+        if failed:
+            facts["unique_blocker"] = {
+                "blocker_code": "assertion_failed",
+                "wait_kind": "assertion_failed",
+                "role": "root_cause",
+                "reasons": [
+                    f"{row.get('name')}: 期望 {row.get('expected')} 实际 {row.get('actual')}"
+                    for row in failed[:5]
+                ],
+                "recovery": "沿用当前浏览器会话，只重试失败断言；先核对截图和写请求是否已经生效。",
+                "assertions": failed[:5],
+                "evidence": record.get("evidence") or [],
+            }
     if record.get("status") == "waiting_captcha":
         shot = next(
             (row for row in (record.get("evidence") or []) if row.get("exists")),

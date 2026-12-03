@@ -77,3 +77,40 @@ class PreviewEntryTests(SimpleTestCase):
         )
         self.assertTrue(shot_only["tool_call_success"])
         self.assertFalse(shot_only["business_check_passed"])
+
+    def test_opened_editor_tab_is_kept_as_the_work_page(self):
+        from orchestrator_integration.preview_entry import (
+            absorb_navigation_facts,
+            active_page_notice,
+            remember_check_status,
+        )
+        from orchestrator_integration.execution_evidence import apply_record_to_facts
+
+        output = (
+            "NEW_TAB: true\n"
+            "FINAL_URL: https://ps.example/public/custom/stdGoods/index.html#/?id=264370\n"
+            "TITLE: 常规品编辑\n"
+        )
+        facts = absorb_navigation_facts({}, "await page.click('定制设置')", output, stage="run_or_browser")
+        self.assertEqual(facts["active_page"]["product_id"], "264370")
+        self.assertIn("stdGoods", facts["active_page"]["url"])
+        self.assertIn("沿用这个标签页", active_page_notice(output))
+        pending = remember_check_status(
+            {},
+            tool_status="succeeded",
+            business_passed=False,
+            assertions=[],
+            stage="run_or_browser",
+        )
+        self.assertEqual(pending["business_check_status"], "pending")
+        self.assertNotEqual(
+            (pending.get("recovery_position") or {}).get("reason"),
+            "business_check_failed",
+        )
+        script_error = apply_record_to_facts(
+            {},
+            {"status": "failed", "assertions": [], "source": "browser"},
+            stage_id="run_or_browser",
+            step_id="click",
+        )
+        self.assertNotIn("unique_blocker", script_error)
