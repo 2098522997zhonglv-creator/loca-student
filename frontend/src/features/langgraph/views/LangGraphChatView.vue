@@ -1282,7 +1282,8 @@ const solidifyStreamContent = () => {
           content: stream.content,
           isUser: false,
           time: getCurrentTime(),
-          messageType: 'ai'
+          messageType: 'ai',
+          imageDataUrls: stream.imageDataUrls,
         });
       }
       console.log('✅ 已固化LLM流式内容到messages.value');
@@ -2159,6 +2160,7 @@ const displayedMessages = computed(() => {
             time: getCurrentTime(),
             messageType: 'ai',
             isStreaming: !stream.isComplete,
+            imageDataUrls: stream.imageDataUrls,
           });
         }
       }

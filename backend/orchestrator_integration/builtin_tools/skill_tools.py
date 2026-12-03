@@ -1410,6 +1410,13 @@ def _finalize_skill_result(
                                 if isinstance(facts, dict)
                                 else None
                             )
+                            deferred_note = (
+                                facts.pop("captcha_deferred_notice", None)
+                                if isinstance(facts, dict)
+                                else None
+                            )
+                            if deferred_note:
+                                note = (note + "；" if note else "") + str(deferred_note)
                             if isinstance(skip, dict) and skip.get("case_id") is not None:
                                 snote = (
                                     f"跳过 case_id={skip.get('case_id')}"
@@ -1917,7 +1924,8 @@ def _finalize_skill_result(
                             '{"assertions":[{"name":"group_count","expected":5,'
                             '"actual":5,"passed":true}]}，'
                             "并带上截图路径。不要只打印 STEP1_ASSERT_OK。"
-                            "验证码出现时先截图确认文件存在，再停止等待用户输入。"
+                            "环境探测看到验证码时先跳过该站点，继续跑不需要验证码的用例。"
+                            "只有提交登录被验证码拦住时才截图并暂停这一登录步。"
                             "商品列表查常规品要先点「常规品」Tab，默认「所见所得品」搜不到常规商品。"
                             "商品行用 browser_plan action=goods_row_action：tab=常规品，keyword=商品ID，button=定制设置或预览。"
                             "也可 helpers.openGoodsRow(page, {tab, keyword, button})，它会切 Tab、搜索、hover 再点，并接下新标签。"
@@ -3160,6 +3168,23 @@ def get_skill_tools(
                             preflight_side_effect_after_timeout,
                         )
 
+                        from orchestrator_integration.execution_loop_control import (
+                            captcha_resume_navigation_block as _cap_nav,
+                        )
+
+                        _cap = _cap_nav(_task, command=command or "")
+                        if _cap.get("block_execute"):
+                            return _json.dumps(
+                                {
+                                    "status": "blocked",
+                                    "execution_status": "blocked",
+                                    "reason": "captcha_keep_page",
+                                    "retryable": False,
+                                    "summary": _cap.get("message") or "",
+                                    "recovery": _cap.get("recovery") or "",
+                                },
+                                ensure_ascii=False,
+                            )
                         _to = preflight_side_effect_after_timeout(
                             _task,
                             skill_name=skill_name or "",

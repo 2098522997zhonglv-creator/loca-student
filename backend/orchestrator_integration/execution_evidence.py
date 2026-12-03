@@ -21,6 +21,131 @@ _ARG_ALIAS = {
 }
 _FUNC_CASE_RE = re.compile(r"(?i)--case_id\s+(\d+)")
 _UI_CASE_RE = re.compile(r"(?i)--testcase_id\s+(\d+)")
+_CAPTCHA_WORD_RE = re.compile(r"验证码|captcha", re.I)
+_LOGIN_ATTEMPT_RE = re.compile(
+    r"loginAdminViaUC|loginWithPassword|账号登录|提交登录",
+    re.I,
+)
+_LOGIN_CLICK_RE = re.compile(
+    r"\.click\(|clickButton\(|press\(\s*['\"]Enter['\"]",
+    re.I,
+)
+
+
+def captcha_disposition(
+    command: str,
+    blob: str,
+    evidence: Sequence[Dict[str, Any]],
+    assertions: Sequence[Dict[str, Any]],
+    *,
+    explicit_status: str = "",
+) -> str:
+    """登录提交被验证码拦住才暂停；探测页只记推迟，不熔断整批。"""
+    if assertions:
+        return ""
+    status = str(explicit_status or "")
+    if status in {"waiting_captcha", "waiting_user_captcha"}:
+        return "pause"
+    text = "\n".join([command or "", blob or ""])
+    if not _CAPTCHA_WORD_RE.search(text):
+        return ""
+    script = "\n".join([command or "", text])
+    attempted = bool(_LOGIN_ATTEMPT_RE.search(script)) and (
+        bool(_LOGIN_CLICK_RE.search(script))
+        or bool(re.search(r"loginAdminViaUC|loginWithPassword", script, re.I))
+    )
+    if attempted:
+        if re.search(r"登录成功|login_ok", text, re.I) and not re.search(
+            r"验证码错误|请输入验证码|captcha required|invalid captcha",
+            text,
+            re.I,
+        ):
+            return ""
+        return "pause"
+    return "defer"
+
+
+def screenshot_data_url(path: str, *, max_bytes: int = 1_200_000) -> str:
+    """把已落盘的验证码截图收成 data URL，供暂停消息直接展示。"""
+    import base64
+
+    raw_path = str(path or "").strip().strip("'\"")
+    if not raw_path or not os.path.isfile(raw_path):
+        return ""
+    try:
+        size = os.path.getsize(raw_path)
+    except OSError:
+        return ""
+    if size <= 0 or size > max_bytes:
+        return ""
+    ext = os.path.splitext(raw_path)[1].lower()
+    mime = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+    }.get(ext, "image/png")
+    try:
+        with open(raw_path, "rb") as handle:
+            payload = base64.b64encode(handle.read()).decode("ascii")
+    except OSError:
+        return ""
+    return f"data:{mime};base64,{payload}"
+
+
+def captcha_pause_event(task) -> Dict[str, Any]:
+    """中断返回体：task_id、会话和截图一起带出，避免静默结束。"""
+    facts = dict(getattr(task, "facts", None) or {})
+    wait = dict(facts.get("captcha_wait") or {})
+    shot = str(wait.get("screenshot") or "")
+    if not shot:
+        for row in facts.get("execution_evidence") or []:
+            if not isinstance(row, dict):
+                continue
+            for item in row.get("evidence") or []:
+                if isinstance(item, dict) and item.get("exists") and item.get("path"):
+                    shot = str(item.get("path"))
+    image = screenshot_data_url(shot)
+    session_id = ""
+    try:
+        session_id = str(
+            getattr(getattr(task, "session", None), "session_id", "") or ""
+        )
+    except Exception:
+        session_id = ""
+    task_id = str(getattr(task, "public_task_id", "") or "")
+    name = os.path.basename(shot) if shot else ""
+    message = (
+        f"登录需要验证码。task_id={task_id}"
+        + (f"，session_id={session_id}" if session_id else "")
+        + "。请直接回复验证码，会在当前已打开的页面上填写并登录，不会刷新页面。"
+    )
+    event = {
+        "type": "captcha_required",
+        "status": "paused",
+        "code": "waiting_user_captcha",
+        "task_id": task_id,
+        "session_id": session_id,
+        "page_url": wait.get("page_url") or "",
+        "browser_session_id": wait.get("browser_session_id") or "",
+        "screenshot": shot,
+        "screenshot_name": name,
+        "message": message,
+        "message_kind": "final",
+        "attachments": [],
+    }
+    if image:
+        event["image_data_url"] = image
+        event["attachments"] = [
+            {
+                "name": name or "captcha.png",
+                "path": shot,
+                "url": image,
+                "mimeType": image.split(";", 1)[0].replace("data:", "") or "image/png",
+            }
+        ]
+    return event
 
 
 def _string_payloads(obj: Any) -> Iterable[str]:
@@ -247,12 +372,14 @@ def record_from_blob(blob: Dict[str, Any], *, raw: str = "", command: str = "") 
             " ".join(str(item.get("path") or "") for item in evidence),
         ]
     )
-    captcha = bool(
-        re.search(r"验证码|captcha", captcha_blob, re.I)
-        and any(item.get("exists") for item in evidence)
-        and not assertions
+    captcha_mode = captcha_disposition(
+        command or "",
+        captcha_blob,
+        evidence,
+        assertions,
+        explicit_status=str(explicit.get("status") or ""),
     )
-    if captcha:
+    if captcha_mode == "pause":
         status = "waiting_captcha"
     elif runtime_failed or any(not item["passed"] for item in assertions):
         status = "failed" if assertions or runtime_failed else "observed"
@@ -295,6 +422,7 @@ def record_from_blob(blob: Dict[str, Any], *, raw: str = "", command: str = "") 
         "evidence": evidence[:8],
         "side_effects": effects[:12],
         "page_url": page_url,
+        "captcha_mode": captcha_mode,
     }
 
 
@@ -521,6 +649,29 @@ def apply_record_to_facts(
                 "assertions": failed[:5],
                 "evidence": record.get("evidence") or [],
             }
+    if record.get("captcha_mode") == "defer":
+        deferred = [
+            row
+            for row in (facts.get("captcha_deferred") or [])
+            if isinstance(row, dict)
+        ]
+        shot = next(
+            (row for row in (record.get("evidence") or []) if row.get("path")),
+            {},
+        )
+        deferred.append(
+            {
+                "page_url": record.get("page_url") or "",
+                "screenshot": shot.get("path") or "",
+                "stage_id": stage,
+            }
+        )
+        facts["captcha_deferred"] = deferred[-8:]
+        facts["captcha_deferred_notice"] = (
+            "这个站点出现验证码，先跳过它，继续执行不需要验证码的用例。"
+            "只有当前用例提交登录被验证码拦住时才暂停。"
+        )
+        return facts
     if record.get("status") == "waiting_captcha":
         shot = next(
             (row for row in (record.get("evidence") or []) if row.get("exists")),
@@ -532,6 +683,7 @@ def apply_record_to_facts(
             "stage_id": stage,
             "screenshot": shot.get("path") or "",
             "screenshot_exists": bool(shot.get("exists")),
+            "resume_submitted": False,
         }
         facts["unique_blocker"] = {
             "blocker_code": "waiting_user_captcha",

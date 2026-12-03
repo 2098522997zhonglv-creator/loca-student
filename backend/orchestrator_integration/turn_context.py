@@ -249,23 +249,60 @@ def resume_binding_error(task, *, session_id: str = "", user_id: int = 0) -> str
 
 
 _CAPTCHA_REPLY_RE = re.compile(r"^[A-Za-z0-9]{3,8}$")
+_CAPTCHA_LABELED_RE = re.compile(
+    r"^(?:验证码|captcha)\s*[:：]?\s*([A-Za-z0-9]{3,8})$",
+    re.I,
+)
 
 
 def looks_like_captcha_reply(message: str) -> bool:
-    """整句是一段验证码时，回到唯一的验证码等待任务，而不是新开补充。"""
-    text = (message or "").strip()
+    """整句是一段验证码时，回到暂停中的验证码任务，而不是新开任务。"""
+    text = (message or "").strip().strip("。.")
     if named_task_id(text):
         return False
-    return bool(_CAPTCHA_REPLY_RE.fullmatch(text))
+    if _CAPTCHA_REPLY_RE.fullmatch(text):
+        return True
+    return bool(_CAPTCHA_LABELED_RE.fullmatch(text))
 
 
 def captcha_resume_target(
     tasks: Optional[List[PriorTaskContext]],
 ) -> Optional[PriorTaskContext]:
-    """多个未完成任务里，验证码等待只有一条时，「继续」回到这一条。"""
+    """优先回到 status=paused 且正在等验证码的任务；多条时取最近一条。"""
     waiting = [t for t in (tasks or []) if t is not None and t.waiting_captcha]
-    if len(waiting) == 1:
-        return waiting[0]
+    paused = [t for t in waiting if str(t.status or "") == "paused"]
+    pool = paused or waiting
+    if not pool:
+        return None
+    return pool[0]
+
+
+def latest_paused_captcha_task(
+    *,
+    session_id: str,
+    user_id: int,
+) -> Optional[PriorTaskContext]:
+    """不按项目过滤，找回本会话里暂停等验证码的任务。"""
+    if not session_id or not user_id:
+        return None
+    from langgraph_integration.models import ChatSession
+    from orchestrator_integration.models import AgentTask
+
+    chat = (
+        ChatSession.objects.filter(session_id=session_id, user_id=user_id)
+        .order_by("-updated_at")
+        .first()
+    )
+    if chat is None:
+        chat = ChatSession.objects.filter(session_id=session_id).first()
+        if chat is None or int(getattr(chat, "user_id", 0) or 0) != int(user_id):
+            return None
+    rows = AgentTask.objects.filter(session=chat, status="paused").order_by(
+        "-updated_at"
+    )[:8]
+    for task in rows:
+        if _task_waiting_captcha(task):
+            return _task_to_prior(task, session_id)
     return None
 
 

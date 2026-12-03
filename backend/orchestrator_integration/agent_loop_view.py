@@ -1417,6 +1417,7 @@ class AgentLoopStreamAPIView(View):
         agent_runtime = None
         user_stopped = False
         interrupt_detected = False
+        _captcha_announced = False
         try:
             # 3. 初始化 LLM
             llm = await sync_to_async(create_llm_instance)(
@@ -1610,6 +1611,7 @@ class AgentLoopStreamAPIView(View):
                 from orchestrator_integration.turn_context import (
                     captcha_resume_target,
                     is_bare_continue_phrase,
+                    latest_paused_captcha_task,
                     looks_like_captcha_reply,
                     requested_task_id,
                 )
@@ -1679,6 +1681,15 @@ class AgentLoopStreamAPIView(View):
                     or looks_like_captcha_reply(user_message or "")
                 ):
                     _captcha_task = captcha_resume_target(_open_tasks)
+                    if _captcha_task is None and looks_like_captcha_reply(
+                        user_message or ""
+                    ):
+                        _captcha_task = await sync_to_async(
+                            latest_paused_captcha_task, thread_sensitive=False
+                        )(
+                            session_id=session_id or "",
+                            user_id=int(request.user.id),
+                        )
                     if _captcha_task is not None:
                         resume_task_id = _captcha_task.public_task_id
                         _prior_task = _captcha_task
@@ -4801,7 +4812,57 @@ class AgentLoopStreamAPIView(View):
                                                         ),
                                                     )
                                                     interrupt_detected = True
-                                                    # 同轮立刻推 blocked，避免页面卡在「执行中」
+                                                    _captcha_pause = (
+                                                        _hcode == "waiting_user_captcha"
+                                                        or str(
+                                                            _hf.get(
+                                                                "halt_agent_loop_reason"
+                                                            )
+                                                            or ""
+                                                        )
+                                                        == "waiting_user_captcha"
+                                                    )
+                                                    if _captcha_pause:
+                                                        try:
+                                                            from orchestrator_integration.execution_evidence import (
+                                                                captcha_pause_event as _cpe,
+                                                            )
+
+                                                            _cev = _cpe(_halt_task)
+                                                            _captcha_announced = True
+                                                            yield create_sse_data(_cev)
+                                                            yield create_sse_data(
+                                                                {
+                                                                    "type": "stream",
+                                                                    "data": _cev.get(
+                                                                        "message"
+                                                                    )
+                                                                    or "",
+                                                                    "message_kind": "final",
+                                                                    "image_data_url": _cev.get(
+                                                                        "image_data_url"
+                                                                    )
+                                                                    or "",
+                                                                    "task_id": _cev.get(
+                                                                        "task_id"
+                                                                    )
+                                                                    or "",
+                                                                    "session_id": _cev.get(
+                                                                        "session_id"
+                                                                    )
+                                                                    or session_id,
+                                                                    "attachments": _cev.get(
+                                                                        "attachments"
+                                                                    )
+                                                                    or [],
+                                                                }
+                                                            )
+                                                        except Exception:
+                                                            logger.debug(
+                                                                "captcha pause event skipped",
+                                                                exc_info=True,
+                                                            )
+                                                    # 同轮立刻推状态，避免页面卡在「执行中」
                                                     try:
                                                         from orchestrator_integration.runtime_progress import (
                                                             progress_event as _pe_halt,
@@ -4835,7 +4896,16 @@ class AgentLoopStreamAPIView(View):
                                                                         "",
                                                                     )
                                                                 ),
-                                                                "status": "blocked",
+                                                                "status": (
+                                                                    "paused"
+                                                                    if _captcha_pause
+                                                                    else "blocked"
+                                                                ),
+                                                                "code": (
+                                                                    "waiting_user_captcha"
+                                                                    if _captcha_pause
+                                                                    else _hcode
+                                                                ),
                                                                 "acceptance": _acc_halt,
                                                                 "message_kind": "progress",
                                                             }
@@ -6171,8 +6241,57 @@ class AgentLoopStreamAPIView(View):
                         }
                     )
                 elif interrupt_detected:
+                    _cap_done = None
+                    try:
+                        _cap_task = None
+                        if agent_runtime and agent_runtime.task is not None:
+                            _cap_task = agent_runtime.task
+                        elif runtime_task is not None:
+                            _cap_task = runtime_task
+                        if _cap_task is not None:
+                            await sync_to_async(_cap_task.refresh_from_db)()
+                            _cap_facts = dict(getattr(_cap_task, "facts", None) or {})
+                            if (
+                                _cap_facts.get("captcha_wait")
+                                or str(
+                                    (_cap_facts.get("unique_blocker") or {}).get(
+                                        "blocker_code"
+                                    )
+                                    or ""
+                                )
+                                == "waiting_user_captcha"
+                            ):
+                                from orchestrator_integration.execution_evidence import (
+                                    captcha_pause_event as _cpe_end,
+                                )
+
+                                _cap_done = _cpe_end(_cap_task)
+                                if not _captcha_announced:
+                                    yield create_sse_data(_cap_done)
+                                if not _captcha_announced and _cap_done.get("message"):
+                                    yield create_sse_data(
+                                        {
+                                            "type": "stream",
+                                            "data": _cap_done.get("message") or "",
+                                            "message_kind": "final",
+                                            "image_data_url": _cap_done.get(
+                                                "image_data_url"
+                                            )
+                                            or "",
+                                            "task_id": _cap_done.get("task_id") or "",
+                                            "session_id": _cap_done.get("session_id")
+                                            or session_id,
+                                            "attachments": _cap_done.get("attachments")
+                                            or [],
+                                        }
+                                    )
+                    except Exception:
+                        logger.debug("captcha early return attach skipped", exc_info=True)
                     logger.info(
-                        "AgentLoopStreamAPI: Interrupt detected, returning early"
+                        "AgentLoopStreamAPI: Interrupt detected, returning early "
+                        "task_id=%s code=%s",
+                        (_cap_done or {}).get("task_id") or "",
+                        (_cap_done or {}).get("code") or "",
                     )
                     # 审批等待：complete 仍推送，task_status=waiting_approval
                     _wait_status = "waiting_approval"
@@ -6185,15 +6304,34 @@ class AgentLoopStreamAPIView(View):
                                 _wait_status = "waiting_approval"
                     except Exception:
                         pass
-                    yield create_sse_data(
-                        {
-                            "type": "complete",
-                            "status": _wait_status,
-                            "task_status": _wait_status,
-                            "message_kind": "final",
-                            "steps": step_count,
-                        }
-                    )
+                    _complete_wait = {
+                        "type": "complete",
+                        "status": (
+                            "paused"
+                            if isinstance(_cap_done, dict) and _cap_done
+                            else _wait_status
+                        ),
+                        "task_status": (
+                            "paused"
+                            if isinstance(_cap_done, dict) and _cap_done
+                            else _wait_status
+                        ),
+                        "message_kind": "final",
+                        "steps": step_count,
+                    }
+                    if isinstance(_cap_done, dict) and _cap_done:
+                        _complete_wait.update(
+                            {
+                                "code": "waiting_user_captcha",
+                                "task_id": _cap_done.get("task_id") or "",
+                                "session_id": _cap_done.get("session_id") or session_id,
+                                "screenshot": _cap_done.get("screenshot") or "",
+                                "image_data_url": _cap_done.get("image_data_url") or "",
+                                "attachments": _cap_done.get("attachments") or [],
+                                "message": _cap_done.get("message") or "",
+                            }
+                        )
+                    yield create_sse_data(_complete_wait)
                 else:
                     # RC09：complete 只表示传输结束；业务态取闭环后的持久化状态
                     # 禁止默认 finished：前端忽略 finished 会导致卡仍显示执行中

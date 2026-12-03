@@ -159,6 +159,7 @@ interface StreamState {
   liveGeneration?: boolean;
   /** 切回快照把流标成空闲完成；禁止触发「流完成」固化副作用 */
   snapshotIdle?: boolean;
+  imageDataUrls?: string[];
 }
 
 function applyToolResultToStream(
@@ -838,6 +839,24 @@ export async function sendChatMessageStream(
                 stream.content += content;
               }
             }
+            const shot = String(parsed.image_data_url || '');
+            if (shot) {
+              stream.imageDataUrls = [...(stream.imageDataUrls || []), shot];
+            }
+          }
+
+          if (parsed.type === 'captcha_required' && streamSessionId && activeStreams.value[streamSessionId]) {
+            const stream = activeStreams.value[streamSessionId];
+            const text = String(parsed.message || '');
+            if (text && !stream.content.includes(text)) {
+              stream.content += (stream.content ? '\n' : '') + text;
+            }
+            const shot = String(parsed.image_data_url || '');
+            if (shot) {
+              stream.imageDataUrls = [...(stream.imageDataUrls || []), shot];
+            }
+            if (parsed.task_id) stream.taskId = parsed.task_id;
+            applyBusinessTaskStatus(stream, 'paused');
           }
 
           if (
@@ -1090,6 +1109,17 @@ export async function sendChatMessageStream(
               stream,
               String(parsed.task_status || parsed.status || '')
             );
+            if (parsed.code === 'waiting_user_captcha') {
+              const text = String(parsed.message || '');
+              if (text && !stream.content.includes(text)) {
+                stream.content += (stream.content ? '\n' : '') + text;
+              }
+              const shot = String(parsed.image_data_url || '');
+              if (shot && !(stream.imageDataUrls || []).includes(shot)) {
+                stream.imageDataUrls = [...(stream.imageDataUrls || []), shot];
+              }
+              if (parsed.task_id) stream.taskId = parsed.task_id;
+            }
             // complete 若只带 finished/空态且业务未完成，固化为 blocked，避免卡停在执行中
             const biz = String(parsed.task_status || parsed.status || '').trim();
             if (
