@@ -1745,6 +1745,7 @@ class VectorStoreManager:
     # 类级别的缓存
     _vector_store_cache = {}
     _embeddings_cache = {}
+    _embedding_dim_cache = {}
     _sparse_encoder_cache = {}
     _reranker_config_cache = None
     _reranker_config_cache_time = 0
@@ -1776,15 +1777,36 @@ class VectorStoreManager:
         cls._global_config_cache = None
         cls._global_config_cache_time = 0
 
-    def _get_embeddings_instance(self):
-        """获取嵌入模型实例，使用全局配置"""
+    def _embedding_cache_key(self) -> str:
         config = self.global_config
-        # cache_key 包含全部影响嵌入行为的配置字段（含 api_key），
-        # 避免仅修改某个字段（如 api_key）时复用到旧配置创建的实例
-        cache_key = (
+        return (
             f"{config.embedding_service}_{config.api_base_url}_"
             f"{config.model_name}_{config.api_key}"
         )
+
+    def _remember_embedding_dim(self, cache_key: str, dim: int) -> None:
+        if dim:
+            type(self)._embedding_dim_cache[cache_key] = int(dim)
+
+    def _embedding_dimension(self) -> int:
+        """进程内复用向量维度，避免每次建集合都再打一次 Ollama。"""
+        cache_key = self._embedding_cache_key()
+        cached = type(self)._embedding_dim_cache.get(cache_key)
+        if cached:
+            logger.info("嵌入维度复用 dim=%s，跳过 embed_query", cached)
+            return int(cached)
+        test_embedding = self.embeddings.embed_query("模型功能测试")
+        dim = len(test_embedding)
+        self._remember_embedding_dim(cache_key, dim)
+        logger.info("嵌入维度已缓存 dim=%s", dim)
+        return dim
+
+    def _get_embeddings_instance(self):
+        """获取嵌入模型实例，使用全局配置。同一进程只初始化并探活一次。"""
+        config = self.global_config
+        # cache_key 包含全部影响嵌入行为的配置字段（含 api_key），
+        # 避免仅修改某个字段（如 api_key）时复用到旧配置创建的实例
+        cache_key = self._embedding_cache_key()
 
         if cache_key not in self._embeddings_cache:
             embedding_service = config.embedding_service
@@ -1817,6 +1839,7 @@ class VectorStoreManager:
                 test_embedding = self._embeddings_cache[cache_key].embed_query(
                     "模型功能测试"
                 )
+                self._remember_embedding_dim(cache_key, len(test_embedding))
                 logger.info(
                     f"✅ 嵌入模型测试成功: {embedding_service}, 维度: {len(test_embedding)}"
                 )
@@ -2191,6 +2214,7 @@ class VectorStoreManager:
         else:
             cls._vector_store_cache.clear()
             cls._embeddings_cache.clear()
+            cls._embedding_dim_cache.clear()
             cls._sparse_encoder_cache.clear()
             cls._reindex_attempted_ids.clear()
             logger.info("已清理所有向量存储缓存")
@@ -2212,9 +2236,7 @@ class VectorStoreManager:
         """创建 Qdrant 向量存储（支持稠密+稀疏混合）"""
         collection_name = self._get_collection_name()
 
-        # 获取嵌入向量维度
-        test_embedding = self.embeddings.embed_query("测试")
-        vector_size = len(test_embedding)
+        vector_size = self._embedding_dimension()
 
         # 配置命名向量（用于混合检索）
         vectors_config = {
@@ -2261,8 +2283,7 @@ class VectorStoreManager:
         collection_name = collection_name or self._get_collection_name()
 
         if vectors_config is None or vector_size is None:
-            test_embedding = self.embeddings.embed_query("测试")
-            vector_size = len(test_embedding)
+            vector_size = self._embedding_dimension()
             vectors_config = {
                 self.DENSE_VECTOR_NAME: VectorParams(
                     size=vector_size, distance=Distance.COSINE

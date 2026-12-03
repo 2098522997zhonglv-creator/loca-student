@@ -387,6 +387,104 @@ class BehaviorMemoryTests(SimpleTestCase):
         self.assertIn("本轮意图路由", hint)
         self.assertIn("读不了局域网", hint)
 
+    def test_product_center_pitfalls_are_fixed_text(self):
+        from pathlib import Path
+
+        from orchestrator_integration.behavior_memory import (
+            PRODUCT_CENTER_PITFALLS,
+            product_center_pitfalls_for_query,
+        )
+
+        self.assertIn("常规品", PRODUCT_CENTER_PITFALLS)
+        self.assertIn("定制设置", PRODUCT_CENTER_PITFALLS)
+        self.assertIn("预览", PRODUCT_CENTER_PITFALLS)
+        self.assertIn("常规品", product_center_pitfalls_for_query("打开商品中心"))
+        self.assertEqual(product_center_pitfalls_for_query("查模块"), "")
+        skill = Path(__file__).resolve().parents[2] / "bundled_skills" / "playwright-skill" / "SKILL.md"
+        text = skill.read_text(encoding="utf-8")
+        self.assertIn("常规品", text)
+        self.assertIn("定制设置", text)
+        self.assertIn("该行的「预览」", text)
+
+    def test_embedding_dimension_is_process_singleton(self):
+        from knowledge.services import VectorStoreManager
+
+        calls = []
+
+        class _Emb:
+            def embed_query(self, text):
+                calls.append(text)
+                return [0.1] * 8
+
+        mgr = VectorStoreManager.__new__(VectorStoreManager)
+        mgr.global_config = type(
+            "C",
+            (),
+            {
+                "embedding_service": "ollama",
+                "api_base_url": "http://127.0.0.1:11434",
+                "model_name": "bge-m3-test",
+                "api_key": "",
+            },
+        )()
+        mgr.embeddings = _Emb()
+        key = mgr._embedding_cache_key()
+        VectorStoreManager._embedding_dim_cache.pop(key, None)
+        try:
+            self.assertEqual(mgr._embedding_dimension(), 8)
+            self.assertEqual(mgr._embedding_dimension(), 8)
+            self.assertEqual(calls, ["模型功能测试"])
+        finally:
+            VectorStoreManager._embedding_dim_cache.pop(key, None)
+
+    def test_default_kb_mount_does_not_guess(self):
+        from unittest.mock import MagicMock, patch
+
+        from knowledge.langgraph_integration import resolve_project_knowledge_base_id
+
+        def _rows(items):
+            chain = MagicMock()
+            chain.order_by.return_value.only.return_value.__getitem__.return_value = items
+            return chain
+
+        class _KB:
+            def __init__(self, kb_id, name):
+                self.id = kb_id
+                self.name = name
+
+        with patch("knowledge.models.KnowledgeBase") as model:
+            model.objects.filter.return_value = _rows([])
+            self.assertIsNone(resolve_project_knowledge_base_id(1))
+            model.objects.filter.return_value = _rows([_KB("only", "产品")])
+            self.assertEqual(resolve_project_knowledge_base_id(1), "only")
+            model.objects.filter.return_value = _rows(
+                [_KB("a", "产品"), _KB("b", "项目默认库")]
+            )
+            self.assertEqual(resolve_project_knowledge_base_id(1), "b")
+            model.objects.filter.return_value = _rows(
+                [_KB("a", "产品"), _KB("b", "另一个")]
+            )
+            self.assertIsNone(resolve_project_knowledge_base_id(1))
+
+    def test_skill_reread_is_remembered_in_process(self):
+        from orchestrator_integration.builtin_tools.skill_tools import (
+            _SESSION_SKILLS_READ,
+            _mark_skill_content_read,
+        )
+        from orchestrator_integration.telemetry_context import (
+            TelemetryContext,
+            set_telemetry_context,
+        )
+
+        _SESSION_SKILLS_READ.pop("sess-reread", None)
+        set_telemetry_context(TelemetryContext(session_id="sess-reread"))
+        try:
+            self.assertFalse(_mark_skill_content_read("playwright-skill"))
+            self.assertTrue(_mark_skill_content_read("playwright-skill"))
+        finally:
+            set_telemetry_context(None)
+            _SESSION_SKILLS_READ.pop("sess-reread", None)
+
     def test_mutating_skill_command_detection(self):
         from orchestrator_integration.builtin_tools.skill_tools import (
             is_mutating_skill_command,

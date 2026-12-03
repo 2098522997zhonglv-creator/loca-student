@@ -559,6 +559,81 @@ def _enrich_discovery_structured_data(full_text: str) -> dict:
     return out
 
 
+_SESSION_SKILLS_READ: dict[str, set] = {}
+
+
+def _skill_read_trailer(skill_name: str) -> str:
+    extra = ""
+    if skill_name == "playwright-skill":
+        from orchestrator_integration.behavior_memory import PRODUCT_CENTER_PITFALLS
+
+        extra = "\n" + PRODUCT_CENTER_PITFALLS
+    return (
+        "\n\n【已记录阅读】本任务已读过此技能，不要再次 read_skill_content。"
+        "直接 execute_skill_script。"
+        + extra
+    )
+
+
+def _skill_reread_hint(skill_name: str) -> str:
+    if skill_name != "playwright-skill":
+        return ""
+    from orchestrator_integration.behavior_memory import PRODUCT_CENTER_PITFALLS
+
+    return "\n" + PRODUCT_CENTER_PITFALLS
+
+
+def _mark_skill_content_read(skill_name: str) -> bool:
+    """本会话或本任务已读过则返回 True，并记下本次阅读。"""
+    already = False
+    try:
+        from django.db import close_old_connections
+
+        from orchestrator_integration.models import AgentTask
+        from orchestrator_integration.telemetry_context import get_telemetry_context
+
+        ctx = get_telemetry_context()
+        key = str(
+            getattr(ctx, "session_id", "")
+            or getattr(ctx, "runtime_task_id", "")
+            or ""
+        )
+        seen_mem = _SESSION_SKILLS_READ.get(key) or set()
+        already = bool(key) and skill_name in seen_mem
+        if key:
+            bucket = _SESSION_SKILLS_READ.setdefault(key, set())
+            bucket.add(skill_name)
+            if len(_SESSION_SKILLS_READ) > 200:
+                _SESSION_SKILLS_READ.pop(next(iter(_SESSION_SKILLS_READ)))
+
+        close_old_connections()
+        task = None
+        rid = getattr(ctx, "runtime_task_id", None)
+        if rid:
+            task = (
+                AgentTask.objects.filter(pk=rid).first()
+                or AgentTask.objects.filter(public_task_id=str(rid)).first()
+            )
+        if task is None:
+            return already
+        facts = dict(task.facts or {})
+        seen = [
+            str(item)
+            for item in (facts.get("skills_content_read") or [])
+            if item
+        ]
+        if skill_name in seen or already:
+            return True
+        seen.append(skill_name)
+        facts["skills_content_read"] = seen[-12:]
+        task.facts = facts
+        task.save(update_fields=["facts", "updated_at"])
+        return False
+    except Exception as exc:
+        logger.info("[read_skill_content] 已读标记失败，仍返回正文: %s", exc)
+        return already
+
+
 def compact_skill_tool_output(text: str, max_chars: int = 4000) -> str:
     """压缩过长 skill 输出，保留决策信息，避免撑爆上下文。"""
     raw = text if isinstance(text, str) else str(text or "")
@@ -1046,7 +1121,10 @@ def _finalize_skill_result(
         artifacts_before=artifacts_before,
     )
     _span("collect_artifacts")
-    compact = compact_skill_tool_output(result_output)
+    _cap = 4000
+    if skill_name == "playwright-skill" or "## Page:" in (result_output or ""):
+        _cap = 1800
+    compact = compact_skill_tool_output(result_output, max_chars=_cap)
     _span("compact")
 
     # FR01：结构化 ToolResult（保留 artifacts 给前端下载）
@@ -2660,44 +2738,16 @@ def get_skill_tools(
             if not skill.skill_content:
                 return f"错误: Skill '{skill_name}' 没有 SKILL.md 内容"
 
-            try:
-                from django.db import close_old_connections
-                from orchestrator_integration.models import AgentTask as _ATSeen
-                from orchestrator_integration.telemetry_context import (
-                    get_telemetry_context as _gtc_seen,
+            already = _mark_skill_content_read(skill_name)
+            if already:
+                return (
+                    f"本任务已读过 {skill_name}。"
+                    "不要再调用 read_skill_content。"
+                    "直接 execute_skill_script。"
+                    + _skill_reread_hint(skill_name)
                 )
 
-                close_old_connections()
-                _ctx_seen = _gtc_seen()
-                _task_seen = None
-                if getattr(_ctx_seen, "runtime_task_id", None):
-                    _task_seen = _ATSeen.objects.filter(
-                        pk=_ctx_seen.runtime_task_id
-                    ).first()
-                if _task_seen is not None:
-                    _facts_seen = dict(_task_seen.facts or {})
-                    seen = [
-                        str(item)
-                        for item in (_facts_seen.get("skills_content_read") or [])
-                        if item
-                    ]
-                    if skill_name in seen:
-                        return (
-                            f"本任务已读过 {skill_name}。"
-                            "不要再调用 read_skill_content。"
-                            "直接 execute_skill_script。"
-                        )
-                    seen.append(skill_name)
-                    _facts_seen["skills_content_read"] = seen[-12:]
-                    _task_seen.facts = _facts_seen
-                    _task_seen.save(update_fields=["facts", "updated_at"])
-            except Exception as seen_err:
-                logger.info(
-                    "[read_skill_content] 已读标记失败，仍返回正文: %s",
-                    seen_err,
-                )
-
-            return skill.skill_content
+            return skill.skill_content + _skill_read_trailer(skill_name)
 
         except Exception as e:
             logger.error(f"[read_skill_content] 读取失败: {e}", exc_info=True)

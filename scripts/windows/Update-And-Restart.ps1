@@ -64,17 +64,29 @@ if ($needPipInstall) {
     if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 }
 
-# 始终 migrate：避免「代码已更新但 SQLite 缺列」（如 agent_task.project_id）导致质量指标/Agent 接口 500
-Write-UpdateLog "Running Django migrations (always)..."
-Push-Location (Join-Path $script:RepoRoot "backend")
-try {
-    & $script:PythonExe manage.py migrate --noinput
-    if ($LASTEXITCODE -ne 0) { throw "migrate failed" }
-} finally {
-    Pop-Location
+# 无代码变更且服务已在听端口：不要启动 Django。
+# 每 5 分钟无条件 migrate 会冷启动 Django，退出时再清理 MCP，形成定时空转。
+if (-not $changed -and $serviceUp -and -not $needFrontendBuild -and -not $needPipInstall) {
+    Sync-BundledSkills
+    Start-ReviewWorker
+    Start-CeleryBeat
+    Write-UpdateLog "Idle tick: skip Django migrate (worker/beat already resident or just ensured)"
+    Write-UpdateLog "==== auto-update done ===="
+    exit 0
 }
-if ($needMigrate) {
-    Write-UpdateLog "Migration was also flagged by diff (schema files changed)."
+
+# 只有迁移文件变化，或运行中的提交未知时才 migrate。
+if ($needMigrate -or $runningUnknown) {
+    Write-UpdateLog "Running Django migrations..."
+    Push-Location (Join-Path $script:RepoRoot "backend")
+    try {
+        & $script:PythonExe manage.py migrate --noinput
+        if ($LASTEXITCODE -ne 0) { throw "migrate failed" }
+    } finally {
+        Pop-Location
+    }
+} else {
+    Write-UpdateLog "Skip Django migrate (no migration diff)."
 }
 
 if ($needFrontendBuild) {
