@@ -321,7 +321,11 @@ def format_resume_plan_hint(plan: Dict[str, Any]) -> str:
         captcha.get("page_url") or captcha.get("screenshot")
     ):
         lines.append(
-            "- 停在验证码等待：页面 "
+            "- 停在验证码等待：任务 "
+            + str(captcha.get("task_id") or "")
+            + "，浏览器会话 "
+            + str(captcha.get("browser_session_id") or "当前会话")
+            + "，页面 "
             + str(captcha.get("page_url") or "当前登录页")
             + "，截图 "
             + str(captcha.get("screenshot") or "")

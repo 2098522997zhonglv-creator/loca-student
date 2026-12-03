@@ -83,6 +83,37 @@ class TaskStore:
             )
         return existing, terminal, open_count
 
+    def lookup_resume_target(
+        self,
+        public_task_id: str,
+        *,
+        session_id: str,
+        user_id: int,
+    ) -> Dict[str, Any]:
+        """创建新任务前解析用户指定的 task_id。不匹配时不返回可创建的任务。"""
+        from orchestrator_integration.models import AgentTask
+        from orchestrator_integration.turn_context import resume_binding_error
+
+        requested = str(public_task_id or "").strip()
+        task = (
+            AgentTask.objects.filter(public_task_id=requested)
+            .select_related("session")
+            .first()
+        )
+        error = resume_binding_error(
+            task, session_id=session_id or "", user_id=int(user_id or 0)
+        )
+        resolved = ""
+        if not error and task is not None:
+            resolved = str(task.public_task_id or "")
+        return {
+            "ok": not error,
+            "requested_task_id": requested,
+            "resolved_task_id": resolved,
+            "error": error,
+            "task_pk": getattr(task, "pk", None) if not error else None,
+        }
+
     def mark_ambiguous(self, task, *, open_count: int) -> Any:
         if task is None:
             return None
@@ -203,8 +234,9 @@ class TaskStore:
                 # 用户已经回来继续这一登录步。停环标记清掉，验证码页面状态保留。
                 facts["halt_agent_loop"] = False
                 facts.pop("halt_agent_loop_reason", None)
-                if str(getattr(task, "status", "") or "") == "blocked":
+                if str(getattr(task, "status", "") or "") in {"blocked", "paused"}:
                     task.status = "running"
+                    task.error_message = ""
             facts["resume_plan"] = {
                 "must_reconcile": plan.get("must_reconcile"),
                 "completed_count": len(plan.get("completed_steps") or []),
@@ -335,6 +367,7 @@ class TaskStore:
                 "lease_owner",
                 "lease_expires_at",
                 "status",
+                "error_message",
             ]
         )
         return task

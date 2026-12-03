@@ -1591,30 +1591,85 @@ class AgentLoopStreamAPIView(View):
                 from orchestrator_integration.turn_context import (
                     captcha_resume_target,
                     is_bare_continue_phrase,
+                    looks_like_captcha_reply,
                     named_task_id,
                 )
 
                 _named_id = named_task_id(user_message or "")
                 if _named_id and not resume_task_id:
-                    resume_task_id = _named_id
+                    from orchestrator_integration.runtime.task_store import TaskStore
+
+                    _binding = await sync_to_async(
+                        TaskStore().lookup_resume_target, thread_sensitive=False
+                    )(
+                        _named_id,
+                        session_id=session_id or "",
+                        user_id=int(request.user.id),
+                    )
+                    logger.info(
+                        "AgentLoopStreamAPI: requested_task_id=%s resolved_task_id=%s "
+                        "ok=%s error=%s session=%s",
+                        _binding.get("requested_task_id"),
+                        _binding.get("resolved_task_id") or "-",
+                        _binding.get("ok"),
+                        _binding.get("error") or "-",
+                        session_id,
+                    )
+                    if not _binding.get("ok"):
+                        _bind_err_msg = {
+                            "task_not_found": "没有找到这个 task_id，未创建新任务。",
+                            "task_not_in_session": "这个 task_id 不属于当前会话，未创建新任务。",
+                            "task_not_recoverable": "这个任务已结束，不能续跑，未创建新任务。",
+                        }.get(
+                            str(_binding.get("error") or ""),
+                            "无法续跑指定任务，未创建新任务。",
+                        )
+                        yield create_sse_data(
+                            {
+                                "type": "task_status",
+                                "status": "error",
+                                "error_code": str(_binding.get("error") or "resume_rejected"),
+                                "message": _bind_err_msg,
+                                "requested_task_id": _named_id,
+                                "resolved_task_id": "",
+                                "message_kind": "final",
+                            }
+                        )
+                        yield create_sse_data(
+                            {
+                                "type": "stream",
+                                "data": _bind_err_msg,
+                                "message_kind": "final",
+                            }
+                        )
+                        yield "data: [DONE]\n\n"
+                        return
+                    resume_task_id = str(_binding.get("resolved_task_id") or _named_id)
                     _named_prior = await sync_to_async(
                         load_open_task_context, thread_sensitive=False
                     )(
                         session_id=session_id or "",
                         user_id=int(request.user.id),
                         project_id=int(project_id) if project_id else None,
-                        resume_task_id=_named_id,
+                        resume_task_id=resume_task_id,
                     )
                     if _named_prior is not None:
                         _prior_task = _named_prior
-                elif (
-                    not resume_task_id
-                    and is_bare_continue_phrase(user_message or "")
+                elif not resume_task_id and (
+                    is_bare_continue_phrase(user_message or "")
+                    or looks_like_captcha_reply(user_message or "")
                 ):
                     _captcha_task = captcha_resume_target(_open_tasks)
                     if _captcha_task is not None:
                         resume_task_id = _captcha_task.public_task_id
                         _prior_task = _captcha_task
+                        logger.info(
+                            "AgentLoopStreamAPI: requested_task_id=%s "
+                            "resolved_task_id=%s ok=True error=- session=%s",
+                            "-",
+                            resume_task_id,
+                            session_id,
+                        )
             except Exception as _bind_err:
                 logger.debug("continue target bind skipped: %s", _bind_err)
             if (

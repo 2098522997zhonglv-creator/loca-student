@@ -208,6 +208,37 @@ def named_task_id(message: str) -> str:
     return ""
 
 
+def resume_binding_error(task, *, session_id: str = "", user_id: int = 0) -> str:
+    """指定 task_id 必须属于当前会话、当前用户，且尚未终态。"""
+    if task is None:
+        return "task_not_found"
+    status = str(getattr(task, "status", "") or "")
+    if status in {"cancelled", "completed", "failed"}:
+        return "task_not_recoverable"
+    owner = int(getattr(task, "user_id", 0) or 0)
+    if owner and user_id and owner != int(user_id):
+        return "task_not_in_session"
+    sess = ""
+    try:
+        sess = str(getattr(getattr(task, "session", None), "session_id", "") or "")
+    except Exception:
+        sess = ""
+    if session_id and sess and sess != str(session_id):
+        return "task_not_in_session"
+    return ""
+
+
+_CAPTCHA_REPLY_RE = re.compile(r"^[A-Za-z0-9]{3,8}$")
+
+
+def looks_like_captcha_reply(message: str) -> bool:
+    """整句是一段验证码时，回到唯一的验证码等待任务，而不是新开补充。"""
+    text = (message or "").strip()
+    if named_task_id(text):
+        return False
+    return bool(_CAPTCHA_REPLY_RE.fullmatch(text))
+
+
 def captcha_resume_target(
     tasks: Optional[List[PriorTaskContext]],
 ) -> Optional[PriorTaskContext]:
@@ -407,6 +438,16 @@ def classify_turn_relation(
         return TURN_CORRECT
     if not prior:
         return TURN_NONE
+    if resume_task_id and (
+        named_task_id(text) == str(resume_task_id)
+        or (prior.waiting_captcha and looks_like_captcha_reply(text))
+    ):
+        if prior.is_executable_stage or prior.waiting_captcha or prior.status in {
+            "paused",
+            "blocked",
+            "running",
+        }:
+            return TURN_CONTINUE
     if _is_bare_continue_phrase(text) or (
         any(k in text for k in _CONTINUE_CUES) and not new_execute
     ):

@@ -401,8 +401,21 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
                     data["next_action"] = notice
                 result["data"] = data
                 if page_rows[-1].get("status") == "waiting_captcha":
-                    task.status = "blocked"
+                    captcha_hold = True
+                    task.status = "paused"
                     task.error_message = "waiting_user_captcha"
+                    task.lease_owner = ""
+                    task.lease_expires_at = None
+                    wait = dict(facts.get("captcha_wait") or {})
+                    wait["browser_session_id"] = str(
+                        args.get("session_id")
+                        or wait.get("browser_session_id")
+                        or ""
+                    )
+                    wait["task_id"] = str(
+                        getattr(task, "public_task_id", "") or ""
+                    )
+                    facts["captcha_wait"] = wait
         except Exception:
             pass
         task.facts = facts
@@ -429,6 +442,7 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
     except Exception:
         pass
 
+    captcha_hold = locals().get("captcha_hold", False)
     state = facts.get("browser_test")
     if state:
         state = browser_tests.observe(state, tool_name=name, result=result, command=_command(args))
@@ -436,7 +450,7 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
         if notice:
             data["next_action"] = notice
         _sync_test_progress(task, state)
-    elif not loop_guard_blocked:
+    elif not loop_guard_blocked and not captcha_hold:
         # Existing UI/API plans still use the existing acceptance predicates.
         adv = advance_task_stage(
             task, tool_results=[json.dumps(result, ensure_ascii=False)]
@@ -498,7 +512,19 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
     if loop_guard_blocked:
         task.status = "blocked"
         task.error_message = "no_progress_loop: repeated SCREENSHOT_DIR probe"
-    task.save(update_fields=["facts", "budget", "current_stage", "plan_version", "updated_at"])
+    task.save(
+        update_fields=[
+            "facts",
+            "budget",
+            "current_stage",
+            "plan_version",
+            "status",
+            "error_message",
+            "lease_owner",
+            "lease_expires_at",
+            "updated_at",
+        ]
+    )
     if state and task.current_stage != "fetch_conditions":
         from .task_orchestrator.node_runtime import apply_remount_to_context
         apply_remount_to_context(["playwright-skill"])
