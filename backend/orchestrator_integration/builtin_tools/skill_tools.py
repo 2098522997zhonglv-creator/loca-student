@@ -4627,6 +4627,37 @@ def get_skill_tools(
                         )
                 # 详情上限：已满则直接拒绝再读
                 _disc = dict(_facts_p.get("discovery_evidence") or {})
+                _ctx_q = dict(_facts_p.get("query_context") or {})
+                _locked_mid = (
+                    _ctx_q.get("frozen_module_id")
+                    or _ctx_q.get("module_id")
+                    or _disc.get("list_module_id")
+                )
+                _cmd_mid = _cmd_ctx.get("module_id")
+                _is_case_list = bool(
+                    re.search(r"(?i)get_testcases|list_testcases", command or "")
+                )
+                if (
+                    _is_case_list
+                    and _locked_mid not in (None, "")
+                    and _cmd_mid not in (None, "")
+                    and int(_cmd_mid) != int(_locked_mid)
+                    and (_disc.get("list_case_ids") or _disc.get("list_query_ok"))
+                ):
+                    return json.dumps(
+                        {
+                            "status": "skipped",
+                            "reason": "stay_on_locked_module",
+                            "locked_module_id": int(_locked_mid),
+                            "command_module_id": int(_cmd_mid),
+                            "message": (
+                                f"已锁定 module_id={int(_locked_mid)}。"
+                                "继续执行请从该模块尚未跑过的用例里选，"
+                                "不要再拉其他模块的全量列表。"
+                            ),
+                        },
+                        ensure_ascii=False,
+                    )
                 _reads = list(_disc.get("detail_reads") or [])
                 _is_detail = bool(
                     re.search(

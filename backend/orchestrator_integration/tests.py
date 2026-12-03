@@ -406,6 +406,27 @@ class BehaviorMemoryTests(SimpleTestCase):
         self.assertIn("selectOption", guide)
         self.assertIn("auto_capture", guide)
         self.assertIn("goods-preview", guide)
+        from orchestrator_integration.behavior_memory import (
+            account_host_isolation_for_query,
+            shrink_repeated_kb_hits,
+        )
+
+        isolation = account_host_isolation_for_query("登录 uc.netflying.net")
+        self.assertIn("loginAdminViaUC", isolation)
+        self.assertIn("账号登录", isolation)
+        self.assertIn("wangXIang2020", isolation)
+        first, seen = shrink_repeated_kb_hits(
+            "[结果1] (相似度: 90.0%, 来源: 各系统地址内容)\n很长的地址说明",
+            [],
+        )
+        self.assertIn("很长的地址说明", first)
+        second, seen2 = shrink_repeated_kb_hits(
+            "[结果1] (相似度: 88.0%, 来源: 各系统地址内容)\n又一段同样的长文",
+            seen,
+        )
+        self.assertIn("不再重复展开", second)
+        self.assertNotIn("又一段同样的长文", second)
+        self.assertEqual(seen2, seen)
         self.assertEqual(product_center_pitfalls_for_query("查模块"), "")
         skill = Path(__file__).resolve().parents[2] / "bundled_skills" / "playwright-skill" / "SKILL.md"
         text = skill.read_text(encoding="utf-8")

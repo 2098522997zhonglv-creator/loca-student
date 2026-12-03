@@ -78,6 +78,67 @@ def product_center_page_guide(query: str) -> str:
     return "【商品中心测试文档】\n" + PRODUCT_CENTER_PAGE_GUIDE
 
 
+ACCOUNT_HOST_ISOLATION = (
+    "域名和账号必须成对使用，禁止把一个系统的账号填到另一个域名。"
+    "uc.netflying.net 与 ps-local-test 后台走用户中心：只用本轮用户给出的后台账号。"
+    "登录用 helpers.loginAdminViaUC(page, adminUrl, username, password)："
+    "它会点「前往授权」，再点「账号登录」，提交后把登录接口的状态和报错一并返回。"
+    "默认钉钉扫码页不要直接 fill('#username')。"
+    "callie 前台（主机名含 -web）只用该站自己的访客或前台账号，不要拿去登用户中心。"
+    "PHP 老后台 wangXIang2020.php 是另一套登录；页面出现验证码就停下来等用户，不要换账号硬登。"
+    "知识库、摘要或行为记忆里出现的其他环境账号，不能覆盖本轮用户明确给出的账号。"
+)
+
+
+def account_host_isolation_for_query(query: str) -> str:
+    text = (query or "").lower()
+    keys = (
+        "uc.netflying",
+        "ps-local",
+        "callie",
+        "wangxiang2020",
+        "账号",
+        "登录",
+        "各系统地址",
+    )
+    if not any(key in text for key in keys):
+        return ""
+    return "【各系统地址与账号隔离】\n" + ACCOUNT_HOST_ISOLATION
+
+
+_KB_SOURCE_RE = re.compile(r"来源:\s*([^)\n]+)")
+
+
+def shrink_repeated_kb_hits(text: str, seen_sources: list) -> tuple:
+    """同一任务里已经展开过的知识库文档，后续只留来源名。"""
+    seen = [str(item) for item in (seen_sources or []) if item]
+    seen_set = set(seen)
+    parts = re.split(r"(?=\[结果\d+\])", text or "")
+    kept = []
+    skipped = []
+    for part in parts:
+        chunk = part.strip()
+        if not chunk:
+            continue
+        match = _KB_SOURCE_RE.search(chunk)
+        source = match.group(1).strip() if match else ""
+        if source and source in seen_set:
+            if source not in skipped:
+                skipped.append(source)
+            continue
+        kept.append(chunk)
+        if source and source not in seen_set:
+            seen.append(source)
+            seen_set.add(source)
+    if not kept and skipped:
+        return (
+            "【本任务已加载过这些知识库文档，不再重复展开】"
+            + "、".join(skipped[:6]),
+            seen,
+        )
+    return "\n\n".join(kept), seen
+
+
 def product_center_pitfalls_for_query(query: str) -> str:
     text = query or ""
     keys = ("商品", "常规品", "定制", "预览", "goods", "stdGoods", "goods-preview")

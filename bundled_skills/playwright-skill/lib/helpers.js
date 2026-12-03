@@ -584,6 +584,49 @@ async function selectOption(page, label, optionText) {
 /**
  * 按可见文字、title 或 aria-label 点按钮。不要用鼠标坐标。
  */
+async function loginAdminViaUC(page, adminUrl, username, password) {
+  if (adminUrl) {
+    await page.goto(String(adminUrl), { waitUntil: 'domcontentloaded', timeout: 20000 });
+  }
+  const authorize = page.getByText('前往授权', { exact: false }).first();
+  if (await authorize.count().catch(() => 0)) {
+    await authorize.click({ timeout: 8000 }).catch(() => {});
+    await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
+  }
+  const accountTab = page.getByText('账号登录', { exact: false }).first();
+  if (await accountTab.count().catch(() => 0)) {
+    await accountTab.click({ timeout: 5000 }).catch(() => {});
+  }
+  await page.locator('#username, input[name="username"], input[name="account"]').first()
+    .fill(String(username || ''), { timeout: 8000 });
+  await page.locator('#password, input[name="password"], input[type="password"]').first()
+    .fill(String(password || ''), { timeout: 8000 });
+  const loginResponse = page.waitForResponse((res) => {
+    const method = res.request().method();
+    return /POST|PUT/.test(method) && /login|auth|token|oauth/i.test(res.url());
+  }, { timeout: 12000 }).catch(() => null);
+  await page.locator('button[type="submit"], button:has-text("登录"), button:has-text("授权")').first()
+    .click({ timeout: 8000 });
+  const response = await loginResponse;
+  let body = '';
+  let httpStatus = null;
+  if (response) {
+    httpStatus = response.status();
+    try {
+      body = JSON.stringify(await response.json()).slice(0, 400);
+    } catch (_) {
+      try { body = String(await response.text() || '').slice(0, 400); } catch (err) { body = ''; }
+    }
+  }
+  const url = page.url();
+  return {
+    url,
+    still_on_login: /\/login/i.test(url),
+    http_status: httpStatus,
+    login_body: body,
+  };
+}
+
 async function clickButton(page, text) {
   const label = String(text || '').trim();
   const byText = page.locator(
@@ -671,6 +714,7 @@ module.exports = {
   describePageForAI,
   selectOption,
   clickButton,
+  loginAdminViaUC,
   installRedirectChainCompat,
   redirectChain,
 };

@@ -20,6 +20,14 @@ function isCartUrl(url) {
   return /\/carts?(?:\/|$|\?)/i.test(url);
 }
 
+function isProductLookupUrl(url) {
+  return /\/api\/v\d+\/products(?:\/|$|\?)|\/search(?:\/|$|\?)/i.test(String(url || ''));
+}
+
+function isCartMutationUrl(url) {
+  return /\/(?:cart|carts|basket)\/(?:add|create|update|items)|\/checkout(?:\/|$|\?)|add[-_]?to[-_]?cart/i.test(String(url || ''));
+}
+
 function isWriteMethod(method) {
   return /^(POST|PUT|PATCH|DELETE)$/.test(method || '');
 }
@@ -30,7 +38,8 @@ function summarizeResponse(url, method, status, body, requestBody) {
   const bodyCode = body?.code ?? body?.errcode ?? body?.errno ?? body?.status;
   const okCode = [0, 200, '0', '200', 'ok', 'OK', 'success', 'SUCCESS'].includes(bodyCode);
   const errorSet = !!error && error !== 0 && error !== '0' && !(typeof error === 'object' && !Object.keys(error).length);
-  const rejected = status >= 400 || (!okCode && (body?.success === false || (errorSet && body?.success !== true)));
+  const productLookup = isProductLookupUrl(url);
+  const rejected = !productLookup && (status >= 400 || (!okCode && (body?.success === false || (errorSet && body?.success !== true))));
   const identifiers = {};
   const visit = (node, depth = 0) => {
     if (!node || typeof node !== 'object' || depth > 6) return;
@@ -44,8 +53,8 @@ function summarizeResponse(url, method, status, body, requestBody) {
   try { path = new URL(url).origin + new URL(url).pathname; } catch (_) {}
   return {
     url: path, method, http_status: status,
-    action: isCartUrl(url) ? 'cart' : (isWriteMethod(method) ? 'write' : 'request'),
-    write: isWriteMethod(method),
+    action: productLookup ? 'product_lookup' : (isCartMutationUrl(url) ? 'cart' : (isWriteMethod(method) ? 'write' : 'request')),
+    write: isWriteMethod(method) && !productLookup,
     success: rejected ? false : (body?.success === true ? true : null),
     retryable: rejected ? (status === 429 || status >= 500) : false,
     error_code: String(error?.status || error?.code || (rejected ? (bodyCode ?? status) : '')),
@@ -110,11 +119,18 @@ async function startObservation(context, page) {
     };
   }
   let writesStarted = 0;
+  let cartWritesStarted = 0;
   const onRequest = request => {
     const type = request.resourceType();
     if (type === 'document') return;
     if (!isWriteMethod(request.method())) return;
-    if (!isCartUrl(request.url()) && !/^(xhr|fetch)$/.test(type)) return;
+    if (isProductLookupUrl(request.url())) return;
+    if (isCartMutationUrl(request.url())) {
+      cartWritesStarted++;
+      writesStarted++;
+      return;
+    }
+    if (!/^(xhr|fetch)$/.test(type)) return;
     writesStarted++;
   };
   const onResponse = response => {
@@ -171,7 +187,7 @@ async function startObservation(context, page) {
       responses_omitted: Math.max(0, responses.length - kept.length),
       screenshots: screenshots.slice(0, 4),
       page_url: page?.url?.() || '',
-      writes_started: writesStarted, cart_writes_started: writesStarted,
+      writes_started: writesStarted, cart_writes_started: cartWritesStarted,
     };
     try {
       Object.assign(observation, await page.evaluate(() => ({
@@ -199,4 +215,4 @@ async function startObservation(context, page) {
   };
 }
 
-module.exports = { startObservation, summarizeResponse, valuesFromBody, isCartUrl, isWriteMethod };
+module.exports = { startObservation, summarizeResponse, valuesFromBody, isCartUrl, isCartMutationUrl, isProductLookupUrl, isWriteMethod };

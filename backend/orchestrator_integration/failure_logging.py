@@ -42,6 +42,9 @@ _KV_SECRET_RE = re.compile(
     r"([^\s'\",)]+)"
 )
 _SHOT_RE = re.compile(r"""['\"]([^'\"]+\.(?:png|jpe?g|webp))['\"]""", re.I)
+_SHOT_PREFIX_RE = re.compile(
+    r"(?i)^(?:shot|screenshot|截图)\s*[:：]\s*"
+)
 _UNRESOLVED_RE = re.compile(
     r"execution_deadline|process exited|persistent process is not running|"
     r"命令执行超时|结果未知",
@@ -185,7 +188,7 @@ def build_browser_execution_audit(
     seen: set[str] = set()
     blob = f"{command or ''}\n{output or ''}"
     for match in _SHOT_RE.finditer(blob):
-        raw_path = match.group(1)
+        raw_path = _SHOT_PREFIX_RE.sub("", match.group(1)).strip()
         if raw_path in seen:
             continue
         seen.add(raw_path)

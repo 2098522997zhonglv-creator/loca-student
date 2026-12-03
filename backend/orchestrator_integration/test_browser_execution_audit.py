@@ -90,6 +90,15 @@ class BrowserExecutionAuditTests(SimpleTestCase):
             self.assertIsNone(probe["business_check_passed"])
             self.assertEqual(probe["business_check_reason"], "exploring_no_assertion")
             self.assertEqual(probe["business_check_status"], "pending")
+            quoted = build_browser_execution_audit(
+                "",
+                "console.log('SHOT: case_604_step0_login.png')",
+                tool_call_success=True,
+            )
+            self.assertEqual(
+                os.path.basename(quoted["screenshots"][0]["path"]),
+                "case_604_step0_login.png",
+            )
 
     def test_remote_image_url_is_not_a_local_screenshot(self):
         from orchestrator_integration.failure_logging import (

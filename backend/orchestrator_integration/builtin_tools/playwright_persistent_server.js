@@ -236,10 +236,11 @@ async function main() {
         page_count: (page.context().pages() || []).length,
       };
     };
-    if (typeof helpers.selectOption !== 'function' || typeof helpers.clickButton !== 'function') {
+    if (typeof helpers.selectOption !== 'function' || typeof helpers.clickButton !== 'function' || typeof helpers.loginAdminViaUC !== 'function') {
       const lib = requireFromSkill('./lib/helpers');
       helpers.selectOption = lib.selectOption;
       helpers.clickButton = lib.clickButton;
+      helpers.loginAdminViaUC = lib.loginAdminViaUC;
     }
     helpers.loginWithPassword = async (page, options = {}) => {
       const loginUrl = String(options.loginUrl || options.url || '');
