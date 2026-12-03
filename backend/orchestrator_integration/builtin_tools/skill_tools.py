@@ -4173,6 +4173,28 @@ def get_skill_tools(
                     )
                 )
             batch_summary = summarize_batch_statuses(tool_results)
+            from orchestrator_integration.tool_result import annotate_parallel_queries
+
+            query_note = annotate_parallel_queries(
+                [r for r in results if isinstance(r, dict)]
+            )
+            if query_note.get("primary_query"):
+                batch_summary = dict(batch_summary)
+                batch_summary["primary_query"] = query_note["primary_query"]
+                batch_summary["backup_failures"] = query_note["backup_failures"]
+                batch_summary["continue_on_primary"] = query_note[
+                    "continue_on_primary"
+                ]
+                if query_note["backup_failures"] and query_note["continue_on_primary"]:
+                    batch_summary["message"] = (
+                        "主查询已成功，按主查询继续；备用接口失败已单独记录，不计入主结果。"
+                    )
+                logger.info(
+                    "[execute_skill_script] 主查询 skill=%s status=%s backups=%s",
+                    (query_note["primary_query"] or {}).get("skill"),
+                    (query_note["primary_query"] or {}).get("status"),
+                    len(query_note["backup_failures"] or []),
+                )
             success_count = int(batch_summary["counts"].get("succeeded", 0))
             error_count = int(
                 batch_summary["counts"].get("failed", 0)
@@ -4191,6 +4213,9 @@ def get_skill_tools(
                     "skipped": skipped_count,
                     "all_success": batch_summary.get("ok", False),
                     "message": batch_summary.get("message"),
+                    "primary_query": batch_summary.get("primary_query"),
+                    "backup_failures": batch_summary.get("backup_failures") or [],
+                    "continue_on_primary": batch_summary.get("continue_on_primary"),
                     "parallel": run_parallel,
                     "user_confirmed": user_confirmed,
                     "policy_notes": list(batch_plan.notes),

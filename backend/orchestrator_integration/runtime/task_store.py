@@ -440,6 +440,25 @@ class TaskStore:
                     goal or "", session=session, project_id=project_id
                 ),
             )
+            _pin = (
+                (initial_facts.get("plan_inputs") or {}).get("target_module")
+                if isinstance(initial_facts.get("plan_inputs"), dict)
+                else None
+            )
+            if isinstance(_pin, dict) and (
+                _pin.get("module_id") or _pin.get("needs_confirmation")
+            ):
+                import logging as _logging
+
+                _logging.getLogger("orchestrator_integration").info(
+                    "plan_input target_module module_id=%s source=%s inherited=%s "
+                    "needs_confirmation=%s conflict=%s",
+                    _pin.get("module_id"),
+                    _pin.get("source"),
+                    _pin.get("inherited"),
+                    _pin.get("needs_confirmation"),
+                    _pin.get("conflict") or "",
+                )
         except Exception:
             initial_facts = {}
         if merged_auth.get("readonly_verify") or merged_auth.get("forbid_case_execution"):

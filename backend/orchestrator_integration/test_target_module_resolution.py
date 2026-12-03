@@ -579,3 +579,55 @@ class ResolveTargetModuleTests(SimpleTestCase):
                 tmr.resolve_target_module("执行全部用例", session=object(), project_id=1)
             )
             recent.assert_not_called()
+
+    def test_inherited_module_is_plan_input_and_conflict_is_not_pinned(self):
+        from orchestrator_integration import target_module_resolution as tmr
+
+        prior = SimpleNamespace(
+            public_task_id="t-prior",
+            project_id=1,
+            goal="把用例保存到“常规品多语言回归”这个模块里",
+            facts={},
+        )
+        mod = SimpleNamespace(pk=35, name="常规品多语言回归", project_id=1)
+        with patch.object(tmr, "_recent_session_tasks", return_value=[prior]), patch.object(
+            tmr, "_lookup_module_by_name", side_effect=lambda n, p: mod if n == mod.name else None
+        ):
+            inherited = tmr.resolve_target_module(
+                "执行该模块用例", session=object(), project_id=1
+            )
+        facts = tmr.seed_pinned_module({}, inherited)
+        self.assertEqual(facts["plan_inputs"]["target_module"]["module_id"], 35)
+        self.assertTrue(facts["plan_inputs"]["target_module"]["inherited"])
+        self.assertEqual(facts["plan_inputs"]["target_module"]["source"], "prior_task")
+        conflict = tmr.resolve_target_module(
+            "执行该模块用例，模块 35 和模块 40 都要", session=object(), project_id=1
+        )
+        self.assertTrue(conflict["needs_confirmation"])
+        held = tmr.seed_pinned_module({}, conflict)
+        self.assertNotIn("frozen_module_id", held.get("query_context") or {})
+        self.assertIn("多个模块", held["plan_inputs"]["target_module"]["conflict"])
+
+    def test_backup_query_failure_does_not_replace_primary(self):
+        from orchestrator_integration.tool_result import annotate_parallel_queries
+
+        note = annotate_parallel_queries(
+            [
+                {
+                    "skill_name": "loca-stude",
+                    "command": "--action get_testcases --project_id 1 --module_id 35",
+                    "status": "succeeded",
+                    "result": '[{"case_id": 584}]',
+                },
+                {
+                    "skill_name": "ui-automation",
+                    "command": "--action get_testcases --project_id 1 --module_id 35",
+                    "status": "failed",
+                    "result": '{"status":"error","http_status":400,"message":"bad module"}',
+                },
+            ]
+        )
+        self.assertEqual(note["primary_query"]["skill"], "loca-stude")
+        self.assertTrue(note["continue_on_primary"])
+        self.assertEqual(note["backup_failures"][0]["http_status"], 400)
+        self.assertIn("module_id=35", note["backup_failures"][0]["params"])

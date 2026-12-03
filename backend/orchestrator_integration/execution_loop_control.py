@@ -3056,6 +3056,41 @@ def block_skill_not_authorized(
                 "禁止再 read_skill_content 或 request_tool_expansion 阻挡问答交付。"
             ),
         }
+    # 可选知识搜索缺失不得挡住已授权的用例/浏览器主路径
+    zone = resolve_task_zone(task)
+    if name == "knowledge_search" and not is_required and zone != "kb_qa":
+        facts = _facts(task)
+        kb_id = facts.get("knowledge_base_id") or facts.get("kb_id")
+        facts["kb_unavailable"] = {
+            "reason": "not_in_frozen_auth",
+            "knowledge_base_configured": bool(kb_id),
+            "skill_name": name,
+        }
+        unique = dict(facts.get("unique_blocker") or {})
+        if str(unique.get("blocker_code") or "") in {
+            "",
+            "waiting_skill_authorization",
+        }:
+            facts.pop("unique_blocker", None)
+            facts["halt_agent_loop"] = False
+            facts.pop("halt_agent_loop_reason", None)
+            facts["platform_auth_blocked"] = False
+        _save_facts(task, facts)
+        return {
+            "action": "soft_reject",
+            "status": str(getattr(task, "status", "") or "running"),
+            "blocker_code": "",
+            "soft_reject": True,
+            "skill_name": name,
+            "message": (
+                "【知识库不可用】knowledge_search 不在冻结授权内"
+                + ("，且未配置知识库 ID。" if not kb_id else "。")
+            ),
+            "recovery": (
+                "请改用已授权的 loca-stude、api-automation 或 ui-automation 主路径继续；"
+                "不要因可选的知识搜索缺失而阻塞浏览器或用例执行，也不要为此申请扩权。"
+            ),
+        }
     if is_required:
         reasons = [
             message

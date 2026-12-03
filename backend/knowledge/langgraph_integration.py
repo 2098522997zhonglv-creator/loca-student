@@ -488,6 +488,28 @@ class ConversationalRAGService(KnowledgeRAGService):
             }
 
 
+def unavailable_knowledge_search_tool():
+    """未配置知识库、且不在冻结授权内时的占位工具。
+
+    模型仍可能点选 knowledge_search。此处直接说明知识库不可用，
+    并要求改走已授权的 loca-stude / api-automation / ui-automation。
+    """
+    from langchain_core.tools import tool
+
+    @tool
+    def knowledge_search(query: str) -> str:
+        """知识库未配置或未授权时的说明。不要用它代替用例查询或浏览器执行。"""
+        _ = query
+        return (
+            "【知识库不可用】knowledge_search 不在本任务冻结授权内，且未配置知识库 ID。"
+            "请改用已授权的 loca-stude、api-automation 或 ui-automation 主路径继续；"
+            "不要因可选的知识搜索缺失而阻塞浏览器或用例执行，也不要为此申请扩权。"
+        )
+
+    knowledge_search.name = "knowledge_search"
+    return knowledge_search
+
+
 def create_knowledge_tool(
     knowledge_base_id: str,
     user,

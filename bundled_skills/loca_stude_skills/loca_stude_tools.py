@@ -249,7 +249,14 @@ def get_testcases(project_id: int, module_id: int):
         data = _unwrap_list(resp.json().get("data", []))
         return [{"case_id": i.get("id"), "case_name": i.get("name")} for i in data]
     except Exception as e:
-        return {"error": str(e)}
+        resp = getattr(e, "response", None)
+        return {
+            "success": False,
+            "error": str(e),
+            "http_status": getattr(resp, "status_code", None),
+            "url": url,
+            "params": {"project_id": project_id, "module_id": module_id},
+        }
 
 
 def get_testcase_detail(project_id: int, case_id: int):
@@ -920,9 +927,28 @@ def main():
     result = ACTIONS[args.action](args)
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
-    # 如果结果包含 error 字段，返回非零退出码
-    if isinstance(result, dict) and "error" in result:
+    if business_result_failed(result):
         sys.exit(1)
+
+
+def business_result_failed(result) -> bool:
+    """接口业务失败必须让进程以非 0 退出，避免退出码 0 盖住 400。"""
+    if not isinstance(result, dict):
+        return False
+    if result.get("success") is False:
+        return True
+    if result.get("error") not in (None, "", False):
+        return True
+    status = str(result.get("status") or "").lower()
+    if status in {"error", "failed", "rejected"}:
+        return True
+    code = result.get("http_status", result.get("code"))
+    try:
+        if code is not None and str(code).isdigit() and int(code) >= 400:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return False
 
 
 if __name__ == "__main__":

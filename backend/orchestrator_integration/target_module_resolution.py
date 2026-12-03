@@ -44,12 +44,18 @@ def has_module_anaphora(text: str) -> bool:
     return bool(_ANAPHORA_RE.search(text or ""))
 
 
+def explicit_module_ids(text: str) -> List[int]:
+    return [int(m.group(1)) for m in _EXPLICIT_ID_RE.finditer(text or "")]
+
+
 def explicit_module_ref(text: str) -> Dict[str, Any]:
     """用户原话里显式的模块：{"module_id": int} 或 {"module_name": str}。"""
     t = text or ""
-    m = _EXPLICIT_ID_RE.search(t)
-    if m:
-        return {"module_id": int(m.group(1))}
+    ids = explicit_module_ids(t)
+    if len(ids) == 1:
+        return {"module_id": ids[0]}
+    if len(ids) > 1:
+        return {"module_ids": ids}
     m = _NAMED_MODULE_RE.search(t)
     if m:
         return {"module_name": m.group(1).strip()}
@@ -106,6 +112,20 @@ def _lookup_module_by_id(module_id: int, project_id: Optional[int]):
     if project_id:
         qs = qs.filter(project_id=int(project_id))
     return qs.first()
+
+
+def _needs_confirmation(conflict: str, **extra: Any) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "module_id": None,
+        "module_name": "",
+        "source": extra.pop("source", "prior_task"),
+        "evidence": str(extra.pop("evidence", "") or "")[:200],
+        "needs_confirmation": True,
+        "conflict": conflict,
+        "rule_version": RULE_VERSION,
+    }
+    out.update(extra)
+    return out
 
 
 def _resolution(mod, *, source: str, evidence: str) -> Dict[str, Any]:
@@ -191,14 +211,30 @@ def resolve_target_module(
     text = goal or ""
     try:
         ref = explicit_module_ref(text)
+        if ref.get("module_ids"):
+            return _needs_confirmation(
+                "本轮目标同时写了多个模块编号，不能沿用上一任务",
+                source="user_explicit",
+                requested_module_ids=list(ref["module_ids"]),
+            )
         if ref.get("module_id"):
             mod = _lookup_module_by_id(ref["module_id"], project_id)
             if mod is not None:
                 return _resolution(mod, source="user_explicit", evidence=f"module_id={mod.pk}")
+            return _needs_confirmation(
+                f"module_id={ref['module_id']} 在当前项目中不存在，不能改沿用上一任务",
+                source="user_explicit",
+                requested_module_id=ref["module_id"],
+            )
         if ref.get("module_name"):
             mod = _lookup_module_by_name(ref["module_name"], project_id)
             if mod is not None:
                 return _resolution(mod, source="user_explicit", evidence=f"「{mod.name}」")
+            return _needs_confirmation(
+                f"模块「{ref['module_name']}」无法唯一确定，不能改沿用上一任务",
+                source="user_explicit",
+                requested_module_name=ref["module_name"],
+            )
         if not has_module_anaphora(text):
             return None
         tasks = _recent_session_tasks(session)
@@ -214,7 +250,20 @@ def resolve_target_module(
 
 def seed_pinned_module(facts: Dict[str, Any], resolution: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     out = dict(facts or {})
-    if not isinstance(resolution, dict) or not resolution.get("module_id"):
+    if not isinstance(resolution, dict):
+        return out
+    record = {
+        "module_id": resolution.get("module_id"),
+        "module_name": resolution.get("module_name") or "",
+        "source": resolution.get("source") or "",
+        "evidence": resolution.get("evidence") or "",
+        "inherited": resolution.get("source") == "prior_task",
+        "needs_confirmation": bool(resolution.get("needs_confirmation")),
+        "conflict": resolution.get("conflict") or "",
+    }
+    out["plan_inputs"] = {"target_module": record}
+    out["target_module_resolution"] = dict(resolution)
+    if record["needs_confirmation"] or not resolution.get("module_id"):
         return out
     ctx = dict(out.get("query_context") or {})
     mid = int(resolution["module_id"])
@@ -224,12 +273,19 @@ def seed_pinned_module(facts: Dict[str, Any], resolution: Optional[Dict[str, Any
     if resolution.get("project_id") is not None and ctx.get("project_id") is None:
         ctx["project_id"] = int(resolution["project_id"])
     out["query_context"] = ctx
-    out["target_module_resolution"] = dict(resolution)
     return out
 
 
 def format_target_module_hint(resolution: Optional[Dict[str, Any]]) -> str:
-    if not isinstance(resolution, dict) or not resolution.get("module_id"):
+    if not isinstance(resolution, dict):
+        return ""
+    if resolution.get("needs_confirmation"):
+        return (
+            "【目标模块待确认】"
+            + str(resolution.get("conflict") or "继承模块与本轮目标不一致")
+            + "。请先确认 module_id，不要隐式沿用上一任务。"
+        )
+    if not resolution.get("module_id"):
         return ""
     name = resolution.get("module_name") or ""
     label = f"module_id={resolution['module_id']}" + (f"（{name}）" if name else "")
