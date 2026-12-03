@@ -160,7 +160,30 @@ async function execute(page, plan) {
       return result;
     }
     if (plan.action === 'inspect_form') {
-      await page.goto(plan.url,{waitUntil:'domcontentloaded'});
+      const targetUrl = String(plan.url || page.url() || '');
+      if (/\/login(?:\/|$|\?|#)|#\/login/i.test(targetUrl)) {
+        result.status = 'needs_binding';
+        result.page_kind = 'login';
+        result.page_url = targetUrl;
+        result.message = '当前为登录页/列表页，请先完成登录并进入商品详情页再调用 inspect_form';
+        return result;
+      }
+      await page.goto(plan.url,{waitUntil:'domcontentloaded', timeout:8000});
+      const pageKind = await page.evaluate(() => {
+        const url = location.href || '';
+        const text = ((document.body && document.body.innerText) || '').slice(0, 800);
+        if (/\/login(?:\/|$|\?|#)|#\/login/i.test(url) || /账号登录|钉钉扫码|扫码登录/.test(text)) return 'login';
+        const customizer = /加入购物车|add to cart|goods-preview|定制器|属性组/i.test(text) || /goods-preview|\/products?\//i.test(url);
+        if (!customizer && (/商品列表|用例列表|#\/goods|后台/.test(url + text))) return 'admin_list';
+        return '';
+      }).catch(() => '');
+      if (pageKind) {
+        result.status = 'needs_binding';
+        result.page_kind = pageKind;
+        result.page_url = page.url();
+        result.message = '当前为登录页/列表页，请先完成登录并进入商品详情页再调用 inspect_form';
+        return result;
+      }
       await page.waitForFunction(() => [...document.querySelectorAll('input,textarea')].some(el => el.getClientRects().length && !el.readOnly && /text|textarea/.test(el.type || el.tagName.toLowerCase()))
         && [...document.querySelectorAll('button,a,div,span')].some(el => /^(add\s+to\s+(cart|bag)|加入购物车)$/i.test((el.innerText || '').trim())), null,{timeout:20000});
       result.bindings = await discover(page);

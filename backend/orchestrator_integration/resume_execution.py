@@ -244,8 +244,21 @@ def _frozen_query_target_from_task(task) -> Dict[str, Any]:
             or struct.get("detail_operation_ids")
             or []
         )[:10],
+        "pending_case_ids": _pending_case_ids(disc),
         "public_task_id": str(getattr(task, "public_task_id", "") or ""),
     }
+
+
+def _pending_case_ids(disc: Dict[str, Any]) -> list:
+    done = {str(item) for item in (disc.get("detail_reads") or []) if item is not None}
+    pending = []
+    for item in disc.get("list_case_ids") or []:
+        if item is None or str(item) in done:
+            continue
+        pending.append(item)
+        if len(pending) >= 8:
+            break
+    return pending
 
 
 def format_resume_plan_hint(plan: Dict[str, Any]) -> str:
@@ -293,6 +306,16 @@ def format_resume_plan_hint(plan: Dict[str, Any]) -> str:
         lines.append(
             "- 「继续」= 同一 task_id / 同一检查点账本；禁止重新规划换 module。"
         )
+        pending = frozen.get("pending_case_ids") or []
+        if frozen.get("module_id") is not None:
+            sample = "、".join(str(item) for item in pending[:8]) or "该模块列表里还没读过详情的用例"
+            lines.append(
+                "- 「继续执行其他用例」只从 module_id="
+                + str(frozen.get("module_id"))
+                + " 尚未跑过的用例里选："
+                + sample
+                + "。不要再并发 get_testcases 其他模块。"
+            )
     uncertain = plan.get("uncertain_steps") or []
     if uncertain:
         lines.append(

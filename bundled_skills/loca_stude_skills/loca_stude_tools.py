@@ -247,7 +247,24 @@ def get_testcases(project_id: int, module_id: int):
         resp = requests.get(url, headers=_headers())
         resp.raise_for_status()
         data = _unwrap_list(resp.json().get("data", []))
-        return [{"case_id": i.get("id"), "case_name": i.get("name")} for i in data]
+        rows = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            rows.append({
+                "id": item.get("id"),
+                "case_id": item.get("id"),
+                "title": item.get("name") or item.get("title") or "",
+                "module_id": module_id,
+                "status": item.get("review_status") or item.get("status") or "",
+            })
+        total = len(rows)
+        return {
+            "module_id": module_id,
+            "total": total,
+            "cases": rows[:20],
+            "truncated": total > 20,
+        }
     except Exception as e:
         resp = getattr(e, "response", None)
         return {

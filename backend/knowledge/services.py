@@ -1752,6 +1752,8 @@ class VectorStoreManager:
     _global_config_cache = None
     _global_config_cache_time = 0
     _embedded_qdrant_client = None
+    _url_qdrant_clients: dict = {}
+    _collection_ready: set = set()
     _reindex_attempted_ids: set = set()
 
     def __init__(self, knowledge_base: KnowledgeBase):
@@ -2134,7 +2136,15 @@ class VectorStoreManager:
         """Use embedded on-disk Qdrant by default; a URL remains optional."""
         qdrant_url = os.environ.get("QDRANT_URL", "").strip()
         if qdrant_url:
-            return QdrantClient(url=qdrant_url)
+            cached = cls._url_qdrant_clients.get(qdrant_url)
+            if cached is not None:
+                return cached
+            client = QdrantClient(url=qdrant_url)
+            cls._url_qdrant_clients[qdrant_url] = client
+            from .health import describe_qdrant_target
+
+            logger.info("已创建 Qdrant 客户端: %s", describe_qdrant_target())
+            return client
         local_path = os.environ.get(
             "QDRANT_LOCAL_PATH",
             str(settings.BASE_DIR.parent / "data" / "qdrant"),
@@ -2171,9 +2181,6 @@ class VectorStoreManager:
         """获取 Qdrant 客户端"""
         if self._qdrant_client is None:
             self._qdrant_client = self._new_qdrant_client()
-            from .health import describe_qdrant_target
-
-            logger.info("已创建 Qdrant 客户端: %s", describe_qdrant_target())
         return self._qdrant_client
 
     @property
@@ -2185,8 +2192,10 @@ class VectorStoreManager:
             if cache_key in self._vector_store_cache:
                 cached_store = self._vector_store_cache[cache_key]
                 try:
-                    # 验证 Qdrant 集合是否存在
-                    self.qdrant_client.get_collection(self._get_collection_name())
+                    collection_name = self._get_collection_name()
+                    if collection_name not in self._collection_ready:
+                        self.qdrant_client.get_collection(collection_name)
+                        self._collection_ready.add(collection_name)
                     logger.info(f"使用缓存的向量存储实例: {cache_key}")
                     self._vector_store = cached_store
                 except Exception as e:
@@ -2210,9 +2219,11 @@ class VectorStoreManager:
             if cache_key in cls._vector_store_cache:
                 del cls._vector_store_cache[cache_key]
                 logger.info(f"已清理知识库 {cache_key} 的向量存储缓存")
+            cls._collection_ready.discard(f"kb_{cache_key}")
             cls._reindex_attempted_ids.discard(cache_key)
         else:
             cls._vector_store_cache.clear()
+            cls._collection_ready.clear()
             cls._embeddings_cache.clear()
             cls._embedding_dim_cache.clear()
             cls._sparse_encoder_cache.clear()
@@ -2281,6 +2292,8 @@ class VectorStoreManager:
     ) -> None:
         """确保 Qdrant 集合存在；不存在则创建，创建后二次校验。"""
         collection_name = collection_name or self._get_collection_name()
+        if collection_name in self._collection_ready:
+            return
 
         if vectors_config is None or vector_size is None:
             vector_size = self._embedding_dimension()
@@ -2333,6 +2346,7 @@ class VectorStoreManager:
 
         if still_missing:
             raise RuntimeError(f"Qdrant 集合创建后仍不存在: {collection_name}")
+        self._collection_ready.add(collection_name)
 
     def add_documents(
         self, documents: List[LangChainDocument], document_obj: Document

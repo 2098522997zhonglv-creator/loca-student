@@ -719,12 +719,25 @@ def create_knowledge_tool(
                                 bool(hit.get("empty")),
                             )
                             prefix = "【复用本任务已确认检索，未重复查询】\n"
+                            cached_text = str(hit.get("text") or "")
                             if hit.get("empty"):
-                                return prefix + str(
-                                    hit.get("text")
-                                    or "上次同条件检索无新命中，已跳过重复查询。"
+                                return prefix + (
+                                    cached_text or "上次同条件检索无新命中，已跳过重复查询。"
                                 )
-                            return prefix + str(hit.get("text") or "")
+                            from orchestrator_integration.behavior_memory import (
+                                shrink_repeated_kb_hits,
+                            )
+
+                            shrunk, sources = shrink_repeated_kb_hits(
+                                cached_text,
+                                list(facts.get("kb_sources_loaded") or []),
+                            )
+                            if sources != list(facts.get("kb_sources_loaded") or []):
+                                facts["kb_sources_loaded"] = sources[-24:]
+                                AgentTask.objects.filter(pk=task.pk).update(
+                                    facts=facts
+                                )
+                            return prefix + shrunk
             except Exception as cache_err:
                 logger.debug("knowledge_search cache lookup skipped: %s", cache_err)
 
@@ -849,12 +862,34 @@ def create_knowledge_tool(
             result_text = "\n\n".join(formatted_results)
             try:
                 from orchestrator_integration.behavior_memory import (
+                    account_host_isolation_for_query,
                     product_center_page_guide,
+                    shrink_repeated_kb_hits,
                 )
 
                 guide = product_center_page_guide(query)
-                if guide and guide not in result_text:
-                    result_text = guide + "\n\n" + result_text
+                accounts = account_host_isolation_for_query(query)
+                prefix_bits = [bit for bit in (guide, accounts) if bit]
+                if prefix_bits:
+                    prefix_text = "\n\n".join(prefix_bits)
+                    if prefix_text not in result_text:
+                        result_text = prefix_text + "\n\n" + result_text
+                from orchestrator_integration.models import AgentTask as _ATKb
+                from orchestrator_integration.telemetry_context import (
+                    get_telemetry_context as _gtc_kb,
+                )
+
+                _tid = getattr(_gtc_kb(), "runtime_task_id", None)
+                if _tid:
+                    _task_kb = _ATKb.objects.filter(pk=_tid).first()
+                    if _task_kb is not None:
+                        _facts_kb = dict(_task_kb.facts or {})
+                        result_text, _sources = shrink_repeated_kb_hits(
+                            result_text,
+                            list(_facts_kb.get("kb_sources_loaded") or []),
+                        )
+                        _facts_kb["kb_sources_loaded"] = _sources[-24:]
+                        _ATKb.objects.filter(pk=_task_kb.pk).update(facts=_facts_kb)
             except Exception:
                 pass
             logger.info(f"知识库工具返回 {len(search_results)} 个结果")
