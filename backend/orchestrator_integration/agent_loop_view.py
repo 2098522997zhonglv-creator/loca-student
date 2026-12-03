@@ -2358,6 +2358,20 @@ class AgentLoopStreamAPIView(View):
                         reason=f"{kb_policy.reason}+task_kb_required",
                     )
             # 短路时强制保留元工具
+            if not any(getattr(t, "name", "") == "knowledge_search" for t in tools):
+                if not knowledge_base_id:
+                    try:
+                        from knowledge.langgraph_integration import (
+                            unavailable_knowledge_search_tool,
+                        )
+
+                        tools.append(unavailable_knowledge_search_tool())
+                        logger.info(
+                            "AgentLoopStreamAPI: 知识库未配置且未挂载检索，"
+                            "已挂载不可用说明，主路径继续"
+                        )
+                    except Exception as _kb_stub_err:
+                        logger.debug("kb unavailable stub skipped: %s", _kb_stub_err)
             if task_commission.short_circuit:
                 meta_names = {
                     "request_tool_expansion",
@@ -3927,6 +3941,7 @@ class AgentLoopStreamAPIView(View):
                 _progress_t0 = time.monotonic()
                 _step_t0 = _progress_t0
                 _step_done_for = 0  # 同一 step 只发一次权威 step_done
+                _step_authority: dict[int, str] = {}
                 _progress_task_id = (
                     getattr(runtime_task, "public_task_id", "")
                     if runtime_task is not None
@@ -4263,13 +4278,16 @@ class AgentLoopStreamAPIView(View):
                                                         and agent_runtime.task
                                                         is not None
                                                     ):
+                                                        await sync_to_async(
+                                                            agent_runtime.task.refresh_from_db
+                                                        )(fields=["current_stage"])
                                                         _progress_stage = str(
                                                             getattr(
                                                                 agent_runtime.task,
                                                                 "current_stage",
                                                                 "",
                                                             )
-                                                            or _progress_stage
+                                                            or ""
                                                         )
                                                         _progress_task_id = (
                                                             getattr(
@@ -4606,20 +4624,28 @@ class AgentLoopStreamAPIView(View):
                                                     and agent_runtime.task
                                                     is not None
                                                 ):
+                                                    await sync_to_async(
+                                                        agent_runtime.task.refresh_from_db
+                                                    )(fields=["current_stage"])
                                                     _progress_stage = str(
                                                         getattr(
                                                             agent_runtime.task,
                                                             "current_stage",
                                                             "",
                                                         )
-                                                        or _progress_stage
+                                                        or ""
                                                     )
                                             except Exception:
                                                 pass
+                                            _auth_event = (
+                                                f"step_complete:{_progress_task_id}:{step_count}"
+                                            )
+                                            _step_authority[step_count] = _auth_event
                                             logger.info(
                                                 "TASK_PROGRESS phase=step_done "
                                                 "task=%s stage=%s step=%s tools=%s "
                                                 "step_ms=%.0f wall_s=%.1f "
+                                                "event=%s counted=true "
                                                 "git=%s runtime=%s",
                                                 _progress_task_id,
                                                 _progress_stage,
@@ -4627,12 +4653,16 @@ class AgentLoopStreamAPIView(View):
                                                 _tool_names_done,
                                                 _step_ms,
                                                 time.monotonic() - _progress_t0,
+                                                _auth_event,
                                                 _progress_git,
                                                 _progress_rt,
                                             )
                                             yield create_sse_data(
                                                 {
                                                     "type": "step_complete",
+                                                    "event_id": _auth_event,
+                                                    "authoritative": True,
+                                                    "counted": True,
                                                     "step": step_count,
                                                     "step_ms": int(_step_ms),
                                                     "tools": _tool_names_done,
@@ -4642,15 +4672,30 @@ class AgentLoopStreamAPIView(View):
                                                 }
                                             )
                                         elif step_count > 0 and step_count == _step_done_for:
+                                            _auth_event = _step_authority.get(
+                                                step_count
+                                            ) or (
+                                                f"step_complete:{_progress_task_id}:{step_count}"
+                                            )
                                             logger.info(
-                                                "TASK_PROGRESS phase=step_done_dup_skipped "
-                                                "task=%s step=%s wall_s=%.1f "
+                                                "TASK_PROGRESS phase=step_done_linked "
+                                                "task=%s step=%s authoritative_event=%s "
+                                                "counted=false wall_s=%.1f "
                                                 "git=%s runtime=%s",
                                                 _progress_task_id,
                                                 step_count,
+                                                _auth_event,
                                                 time.monotonic() - _progress_t0,
                                                 _progress_git,
                                                 _progress_rt,
+                                            )
+                                            yield create_sse_data(
+                                                {
+                                                    "type": "step_complete_ref",
+                                                    "step": step_count,
+                                                    "authoritative_event": _auth_event,
+                                                    "counted": False,
+                                                }
                                             )
                                         # 授权/无进展唯一阻塞：立即停 astream，禁止再烧模型轮次
                                         try:

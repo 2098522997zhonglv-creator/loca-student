@@ -69,6 +69,33 @@ class KbQaSkillAuthSoftRejectTests(TestCase):
         defaults.update(kwargs)
         return AgentTask.objects.create(**defaults)
 
+    def test_optional_knowledge_search_does_not_block_execute(self):
+        from orchestrator_integration.execution_loop_control import (
+            block_skill_not_authorized,
+            has_unique_blocker,
+        )
+
+        task = self._task(
+            goal="执行该模块用例",
+            current_stage="query_cases",
+            facts={
+                "zone_id": "execute",
+                "stage_skills_frozen": True,
+                "stage_skill_requirements": {
+                    "query_cases": ["loca-stude", "ui-automation"],
+                },
+            },
+        )
+        out = block_skill_not_authorized(task, skill_name="knowledge_search")
+        task.refresh_from_db()
+        self._record(
+            "KB-OPT-01",
+            out.get("soft_reject") is True and not has_unique_blocker(task),
+            "未授权且未配置知识库时不得 unique block",
+        )
+        self.assertIn("loca-stude", out.get("recovery") or "")
+        self.assertTrue((task.facts or {}).get("kb_unavailable"))
+
     def test_soft_reject_optional_skill_with_kb_hits(self):
         from orchestrator_integration.execution_loop_control import (
             block_skill_not_authorized,

@@ -830,6 +830,77 @@ def adapt_mcp_tool_result(
     return result
 
 
+_PRIMARY_QUERY_RANK = {
+    "loca-stude": 0,
+    "loca_stude": 0,
+    "api-automation": 1,
+    "ui-automation": 2,
+}
+_QUERY_ACTIONS = {
+    "get_testcases",
+    "list_testcases",
+    "get_modules",
+    "get_testcase",
+    "get_testcase_detail",
+}
+
+
+def annotate_parallel_queries(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """同一查询动作只认一个主来源。备用接口失败单独记下参数和错误。"""
+    import re
+
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        cmd = str(row.get("command") or "")
+        found = re.search(r"(?i)--action\s+(\S+)", cmd)
+        action = found.group(1) if found else ""
+        if action not in _QUERY_ACTIONS:
+            continue
+        groups.setdefault(action, []).append(row)
+
+    def _rank(skill: Any) -> int:
+        return _PRIMARY_QUERY_RANK.get(str(skill or "").strip(), 9)
+
+    def _describe(row: Dict[str, Any], action: str, role: str) -> Dict[str, Any]:
+        text = str(row.get("result") or row.get("error") or "")
+        http = re.search(r"\b([45]\d\d)\b", text)
+        meta = command_action_param_summary(str(row.get("command") or ""))
+        return {
+            "role": role,
+            "skill": row.get("skill_name") or "",
+            "action": action,
+            "status": str(row.get("status") or ""),
+            "params": meta.get("params") or "",
+            "http_status": int(http.group(1)) if http else None,
+            "error": " ".join(text.split())[:300],
+        }
+
+    primary = None
+    backups: List[Dict[str, Any]] = []
+    for action, items in groups.items():
+        ranked = sorted(items, key=lambda item: _rank(item.get("skill_name")))
+        if not ranked:
+            continue
+        chosen = ranked[0]
+        primary = _describe(chosen, action, "primary")
+        for other in ranked[1:]:
+            status = str(other.get("status") or "").lower()
+            if status in {"failed", "error", "unknown", "blocked"} or other.get("error"):
+                backups.append(_describe(other, action, "backup"))
+    primary_ok = str((primary or {}).get("status") or "").lower() in {
+        "succeeded",
+        "success",
+        "ok",
+    }
+    return {
+        "primary_query": primary,
+        "backup_failures": backups,
+        "continue_on_primary": bool(primary_ok),
+    }
+
+
 def summarize_batch_statuses(results: List[ToolResult]) -> Dict[str, Any]:
     counts = {
         "succeeded": 0,

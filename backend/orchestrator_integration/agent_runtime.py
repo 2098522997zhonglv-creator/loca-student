@@ -1795,6 +1795,20 @@ def advance_task_stage(
             apply_remount_to_context,
         )
 
+        origin = task
+        persisted_stage = str(getattr(origin, "current_stage", "") or "")
+        persisted_version = getattr(origin, "plan_version", None)
+        persisted_status = str(getattr(origin, "status", "") or "")
+
+        def _align_origin_to_db() -> None:
+            """推进回滚后，调用方手里的实例必须回到已提交的阶段。"""
+            try:
+                origin.refresh_from_db()
+            except Exception:
+                origin.current_stage = persisted_stage
+                origin.plan_version = persisted_version
+                origin.status = persisted_status
+
         joined = "\n".join(str(x) for x in (tool_results or []) if x)
         hard_fail = any(
             m in joined
@@ -1818,6 +1832,10 @@ def advance_task_stage(
                 sp = None
                 if orch.get("remount_skills"):
                     apply_remount_to_context(orch.get("remount_skills") or [])
+                _align_origin_to_db()
+                orch = dict(orch)
+                orch["current_stage"] = str(getattr(origin, "current_stage", "") or "")
+                orch["persisted"] = True
                 return orch
             except Exception as orch_err:
                 last_err = orch_err
@@ -1875,6 +1893,7 @@ def advance_task_stage(
                     _time.sleep(0.1 * (attempt + 1))
                     continue
                 break
+        _align_origin_to_db()
         import logging
 
         logging.getLogger("orchestrator_integration").error(
@@ -1894,8 +1913,8 @@ def advance_task_stage(
                     else "orchestrator_advance_failed"
                 ),
                 tool="advance_task_stage",
-                task_id=str(getattr(task, "public_task_id", "") or ""),
-                stage=str(getattr(task, "current_stage", "") or ""),
+                task_id=str(getattr(origin, "public_task_id", "") or ""),
+                stage=str(getattr(origin, "current_stage", "") or ""),
                 reasons=[_msg],
                 recovery=(
                     "请求被 Daphne 中断导致 DB 连接关闭：阶段未写入；"
@@ -1918,7 +1937,8 @@ def advance_task_stage(
         # closed-db：可恢复，不建议立刻 unique halt（浏览器工具可能仍在跑）
         return {
             "advanced": False,
-            "current_stage": str(getattr(task, "current_stage", "") or ""),
+            "current_stage": str(getattr(origin, "current_stage", "") or ""),
+            "persisted": True,
             "reason": (
                 "orchestrator_advance_deferred"
                 if _closed_final

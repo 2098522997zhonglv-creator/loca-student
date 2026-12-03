@@ -73,13 +73,27 @@ def _request(method: str, endpoint: str, data: dict = None, params: dict = None)
         resp.raise_for_status()
         return resp.json()
     except requests.exceptions.HTTPError as e:
+        resp = getattr(e, "response", None)
+        message = str(e)
         try:
-            error_data = e.response.json()
-            return {"status": "error", "message": error_data.get("message", str(e))}
+            error_data = resp.json() if resp is not None else {}
+            if isinstance(error_data, dict):
+                message = str(
+                    error_data.get("message")
+                    or error_data.get("detail")
+                    or message
+                )
         except Exception:
-            return {"status": "error", "message": str(e)}
+            pass
+        return {
+            "status": "error",
+            "http_status": getattr(resp, "status_code", None),
+            "url": url,
+            "params": params or {},
+            "message": message,
+        }
     except Exception as e:
-        return {"status": "error", "message": str(e)}
+        return {"status": "error", "url": url, "params": params or {}, "message": str(e)}
 
 
 def get_current_user():
@@ -423,6 +437,8 @@ def get_testcases(project_id: int, module_id: int = None, level: str = None, lim
     if level:
         params["level"] = level
     result = _request("GET", "testcases/", params=params)
+    if isinstance(result, dict) and str(result.get("status") or "").lower() == "error":
+        return result
     data = result.get("data", result)
     
     # 处理返回数据，只保留关键字段
@@ -1233,6 +1249,28 @@ def main():
     
     result = actions[action]()
     print(json.dumps(result, ensure_ascii=False, indent=2))
+    if business_result_failed(result):
+        sys.exit(1)
+
+
+def business_result_failed(result) -> bool:
+    """接口业务失败必须让进程以非 0 退出，避免退出码 0 盖住 400。"""
+    if not isinstance(result, dict):
+        return False
+    if result.get("success") is False:
+        return True
+    if result.get("error") not in (None, "", False):
+        return True
+    status = str(result.get("status") or "").lower()
+    if status in {"error", "failed", "rejected"}:
+        return True
+    code = result.get("http_status", result.get("code"))
+    try:
+        if code is not None and str(code).isdigit() and int(code) >= 400:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return False
 
 
 if __name__ == "__main__":

@@ -144,6 +144,26 @@ class AdvanceSavepointTests(TestCase):
         task.refresh_from_db()
         self.assertEqual(task.current_stage, "fetch_conditions")
 
+    def test_rolled_back_stage_is_reloaded_onto_the_caller(self):
+        from django.db import OperationalError
+
+        from orchestrator_integration.agent_runtime import advance_task_stage
+
+        task = self._task()
+
+        def _mutate_then_fail(bound, **kwargs):
+            bound.current_stage = "run_or_browser"
+            raise OperationalError("database is locked")
+
+        with patch(
+            "orchestrator_integration.task_orchestrator.node_runtime.advance_orchestrator_on_task",
+            side_effect=_mutate_then_fail,
+        ):
+            out = advance_task_stage(task, tool_results=['{"status":"succeeded"}'])
+        self.assertFalse(out.get("advanced"))
+        self.assertEqual(out.get("current_stage"), "fetch_conditions")
+        self.assertEqual(task.current_stage, "fetch_conditions")
+
     def test_any_https_not_enough_for_lookup_fetch(self):
         from orchestrator_integration.task_orchestrator.node_runtime import (
             orch_node_acceptance,
