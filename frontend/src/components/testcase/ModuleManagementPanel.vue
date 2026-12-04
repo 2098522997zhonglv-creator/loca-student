@@ -9,31 +9,44 @@
         <div class="module-panel-header">
           <a-input-search
             v-model="moduleSearchKeyword"
-            placeholder="请输入模块名称"
+            placeholder="搜索模块名称"
             allow-clear
             @search="onModuleSearch"
             @input="onModuleSearch"
           />
-          <div class="module-actions">
-            <a-dropdown @select="handleModuleAction" trigger="hover" position="bottom" :popup-max-width="false" class="module-dropdown">
-              <a-button type="outline" size="small" class="module-action-button">
-                模块操作
-              </a-button>
-              <template #content>
-                <a-doption value="addRoot" class="centered-dropdown-item">添加根模块</a-doption>
-                <a-doption value="addChild" :disabled="!selectedModuleKey" class="centered-dropdown-item">添加子模块</a-doption>
-                <a-doption value="edit" :disabled="!selectedModuleKey" class="centered-dropdown-item">编辑模块</a-doption>
-                <a-doption value="delete" :disabled="!selectedModuleKey" class="centered-dropdown-item">删除模块</a-doption>
-              </template>
-            </a-dropdown>
-          </div>
+          <a-dropdown @select="handleModuleAction" trigger="hover" position="bottom" :popup-max-width="false" class="module-dropdown">
+            <a-button type="outline" size="small" class="module-action-button">模块操作</a-button>
+            <template #content>
+              <a-doption value="addRoot" class="centered-dropdown-item">添加根模块</a-doption>
+              <a-doption value="addChild" :disabled="!selectedModuleKey" class="centered-dropdown-item">添加子模块</a-doption>
+              <a-doption value="edit" :disabled="!selectedModuleKey" class="centered-dropdown-item">编辑模块</a-doption>
+              <a-doption value="delete" :disabled="!selectedModuleKey" class="centered-dropdown-item">删除模块</a-doption>
+            </template>
+          </a-dropdown>
         </div>
-        <div class="tree-container">
+        <div class="tree-tools" aria-label="模块列表显示设置">
+          <span class="tree-tools-label">列表</span>
+          <a-button-group size="mini">
+            <a-tooltip content="缩小列表">
+              <a-button :disabled="treeScale <= 0" aria-label="缩小列表" @click="changeTreeScale(-1)">A−</a-button>
+            </a-tooltip>
+            <a-tooltip content="恢复默认大小">
+              <a-button :disabled="treeScale === 1" aria-label="恢复默认大小" @click="treeScale = 1">A</a-button>
+            </a-tooltip>
+            <a-tooltip content="放大列表">
+              <a-button :disabled="treeScale >= 2" aria-label="放大列表" @click="changeTreeScale(1)">A+</a-button>
+            </a-tooltip>
+          </a-button-group>
+          <span class="tree-tools-spacer" />
+          <a-button size="mini" type="text" :disabled="!hasExpandableModules" @click="expandAllModules">全部展开</a-button>
+          <a-button size="mini" type="text" :disabled="expandedKeys.length === 0" @click="collapseAllModules">全部收起</a-button>
+        </div>
+        <div class="tree-container" :class="`tree-scale-${treeScale}`">
           <div v-if="moduleLoading" class="module-loading-container">
             <a-spin />
           </div>
           <a-tree
-            v-else-if="moduleTreeData.length > 0"
+            v-else-if="filteredModuleTreeData.length > 0"
             :data="filteredModuleTreeData"
             :field-names="{ key: 'id', title: 'name' }"
             show-line
@@ -50,7 +63,7 @@
               <span class="module-count"> ({{ nodeData.testcase_count || nodeData.test_case_count || 0 }})</span>
             </template>
           </a-tree>
-          <a-empty v-else description="暂无模块数据" />
+          <a-empty v-else :description="moduleSearchKeyword.trim() ? '没有找到匹配的模块' : '暂无模块数据'" />
         </div>
       </div>
       <!-- 模块管理模态框 -->
@@ -102,6 +115,9 @@ const testCaseModules = ref<TestCaseModule[]>([]);
 const selectedModuleKey = ref<number | null>(null);
 const selectedModuleKeys = ref<(number|string)[]>([]); // For a-tree v-model:selected-keys
 const expandedKeys = ref<(string | number)[]>([]); // 树节点展开状态 - 默认收起
+const treeScale = ref(1); // 0 紧凑，1 默认，2 放大
+const expandedKeysBeforeSearch = ref<(string | number)[] | null>(null);
+const hasExpandableModules = computed(() => moduleTreeData.value.some(node => (node.children as TreeNodeData[] | undefined)?.length));
 
 // 模块编辑模态框相关
 const moduleModalVisible = ref(false);
@@ -203,10 +219,40 @@ const filteredModuleTreeData = computed(() => {
   return filterTree(moduleTreeData.value);
 });
 
+const collectModuleKeys = (nodes: TreeNodeData[], includeLeaves = false): (string | number)[] => {
+  const keys: (string | number)[] = [];
+  for (const node of nodes) {
+    const children = (node.children || []) as TreeNodeData[];
+    if (includeLeaves || children.length > 0) keys.push(node.key as string | number);
+    keys.push(...collectModuleKeys(children, includeLeaves));
+  }
+  return keys;
+};
+
+const changeTreeScale = (delta: number) => {
+  treeScale.value = Math.min(2, Math.max(0, treeScale.value + delta));
+};
+
+const expandAllModules = () => {
+  expandedKeys.value = collectModuleKeys(moduleTreeData.value);
+};
+
+const collapseAllModules = () => {
+  expandedKeys.value = [];
+};
+
 
 // 模块搜索
 const onModuleSearch = () => {
-  // 前端过滤，如果需要API搜索，则调用 fetchTestCaseModules
+  const keyword = moduleSearchKeyword.value.trim();
+  if (keyword) {
+    if (expandedKeysBeforeSearch.value === null) expandedKeysBeforeSearch.value = [...expandedKeys.value];
+    // 搜索时展开匹配路径，保证命中的子模块可见。
+    expandedKeys.value = collectModuleKeys(filteredModuleTreeData.value);
+  } else if (expandedKeysBeforeSearch.value !== null) {
+    expandedKeys.value = expandedKeysBeforeSearch.value;
+    expandedKeysBeforeSearch.value = null;
+  }
 };
 
 // 模块树节点选择
@@ -391,11 +437,15 @@ watch(currentProjectId, (newProjectId) => {
     selectedModuleKey.value = null;
     selectedModuleKeys.value = [];
     moduleSearchKeyword.value = '';
+    expandedKeys.value = [];
+    expandedKeysBeforeSearch.value = null;
     fetchTestCaseModules();
   } else {
     testCaseModules.value = [];
     selectedModuleKey.value = null;
     selectedModuleKeys.value = [];
+    expandedKeys.value = [];
+    expandedKeysBeforeSearch.value = null;
   }
 });
 
@@ -462,6 +512,26 @@ defineExpose({
   height: 100%;
 }
 
+.tree-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 38px;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--color-border-2);
+  flex-shrink: 0;
+}
+
+.tree-tools-label {
+  color: var(--theme-text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.tree-tools-spacer {
+  flex: 1;
+}
+
 .tree-container {
   flex-grow: 1;
   min-height: 0;
@@ -469,6 +539,34 @@ defineExpose({
   padding: 16px;
   -ms-overflow-style: none;  /* IE and Edge */
   scrollbar-width: none;  /* Firefox */
+}
+
+.tree-container.tree-scale-0 {
+  font-size: 12px;
+  padding: 10px 12px;
+}
+
+.tree-container.tree-scale-1 {
+  font-size: 14px;
+}
+
+.tree-container.tree-scale-2 {
+  font-size: 16px;
+  padding: 20px 16px;
+}
+
+.tree-container :deep(.arco-tree-node-title) {
+  font-size: inherit;
+}
+
+.tree-container.tree-scale-0 :deep(.arco-tree-node-title) {
+  min-height: 26px;
+  line-height: 26px;
+}
+
+.tree-container.tree-scale-2 :deep(.arco-tree-node-title) {
+  min-height: 38px;
+  line-height: 38px;
 }
 
 .tree-container::-webkit-scrollbar {
@@ -504,6 +602,24 @@ defineExpose({
   flex-shrink: 0;
   padding: 14px 16px;
   border-bottom: 1px solid var(--color-border-2);
+}
+
+@media (max-width: 420px) {
+  .module-panel-header {
+    flex-wrap: wrap;
+  }
+
+  .module-panel-header :deep(.arco-input-wrapper) {
+    flex-basis: 100%;
+  }
+
+  .module-panel-header .module-dropdown {
+    margin-left: auto;
+  }
+
+  .tree-tools {
+    flex-wrap: wrap;
+  }
 }
 
 .module-panel-header :deep(.arco-input-wrapper) {
