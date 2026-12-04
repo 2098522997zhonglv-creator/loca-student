@@ -27,6 +27,11 @@ _REQUIRED_ENV = (
     "CALLIE_PRODUCT_URL",
 )
 
+TEST_IMAGE_PATH = Path(
+    os.environ.get("TEST_IMAGE_PATH")
+    or Path(__file__).resolve().parent / "fixtures" / "sample.png"
+).expanduser().resolve()
+
 
 def missing_callie_env() -> list:
     """RC18：显式列出缺失的联验环境变量（跳过项可复核）。"""
@@ -48,11 +53,14 @@ def _skip_reason() -> str:
 
 
 def _sample_image() -> Path:
+    # Backward-compatible override, then the shared TEST_IMAGE_PATH fixture.
     configured = os.environ.get("CALLIE_UPLOAD_FILE")
-    if configured and Path(configured).is_file():
-        return Path(configured)
-    fixture = Path(__file__).resolve().parent / "fixtures" / "sample.png"
-    return fixture
+    image = Path(configured).expanduser().resolve() if configured else TEST_IMAGE_PATH
+    if not image.is_file():
+        raise FileNotFoundError(f"Callie upload test image not found: {image}")
+    if image.stat().st_size < 256:
+        raise ValueError(f"Callie upload test image is unexpectedly small: {image}")
+    return image
 
 
 @unittest.skipUnless(_env_ready(), _skip_reason())

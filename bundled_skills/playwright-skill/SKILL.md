@@ -5,6 +5,13 @@ description: 浏览器自动化执行工具。用于执行 Web 页面测试、�
 
 # Playwright 浏览器自动化
 
+## Callie 商品中心回归常用路径
+
+- 测试环境后台商品列表固定路由：`/public/admin/index.html#/goods-list`。域名必须来自本次任务的测试分支配置，不得自行拼生产域名或猜其他语言站点域名。
+- 商品中心 SSO 登录可使用 `require('./lib/helpers').loginAdminViaUC(page, {username, password}, {adminUrl})`。它会明确选择“账号登录”，避免通用“登录”按钮误触发钉钉扫码；登录成功必须验证测试后台 `#/goods-list` 页面可访问。
+- 常规品多语言展示验证：从商品列表打开目标行“预览”，在预览页顶部打开语言选择器，使用实际下拉选项切换，比较切换前后语言标识和商品文案。不要把“多语言翻译”维护入口当作展示验收，也不要猜 `callie-de-*` / `callie-fr-*` 域名。
+- 上传测试素材默认使用 `require('./lib/helpers').getTestImagePath()`，返回仓库内 `backend/orchestrator_integration/callie_e2e/fixtures/sample.png` 的绝对路径；`TEST_IMAGE_PATH` 环境变量可覆盖。先确认文件存在，再上传并核验页面预览/成功状态。
+
 ## 连续执行与耗时
 
 对已给定 URL、颜色、文本和数量的购物车测试，先以 `knowledge_search` 查询必要规则并判断适用性，再调用内置表单操作：

@@ -1099,13 +1099,22 @@ def _finalize_skill_result(
     duration_ms: float = 0.0,
     structured: bool = True,
 ) -> str:
-    _span_t = time.perf_counter()
+    _started_at = time.perf_counter()
+    _span_t = _started_at
     _spans: dict[str, int] = {}
 
     def _span(name: str) -> None:
         nonlocal _span_t
         now = time.perf_counter()
-        _spans[name] = int((now - _span_t) * 1000)
+        span_ms = int((now - _span_t) * 1000)
+        _spans[name] = span_ms
+        logger.info(
+            "[execute_skill_script] SKILL_FINALIZE_DETAIL span=%s span_ms=%d total_ms=%d skill=%s",
+            name,
+            span_ms,
+            int((now - _started_at) * 1000),
+            skill_name,
+        )
         _span_t = now
 
     def _log_spans(where: str) -> None:
@@ -1289,6 +1298,7 @@ def _finalize_skill_result(
                         )
 
                         task = AgentTask.objects.filter(pk=ctx.runtime_task_id).first()
+                        _span("ledger_task_load")
                         if task is not None:
                             step_summary = tr.summary or (
                                 compact[:500]
@@ -1442,6 +1452,7 @@ def _finalize_skill_result(
                             if facts != dict(task.facts or {}) or note:
                                 task.facts = facts
                                 task.save(update_fields=["facts", "updated_at"])
+                            _span("ledger_execution_facts")
                             if note:
                                 tr.data = dict(tr.data or {})
                                 tr.data["execution_note"] = note
@@ -1502,6 +1513,7 @@ def _finalize_skill_result(
                                     "_orch_advance_failed",
                                     str(orch_adv_err)[:400],
                                 )
+                            _span("ledger_orchestrator_advance")
                             # 冲突 / 详情上限：保留已推进检查点，登记唯一阻塞
                             _block_payload = None
                             if (
@@ -1574,6 +1586,7 @@ def _finalize_skill_result(
                                     apply_loop_block(task, _block_payload)
                                 except Exception:
                                     pass
+                            _span("ledger_block_persist")
                     except Exception as step_err:
                         logger.debug("record_step_result 失败: %s", step_err)
                 # 执行循环护栏：同类失败封顶 / 无进展 / fetch_conditions 滞留

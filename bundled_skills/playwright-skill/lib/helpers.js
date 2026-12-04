@@ -2,6 +2,20 @@
 // Playwright 自动化可复用工具函数
 
 const { chromium, firefox, webkit } = require('playwright');
+const path = require('path');
+const fs = require('fs');
+
+const TEST_IMAGE_PATH = path.resolve(
+  process.env.TEST_IMAGE_PATH ||
+  path.join(__dirname, '../../../backend/orchestrator_integration/callie_e2e/fixtures/sample.png')
+);
+
+function getTestImagePath() {
+  if (!fs.existsSync(TEST_IMAGE_PATH) || !fs.statSync(TEST_IMAGE_PATH).isFile()) {
+    throw new Error(`Test upload image does not exist: ${TEST_IMAGE_PATH}`);
+  }
+  return TEST_IMAGE_PATH;
+}
 
 /**
  * 从环境变量解析额外 HTTP 请求头。
@@ -618,10 +632,17 @@ async function loginAdminViaUC(page, adminUrl, username, password) {
       try { body = String(await response.text() || '').slice(0, 400); } catch (err) { body = ''; }
     }
   }
+  const target = new URL(String(adminUrl || page.url()));
+  target.hash = '#/goods-list';
+  await page.goto(target.toString(), { waitUntil: 'domcontentloaded', timeout: 20000 });
+  await page.waitForFunction(() => location.hash.includes('/goods-list'), null, { timeout: 15000 });
   const url = page.url();
+  const bodyText = await page.locator('body').innerText().catch(() => '');
+  const stillOnLogin = /\/login/i.test(url) || /前往.*用户中心.*授权登录/.test(bodyText);
   return {
     url,
-    still_on_login: /\/login/i.test(url),
+    authenticated: !stillOnLogin,
+    still_on_login: stillOnLogin,
     http_status: httpStatus,
     login_body: body,
   };
@@ -717,4 +738,6 @@ module.exports = {
   loginAdminViaUC,
   installRedirectChainCompat,
   redirectChain,
+  TEST_IMAGE_PATH,
+  getTestImagePath,
 };

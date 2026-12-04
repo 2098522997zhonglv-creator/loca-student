@@ -34,6 +34,9 @@ from requirements.context_limits import (
 
 logger = logging.getLogger(__name__)
 
+# Bound context compaction output without limiting normal agent responses.
+SUMMARIZATION_MAX_TOKENS = 1500
+
 
 _CONTENT_AUDIT_ERROR_CODES = {"CHAT_HANDLER_INPUT_AUDIT_FAIL"}
 _CONTENT_AUDIT_FRIENDLY_MSG = (
@@ -793,6 +796,12 @@ def get_summarization_middleware(
     if model is None:
         return None
 
+    summary_model = (
+        model.bind(max_tokens=SUMMARIZATION_MAX_TOKENS)
+        if callable(getattr(model, "bind", None))
+        else model
+    )
+
     # 计算系统提示词 + 工具定义的真实 token 开销
     overhead = _calculate_overhead_tokens(model_name, tools, system_prompt)
     logger.info(
@@ -812,13 +821,14 @@ def get_summarization_middleware(
     trim_limit = max(effective_trigger // 2, 8000)
 
     logger.info(
-        "SummarizationMiddleware config: trigger=%d (raw=%d - overhead=%d), trim_limit=%d",
+        "SummarizationMiddleware config: trigger=%d (raw=%d - overhead=%d), trim_limit=%d, max_output_tokens=%d",
         effective_trigger, trigger_tokens, overhead, trim_limit,
+        SUMMARIZATION_MAX_TOKENS,
     )
 
     # 使用任务感知摘要：失败占位不替换历史；摘要进 SystemMessage 而非用户气泡
     return TaskAwareSummarizationMiddleware(
-        model=model,
+        model=summary_model,
         trigger=("tokens", effective_trigger),
         keep=("messages", keep_messages),
         token_counter=_create_token_counter(model_name),
