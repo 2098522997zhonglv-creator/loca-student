@@ -9,18 +9,18 @@
   font-weight: 400;
 
   color-scheme: light;
-  --theme-bg: #eef4f2;
-  --theme-page-bg: #e8f0ed;
+  --theme-bg: #f4f6f6;
+  --theme-page-bg: #f4f6f6;
   --theme-surface: #ffffff;
-  --theme-surface-soft: #f3f8f6;
-  --theme-page-text: #12201d;
-  --theme-text: #12201d;
-  --theme-text-secondary: #4a635c;
-  --theme-text-tertiary: #6f857e;
-  --theme-border: #d5e3de;
+  --theme-surface-soft: #f7f9f8;
+  --theme-page-text: #182622;
+  --theme-text: #182622;
+  --theme-text-secondary: #566560;
+  --theme-text-tertiary: #7b8984;
+  --theme-border: #e1e7e4;
   --theme-card-bg: #ffffff;
-  --theme-card-border: rgba(15, 61, 56, 0.08);
-  --theme-card-shadow: 0 18px 40px rgba(15, 61, 56, 0.08);
+  --theme-card-border: #e5eae8;
+  --theme-card-shadow: 0 1px 3px rgba(17, 38, 32, 0.04);
   --theme-input-bg: #ffffff;
   --theme-input-border: rgba(15, 61, 56, 0.14);
   --theme-input-hover: rgba(15, 118, 110, 0.08);
@@ -33,18 +33,18 @@
   --theme-empty-text: #6f857e;
   --theme-disabled-bg: rgba(15, 61, 56, 0.06);
   --theme-disabled-text: #8aa098;
-  --theme-shadow: 0 12px 28px rgba(15, 61, 56, 0.12);
+  --theme-shadow: 0 2px 8px rgba(17, 38, 32, 0.06);
   --theme-toggle-bg: #ffffff;
   --theme-toggle-hover: #f3f8f6;
   --theme-accent: #0f766e;
   --theme-accent-hover: #0d9488;
   --theme-accent-active: #0b5f59;
   --theme-accent-rgb: 15, 118, 110;
-  --kc-ink: #0b1f1a;
-  --kc-forest: #0f3d38;
+  --kc-ink: #182622;
+  --kc-forest: #0f625c;
   --kc-mint: #7ee0c8;
-  --kc-paper: #eef4f2;
-  --kc-display: "Fraunces", "Songti SC", "Noto Serif SC", serif;
+  --kc-paper: #f4f6f6;
+  --kc-display: "Sora", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   --kc-sans: "Sora", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
 
   font-synthesis: none;
@@ -99,6 +99,9 @@
   --theme-accent-hover: #60a5fa;
   --theme-accent-active: #1d4ed8;
   --theme-accent-rgb: 59, 130, 246;
+  --kc-ink: #e2e8f0;
+  --kc-forest: #93c5fd;
+  --kc-paper: #111827;
 }
 
 :root[data-theme='black'] body[arco-theme='dark'] {

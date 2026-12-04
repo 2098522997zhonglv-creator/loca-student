@@ -1,5 +1,5 @@
 <template>
-  <a-layout class="shell" :class="{ 'is-chat': isChatPage }">
+  <a-layout class="shell" :class="{ 'is-chat': isChatPage, 'is-sider-collapsed': isSiderCollapsed }">
     <a-layout-header class="header">
       <div class="header-left">
         <div
@@ -254,6 +254,18 @@ async function logout() {
   padding: 0 12px;
   border-right: 1px solid rgba(15, 61, 56, 0.07);
   box-sizing: border-box;
+  transition: width 0.2s ease, flex-basis 0.2s ease;
+}
+
+.shell.is-sider-collapsed .header-left {
+  width: 64px;
+  flex-basis: 64px;
+  justify-content: center;
+  padding: 0 8px;
+}
+
+.shell.is-sider-collapsed .brand-copy {
+  display: none;
 }
 
 .brand-block {
