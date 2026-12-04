@@ -16,6 +16,12 @@
 
     <!-- 有权限时显示正常内容 -->
     <div v-else>
+      <div class="page-heading">
+        <div>
+          <h1>{{ isEnglish ? 'Projects' : '项目管理' }}</h1>
+          <p>{{ isEnglish ? 'Manage projects, members and access details.' : '集中管理项目、成员和项目访问信息。' }}</p>
+        </div>
+      </div>
       <div class="page-header">
         <div class="search-box">
           <a-input-search

@@ -1,5 +1,11 @@
 <template>
   <div class="user-management">
+    <div class="page-heading">
+      <div>
+        <h1>{{ isEnglish ? 'Users' : '用户管理' }}</h1>
+        <p>{{ isEnglish ? 'Manage accounts, access and user status.' : '管理系统账号、访问权限和启用状态。' }}</p>
+      </div>
+    </div>
     <div class="page-header">
       <div class="search-box">
         <a-input-search

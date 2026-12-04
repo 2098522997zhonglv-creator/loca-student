@@ -1,5 +1,11 @@
 <template>
   <div class="permission-management">
+    <div class="page-heading">
+      <div>
+        <h1>{{ isEnglish ? 'Permissions' : '权限管理' }}</h1>
+        <p>{{ isEnglish ? 'Select a user or organization to review assigned permissions.' : '选择用户或组织，查看并调整其权限配置。' }}</p>
+      </div>
+    </div>
     <div class="permission-content">
       <!-- 左侧实体选择面板 -->
       <div class="entity-panel">
@@ -308,16 +314,17 @@ onMounted(() => {
 
 <style scoped>
 .permission-management {
-  background: var(--theme-card-bg);
+  background: transparent;
   color: var(--theme-page-text);
-  border: 1px solid var(--theme-card-border);
-  border-radius: 8px;
-  padding: 20px;
-  box-shadow: var(--theme-card-shadow);
-  height: calc(100vh - 87px);
+  border: 0;
+  border-radius: 0;
+  padding: 16px;
+  box-shadow: none;
+  height: 100%;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
+  min-height: 0;
 }
 
 .permission-content {
@@ -326,6 +333,8 @@ onMounted(() => {
   gap: 20px;
   min-height: 0;
 }
+
+.permission-management > .page-heading { flex: 0 0 auto; }
 
 /* 左侧实体面板 */
 .entity-panel {

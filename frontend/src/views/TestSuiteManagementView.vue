@@ -9,6 +9,12 @@
     </div>
 
     <div v-else>
+      <div class="page-heading">
+        <div>
+          <h1>{{ isEnglish ? 'Test suites' : '测试套件' }}</h1>
+          <p>{{ isEnglish ? 'Group test cases into reusable execution sets.' : '将测试用例组合成可重复执行的测试集合。' }}</p>
+        </div>
+      </div>
       <!-- 搜索和筛选区域 -->
       <div class="filter-section">
         <div class="filter-row">

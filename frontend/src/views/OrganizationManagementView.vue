@@ -1,5 +1,11 @@
 <template>
   <div class="organization-management">
+    <div class="page-heading">
+      <div>
+        <h1>{{ isEnglish ? 'Organizations' : '组织管理' }}</h1>
+        <p>{{ isEnglish ? 'Manage organizations, members and shared permissions.' : '管理组织、组织成员及共享权限。' }}</p>
+      </div>
+    </div>
     <div class="page-header">
       <div class="search-box">
         <a-input-search

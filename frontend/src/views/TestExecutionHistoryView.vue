@@ -9,6 +9,12 @@
     </div>
 
     <div v-else>
+      <div class="page-heading">
+        <div>
+          <h1>{{ isEnglish ? 'Execution history' : '执行历史' }}</h1>
+          <p>{{ isEnglish ? 'Review execution status, outcomes and reports.' : '查看执行状态、结果和测试报告。' }}</p>
+        </div>
+      </div>
       <!-- 搜索和筛选区域 -->
       <div class="filter-section">
         <div class="filter-row">

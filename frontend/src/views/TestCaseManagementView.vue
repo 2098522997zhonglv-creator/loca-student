@@ -1,5 +1,11 @@
 <template>
   <div class="testcase-management-container">
+    <div class="page-heading testcase-page-heading">
+      <div>
+        <h1>{{ isEnglish ? 'Test cases' : '用例管理' }}</h1>
+        <p>{{ isEnglish ? 'Browse, organize and run project test cases.' : '在一个工作区中整理模块、筛选用例并执行测试。' }}</p>
+      </div>
+    </div>
     <!-- 始终显示模块管理面板 -->
     <div class="list-view-layout">
       <ModuleManagementPanel
@@ -1477,6 +1483,7 @@ onActivated(() => {
 <style scoped>
 .testcase-management-container {
   display: flex;
+  flex-direction: column;
   height: 100%;
   background-color: var(--color-bg-1);
   overflow: hidden;
@@ -1484,10 +1491,18 @@ onActivated(() => {
 
 .list-view-layout {
   display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
   width: 100%;
   height: 100%;
   gap: 10px;
   overflow: hidden;
+}
+
+.testcase-page-heading {
+  flex: 0 0 auto;
+  padding: 0 2px;
+  margin-bottom: 10px;
 }
 
 @media (max-width: 768px) {

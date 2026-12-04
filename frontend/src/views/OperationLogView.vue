@@ -14,6 +14,12 @@
 
     <!-- 主体内容 -->
     <template v-else>
+      <div class="page-heading">
+        <div>
+          <h1>{{ tl('操作日志') }}</h1>
+          <p>{{ tl('按用户、模块、请求状态和时间范围查询审计记录。') }}</p>
+        </div>
+      </div>
       <div class="page-header">
         <div class="filter-box">
           <a-space wrap :size="10">
