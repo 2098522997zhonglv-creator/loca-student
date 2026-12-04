@@ -1485,8 +1485,10 @@ onActivated(() => {
   display: flex;
   flex-direction: column;
   height: 100%;
-  background-color: var(--color-bg-1);
+  padding: 14px 16px 16px;
+  background-color: transparent;
   overflow: hidden;
+  box-sizing: border-box;
 }
 
 .list-view-layout {
@@ -1495,35 +1497,67 @@ onActivated(() => {
   min-height: 0;
   width: 100%;
   height: 100%;
-  gap: 10px;
+  gap: 12px;
   overflow: hidden;
 }
 
 .testcase-page-heading {
   flex: 0 0 auto;
-  padding: 0 2px;
-  margin-bottom: 10px;
+  position: relative;
+  padding: 2px 0 12px 13px;
+  margin: 0 0 12px;
+  border-bottom: 1px solid var(--theme-card-border);
+}
+
+.testcase-page-heading::before {
+  position: absolute;
+  top: 4px;
+  bottom: 14px;
+  left: 0;
+  width: 3px;
+  border-radius: 3px;
+  background: var(--theme-accent);
+  content: '';
+}
+
+.testcase-page-heading h1 {
+  font-size: 23px;
+  line-height: 1.25;
+}
+
+.testcase-page-heading p {
+  margin-top: 3px;
+  font-size: 12px;
 }
 
 @media (max-width: 768px) {
+  .testcase-management-container { padding: 10px; }
+  .testcase-page-heading { padding-bottom: 9px; margin-bottom: 9px; }
   .list-view-layout {
     flex-direction: column;
+    gap: 8px;
+  }
+  .right-content-area {
+    flex: 1 1 auto;
+    min-height: 240px;
   }
 }
 
 /* 右侧内容区域样式 */
 .right-content-area {
   flex: 1;
+  min-width: 0;
+  min-height: 0;
   height: 100%;
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  background-color: var(--theme-card-bg);
+  background-color: transparent;
   color: var(--theme-page-text);
-  border: 1px solid var(--theme-card-border);
-  border-radius: 8px;
-  box-shadow: var(--theme-card-shadow);
-  padding: 20px; /* 添加内边距，与其他卡片保持一致 */
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 0;
 }
 
 /* 确保右侧内容区域中的所有组件都能正确显示 */

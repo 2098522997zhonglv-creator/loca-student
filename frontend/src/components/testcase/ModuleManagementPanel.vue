@@ -478,9 +478,9 @@ defineExpose({
 
 <style scoped>
 .module-panel-wrapper {
-  width: clamp(260px, 22vw, 320px);
-  min-width: 250px;
-  max-width: 320px;
+  width: clamp(248px, 20vw, 292px);
+  min-width: 228px;
+  max-width: 292px;
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -559,14 +559,15 @@ defineExpose({
   background-color: var(--theme-card-bg);
   color: var(--theme-page-text);
   border: 1px solid var(--theme-card-border);
-  border-radius: 8px;
-  box-shadow: var(--theme-card-shadow);
+  border-radius: 14px;
+  box-shadow: 0 4px 16px rgba(22, 58, 48, 0.045);
   overflow: hidden; /* 防止内容溢出容器 */
 }
 
 :deep(.module-panel .arco-card-header) {
-  border-bottom: 1px solid var(--color-border-2);
-  padding: 12px 16px;
+  border-bottom: 1px solid var(--theme-card-border);
+  padding: 13px 16px;
+  background: var(--theme-surface-soft, #f5f8f7);
   flex-shrink: 0;
 }
 
@@ -579,6 +580,12 @@ defineExpose({
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.module-panel-title > span {
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
 }
 
 .module-panel-title :deep(.arco-btn) {
@@ -603,9 +610,9 @@ defineExpose({
   display: flex;
   align-items: center;
   gap: 4px;
-  min-height: 38px;
-  padding: 4px 12px;
-  border-bottom: 1px solid var(--color-border-2);
+  min-height: 42px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--theme-card-border);
   flex-shrink: 0;
 }
 
@@ -623,7 +630,7 @@ defineExpose({
   flex-grow: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 16px;
+  padding: 10px;
   -ms-overflow-style: none;  /* IE and Edge */
   scrollbar-width: none;  /* Firefox */
 }
@@ -644,6 +651,25 @@ defineExpose({
 
 .tree-container :deep(.arco-tree-node-title) {
   font-size: inherit;
+}
+
+.tree-container :deep(.arco-tree-node-title) {
+  border-radius: 7px;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.tree-container :deep(.arco-tree-node-title:hover) {
+  background: rgba(var(--theme-accent-rgb), 0.07);
+}
+
+.tree-container :deep(.arco-tree-node-selected .arco-tree-node-title),
+.tree-container :deep(.arco-tree-node-selected .arco-tree-node-title-text) {
+  color: var(--theme-accent);
+  font-weight: 650;
+}
+
+.tree-container :deep(.arco-tree-node-selected .arco-tree-node-title) {
+  background: rgba(var(--theme-accent-rgb), 0.1);
 }
 
 .tree-container.tree-scale-0 :deep(.arco-tree-node-title) {
@@ -687,8 +713,9 @@ defineExpose({
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
-  padding: 14px 16px;
-  border-bottom: 1px solid var(--color-border-2);
+  padding: 12px;
+  border-bottom: 1px solid var(--theme-card-border);
+  background: var(--theme-card-bg);
 }
 
 @media (max-width: 420px) {
@@ -712,8 +739,8 @@ defineExpose({
 .module-panel-header :deep(.arco-input-wrapper) {
   flex: 1 1 auto;
   min-width: 0;
-  min-height: 38px;
-  border-radius: 10px;
+  min-height: 36px;
+  border-radius: 9px;
 }
 
 .module-actions {
@@ -730,7 +757,7 @@ defineExpose({
 }
 
 .module-action-button {
-  min-width: 96px;
+  min-width: 86px;
   background-color: var(--theme-toggle-bg);
   border-color: var(--theme-input-border);
   color: var(--theme-text);

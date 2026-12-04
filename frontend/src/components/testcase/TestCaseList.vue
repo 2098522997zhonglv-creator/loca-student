@@ -48,30 +48,30 @@
             {{ option.label }}
           </a-option>
         </a-select>
-        <a-button type="outline" class="io-btn" @click="handleExport">
-          <template #icon>
-            <icon-download />
-          </template>
-          <span class="io-btn-text">{{ pageText.export }}</span>
-        </a-button>
-        <a-button type="outline" class="io-btn" @click="handleImport">
-          <template #icon>
-            <icon-upload />
-          </template>
-          <span class="io-btn-text">{{ pageText.import }}</span>
-        </a-button>
-        <a-button
-          v-if="selectedTestCaseIds.length > 0"
-          type="primary"
-          status="danger"
-          @click="handleBatchDelete"
-        >
-          {{ pageText.batchDeleteButton(selectedTestCaseIds.length) }}
-        </a-button>
       </div>
-      <div class="action-buttons">
-        <a-button type="primary" @click="handleGenerateTestCases">{{ pageText.generateCases }}</a-button>
-        <a-button type="primary" @click="handleAddTestCase">{{ pageText.addCase }}</a-button>
+      <div class="toolbar-actions">
+        <div class="utility-actions">
+          <a-button type="outline" class="io-btn" @click="handleExport">
+            <template #icon><icon-download /></template>
+            <span class="io-btn-text">{{ pageText.export }}</span>
+          </a-button>
+          <a-button type="outline" class="io-btn" @click="handleImport">
+            <template #icon><icon-upload /></template>
+            <span class="io-btn-text">{{ pageText.import }}</span>
+          </a-button>
+          <a-button
+            v-if="selectedTestCaseIds.length > 0"
+            type="primary"
+            status="danger"
+            @click="handleBatchDelete"
+          >
+            {{ pageText.batchDeleteButton(selectedTestCaseIds.length) }}
+          </a-button>
+        </div>
+        <div class="action-buttons">
+          <a-button type="primary" @click="handleGenerateTestCases">{{ pageText.generateCases }}</a-button>
+          <a-button type="primary" @click="handleAddTestCase">{{ pageText.addCase }}</a-button>
+        </div>
       </div>
     </div>
 
@@ -884,12 +884,12 @@ defineExpose({
 <style scoped>
 .testcase-content {
   flex: 1;
-  background-color: var(--theme-card-bg);
+  background-color: transparent;
   color: var(--theme-page-text);
-  border: 1px solid var(--theme-card-border);
-  border-radius: 8px;
-  padding: 16px;
-  box-shadow: var(--theme-card-shadow);
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  box-shadow: none;
   height: 100%;
   box-sizing: border-box;
   display: flex;
@@ -901,11 +901,16 @@ defineExpose({
 .page-header {
   display: flex;
   justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 14px;
+  align-items: center;
+  margin-bottom: 12px;
+  padding: 12px 14px;
+  background: var(--theme-card-bg);
+  border: 1px solid var(--theme-card-border);
+  border-radius: 12px;
+  box-shadow: 0 4px 14px rgba(22, 58, 48, 0.04);
   flex-shrink: 0;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 12px;
 }
 
 .search-box {
@@ -914,7 +919,7 @@ defineExpose({
   align-items: center;
   gap: 8px;
   min-width: 0;
-  flex: 1;
+  flex: 1 1 520px;
   overflow: visible;
 }
 
@@ -930,14 +935,30 @@ defineExpose({
   flex-shrink: 0;
 }
 
+.toolbar-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.utility-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 8px;
+  border-right: 1px solid var(--theme-card-border);
+}
+
 .action-buttons > * {
   margin-right: 0 !important;
 }
 
 .search-input {
-  width: clamp(220px, 20vw, 320px);
+  width: clamp(220px, 21vw, 300px);
   min-width: 190px;
-  flex: 1 1 260px !important;
+  flex: 1 1 240px !important;
 }
 
 .level-filter {
@@ -966,12 +987,16 @@ defineExpose({
 @media (max-width: 1200px) {
   .page-header {
     align-items: stretch;
+    flex-direction: column;
   }
   .search-box {
     flex: 1 1 100%;
   }
+  .toolbar-actions {
+    justify-content: space-between;
+  }
+  .utility-actions { border-right: 0; padding-right: 0; }
   .action-buttons {
-    width: 100%;
     justify-content: flex-end;
   }
   .io-btn-text {
@@ -987,6 +1012,7 @@ defineExpose({
 }
 
 @media (max-width: 640px) {
+  .page-header { padding: 10px; }
   .search-box > * {
     flex: 1 1 calc(50% - 8px) !important;
     width: auto !important;
@@ -998,6 +1024,8 @@ defineExpose({
   .action-buttons > * {
     flex: 1 1 0;
   }
+  .toolbar-actions { align-items: stretch; flex-direction: column; }
+  .utility-actions { justify-content: flex-start; }
 }
 
 .no-project-selected {
@@ -1014,7 +1042,21 @@ defineExpose({
   min-height: 0;
   display: flex;
   flex-direction: column;
+  background: var(--theme-card-bg);
+  border: 1px solid var(--theme-card-border);
+  border-radius: 10px;
 }
+
+:deep(.test-case-table .arco-table-container) { border-radius: 10px 10px 0 0; }
+:deep(.test-case-table .arco-table-header) { background: var(--theme-surface-soft, #f5f8f7); }
+:deep(.test-case-table .arco-table-th) {
+  height: 44px;
+  color: var(--theme-text-secondary);
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+:deep(.test-case-table .arco-table-td) { height: 48px; }
 
 :deep(.test-case-table .arco-table) {
   width: 100%;
@@ -1070,11 +1112,13 @@ defineExpose({
   align-items: center;
   gap: 6px;
   position: sticky;
-  bottom: 16px;
+  bottom: 0;
   background-color: var(--theme-card-bg);
   z-index: 1;
-  padding: 8px 0;
-  box-shadow: 0 -2px 8px rgba(0, 0, 0, 0.04);
+  padding: 10px 14px;
+  border-top: 1px solid var(--theme-card-border);
+  border-radius: 0 0 10px 10px;
+  box-shadow: none;
 }
 
 :deep(.test-case-table .arco-table-cell-fixed-right) {
