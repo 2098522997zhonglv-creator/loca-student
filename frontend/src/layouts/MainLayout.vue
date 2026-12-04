@@ -66,7 +66,16 @@
     </a-layout-header>
 
     <a-layout class="body">
-      <a-layout-sider :width="siderWidth" class="sider">
+      <a-layout-sider :width="siderWidth" class="sider" :class="{ 'is-collapsed': isSiderCollapsed }">
+        <button
+          type="button"
+          class="sider-toggle"
+          :aria-label="isSiderCollapsed ? '展开主导航' : '收起主导航'"
+          :title="isSiderCollapsed ? '展开导航' : '收起导航'"
+          @click="toggleSider"
+        >
+          <span aria-hidden="true">{{ isSiderCollapsed ? '›' : '‹' }}</span>
+        </button>
         <div class="sider-scroll">
           <nav class="nav" aria-label="主导航">
             <section v-for="group in menuGroups" :key="group.title" class="nav-group">
@@ -77,10 +86,11 @@
                 type="button"
                 class="nav-item"
                 :class="{ active: active === item.path }"
+                :title="item.label"
                 @click="navigate(item.path)"
               >
                 <span class="nav-indicator" aria-hidden="true" />
-                <span class="nav-label">{{ item.label }}</span>
+                <span class="nav-label">{{ isSiderCollapsed ? compactMenuLabel(item.label) : item.label }}</span>
               </button>
             </section>
           </nav>
@@ -109,7 +119,8 @@ import { useAuthStore } from '@/store/authStore'
 import { useProjectStore } from '@/store/projectStore'
 import { brandLogoUrl } from '@/utils/assetUrl'
 
-const siderWidth = 200
+const isSiderCollapsed = ref(typeof window !== 'undefined' && window.localStorage.getItem('main-sider-collapsed') === 'true')
+const siderWidth = computed(() => isSiderCollapsed.value ? 64 : 200)
 
 const router = useRouter()
 const route = useRoute()
@@ -172,6 +183,15 @@ const menuGroups = [
 ]
 
 const active = computed(() => '/' + route.path.split('/')[1])
+
+function toggleSider() {
+  isSiderCollapsed.value = !isSiderCollapsed.value
+  window.localStorage.setItem('main-sider-collapsed', String(isSiderCollapsed.value))
+}
+
+function compactMenuLabel(label: string) {
+  return label.startsWith('LLM') ? 'LLM' : label.replace(/\s/g, '').slice(0, 2)
+}
 
 watch(
   () => projectStore.currentProject?.id,
@@ -402,6 +422,8 @@ async function logout() {
 }
 
 .sider {
+  position: relative;
+  transition: width 0.2s ease, min-width 0.2s ease, max-width 0.2s ease;
   background: rgba(255, 255, 255, 0.78);
   border-right: 1px solid rgba(15, 61, 56, 0.07);
   backdrop-filter: blur(10px);
@@ -409,6 +431,33 @@ async function logout() {
   max-height: 100%;
   overflow: hidden !important;
   align-self: stretch;
+}
+
+.sider-toggle {
+  position: absolute;
+  z-index: 2;
+  top: 8px;
+  right: 8px;
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border: 1px solid rgba(15, 61, 56, 0.1);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.9);
+  color: #4a635c;
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.sider-toggle:hover {
+  color: var(--kc-forest);
+  background: rgba(15, 118, 110, 0.08);
+}
+
+.sider.is-collapsed .sider-toggle {
+  right: 18px;
 }
 
 .sider :deep(.arco-layout-sider-children) {
@@ -423,6 +472,10 @@ async function logout() {
   overflow-x: hidden;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
+}
+
+.sider:not(.is-collapsed) .sider-scroll {
+  padding-top: 28px;
 }
 
 .nav {
@@ -496,6 +549,27 @@ async function logout() {
   opacity: 1;
   background: #0f766e;
   transform: scale(1.15);
+}
+
+.sider.is-collapsed .nav {
+  padding: 44px 5px 20px;
+  gap: 12px;
+}
+
+.sider.is-collapsed .nav-title,
+.sider.is-collapsed .nav-indicator {
+  display: none;
+}
+
+.sider.is-collapsed .nav-item {
+  justify-content: center;
+  padding: 9px 2px;
+}
+
+.sider.is-collapsed .nav-label {
+  width: 100%;
+  text-align: center;
+  font-size: 11px;
 }
 
 .nav-label {

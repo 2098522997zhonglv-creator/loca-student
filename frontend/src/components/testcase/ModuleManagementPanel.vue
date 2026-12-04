@@ -1,10 +1,29 @@
 <template>
-  <div class="module-panel-wrapper">
+  <div class="module-panel-wrapper" :class="{ 'is-collapsed': isPanelCollapsed }">
+    <button
+      v-if="isPanelCollapsed"
+      type="button"
+      class="module-panel-expand"
+      aria-label="展开模块侧栏"
+      title="展开模块侧栏"
+      @click="isPanelCollapsed = false"
+    >
+      <span aria-hidden="true">›</span>
+      <span class="module-panel-expand-label">模块</span>
+    </button>
     <a-card
+      v-else
       class="module-panel"
       :bordered="false"
-      title="模块管理"
     >
+      <template #title>
+        <div class="module-panel-title">
+          <span>模块管理</span>
+          <a-button type="text" size="mini" aria-label="收起模块侧栏" title="收起模块侧栏" @click="isPanelCollapsed = true">
+            <span aria-hidden="true">‹</span>
+          </a-button>
+        </div>
+      </template>
       <div class="module-panel-content">
         <div class="module-panel-header">
           <a-input-search
@@ -116,6 +135,7 @@ const selectedModuleKey = ref<number | null>(null);
 const selectedModuleKeys = ref<(number|string)[]>([]); // For a-tree v-model:selected-keys
 const expandedKeys = ref<(string | number)[]>([]); // 树节点展开状态 - 默认收起
 const treeScale = ref(1); // 0 紧凑，1 默认，2 放大
+const isPanelCollapsed = ref(false);
 const expandedKeysBeforeSearch = ref<(string | number)[] | null>(null);
 const hasExpandableModules = computed(() => moduleTreeData.value.some(node => (node.children as TreeNodeData[] | undefined)?.length));
 
@@ -467,11 +487,67 @@ defineExpose({
   flex-shrink: 0;
 }
 
+.module-panel-wrapper.is-collapsed {
+  width: 40px;
+  min-width: 40px;
+  max-width: 40px;
+}
+
+.module-panel-expand {
+  width: 100%;
+  height: 100%;
+  min-height: 120px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 4px;
+  border: 1px solid var(--theme-card-border);
+  border-radius: 8px;
+  background: var(--theme-card-bg);
+  color: var(--theme-text-secondary);
+  cursor: pointer;
+}
+
+.module-panel-expand:hover {
+  color: var(--theme-accent-hover);
+  background: var(--theme-toggle-hover);
+}
+
+.module-panel-expand > span:first-child {
+  font-size: 22px;
+  line-height: 1;
+}
+
+.module-panel-expand-label {
+  writing-mode: vertical-rl;
+  font-size: 12px;
+}
+
 @media (max-width: 768px) {
   .module-panel-wrapper {
     width: 100%;
     height: 200px;
     min-height: 150px;
+  }
+
+  .module-panel-wrapper.is-collapsed {
+    width: 100%;
+    min-width: 100%;
+    max-width: 100%;
+    height: 40px;
+    min-height: 40px;
+    max-height: 40px;
+  }
+
+  .module-panel-wrapper.is-collapsed .module-panel-expand {
+    flex-direction: row;
+    justify-content: center;
+    min-height: 0;
+  }
+
+  .module-panel-wrapper.is-collapsed .module-panel-expand-label {
+    writing-mode: horizontal-tb;
   }
 }
 
@@ -496,6 +572,17 @@ defineExpose({
 
 :deep(.module-panel .arco-card-header-title) {
   color: var(--theme-text);
+}
+
+.module-panel-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.module-panel-title :deep(.arco-btn) {
+  flex: 0 0 auto;
 }
 
 :deep(.module-panel .arco-card-body) {
