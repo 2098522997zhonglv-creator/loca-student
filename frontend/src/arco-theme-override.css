@@ -945,7 +945,6 @@ body:not([arco-theme='dark']) .content-frame .runtime-log-page .toolbar {
 }
 
 body:not([arco-theme='dark']) .content-frame .remote-mcp-management .content-card,
-body:not([arco-theme='dark']) .content-frame .runtime-log-page .log-panel,
 body:not([arco-theme='dark']) .content-frame .apikey-management .arco-table-wrapper {
   background: #fff;
   border: 1px solid #e5eae8;
