@@ -197,6 +197,7 @@ import {
   absorbToolResultEvent,
   looksLikeEnglishToolNarration,
   buildProgressText,
+  keepLocalTranscript,
   mergeHistoryToolMessages,
 } from '@/features/langgraph/utils/streamUiHelpers';
 import type { FileAsset } from '@/features/file-management/types';
@@ -1221,17 +1222,16 @@ const getCurrentTime = () => {
 };
 
 // 🔧 固化流式内容到messages.value（发送新消息前调用，避免内容丢失）
-const solidifyStreamContent = () => {
+const solidifyStreamContent = (force = false) => {
   if (!sessionId.value) return;
 
-  // 固化普通LLM聊天的流式内容
+  // 固化普通LLM聊天的流式内容。停止时流还没 complete，也要把已显示的内容留下。
   const stream = activeStreams.value[sessionId.value];
   const hasStreamPayload =
     Boolean(stream?.content?.trim()) ||
     Boolean(stream?.messages && stream.messages.length > 0);
-  if (stream && stream.isComplete && hasStreamPayload) {
-    // ⭐ HITL：如果正在等待审批，不要清理流状态
-    if (stream.isWaitingForApproval) {
+  if (stream && !stream.snapshotIdle && (force || stream.isComplete) && hasStreamPayload) {
+    if (stream.isWaitingForApproval && !force) {
       console.log('⏸️ 流正在等待 HITL 审批，跳过固化和清理');
       return;
     }
@@ -1288,7 +1288,9 @@ const solidifyStreamContent = () => {
       }
       console.log('✅ 已固化LLM流式内容到messages.value');
     }
-    clearStreamState(sessionId.value);
+    if (!force) {
+      clearStreamState(sessionId.value);
+    }
   }
 };
 
@@ -1500,26 +1502,28 @@ const handleStopGeneration = async () => {
       console.error('[LangGraphChatView] Stop API error:', error);
     }
 
-    // ⭐ 强制清除流状态，避免重新加载历史时消息重复
+    // 先把屏幕上已经出现的对话固化，再清流。清流只留任务条，不能把正文一起抹掉。
+    solidifyStreamContent(true);
     clearStreamState(sessionId.value);
 
-    // ⭐ 延迟一小段时间后重新加载历史，确保后端已保存完整记录
-    // 后端在收到停止信号后会保存包含 [用户中断] 的完整历史
     setTimeout(async () => {
       if (sessionId.value && projectStore.currentProjectId) {
         try {
           const response = await getChatHistory(sessionId.value, projectStore.currentProjectId);
           if (response.status === 'success' && response.data?.history) {
             const tempMessages = enrichMessagesWithSeparators(response.data.history, formatHistoryTime);
-            messages.value = mergeHistoryToolMessages(mergeThinkingProcessMessages(tempMessages));
-      await restoreTaskProgressFromSnapshot(sessionId.value);
+            const fetched = mergeHistoryToolMessages(mergeThinkingProcessMessages(tempMessages));
+            if (!keepLocalTranscript(messages.value.length, fetched.length)) {
+              messages.value = fetched;
+            }
+            await restoreTaskProgressFromSnapshot(sessionId.value);
             console.log('[LangGraphChatView] History reloaded after stop:', messages.value.length, 'messages');
           }
         } catch (error) {
           console.error('[LangGraphChatView] Failed to reload history after stop:', error);
         }
       }
-    }, 500);  // 500ms 延迟，给后端足够时间保存历史
+    }, 500);
   }
 
   isLoading.value = false;

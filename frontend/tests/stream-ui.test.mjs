@@ -11,7 +11,7 @@ else {
   const ts = createRequire(import.meta.url)('typescript');
   javascript = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } }).outputText;
 }
-const { mergeHistoryToolMessages, projectRuntimeProgress, clearedStreamSnapshot, absorbToolResultEvent, toolEventKey, isNoopCompletedTask, shouldAppendTaskTerminalMessage } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+const { mergeHistoryToolMessages, projectRuntimeProgress, clearedStreamSnapshot, absorbToolResultEvent, toolEventKey, isNoopCompletedTask, shouldAppendTaskTerminalMessage, keepLocalTranscript } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
 const tool = (id, extra = {}) => ({ content: JSON.stringify({ status: 'succeeded', operation_id: `op-${id}`, data: {}, summary: '已观察' }), messageType: 'tool', toolName: 'execute_skill_script', toolCallId: id, time: '10:00', ...extra });
 
 test('one history card contains all 37 real calls across steps and narration', () => {
@@ -73,6 +73,12 @@ test('canonical final reports replace once and cancelled state cannot revive', (
   const report = { type: 'final_answer', content: '真实测试报告' };
   projectRuntimeProgress(stream, report); projectRuntimeProgress(stream, report);
   assert.equal(stream.content, '真实测试报告');
+});
+
+test('stopping keeps a local transcript when history comes back empty', () => {
+  assert.equal(keepLocalTranscript(4, 0), true);
+  assert.equal(keepLocalTranscript(0, 0), false);
+  assert.equal(keepLocalTranscript(4, 2), false);
 });
 
 test('solidifying a completed stream retains progress without replaying messages', () => {
