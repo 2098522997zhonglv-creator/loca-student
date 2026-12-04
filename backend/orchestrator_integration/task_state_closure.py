@@ -875,6 +875,117 @@ def close_task_after_stream(
             ),
         }
 
+    # 纯 KB QA 必须先于通用 blocked 短路处理：finalize_task_acceptance 可能
+    # 先因无业务检查点（例如 single 的 0/1）写入 business_steps_incomplete，
+    # 否则下面的 blocked 分支会直接返回，导致已有 KB 命中和实质回答无法交付。
+    # should_complete_kb_qa_from_knowledge 会排除浏览器执行、必需 Skill 和无命中。
+    try:
+        from orchestrator_integration.execution_loop_control import (
+            clear_optional_kb_qa_skill_auth_block,
+            should_complete_kb_qa_from_knowledge,
+        )
+
+        reply_early = ""
+        if isinstance(acceptance, dict):
+            reply_early = str(
+                acceptance.get("final_report")
+                or acceptance.get("summary")
+                or ""
+            ).strip()
+        if not reply_early:
+            reply_early = str(
+                (dict(getattr(task, "facts", None) or {})).get("last_final_report")
+                or ""
+            ).strip()
+        qa_recovery_safe = not user_stopped and not interrupt_detected and st not in {
+            "awaiting_approval",
+            "cancelling",
+            "cancelled",
+            "failed",
+        }
+        acceptance_blockers = (
+            acceptance.get("blockers")
+            if isinstance(acceptance, dict)
+            else []
+        )
+        blocker_codes = {
+            str((item or {}).get("blocker_code") or "")
+            for item in acceptance_blockers
+            if isinstance(item, dict)
+        }
+        acceptance_root = str(
+            (acceptance or {}).get("root_cause")
+            or (acceptance or {}).get("unique_blocker_code")
+            or ""
+        ) if isinstance(acceptance, dict) else ""
+        unique_blocker = dict(
+            (dict(getattr(task, "facts", None) or {})).get("unique_blocker") or {}
+        )
+        unique_code = str(unique_blocker.get("blocker_code") or "")
+        recoverable_codes = blocker_codes | {
+            code for code in (acceptance_root, unique_code) if code
+        }
+        qa_recoverable_block = st != "blocked" or (
+            bool(recoverable_codes)
+            and recoverable_codes
+            <= {"business_steps_incomplete", "waiting_skill_authorization"}
+        )
+        if (
+            qa_recovery_safe
+            and qa_recoverable_block
+            and should_complete_kb_qa_from_knowledge(task, response_text=reply_early)
+        ):
+            clear_optional_kb_qa_skill_auth_block(task)
+            try:
+                task.refresh_from_db()
+            except Exception:
+                pass
+            from orchestrator_integration.execution_loop_control import (
+                mark_kb_qa_budget_complete,
+            )
+
+            mark_kb_qa_budget_complete(task)
+            acc_kb = dict(
+                acceptance
+                if isinstance(acceptance, dict) and acceptance
+                else (getattr(task, "acceptance", None) or {})
+            )
+            acc_kb["ok"] = True
+            acc_kb["kb_qa_delivered"] = True
+            acc_kb["unique_blocker_code"] = ""
+            acc_kb["root_cause"] = ""
+            if reply_early:
+                acc_kb["final_report"] = reply_early[:8000]
+            reasons = list(acc_kb.get("reasons") or [])
+            note = "知识库命中且终答可交付；纯问答无需业务检查点或 Skill 授权门"
+            if note not in reasons:
+                reasons.insert(0, note)
+            acc_kb["reasons"] = reasons[:6]
+            evt = apply_acceptance(task, acc_kb)
+            try:
+                append_event(
+                    task,
+                    "stream_closure",
+                    status="completed",
+                    payload={
+                        "acceptance_ok": True,
+                        "kb_qa_from_knowledge": True,
+                        "recovered_from_preclosure_block": st == "blocked",
+                    },
+                )
+            except Exception:
+                pass
+            return {
+                "action": "completed",
+                "status": "completed",
+                "event": evt,
+                "acceptance": acc_kb,
+                "kb_qa_from_knowledge": True,
+                "recovered_from_preclosure_block": st == "blocked",
+            }
+    except Exception:
+        pass
+
     # 已 blocked：保持根因，禁止流结束用 evidence_gate/missing_evidence 覆盖
     if st == "blocked":
         # kb_qa + 知识命中 + 非必需 Skill 授权阻塞：撤销后继续正常收口/交答
@@ -1022,75 +1133,6 @@ def close_task_after_stream(
             "finalize": fin,
             "recovery": "任务已取消；需要结果请新开任务或明确续跑指令。",
         }
-
-    # 纯 KB QA：知识命中 + 实质终答 → 直接 completed（勿被非必需 Skill 拒权或空检查点卡死）
-    try:
-        from orchestrator_integration.execution_loop_control import (
-            clear_optional_kb_qa_skill_auth_block,
-            should_complete_kb_qa_from_knowledge,
-        )
-
-        reply_early = ""
-        if isinstance(acceptance, dict):
-            reply_early = str(
-                acceptance.get("final_report")
-                or acceptance.get("summary")
-                or ""
-            ).strip()
-        if not reply_early:
-            reply_early = str(
-                (dict(getattr(task, "facts", None) or {})).get("last_final_report")
-                or ""
-            ).strip()
-        if should_complete_kb_qa_from_knowledge(task, response_text=reply_early):
-            clear_optional_kb_qa_skill_auth_block(task)
-            try:
-                task.refresh_from_db()
-            except Exception:
-                pass
-            from orchestrator_integration.execution_loop_control import (
-                mark_kb_qa_budget_complete,
-            )
-
-            mark_kb_qa_budget_complete(task)
-            acc_kb = dict(
-                acceptance
-                if isinstance(acceptance, dict) and acceptance
-                else (getattr(task, "acceptance", None) or {})
-            )
-            acc_kb["ok"] = True
-            acc_kb["kb_qa_delivered"] = True
-            acc_kb["unique_blocker_code"] = ""
-            acc_kb["root_cause"] = ""
-            if reply_early:
-                acc_kb["final_report"] = reply_early[:8000]
-            reasons = list(acc_kb.get("reasons") or [])
-            note = "知识库命中且终答可交付；纯问答无需 Skill 授权门"
-            if note not in reasons:
-                reasons.insert(0, note)
-            acc_kb["reasons"] = reasons[:6]
-            evt = apply_acceptance(task, acc_kb)
-            try:
-                append_event(
-                    task,
-                    "stream_closure",
-                    status="completed",
-                    payload={
-                        "acceptance_ok": True,
-                        "kb_qa_from_knowledge": True,
-                    },
-                )
-            except Exception:
-                pass
-            return {
-                "action": "completed",
-                "status": "completed",
-                "event": evt,
-                "acceptance": acc_kb,
-                "kb_qa_from_knowledge": True,
-            }
-    except Exception:
-        pass
 
     # 列表业务失败：优先于通用 acceptance_failed / 写入草稿文案
     facts_early = dict(getattr(task, "facts", None) or {})

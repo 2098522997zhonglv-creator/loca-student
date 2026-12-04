@@ -2996,15 +2996,41 @@ def should_complete_kb_qa_from_knowledge(
     if task_has_live_browser_execution(task):
         return False
     text = (response_text or "").strip()
-    if len(text) < 20:
+    if not text:
         return False
     if not task_has_knowledge_hits(task):
         return False
     if frozen_required_skills(task):
         return False
+    # A KB hit must never turn a real platform/read-only operation into chat QA.
+    # Inspect the persisted business plan, because a one-step query is still a
+    # business checkpoint even when the surrounding zone/telemetry says kb_qa.
+    facts = _facts(task)
+    plan = facts.get("task_plan") if isinstance(facts.get("task_plan"), dict) else {}
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            business_checkpoint_ids_from_facts,
+        )
+
+        checkpoint_facts = dict(facts)
+        checkpoint_facts.setdefault(
+            "stage_plan", getattr(task, "stage_plan", None) or []
+        )
+        checkpoints = business_checkpoint_ids_from_facts(checkpoint_facts)
+        # Legacy QA tasks contain a synthetic single 0/1 checkpoint. Explicit
+        # platform checkpoints (list/detail/write/etc.) must still be verified.
+        if checkpoints and not (
+            resolve_task_zone(task) == "kb_qa"
+            and set(checkpoints) == {"single"}
+        ):
+            return False
+    except Exception:
+        # Fail closed if a planned business operation cannot be classified.
+        if plan.get("nodes"):
+            return False
     unique = dict(_facts(task).get("unique_blocker") or {})
     code = str(unique.get("blocker_code") or "")
-    if code and code != "waiting_skill_authorization":
+    if code and code not in {"waiting_skill_authorization", "business_steps_incomplete"}:
         return False
     if code == "waiting_skill_authorization":
         skill = str(unique.get("skill_name") or "").strip()
@@ -3018,35 +3044,40 @@ def should_complete_kb_qa_from_knowledge(
 
 
 def mark_kb_qa_budget_complete(task) -> None:
-    """纯问答交付前抬齐业务步，避免 apply_acceptance 因 biz=0/1 打回 blocked。"""
+    """纯问答不含业务检查点；清除误生成的 0/1 业务预算，不伪造通过数。"""
     if task is None:
         return
     budget = dict(getattr(task, "budget", None) or {})
-    expected = int(budget.get("expected_business_steps") or 0)
-    if expected > 0:
-        budget["completed_business_steps"] = expected
-        try:
-            type(task).objects.filter(pk=task.pk).update(
-                budget=budget, updated_at=timezone.now()
-            )
-        except Exception:
-            pass
-        task.budget = budget
+    budget["expected_business_steps"] = 0
+    budget["completed_business_steps"] = 0
+    try:
+        type(task).objects.filter(pk=task.pk).update(
+            budget=budget, updated_at=timezone.now()
+        )
+    except Exception:
+        pass
+    task.budget = budget
     facts = _facts(task)
     completed = set(facts.get("completed_stage_ids") or [])
     stage = str(getattr(task, "current_stage", "") or "").strip()
     if stage:
         completed.add(stage)
-    if not completed and expected <= 1:
+    if not completed:
         completed.add("single")
     facts["completed_stage_ids"] = sorted(completed)
     struct = dict(facts.get("structured_results") or {})
-    if expected > 0:
-        struct["checkpoint_total"] = max(int(struct.get("checkpoint_total") or 0), expected)
-        struct["checkpoint_passed"] = max(
-            int(struct.get("checkpoint_passed") or 0), expected
-        )
-        struct["checkpoint_all_passed"] = True
+    # QA has no business evidence checkpoint. Remove only the synthetic
+    # checkpoint projection; do not claim a business step passed without one.
+    for key in (
+        "checkpoint_total",
+        "checkpoint_passed",
+        "checkpoint_blocked",
+        "checkpoint_failed",
+        "checkpoint_expected",
+        "checkpoint_missing_evidence",
+        "checkpoint_all_passed",
+    ):
+        struct.pop(key, None)
     facts["structured_results"] = struct
     _save_facts(task, facts)
 

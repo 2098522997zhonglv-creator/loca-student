@@ -1886,6 +1886,17 @@ class AgentLoopStreamAPIView(View):
             _orch_mount = None
             _orch_plan = None
 
+            # Pure QA has no executable business plan. Do not let a synthetic
+            # single-node plan promote it back into the execution zone.
+            _pure_kb_turn = (
+                skill_zone.zone_id == "kb_qa"
+                and not skill_zone.allow_execute
+                and active_playbook is None
+                and not _preserve_exec
+            )
+            if _pure_kb_turn:
+                _orch_enabled = False
+
             if _orch_enabled:
                 # 新编排：结构化计划 + 三层选择；禁止旧分区/specialist/阶段二次裁剪
                 _auth_scope0 = infer_auth_scope(_routing_message)
@@ -2116,6 +2127,8 @@ class AgentLoopStreamAPIView(View):
                     prior_specs = stage_specs_from_prior(_prior_task)
                     if prior_specs:
                         _stage_specs = prior_specs
+                if _pure_kb_turn:
+                    _stage_specs = []
                 _current_stage_id = (
                     (getattr(_prior_task, "current_stage", "") or "")
                     if _preserve_exec and _prior_task is not None
@@ -2344,9 +2357,9 @@ class AgentLoopStreamAPIView(View):
 
                 _bind_report = ensure_orchestrator_tools_bound(
                     tools,
-                    orch_mount=_orch_mount,
+                    orch_mount=None if _pure_kb_turn else _orch_mount,
                     builtin_tool_pool=builtin_tools,
-                    require_execute=bool(mount_execute),
+                    require_execute=bool(mount_execute and not _pure_kb_turn),
                 )
                 tools = list(_bind_report.get("tools") or tools)
                 if _bind_report.get("remounted"):
@@ -2547,6 +2560,9 @@ class AgentLoopStreamAPIView(View):
                     if intent_hint
                     else specialist_hint_text
                 )
+            if _pure_kb_turn:
+                mount_execute = False
+                tools = [t for t in tools if getattr(t, "name", "") != "execute_skill_script"]
             mounted_names = [getattr(t, "name", str(t)) for t in tools]
             # 公布文案与实际绑定对齐；去掉「未挂载 execute / 请用户重说」等虚报
             try:
@@ -5186,6 +5202,9 @@ class AgentLoopStreamAPIView(View):
                             _retry_expected > 0 and _retry_completed <= 0
                         ),
                     )
+                    if _pure_kb_turn:
+                        _do_remount_continue = False
+                        _do_checkpoint_continue = False
                     if _do_remount_continue or _do_checkpoint_continue:
                         checkpoint_continue_attempted = bool(_do_checkpoint_continue)
                         if _do_checkpoint_continue and not _do_remount_continue:
