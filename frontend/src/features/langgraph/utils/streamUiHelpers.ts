@@ -305,6 +305,10 @@ function normalizeStep(value: unknown): number | undefined {
 }
 
 /** Initial execution and approval resume consume the same persisted projection. */
+export function keepLocalTranscript(localCount: number, fetchedCount: number): boolean {
+  return localCount > 0 && fetchedCount <= 0;
+}
+
 export function clearedStreamSnapshot(stream: Record<string, any>): Record<string, any> | undefined {
   if (!stream.taskId) return undefined;
   const snapshot: Record<string, any> = { content: '', messages: [], isComplete: true, liveGeneration: false, snapshotIdle: true };
