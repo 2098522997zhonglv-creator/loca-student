@@ -7,7 +7,6 @@
           allow-clear
           class="search-input"
           @search="onSearch"
-          :style="{ width: isSmallScreen ? '70px' : '130px' }"
           v-model="localSearchKeyword"
         />
         <a-select
@@ -15,7 +14,7 @@
           :placeholder="isSmallScreen ? pageText.priorityShort : pageText.priorityFilter"
           allow-clear
           class="level-filter"
-          :style="{ width: isSmallScreen ? '90px' : '130px' }"
+          :style="{ width: isSmallScreen ? '112px' : '142px' }"
           @change="onLevelChange"
         >
           <a-option v-for="option in levelOptions" :key="option.value" :value="option.value">
@@ -30,7 +29,7 @@
           :max-tag-count="1"
           tag-nowrap
           class="review-status-filter"
-          :style="{ width: '190px' }"
+          :style="{ width: isSmallScreen ? '158px' : '190px' }"
           @change="onReviewStatusChange"
         >
           <a-option v-for="option in reviewStatusOptions" :key="option.value" :value="option.value">
@@ -42,7 +41,7 @@
           :placeholder="isSmallScreen ? pageText.typeShort : pageText.testTypeFilter"
           allow-clear
           class="test-type-filter"
-          :style="{ width: isSmallScreen ? '90px' : '130px' }"
+          :style="{ width: isSmallScreen ? '112px' : '142px' }"
           @change="onTestTypeChange"
         >
           <a-option v-for="option in testTypeOptions" :key="option.value" :value="option.value">
@@ -152,12 +151,19 @@
         <span v-else class="text-gray">{{ pageText.unassigned }}</span>
       </template>
       <template #operations="{ record }">
-        <a-space :size="4">
-          <a-button type="primary" size="mini" @click.stop="handleViewTestCase(record)">{{ pageText.view }}</a-button>
-          <a-button type="primary" size="mini" @click.stop="handleEditTestCase(record)">{{ pageText.edit }}</a-button>
+        <a-space :size="6" class="row-actions">
+          <a-button type="text" size="mini" @click.stop="handleViewTestCase(record)">{{ pageText.view }}</a-button>
+          <a-button type="text" size="mini" @click.stop="handleEditTestCase(record)">{{ pageText.edit }}</a-button>
           <a-button type="outline" size="mini" @click.stop="handleExecuteTestCase(record)">{{ pageText.execute }}</a-button>
-          <a-button type="outline" size="mini" @click.stop="handleCopyTestCase(record)">{{ pageText.copy }}</a-button>
-          <a-button type="primary" status="danger" size="mini" @click.stop="handleDeleteTestCase(record)">{{ pageText.delete }}</a-button>
+          <a-dropdown trigger="click" @select="(value: string) => value === 'copy' ? handleCopyTestCase(record) : handleDeleteTestCase(record)">
+            <a-button type="text" size="mini" @click.stop>
+              {{ isEnglish ? 'More' : '更多' }} <icon-down />
+            </a-button>
+            <template #content>
+              <a-doption value="copy">{{ pageText.copy }}</a-doption>
+              <a-doption value="delete" class="danger-option">{{ pageText.delete }}</a-doption>
+            </template>
+          </a-dropdown>
         </a-space>
       </template>
     </a-table>
@@ -558,7 +564,7 @@ const columns = computed(() => [
     align: 'center',
     sortable: { sortDirections: ['ascend', 'descend'], sortOrder: getSortOrder('updated_at') },
   },
-  { title: pageText.value.actions, slotName: 'operations', width: 240, fixed: 'right', align: 'center' },
+  { title: pageText.value.actions, slotName: 'operations', width: 210, fixed: 'right', align: 'center' },
 ]);
 
 const fetchTestCases = async () => {
@@ -895,8 +901,8 @@ defineExpose({
 .page-header {
   display: flex;
   justify-content: space-between;
-  align-items: center;
-  margin-bottom: 16px;
+  align-items: flex-start;
+  margin-bottom: 14px;
   flex-shrink: 0;
   flex-wrap: wrap;
   gap: 10px;
@@ -904,17 +910,17 @@ defineExpose({
 
 .search-box {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-width: 0;
   flex: 1;
-  overflow: hidden;
+  overflow: visible;
 }
 
 .search-box > * {
   margin-left: 0 !important;
-  flex-shrink: 1;
+  flex: 0 0 auto;
 }
 
 .action-buttons {
@@ -929,9 +935,9 @@ defineExpose({
 }
 
 .search-input {
-  width: 200px;
-  min-width: 120px;
-  flex-shrink: 1;
+  width: clamp(220px, 20vw, 320px);
+  min-width: 190px;
+  flex: 1 1 260px !important;
 }
 
 .level-filter {
@@ -939,7 +945,7 @@ defineExpose({
 }
 
 .review-status-filter {
-  width: 10px;
+  width: 190px;
   flex-shrink: 0;
 }
 
@@ -958,6 +964,16 @@ defineExpose({
 }
 
 @media (max-width: 1200px) {
+  .page-header {
+    align-items: stretch;
+  }
+  .search-box {
+    flex: 1 1 100%;
+  }
+  .action-buttons {
+    width: 100%;
+    justify-content: flex-end;
+  }
   .io-btn-text {
     display: none;
   }
@@ -967,6 +983,20 @@ defineExpose({
   }
   .io-btn :deep(.arco-btn-icon) {
     margin-right: 0;
+  }
+}
+
+@media (max-width: 640px) {
+  .search-box > * {
+    flex: 1 1 calc(50% - 8px) !important;
+    width: auto !important;
+    min-width: 0;
+  }
+  .search-input {
+    flex-basis: 100% !important;
+  }
+  .action-buttons > * {
+    flex: 1 1 0;
   }
 }
 
@@ -1000,6 +1030,14 @@ defineExpose({
 
 :deep(.test-case-table .arco-table-td) {
   white-space: nowrap;
+}
+
+:deep(.row-actions .arco-btn-text) {
+  padding-inline: 5px;
+}
+
+:deep(.danger-option) {
+  color: #d14343;
 }
 
 :deep(.test-case-table .arco-table-container) {

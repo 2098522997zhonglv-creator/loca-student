@@ -16,8 +16,8 @@
           />
           <div class="module-actions">
             <a-dropdown @select="handleModuleAction" trigger="hover" position="bottom" :popup-max-width="false" class="module-dropdown">
-              <a-button type="primary" size="small" class="module-action-button">
-                操作
+              <a-button type="outline" size="small" class="module-action-button">
+                模块操作
               </a-button>
               <template #content>
                 <a-doption value="addRoot" class="centered-dropdown-item">添加根模块</a-doption>
@@ -408,9 +408,9 @@ defineExpose({
 
 <style scoped>
 .module-panel-wrapper {
-  width: 280px;
-  min-width: 200px;
-  max-width: 100%;
+  width: clamp(260px, 22vw, 320px);
+  min-width: 250px;
+  max-width: 320px;
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -498,26 +498,36 @@ defineExpose({
 }
 
 .module-panel-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   flex-shrink: 0;
-  padding: 16px;
+  padding: 14px 16px;
   border-bottom: 1px solid var(--color-border-2);
+}
+
+.module-panel-header :deep(.arco-input-wrapper) {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 38px;
+  border-radius: 10px;
 }
 
 .module-actions {
   display: flex;
-  justify-content: center; /* 居中对齐 */
-  margin-top: 8px;
-  margin-bottom: 16px;
+  justify-content: flex-end;
+  margin-top: 0;
+  margin-bottom: 0;
   /* flex-shrink 已移动到父级 .module-panel-header */
 }
 
 /* 下拉菜单相关样式 */
 .module-dropdown {
-  width: 100%;
+  width: auto;
 }
 
 .module-action-button {
-  width: 80px;
+  min-width: 96px;
   background-color: var(--theme-toggle-bg);
   border-color: var(--theme-input-border);
   color: var(--theme-text);

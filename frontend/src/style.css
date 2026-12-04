@@ -1653,3 +1653,62 @@ body:not([arco-theme='dark']) .arco-pagination-item-active {
   color: #0b5f59 !important;
   border-color: transparent !important;
 }
+
+/* Shared demo-page polish: consistent controls, clearer list rhythm, quieter borders. */
+.content-frame > * {
+  min-width: 0;
+}
+
+.content-frame .arco-input-wrapper,
+.content-frame .arco-select-view-single,
+.content-frame .arco-textarea-wrapper {
+  min-height: 36px;
+  border-radius: 10px;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
+}
+
+.content-frame .arco-input-wrapper:focus-within,
+.content-frame .arco-select-view-single:focus-within,
+.content-frame .arco-textarea-wrapper:focus-within {
+  border-color: var(--theme-accent) !important;
+  box-shadow: 0 0 0 3px var(--theme-focus-ring);
+}
+
+.content-frame .arco-table-wrapper {
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.content-frame .arco-table-th {
+  height: 46px;
+  font-size: 13px;
+  letter-spacing: 0.01em;
+}
+
+.content-frame .arco-table-td {
+  height: 50px;
+  font-size: 13px;
+}
+
+.content-frame .arco-table-tr:hover .arco-table-td {
+  background: rgba(var(--theme-accent-rgb), 0.045);
+}
+
+.content-frame .arco-pagination {
+  padding: 14px 4px 2px;
+}
+
+:root[data-theme='black'] .content-frame .arco-table-tr:hover .arco-table-td {
+  background: rgba(var(--theme-accent-rgb), 0.1);
+}
+
+@media (max-width: 768px) {
+  .content-frame:not(.is-chat) {
+    border-radius: 10px;
+  }
+  .content-frame .arco-pagination {
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+}
