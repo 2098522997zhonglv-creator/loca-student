@@ -5466,6 +5466,7 @@ class AgentLoopStreamAPIView(View):
                                     )
 
                 final_response_corrected = False
+                _preserve_kb_answer = False
                 original_final_ai_text = final_ai_text
                 if (
                     requests_user_to_remount_executor(final_ai_text)
@@ -5812,6 +5813,41 @@ class AgentLoopStreamAPIView(View):
                                         or ""
                                     )
                                     if (
+                                        _reply_code == "business_steps_incomplete"
+                                        and len(str(original_final_ai_text or "").strip()) >= 40
+                                    ):
+                                        try:
+                                            from orchestrator_integration.execution_loop_control import (
+                                                resolve_task_zone,
+                                            )
+
+                                            _preserve_kb_answer = (
+                                                resolve_task_zone(_closure_task)
+                                                == "kb_qa"
+                                            )
+                                        except Exception:
+                                            _preserve_kb_answer = (
+                                                str(
+                                                    _reply_facts.get("zone_id")
+                                                    or _reply_facts.get("skill_zone")
+                                                    or ""
+                                                ).strip()
+                                                == "kb_qa"
+                                            )
+
+                                    if _preserve_kb_answer:
+                                        # A synthetic 0/1 business checkpoint must not
+                                        # replace a valid KB answer with a generic block
+                                        # message. The task card/event still reports the
+                                        # blocked business state separately.
+                                        final_ai_text = original_final_ai_text
+                                        logger.warning(
+                                            "AgentLoopStreamAPI: preserved KB answer; "
+                                            "business task remains blocked session=%s code=%s",
+                                            session_id,
+                                            _reply_code,
+                                        )
+                                    elif (
                                         not _reply_code
                                         and str(
                                             _reply_facts.get("business_check_status")
@@ -6060,9 +6096,13 @@ class AgentLoopStreamAPIView(View):
                                 final_ai_text,
                                 "AgentLoopStreamAPI",
                             )
-                        elif _closure_task is not None and str(
-                            getattr(_closure_task, "status", "") or ""
-                        ) == "blocked":
+                        elif (
+                            _closure_task is not None
+                            and str(
+                                getattr(_closure_task, "status", "") or ""
+                            ) == "blocked"
+                            and not _preserve_kb_answer
+                        ):
                             final_response_corrected = True
                             final_ai_text = factual_blocked_reply_from_task(
                                 _closure_task

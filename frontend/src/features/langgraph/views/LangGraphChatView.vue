@@ -1978,6 +1978,18 @@ const handleSendMessage = async (data: {
     return;
   }
 
+  // Business task status can become terminal before the SSE stream sends its
+  // final `complete` event. In that window isLoading may already be false,
+  // while the previous answer still lives only in activeStreams. Starting a
+  // second stream for the same session would replace that transient state.
+  const previousStream = sessionId.value
+    ? activeStreams.value[sessionId.value]
+    : null;
+  if (previousStream && !previousStream.snapshotIdle && !previousStream.isComplete) {
+    Message.warning('上一轮回复仍在收尾，请等回复完成后再发送，避免内容丢失。');
+    return;
+  }
+
   // 🔧 发送新消息前，先固化上一轮的流式内容（避免内容丢失）
   solidifyStreamContent();
 
