@@ -169,7 +169,11 @@ def _start_call_once(task_id, call_id, name, args):
     plan_arg = args.get("browser_plan") or {}
     if state and plan_arg.get("action") == "run_form_test":
         plan_rejection = browser_tests.plan_precondition_error(state, plan_arg)
-        expected = {row["key"]: row for row in state["expected_rows"]}
+        expected = {
+            row["key"]: row
+            for row in browser_tests._expected_rows(state)
+            if row.get("key")
+        }
         # The compiled path shares the existing call ledger and row identity.
         # Never replay a completed or uncertain write through a new plan call.
         prior_plans = AgentStep.objects.filter(task=task, tool_name=name, tool_input__browser_plan__action="run_form_test")
