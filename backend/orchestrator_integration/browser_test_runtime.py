@@ -47,15 +47,40 @@ def contract_for_goal(goal: str):
     }
 
 
+def _expected_rows(state) -> list:
+    rows = state.get("expected_rows") if isinstance(state, dict) else None
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def _result_rows(state) -> dict:
+    rows = state.get("rows") if isinstance(state, dict) else None
+    return rows if isinstance(rows, dict) else {}
+
+
+def is_login_or_list_page(plan) -> bool:
+    """inspect_form 停在登录页或后台列表时，不是商品表单。"""
+    if not isinstance(plan, dict):
+        return False
+    kind = str(plan.get("page_kind") or "").strip().lower()
+    if kind in {"login", "list", "admin_list"}:
+        return True
+    message = str(plan.get("message") or "")
+    return "登录页" in message and "列表" in message
+
+
 def observe(state: dict, *, tool_name: str, result: dict, command: str = "") -> dict:
     state = dict(state)
     data = result.get("data") or {}
+    plan = data.get("browser_plan") or {}
+    if is_login_or_list_page(plan):
+        return state
     raw = str(data.get("raw_text") or "")
     if tool_name == "knowledge_search" and result.get("status") == "succeeded" and raw:
         state["knowledge_checked"] = True
         sources = re.findall(r"来源[:：]\s*([^\n)）]+)", raw)
         state["sources"] = list(dict.fromkeys(state.get("sources", []) + sources))[:15]
-    plan = data.get("browser_plan") or {}
     if plan:
         state["form_plan"] = {k: plan[k] for k in ("action", "status", "bindings", "message", "snapshot", "duration_ms") if k in plan}
         if state.get("requires_empty_check") and isinstance(plan.get("empty_check"), dict):
@@ -64,8 +89,9 @@ def observe(state: dict, *, tool_name: str, result: dict, command: str = "") -> 
     if not isinstance(obs, dict):
         return state
     page_url = str(obs.get("page_url") or "")
+    target_url = str(state.get("target_url") or "")
     navigated = any(r.get("action") == "navigation" and 200 <= r.get("http_status", 0) < 300 for r in obs.get("responses", []))
-    if page_url.rstrip("/") == state["target_url"].rstrip("/") and navigated and obs.get("ready") in {"interactive", "complete"}:
+    if target_url and page_url.rstrip("/") == target_url.rstrip("/") and navigated and obs.get("ready") in {"interactive", "complete"}:
         state["page_checked"] = True
     state["last_inputs"] = obs.get("input_values") or []
     state["artifacts"] = list({x["url"]: x for x in state.get("artifacts", []) + (data.get("artifacts") or []) if isinstance(x, dict) and x.get("url")}.values())
@@ -80,24 +106,27 @@ def observe(state: dict, *, tool_name: str, result: dict, command: str = "") -> 
             state["cart_readback"] = {**response, "operation_id": result["operation_id"]}
         if response.get("method") not in {"POST", "PUT", "PATCH"} or response.get("success") is None:
             continue
-        inputs = response.get("request_values") or state["last_inputs"]
-        for row in state["expected_rows"]:
-            if row["value"] and row["value"] not in inputs:
+        inputs = response.get("request_values") or state.get("last_inputs") or []
+        result_rows = _result_rows(state)
+        state["rows"] = result_rows
+        for row in _expected_rows(state):
+            if row.get("value") and row["value"] not in inputs:
                 continue
             if ((row.get("color") and row["color"] not in inputs)
                     or (row.get("quantity") is not None and str(response.get("request_quantity")) != str(row["quantity"]))):
-                deviation = {**response, "row_key": row["key"], "operation_id": result["operation_id"], "expected": row}
+                deviation = {**response, "row_key": row.get("key"), "operation_id": result["operation_id"], "expected": row}
                 attempts = list(state.get("invalid_attempts") or [])
-                if not any(x.get("operation_id") == deviation["operation_id"] and x.get("row_key") == row["key"] for x in attempts):
+                if not any(x.get("operation_id") == deviation["operation_id"] and x.get("row_key") == row.get("key") for x in attempts):
                     attempts.append(deviation)
                 state["invalid_attempts"] = attempts
                 continue
             # Once this row has an explicit non-retryable outcome, later
             # diagnostic calls cannot erase it or silently declare success.
-            previous = state["rows"].get(row["key"])
+            row_key = row.get("key")
+            previous = result_rows.get(row_key)
             if previous and not previous.get("retryable"):
                 continue
-            state["rows"][row["key"]] = {
+            result_rows[row_key] = {
                 **response, "operation_id": result["operation_id"],
                 "result": "passed" if response["success"] else "failed",
                 "preview": response.get("previews") or [],
@@ -105,18 +134,24 @@ def observe(state: dict, *, tool_name: str, result: dict, command: str = "") -> 
     # Some storefronts render the known empty cart without a new API request.
     # Explicitly rejected writes plus an observed empty cart page are valid
     # negative-test evidence. They can never establish a successful cart row.
+    result_rows = _result_rows(state)
     if (not state.get("cart_readback") and obs.get("cart_empty") and navigated
-            and urlparse(page_url).netloc == urlparse(state["target_url"]).netloc
+            and target_url
+            and urlparse(page_url).netloc == urlparse(target_url).netloc
             and urlparse(page_url).path.rstrip("/") in {"/cart", "/cart/index"}
-            and all(state["rows"].get(r["key"], {}).get("result") == "failed"
-                    and not state["rows"][r["key"]].get("retryable") for r in state["expected_rows"])):
+            and _expected_rows(state)
+            and all((result_rows.get(r.get("key")) or {}).get("result") == "failed"
+                    and not (result_rows.get(r.get("key")) or {}).get("retryable")
+                    for r in _expected_rows(state))):
         state["cart_readback"] = {"http_status": 200, "cart_count": 0, "operation_id": result["operation_id"],
                                   "observed_via": "rendered_cart_page", "page_url": page_url}
     return state
 
 
 def delivery_ready(state: dict) -> bool:
-    passed = [x for x in state.get("rows", {}).values() if x.get("result") == "passed"]
+    result_rows = _result_rows(state)
+    expected_rows = _expected_rows(state)
+    passed = [x for x in result_rows.values() if isinstance(x, dict) and x.get("result") == "passed"]
     cart = state.get("cart_readback") or {}
     # A transport success cannot finish a positive cart test with an empty cart
     # or without an observed business identifier.
@@ -130,12 +165,16 @@ def delivery_ready(state: dict) -> bool:
                               and (not row.get("color") or row["color"] in item.get("values", []))
                               and str(item.get("quantity")) == str(row.get("quantity") or 1)
                               for item in cart.get("cart_items", []))
-                      for row in state.get("expected_rows", []) if row.get("value")):
+                      for row in expected_rows if row.get("value")):
         return False
     return bool(
         state.get("knowledge_checked") and state.get("page_checked")
         and (not state.get("requires_empty_check") or state.get("empty_check"))
-        and all(r["key"] in state.get("rows", {}) and not state["rows"][r["key"]].get("retryable") for r in state.get("expected_rows", []))
+        and all(
+            r.get("key") in result_rows
+            and not (result_rows.get(r.get("key")) or {}).get("retryable")
+            for r in expected_rows
+        )
         and state.get("cart_readback")
         and (not state.get("requires_screenshot") or state.get("artifacts"))
     )
@@ -176,12 +215,12 @@ def plan_precondition_error(state: dict, plan: dict) -> str:
     if state.get("no_extras") and not plan.get("no_extras"):
         return "本任务要求不选额外配件/包装；请在计划中明确 no_extras。"
 
-    expected = {row["key"]: row for row in state.get("expected_rows", [])}
-    completed = state.get("rows", {})
+    expected = {row["key"]: row for row in _expected_rows(state) if row.get("key")}
+    completed = _result_rows(state)
     pending = {
         key
         for key in expected
-        if key not in completed or completed[key].get("retryable")
+        if key not in completed or (completed.get(key) or {}).get("retryable")
     }
     if not pending:
         return "所有参数行都已有终态；不要再次运行加购计划，继续缺失的核验或结果交付。"
@@ -201,11 +240,23 @@ def plan_precondition_error(state: dict, plan: dict) -> str:
 
 
 def directive(state: dict) -> str:
-    failures = [x for x in state.get("rows", {}).values() if x.get("result") == "failed" and not x.get("retryable")]
+    result_rows = _result_rows(state)
+    failures = [
+        x for x in result_rows.values()
+        if isinstance(x, dict) and x.get("result") == "failed" and not x.get("retryable")
+    ]
     deviations = state.get("invalid_attempts") or []
-    if not state.get("rows") and not deviations:
+    if not result_rows and not deviations:
         return ""
-    pending = [(f"颜色 {r['color']}，" if r.get("color") else "") + f"文本 {r['value'] or r['key']}" + (f"，数量 {r['quantity']}" if r.get("quantity") else "") for r in state["expected_rows"] if r["key"] not in state["rows"] or state["rows"][r["key"]].get("retryable")]
+    expected_rows = _expected_rows(state)
+    pending = [
+        (f"颜色 {r['color']}，" if r.get("color") else "")
+        + f"文本 {r.get('value') or r.get('key')}"
+        + (f"，数量 {r['quantity']}" if r.get("quantity") else "")
+        for r in expected_rows
+        if r.get("key") not in result_rows
+        or (result_rows.get(r.get("key")) or {}).get("retryable")
+    ]
     if pending:
         if deviations:
             return "实际请求参数与目标行不一致，尚未完成目标参数行。使用精确选项匹配（exact:true 或完整文本正则，Blue 不能匹配 Sky Blue），补做：" + "；".join(pending) + "。保留偏差记录，不重放已完成的正确参数行。"
@@ -218,21 +269,28 @@ def directive(state: dict) -> str:
 
 
 def guard_command(state: dict, command: str) -> str:
-    terminal = [r for r in state.get("rows", {}).values() if not r.get("retryable")]
+    terminal = [
+        r for r in _result_rows(state).values()
+        if isinstance(r, dict) and not r.get("retryable")
+    ]
     if not terminal:
         return ""
-    target = urlparse(state["target_url"])
+    target_url = str(state.get("target_url") or "")
+    if not target_url:
+        return ""
+    target = urlparse(target_url)
     for candidate in re.findall(r"\.goto\(\s*['\"]([^'\"]+)", command):
-        url = urlparse(urljoin(state["target_url"], candidate))
+        url = urlparse(urljoin(target_url, candidate))
         if url.netloc != target.netloc or ("-pdp-" in url.path and url.path != target.path):
             return directive(state)
     mutates_cart = bool((re.search(r"add[-_ ]?cart|add to cart", command, re.I) and re.search(r"\.click\(", command)) or re.search(r"method\s*:\s*['\"](?:POST|PUT|PATCH)", command, re.I))
     if not mutates_cart:
         return ""
-    pending = [r for r in state["expected_rows"] if r["key"] not in state["rows"]]
-    if any(r["value"] and r["value"] in command for r in pending):
+    result_rows = _result_rows(state)
+    pending = [r for r in _expected_rows(state) if r.get("key") not in result_rows]
+    if any(r.get("value") and r.get("value") in command for r in pending):
         return ""
-    if any(r["value"] and r["value"] in state.get("last_inputs", []) for r in pending):
+    if any(r.get("value") and r.get("value") in state.get("last_inputs", []) for r in pending):
         return ""
     return directive(state)
 
@@ -255,11 +313,12 @@ def _checkpoint_evidence_bound(state: dict, node_id: str) -> bool:
         )
         return has_page and has_trace
     if node_id == "add_to_cart":
+        result_rows = _result_rows(state)
         return all(
-            r["key"] in state.get("rows", {})
-            and not state["rows"][r["key"]].get("retryable")
-            and state["rows"][r["key"]].get("operation_id")
-            for r in state.get("expected_rows") or []
+            r.get("key") in result_rows
+            and not (result_rows.get(r.get("key")) or {}).get("retryable")
+            and (result_rows.get(r.get("key")) or {}).get("operation_id")
+            for r in _expected_rows(state)
         )
     if node_id == "verify_deliver":
         return bool(state.get("report_prepared") and delivery_ready(state))
@@ -284,35 +343,42 @@ def report(state: dict) -> str:
     def cell(value):
         return re.sub(r"\s+", " ", str(value)).strip().replace("|", "\\|")
 
-    failed = any(row.get("result") == "failed" for row in state["rows"].values()) or bool(state.get("empty_check") and not state["empty_check"].get("passed"))
+    result_rows = _result_rows(state)
+    empty_check = state.get("empty_check") if isinstance(state.get("empty_check"), dict) else {}
+    failed = any(
+        isinstance(row, dict) and row.get("result") == "failed" for row in result_rows.values()
+    ) or bool(empty_check and not empty_check.get("passed"))
     lines = ["真实测试已执行并完成核验。" + ("商城加购用例未通过。" if failed else "加购断言通过。"),
-             "", f"目标商品：{state['target_url']}", "知识库来源：" + "；".join(state.get("sources") or ["本轮知识库检索，详见执行记录"]), "",
+             "", f"目标商品：{state.get('target_url') or ''}", "知识库来源：" + "；".join(state.get("sources") or ["本轮知识库检索，详见执行记录"]), "",
              "| 检查项 | 结果 | 真实证据 |", "|---|---|---|"]
     if state.get("requires_empty_check"):
-        check = state.get("empty_check") or {}
+        check = empty_check
         lines.append("| 空文本必填拦截 | " + ("通过" if check.get("passed") else "失败") + " | " + cell("；".join(check.get("errors") or [])) + " |")
-    for expected in state["expected_rows"]:
-        row = state["rows"][expected["key"]]
-        evidence = f"HTTP {row.get('http_status')}；{row.get('error_code') or ''}；{row.get('message') or ''}；operation_id={row['operation_id']}"
+    for expected in _expected_rows(state):
+        row = result_rows.get(expected.get("key")) or {}
+        if not isinstance(row, dict) or not row:
+            continue
+        evidence = f"HTTP {row.get('http_status')}；{row.get('error_code') or ''}；{row.get('message') or ''}；operation_id={row.get('operation_id') or ''}"
         evidence += "；标识：" + ("、".join(f"{k}={v}" for k,v in (row.get("identifiers") or {}).items()) or "未生成")
         evidence += "；请求选项：" + "、".join(row.get("request_values") or [])
         evidence += f"；数量：{row.get('request_quantity') if row.get('request_quantity') is not None else '接口未提供'}"
         evidence += "；预览：" + ("、".join(row.get("preview") or []) or "本行未采集，不判通过")
         if row.get("request_product_id") is not None:
-            evidence += f"；请求商品标识：{row['request_product_id']}"
-        lines.append(f"| {cell(expected['value'] or expected['key'])} | {'通过' if row['result'] == 'passed' else '失败'} | {cell(evidence)} |")
-    cart = state["cart_readback"]
+            evidence += f"；请求商品标识：{row.get('request_product_id')}"
+        lines.append(f"| {cell(expected.get('value') or expected.get('key'))} | {'通过' if row.get('result') == 'passed' else '失败'} | {cell(evidence)} |")
+    cart = state.get("cart_readback") if isinstance(state.get("cart_readback"), dict) else {}
     source = "页面空态（HTTP 为页面响应）" if cart.get("observed_via") == "rendered_cart_page" else "接口回读"
     lines += [f"| 购物车回读 | 已核验 | {source}，HTTP {cart.get('http_status')}，商品行数 {cart.get('cart_count')}，商品金额 {cart.get('items_amount', '无商品行，未提供行金额')} |", ""]
     identifiers = dict(cart.get("identifiers") or {})
-    for row in state["rows"].values():
-        identifiers.update(row.get("identifiers") or {})
+    for row in result_rows.values():
+        if isinstance(row, dict):
+            identifiers.update(row.get("identifiers") or {})
     lines.append("真实标识：" + ("，".join(f"{k}={v}" for k, v in identifiers.items()) or "未生成 cart_id/cart_item_id；加购被拒绝，不能用示例标识补齐。"))
     lines.append("平台执行已收敛到结果交付；" + ("商城错误单独列为业务失败。" if failed else "所有加购断言已核验。") + "未提交订单、未支付。")
     if state.get("invalid_attempts"):
-        lines.append("参数纠正记录：" + "；".join("实际选项 " + "、".join(x.get("request_values") or []) + " 与目标不符，已另行执行目标参数行（operation_id=" + x["operation_id"] + "）" for x in state["invalid_attempts"]))
+        lines.append("参数纠正记录：" + "；".join("实际选项 " + "、".join(x.get("request_values") or []) + " 与目标不符，已另行执行目标参数行（operation_id=" + str(x.get("operation_id") or "") + "）" for x in state.get("invalid_attempts") or []))
     if state.get("artifacts"):
-        lines += ["", "截图与证据：" + " · ".join(f"[{a.get('name') or '截图'}]({a['url']})" for a in state["artifacts"])]
+        lines += ["", "截图与证据：" + " · ".join(f"[{a.get('name') or '截图'}]({a.get('url')})" for a in state.get("artifacts") or [] if isinstance(a, dict) and a.get("url"))]
     return "\n".join(lines)
 
 
@@ -320,24 +386,35 @@ def delivered_acceptance(task):
     state = (task.facts or {}).get("browser_test") or {}
     if not state.get("report_prepared") or not delivery_ready(state) or not state.get("report_content"):
         return None
-    failures = [x for x in state["rows"].values() if x.get("result") == "failed"]
-    return {"ok": True, "execution_completed": True, "test_result": "failed" if failures or (state.get("empty_check") and not state["empty_check"].get("passed")) else "passed",
+    result_rows = _result_rows(state)
+    empty_check = state.get("empty_check") if isinstance(state.get("empty_check"), dict) else {}
+    failures = [x for x in result_rows.values() if isinstance(x, dict) and x.get("result") == "failed"]
+    return {"ok": True, "execution_completed": True, "test_result": "failed" if failures or (empty_check and not empty_check.get("passed")) else "passed",
             "external_failures": failures, "reasons": ["测试执行与报告交付完成；商城用例未通过。"] if failures else [],
-            "report": state["report_content"], "evidence_operation_ids": [r["operation_id"] for r in state["rows"].values()]}
+            "report": state.get("report_content") or "", "evidence_operation_ids": [r.get("operation_id") for r in result_rows.values() if isinstance(r, dict) and r.get("operation_id")]}
 
 
 def form_execution_hint(state):
     """Bind supported form work to a continuous executor; model interprets KB rules."""
-    if not state or any(not row.get("value") or not row.get("color") or not row.get("quantity") for row in state.get("expected_rows", [])):
+    expected_rows = _expected_rows(state)
+    result_rows = _result_rows(state)
+    if (
+        not state
+        or not expected_rows
+        or any(not row.get("value") or not row.get("color") or not row.get("quantity") for row in expected_rows)
+    ):
         return ""
     import json
-    pending = [row for row in state["expected_rows"] if row["key"] not in state.get("rows", {})]
+    pending = [
+        row for row in expected_rows
+        if isinstance(row, dict) and row.get("key") not in result_rows
+    ]
     plan = state.get("form_plan") or {}
     if plan.get("status") == "needs_binding":
         return "表单执行器遇到未知控件，按返回 snapshot 修复当前节点；保留所有已观察结果，禁止重放未知状态的写请求。"
     if not pending:
         return ""
-    payload = {"url":state["target_url"], "screenshots":state.get("requires_screenshot", False)}
+    payload = {"url": state.get("target_url") or "", "screenshots": state.get("requires_screenshot", False)}
     if plan.get("bindings"):
         payload.update(action="run_form_test", binding_ref="current_dom", rows=pending,
                        empty_check=state.get("requires_empty_check") and not state.get("empty_check"), no_extras=state.get("no_extras", False))

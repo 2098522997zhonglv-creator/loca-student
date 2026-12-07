@@ -2095,7 +2095,7 @@ def try_reuse_readonly_inspect(task, browser_plan: Optional[Dict[str, Any]]) -> 
     if action != "inspect_form":
         return None
     url = str(browser_plan.get("url") or "").strip().rstrip("/")
-    if not url:
+    if not url or re.search(r"/login(?:/|$|\?|#)|#/login", url, re.I):
         return None
     facts = _facts(task)
     state = dict(facts.get("browser_test") or {})
@@ -2159,6 +2159,10 @@ def remember_inspect_form_result(task, browser_plan: Optional[Dict[str, Any]], r
     if isinstance(result_data, dict):
         plan = dict(result_data.get("browser_plan") or {})
     if not plan:
+        return
+    from orchestrator_integration.browser_test_runtime import is_login_or_list_page
+
+    if is_login_or_list_page(plan) or is_login_or_list_page(result_data or {}):
         return
     url = str(browser_plan.get("url") or "").strip().rstrip("/")
     facts = _facts(task)

@@ -38,6 +38,56 @@ class ExecutionSpeedTests(SimpleTestCase):
         self.assertIn('修复当前节点',hint)
         self.assertNotIn('inspect_form',hint)
 
+    def test_login_page_inspect_does_not_crash_or_overwrite_form_state(self):
+        from .browser_test_runtime import directive
+        from .execution_loop_control import remember_inspect_form_result
+
+        partial = {"form_plan": {"status": "needs_binding", "page_kind": "login"}}
+        self.assertEqual(form_execution_hint(partial), "")
+        self.assertEqual(directive(partial), "")
+        state = contract_for_goal(GOAL)
+        seen = observe(
+            state,
+            tool_name="execute_skill_script",
+            result={
+                "operation_id": "op",
+                "data": {
+                    "browser_plan": {
+                        "action": "inspect_form",
+                        "status": "needs_binding",
+                        "page_kind": "login",
+                        "message": "当前为登录页/列表页，请先完成登录",
+                    }
+                },
+            },
+        )
+        self.assertNotIn("form_plan", seen)
+        self.assertEqual(seen["expected_rows"], state["expected_rows"])
+
+        class _Task:
+            pk = None
+            facts = {"browser_test": {"target_url": "https://shop.example/item"}}
+
+            def save(self, update_fields=None):
+                return None
+
+        task = _Task()
+        remember_inspect_form_result(
+            task,
+            {"action": "inspect_form", "url": "http://admin.example/#/login"},
+            {
+                "browser_plan": {
+                    "page_kind": "login",
+                    "status": "needs_binding",
+                    "message": "当前为登录页/列表页",
+                }
+            },
+        )
+        self.assertEqual(
+            task.facts["browser_test"],
+            {"target_url": "https://shop.example/item"},
+        )
+
     def test_unbound_values_keep_existing_execution_path(self):
         self.assertEqual(form_execution_hint(contract_for_goal(GOAL.replace('数量各1',''))),'')
 
