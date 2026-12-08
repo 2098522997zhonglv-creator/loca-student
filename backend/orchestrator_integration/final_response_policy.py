@@ -44,6 +44,19 @@ def requests_user_to_remount_executor(text: str) -> bool:
     )
 
 
+def should_correct_executor_deferral(
+    text: str, *, pure_knowledge_qa: bool = False
+) -> bool:
+    """Executor recovery applies to execution tasks, never to conversation QA."""
+    return not pure_knowledge_qa and requests_user_to_remount_executor(text)
+
+
+def executor_deferral_match(text: str) -> str:
+    """Return the bounded fragment used by the correction guard for diagnostics."""
+    match = _EXECUTOR_REMOUNT_REQUEST.search(text or "") or _USER_TRIGGER_DEFERRAL.search(text or "")
+    return match.group(0)[:160] if match else ""
+
+
 _BLOCKED_REPLY_HINT = re.compile(
     r"waiting_skill_authorization|fetch_conditions_stall|"
     r"当前事实是|任务卡为|不会放行|唯一阻塞|等待 Skill 授权|"

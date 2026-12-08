@@ -5487,8 +5487,14 @@ class AgentLoopStreamAPIView(View):
                 final_response_corrected = False
                 _preserve_kb_answer = False
                 original_final_ai_text = final_ai_text
+                from orchestrator_integration.final_response_policy import (
+                    should_correct_executor_deferral,
+                    executor_deferral_match,
+                )
                 if (
-                    requests_user_to_remount_executor(final_ai_text)
+                    should_correct_executor_deferral(
+                        final_ai_text, pure_knowledge_qa=_pure_kb_turn
+                    )
                     and not deferred_execution_recovered
                 ):
                     final_response_corrected = True
@@ -5515,9 +5521,10 @@ class AgentLoopStreamAPIView(View):
                         }
                     )
                     logger.warning(
-                        "AgentLoopStreamAPI: suppressed executor-remount deferral mounted=%s session=%s",
+                        "AgentLoopStreamAPI: suppressed executor-remount deferral mounted=%s session=%s match=%r",
                         executor_mounted,
                         session_id,
+                        executor_deferral_match(original_final_ai_text),
                     )
 
                 # AI 自动总结会话标题
@@ -5591,6 +5598,7 @@ class AgentLoopStreamAPIView(View):
                             sess.commission = task_commission
                             sess.final_response = original_final_ai_text
                             sess.executor_mounted = executor_mounted
+                            sess.pure_knowledge_qa = _pure_kb_turn
                             acceptance, fin_events = await sync_to_async(
                                 finalize_task_acceptance
                             )(sess)
@@ -5879,7 +5887,7 @@ class AgentLoopStreamAPIView(View):
                                             "reply session=%s business_check=passed",
                                             session_id,
                                         )
-                                    else:
+                                    elif not final_response_corrected:
                                         final_response_corrected = True
                                         final_ai_text = factual_blocked_reply_from_task(
                                             _closure_task
@@ -8570,7 +8578,18 @@ class AgentLoopResumeAPIView(View):
                         requests_user_to_remount_executor,
                     )
 
-                    if requests_user_to_remount_executor(resume_final_text):
+                    from orchestrator_integration.execution_loop_control import (
+                        should_complete_kb_qa_from_knowledge,
+                    )
+                    from orchestrator_integration.final_response_policy import (
+                        should_correct_executor_deferral,
+                    )
+                    resume_pure_knowledge_qa = should_complete_kb_qa_from_knowledge(
+                        runtime_task, response_text=resume_final_text
+                    )
+                    if should_correct_executor_deferral(
+                        resume_final_text, pure_knowledge_qa=resume_pure_knowledge_qa
+                    ):
                         resume_final_text = correction_for_executor_deferral(
                             executor_mounted=resume_executor_mounted
                         )
@@ -8656,6 +8675,7 @@ class AgentLoopResumeAPIView(View):
                                 or {},
                                 final_response=resume_original_final_text,
                                 executor_mounted=resume_executor_mounted,
+                                pure_knowledge_qa=resume_pure_knowledge_qa,
                             )
                             # commission 缺失时用任务元数据构造最小收尾
                             class _TmpCommission:

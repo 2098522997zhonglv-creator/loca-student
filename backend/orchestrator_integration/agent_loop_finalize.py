@@ -31,6 +31,7 @@ class RuntimeSession:
     auth_scope: Dict[str, Any] = field(default_factory=dict)
     final_response: str = ""
     executor_mounted: bool = False
+    pure_knowledge_qa: bool = False
 
     @property
     def task(self):
@@ -114,9 +115,11 @@ def finalize_task_acceptance(
     commission = session.commission
     task = session.task
     events: List[Dict[str, Any]] = []
-    from .final_response_policy import requests_user_to_remount_executor
+    from .final_response_policy import should_correct_executor_deferral
 
-    if requests_user_to_remount_executor(session.final_response):
+    if should_correct_executor_deferral(
+        session.final_response, pure_knowledge_qa=session.pure_knowledge_qa
+    ):
         if task is not None:
             try:
                 task.refresh_from_db(fields=["budget"])
