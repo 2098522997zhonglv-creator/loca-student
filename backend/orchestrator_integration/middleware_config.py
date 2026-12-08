@@ -22,6 +22,8 @@ from langchain.agents.middleware import (
     HumanInTheLoopMiddleware,
 )
 
+from orchestrator_integration.model_tool_protocol import ModelToolProtocolMiddleware
+
 from orchestrator_integration.context_summarization import (
     TaskAwareSummarizationMiddleware,
 )
@@ -1120,7 +1122,7 @@ def get_standard_middleware(
     Returns:
         中间件列表
     """
-    middleware = []
+    middleware = [ModelToolProtocolMiddleware()]
 
     if enable_model_retry:
         middleware.append(get_model_retry_middleware())
@@ -1527,7 +1529,7 @@ async def get_standard_middleware_async(
     system_prompt: Optional[str] = None,
 ) -> List:
     """获取标准中间件组合（异步版本）"""
-    middleware = []
+    middleware = [ModelToolProtocolMiddleware()]
 
     if enable_model_retry:
         middleware.append(get_model_retry_middleware())

@@ -200,3 +200,55 @@ class TaskStateClosureTests(TestCase):
 
         self.assertEqual(normalize_status("pending"), "queued")
         self.assertEqual(normalize_status("awaiting_approval"), "waiting_approval")
+
+
+class StreamExceptionQaClosureTests(TestCase):
+    def test_prefetch_and_stale_answer_cannot_complete_failed_qa_stream(self):
+        from langgraph_integration.models import ChatSession
+        from orchestrator_integration.models import AgentTask, TaskEvent
+        from orchestrator_integration.task_state_closure import close_task_after_stream
+
+        user = get_user_model().objects.create_user(username="failed-qa-stream")
+        chat = ChatSession.objects.create(user=user, session_id="failed-qa-stream", title="t")
+        task = AgentTask.objects.create(
+            session=chat, user=user, public_task_id="failed-qa-stream",
+            goal="素材库的文件排序方式是什么", status="running", stage_plan=[],
+            budget={"expected_business_steps": 0, "completed_business_steps": 0},
+            facts={"zone_id": "kb_qa", "knowledge_search_cache": {
+                "prefetch": {"text": "文件按修改时间倒序", "empty": False}},
+                "last_final_report": "上一轮已交付回答，不是本轮的结果。"},
+        )
+        # Reproduce the provider failure through the real graph before closing
+        # the persisted task; the malformed request must never execute a tool.
+        from asgiref.sync import async_to_sync
+        from langchain.agents import create_agent
+        from langchain_core.messages import AIMessage, HumanMessage
+        from langchain_core.tools import tool
+        from orchestrator_integration.test_model_tool_protocol import ToolModel
+        from orchestrator_integration.model_tool_protocol import (
+            ModelToolProtocolError, ModelToolProtocolMiddleware,
+        )
+        calls = []
+
+        @tool
+        def knowledge_search(query: str) -> str:
+            """Read the fixture document."""
+            calls.append(query)
+            return "文件按修改时间倒序"
+
+        graph = create_agent(ToolModel(responses=[AIMessage(content="", tool_calls=[{
+            "name": "", "id": None, "args": {},
+        }])]), tools=[knowledge_search], middleware=[ModelToolProtocolMiddleware()])
+        with self.assertRaises(ModelToolProtocolError) as failure:
+            async_to_sync(graph.ainvoke)({"messages": [HumanMessage(content=task.goal)]})
+        self.assertEqual(calls, [])
+        result = close_task_after_stream(task, tool_error=True, acceptance={
+            "ok": True, "final_report": "历史回答",  # stale success cannot override error
+            "root_cause": failure.exception.code, "reasons": [str(failure.exception)],
+        })
+        task.refresh_from_db()
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(task.status, "blocked")
+        self.assertFalse(task.acceptance["ok"])
+        self.assertEqual(result["blocker_code"], "model_tool_protocol_invalid")
+        self.assertFalse(TaskEvent.objects.filter(task=task, event_type="task_completed").exists())

@@ -5024,30 +5024,10 @@ class AgentLoopStreamAPIView(View):
                             )
                             break
 
-                except Exception as e:
-                    friendly_error = get_user_friendly_llm_error(e)
-                    if friendly_error:
-                        logger.warning(
-                            "AgentLoopStreamAPI: Friendly model error. session_id=%s, error_code=%s, message=%s",
-                            session_id,
-                            friendly_error.get("error_code"),
-                            friendly_error.get("message"),
-                        )
-                        yield create_sse_data(_build_sse_error_event(e))
-                    else:
-                        logger.error(
-                            "AgentLoopStreamAPI: Streaming error. session_id=%s, thread_id=%s, "
-                            "model=%s, error_type=%s, error=%s",
-                            session_id,
-                            thread_id,
-                            model_name,
-                            type(e).__name__,
-                            e,
-                            exc_info=True,
-                        )
-                        yield create_sse_data(
-                            {"type": "error", "message": f"Streaming error: {str(e)}"}
-                        )
+                except Exception:
+                    # Never fall through to success finalization after a graph
+                    # failure. The outer handler persists a blocked closure.
+                    raise
 
                 # 16. 处理结束状态
                 # 无论是否发生 interrupt，都需要计算和发送 context_update
@@ -6538,7 +6518,7 @@ class AgentLoopStreamAPIView(View):
                         acceptance={
                             "ok": False,
                             "reasons": [f"流式执行异常: {type(e).__name__}: {e}"],
-                            "root_cause": "stream_exception",
+                            "root_cause": getattr(e, "code", "stream_exception"),
                             "recovery": (
                                 "发送「继续」保留原任务；若启动条件不满足"
                                 "请先选择项目并确认环境就绪。"
@@ -8528,23 +8508,10 @@ class AgentLoopResumeAPIView(View):
                             )
                             break
 
-                except Exception as e:
-                    friendly_error = get_user_friendly_llm_error(e)
-                    if friendly_error:
-                        logger.warning(
-                            "AgentLoopResumeAPI: Friendly model error. session_id=%s, error_code=%s, message=%s",
-                            session_id,
-                            friendly_error.get("error_code"),
-                            friendly_error.get("message"),
-                        )
-                        yield create_sse_data(_build_sse_error_event(e))
-                    else:
-                        logger.error(
-                            "AgentLoopResumeAPI: Streaming error: %s", e, exc_info=True
-                        )
-                        yield create_sse_data(
-                            {"type": "error", "message": f"Streaming error: {str(e)}"}
-                        )
+                except Exception:
+                    # Match initial execution: graph failure must not enter
+                    # the success/QA finalization path.
+                    raise
 
                 # 10. 处理结束状态
                 # 无论是否发生 interrupt，都需要计算和发送 context_update
@@ -8751,6 +8718,33 @@ class AgentLoopResumeAPIView(View):
                     session_id,
                 )
                 yield create_sse_data({"type": "error", "message": str(e)})
+            # Persist failure before releasing the resumed task's lease.
+            try:
+                from orchestrator_integration.task_state_closure import close_task_after_stream
+
+                failed_task = getattr(agent_runtime, "task", None) or runtime_task
+                if failed_task is not None:
+                    failed_closure = await sync_to_async(close_task_after_stream)(
+                        failed_task, tool_error=True, acceptance={
+                            "ok": False,
+                            "root_cause": getattr(e, "code", "stream_exception"),
+                            "reasons": [f"续跑执行异常: {type(e).__name__}: {e}"],
+                        },
+                    )
+                    failed_status = failed_closure.get("status") or "blocked"
+                    yield create_sse_data({
+                        "type": "task_blocked" if failed_status == "blocked" else "task_status",
+                        "task_id": getattr(failed_task, "public_task_id", ""),
+                        "status": failed_status, "closure": failed_closure,
+                        "acceptance": failed_closure.get("acceptance"),
+                    })
+                    yield create_sse_data({
+                        "type": "complete", "status": failed_status,
+                        "task_status": failed_status, "closure": failed_closure,
+                    })
+                yield "data: [DONE]\n\n"
+            except Exception as closure_error:
+                logger.warning("resume exception-path closure failed: %s", closure_error, exc_info=True)
         finally:
             # RC08：resume 结束释放租约（审批停放除外）
             try:

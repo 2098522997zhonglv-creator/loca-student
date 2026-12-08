@@ -875,6 +875,21 @@ def close_task_after_stream(
             ),
         }
 
+    # A stream exception is not a completed QA delivery, even with prefetch
+    # hits or a stale final response in history and no business checkpoints.
+    if tool_error and not user_stopped and not interrupt_detected:
+        error_acceptance = dict(acceptance or {})
+        return _block_task(
+            task,
+            blocker_code=str(error_acceptance.get("root_cause") or (
+                "tool_error_incomplete" if incomplete_checkpoints(task)["incomplete"]
+                else "stream_exception"
+            )),
+            reasons=list(error_acceptance.get("reasons") or ["执行流异常，未完成本轮交付"]),
+            recovery="已保留任务进度；恢复模型或工具后从未完成步骤续跑。",
+            acceptance=error_acceptance,
+        )
+
     # 纯 KB QA 必须先于通用 blocked 短路处理：finalize_task_acceptance 可能
     # 先因无业务检查点（例如 single 的 0/1）写入 business_steps_incomplete，
     # 否则下面的 blocked 分支会直接返回，导致已有 KB 命中和实质回答无法交付。
@@ -904,7 +919,7 @@ def close_task_after_stream(
             "failed",
         }
         acceptance_blockers = (
-            acceptance.get("blockers")
+            (acceptance.get("blockers") or [])
             if isinstance(acceptance, dict)
             else []
         )
