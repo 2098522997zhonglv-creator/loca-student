@@ -80,18 +80,23 @@
           <nav class="nav" aria-label="主导航">
             <section v-for="group in menuGroups" :key="group.title" class="nav-group">
               <div class="nav-title">{{ group.title }}</div>
-              <button
-                v-for="item in group.items"
-                :key="item.path"
-                type="button"
-                class="nav-item"
-                :class="{ active: active === item.path }"
-                :title="item.label"
-                @click="navigate(item.path)"
-              >
-                <span class="nav-indicator" aria-hidden="true" />
-                <span class="nav-label">{{ isSiderCollapsed ? compactMenuLabel(item.label) : item.label }}</span>
-              </button>
+              <div class="nav-card">
+                <button
+                  v-for="item in group.items"
+                  :key="item.path"
+                  type="button"
+                  class="nav-item"
+                  :class="{ active: active === item.path }"
+                  :title="item.label"
+                  @click="navigate(item.path)"
+                >
+                  <span class="nav-icon" :style="{ background: item.tone }" aria-hidden="true">
+                    <component :is="item.icon" />
+                  </span>
+                  <span class="nav-label">{{ item.label }}</span>
+                  <span class="nav-chevron" aria-hidden="true">›</span>
+                </button>
+              </div>
             </section>
           </nav>
         </div>
@@ -113,14 +118,42 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, provide, ref, watch } from 'vue'
+import { computed, onMounted, provide, ref, watch, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import {
+  IconApps,
+  IconBook,
+  IconCloud,
+  IconCode,
+  IconDesktop,
+  IconFile,
+  IconFolder,
+  IconHistory,
+  IconHome,
+  IconList,
+  IconLock,
+  IconMessage,
+  IconSafe,
+  IconStorage,
+  IconThunderbolt,
+  IconUser,
+  IconUserGroup,
+  IconCommon,
+  IconBulb,
+} from '@arco-design/web-vue/es/icon'
 import { useAuthStore } from '@/store/authStore'
 import { useProjectStore } from '@/store/projectStore'
 import { brandLogoUrl } from '@/utils/assetUrl'
 
+type MenuItem = {
+  path: string
+  label: string
+  icon: Component
+  tone: string
+}
+
 const isSiderCollapsed = ref(typeof window !== 'undefined' && window.localStorage.getItem('main-sider-collapsed') === 'true')
-const siderWidth = computed(() => isSiderCollapsed.value ? 64 : 200)
+const siderWidth = computed(() => isSiderCollapsed.value ? 76 : 236)
 
 const router = useRouter()
 const route = useRoute()
@@ -144,40 +177,40 @@ const projectSelectPlaceholder = computed(() => {
   return '选择项目'
 })
 
-const menuGroups = [
+const menuGroups: { title: string; items: MenuItem[] }[] = [
   {
     title: '工作台',
     items: [
-      { path: '/dashboard', label: '概览' },
-      { path: '/projects', label: '项目管理' },
-      { path: '/knowledge-management', label: '知识库' },
-      { path: '/requirements', label: '需求评审' },
-      { path: '/testcases', label: '用例管理' },
-      { path: '/test-suites', label: '测试套件' },
-      { path: '/test-executions', label: '执行历史' },
-      { path: '/testcase-templates', label: '用例模板' },
-      { path: '/ui-automation', label: 'UI自动化' },
-      { path: '/langgraph-chat', label: '知识问答' },
-      { path: '/file-management', label: '文件管理' },
+      { path: '/dashboard', label: '概览', icon: IconHome, tone: '#34C759' },
+      { path: '/projects', label: '项目管理', icon: IconApps, tone: '#007AFF' },
+      { path: '/knowledge-management', label: '知识库', icon: IconBook, tone: '#5856D6' },
+      { path: '/requirements', label: '需求评审', icon: IconFile, tone: '#FF9500' },
+      { path: '/testcases', label: '用例管理', icon: IconList, tone: '#0A84FF' },
+      { path: '/test-suites', label: '测试套件', icon: IconFolder, tone: '#64D2FF' },
+      { path: '/test-executions', label: '执行历史', icon: IconHistory, tone: '#30B0C7' },
+      { path: '/testcase-templates', label: '用例模板', icon: IconCommon, tone: '#AF52DE' },
+      { path: '/ui-automation', label: 'UI自动化', icon: IconDesktop, tone: '#FF2D55' },
+      { path: '/langgraph-chat', label: '知识问答', icon: IconMessage, tone: '#0F766E' },
+      { path: '/file-management', label: '文件管理', icon: IconStorage, tone: '#8E8E93' },
     ],
   },
   {
     title: '配置',
     items: [
-      { path: '/llm-configs', label: 'LLM 配置' },
-      { path: '/remote-mcp-configs', label: 'MCP 配置' },
-      { path: '/skills', label: '技能管理' },
-      { path: '/api-keys', label: 'API 密钥' },
+      { path: '/llm-configs', label: 'LLM 配置', icon: IconThunderbolt, tone: '#FF9F0A' },
+      { path: '/remote-mcp-configs', label: 'MCP 配置', icon: IconCloud, tone: '#5AC8FA' },
+      { path: '/skills', label: '技能管理', icon: IconBulb, tone: '#FFD60A' },
+      { path: '/api-keys', label: 'API 密钥', icon: IconLock, tone: '#FF453A' },
     ],
   },
   {
     title: '系统',
     items: [
-      { path: '/users', label: '用户管理' },
-      { path: '/organizations', label: '组织管理' },
-      { path: '/permissions', label: '权限管理' },
-      { path: '/operation-logs', label: '操作日志' },
-      { path: '/system-runtime-logs', label: '运行日志' },
+      { path: '/users', label: '用户管理', icon: IconUser, tone: '#32ADE6' },
+      { path: '/organizations', label: '组织管理', icon: IconUserGroup, tone: '#64D2FF' },
+      { path: '/permissions', label: '权限管理', icon: IconSafe, tone: '#BF5AF2' },
+      { path: '/operation-logs', label: '操作日志', icon: IconHistory, tone: '#8E8E93' },
+      { path: '/system-runtime-logs', label: '运行日志', icon: IconCode, tone: '#1C1C1E' },
     ],
   },
 ]
@@ -187,10 +220,6 @@ const active = computed(() => '/' + route.path.split('/')[1])
 function toggleSider() {
   isSiderCollapsed.value = !isSiderCollapsed.value
   window.localStorage.setItem('main-sider-collapsed', String(isSiderCollapsed.value))
-}
-
-function compactMenuLabel(label: string) {
-  return label.startsWith('LLM') ? 'LLM' : label.replace(/\s/g, '').slice(0, 2)
 }
 
 watch(
@@ -229,8 +258,8 @@ async function logout() {
   display: flex;
   flex-direction: column;
   background:
-    radial-gradient(900px 360px at 0% 0%, rgba(126, 224, 200, 0.16), transparent 55%),
-    linear-gradient(180deg, #f3f6f5 0%, #e8efec 100%);
+    radial-gradient(820px 340px at 12% -10%, rgba(10, 132, 255, 0.08), transparent 55%),
+    linear-gradient(180deg, #f2f2f7 0%, #ebebf0 100%);
 }
 
 .header {
@@ -239,27 +268,28 @@ async function logout() {
   display: flex;
   align-items: stretch;
   padding: 0;
-  background: rgba(255, 255, 255, 0.92);
-  border-bottom: 1px solid rgba(15, 61, 56, 0.08);
-  backdrop-filter: blur(14px);
+  background: rgba(255, 255, 255, 0.72);
+  border-bottom: 1px solid rgba(60, 60, 67, 0.12);
+  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
   z-index: 20;
   overflow: hidden;
 }
 
 .header-left {
-  width: 200px;
-  flex: 0 0 200px;
+  width: 236px;
+  flex: 0 0 236px;
   display: flex;
   align-items: center;
-  padding: 0 12px;
-  border-right: 1px solid rgba(15, 61, 56, 0.07);
+  padding: 0 14px;
+  border-right: 1px solid rgba(60, 60, 67, 0.1);
   box-sizing: border-box;
   transition: width 0.2s ease, flex-basis 0.2s ease;
 }
 
 .shell.is-sider-collapsed .header-left {
-  width: 64px;
-  flex-basis: 64px;
+  width: 76px;
+  flex-basis: 76px;
   justify-content: center;
   padding: 0 8px;
 }
@@ -436,9 +466,10 @@ async function logout() {
 .sider {
   position: relative;
   transition: width 0.2s ease, min-width 0.2s ease, max-width 0.2s ease;
-  background: rgba(255, 255, 255, 0.78);
-  border-right: 1px solid rgba(15, 61, 56, 0.07);
-  backdrop-filter: blur(10px);
+  background: rgba(242, 242, 247, 0.88);
+  border-right: 1px solid rgba(60, 60, 67, 0.12);
+  backdrop-filter: saturate(180%) blur(24px);
+  -webkit-backdrop-filter: saturate(180%) blur(24px);
   height: 100% !important;
   max-height: 100%;
   overflow: hidden !important;
@@ -448,28 +479,29 @@ async function logout() {
 .sider-toggle {
   position: absolute;
   z-index: 2;
-  top: 8px;
-  right: 8px;
-  width: 28px;
-  height: 28px;
+  top: 10px;
+  right: 10px;
+  width: 30px;
+  height: 30px;
   display: grid;
   place-items: center;
-  border: 1px solid rgba(15, 61, 56, 0.1);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.9);
-  color: #4a635c;
-  font-size: 20px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.82);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
+  color: #3a3a3c;
+  font-size: 18px;
   line-height: 1;
   cursor: pointer;
 }
 
 .sider-toggle:hover {
-  color: var(--kc-forest);
-  background: rgba(15, 118, 110, 0.08);
+  background: #fff;
+  color: #007aff;
 }
 
 .sider.is-collapsed .sider-toggle {
-  right: 18px;
+  right: 22px;
 }
 
 .sider :deep(.arco-layout-sider-children) {
@@ -487,11 +519,11 @@ async function logout() {
 }
 
 .sider:not(.is-collapsed) .sider-scroll {
-  padding-top: 28px;
+  padding-top: 36px;
 }
 
 .nav {
-  padding: 14px 8px 28px;
+  padding: 8px 12px 28px;
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -500,16 +532,26 @@ async function logout() {
 .nav-group {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 6px;
 }
 
 .nav-title {
-  padding: 0 10px 6px;
-  font-size: 10px;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: #9aada6;
+  padding: 0 12px;
+  font-size: 12px;
+  letter-spacing: -0.01em;
+  color: rgba(60, 60, 67, 0.6);
   font-weight: 600;
+}
+
+.nav-card {
+  display: flex;
+  flex-direction: column;
+  background: rgba(255, 255, 255, 0.92);
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.8) inset,
+    0 8px 24px rgba(15, 23, 42, 0.04);
 }
 
 .nav-item {
@@ -519,74 +561,121 @@ async function logout() {
   text-align: left;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  border-radius: 9px;
-  color: #4a635c;
-  font-size: 13px;
-  font-family: inherit;
+  gap: 12px;
+  min-height: 44px;
+  padding: 8px 12px;
+  color: #1c1c1e;
+  font-size: 15px;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  letter-spacing: -0.01em;
   cursor: pointer;
-  transition: background 0.16s ease, color 0.16s ease;
+  position: relative;
+  transition: background 0.16s ease;
   white-space: nowrap;
   overflow: hidden;
 }
 
+.nav-item + .nav-item::before {
+  content: '';
+  position: absolute;
+  left: 52px;
+  right: 0;
+  top: 0;
+  height: 0.5px;
+  background: rgba(60, 60, 67, 0.18);
+}
+
 .nav-item:hover {
-  background: rgba(15, 118, 110, 0.07);
-  color: var(--kc-forest);
+  background: rgba(0, 0, 0, 0.04);
+}
+
+.nav-item:active {
+  background: rgba(0, 0, 0, 0.08);
 }
 
 .nav-item:focus-visible {
-  outline: 2px solid rgba(15, 118, 110, 0.35);
-  outline-offset: 1px;
+  outline: 2px solid rgba(0, 122, 255, 0.45);
+  outline-offset: -2px;
 }
 
 .nav-item.active {
-  background: rgba(15, 118, 110, 0.12);
-  color: #0b5f59;
+  background: rgba(0, 122, 255, 0.08);
+}
+
+.nav-item.active .nav-label {
+  color: #007aff;
   font-weight: 600;
 }
 
-.nav-indicator {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-  opacity: 0.35;
-  flex-shrink: 0;
-  transition: opacity 0.16s ease, transform 0.16s ease;
+.nav-item.active .nav-chevron {
+  color: #007aff;
 }
 
-.nav-item.active .nav-indicator {
-  opacity: 1;
-  background: #0f766e;
-  transform: scale(1.15);
+.nav-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  flex-shrink: 0;
+  font-size: 15px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+
+.nav-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nav-chevron {
+  flex-shrink: 0;
+  color: rgba(60, 60, 67, 0.3);
+  font-size: 18px;
+  line-height: 1;
+  transform: translateY(-1px);
 }
 
 .sider.is-collapsed .nav {
-  padding: 44px 5px 20px;
-  gap: 12px;
+  padding: 48px 8px 20px;
+  gap: 14px;
 }
 
 .sider.is-collapsed .nav-title,
-.sider.is-collapsed .nav-indicator {
+.sider.is-collapsed .nav-label,
+.sider.is-collapsed .nav-chevron {
+  display: none;
+}
+
+.sider.is-collapsed .nav-card {
+  background: transparent;
+  box-shadow: none;
+  border-radius: 0;
+  gap: 6px;
+}
+
+.sider.is-collapsed .nav-item + .nav-item::before {
   display: none;
 }
 
 .sider.is-collapsed .nav-item {
   justify-content: center;
-  padding: 9px 2px;
+  min-height: 40px;
+  padding: 6px;
+  border-radius: 12px;
 }
 
-.sider.is-collapsed .nav-label {
-  width: 100%;
-  text-align: center;
-  font-size: 11px;
+.sider.is-collapsed .nav-item.active {
+  background: rgba(0, 122, 255, 0.12);
 }
 
-.nav-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
+.sider.is-collapsed .nav-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
 }
 
 .content {
@@ -650,8 +739,8 @@ async function logout() {
     display: none;
   }
   .header-left {
-    width: 64px;
-    flex-basis: 64px;
+    width: 76px;
+    flex-basis: 76px;
     justify-content: center;
     padding: 0 8px;
   }
@@ -668,7 +757,7 @@ async function logout() {
     padding: 0;
   }
   .content-frame {
-    border-radius: 12px;
+    border-radius: 14px;
   }
 }
 </style>
