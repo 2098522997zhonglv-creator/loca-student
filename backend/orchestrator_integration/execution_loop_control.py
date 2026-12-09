@@ -132,6 +132,15 @@ def loop_guard_config_snapshot() -> Dict[str, Any]:
     }
 
 
+_PLATFORM_WRITE_CALL_RE = re.compile(
+    r"(?i)(?:--action\s+)?(?:"
+    r"add_testcase|update_testcase|edit_testcase|delete_testcase|"
+    r"batch_delete_testcases|add_module|update_module|delete_module|"
+    r"upload_screenshot|add_screenshots|upload_screenshots"
+    r")\b"
+)
+
+
 def classify_tool_call(
     *,
     skill_name: str = "",
@@ -144,6 +153,9 @@ def classify_tool_call(
     low = f"{name}\n{cmd}".lower()
     if name in _PREP_TOOLS or _PREP_COMMAND_RE.search(cmd):
         return "tool_prep"
+    # 平台写入（add_testcase 等）是明确业务副作用，不得记为 other
+    if _PLATFORM_WRITE_CALL_RE.search(cmd):
+        return "business"
     try:
         from orchestrator_integration.execute_flow_guard import _DISCOVERY_RE, _RUN_RE
 
@@ -593,6 +605,9 @@ def evidence_progress_signature(facts: Optional[Dict[str, Any]]) -> str:
         # 查前站：销售站 -web 主机入账算证据进展，避免重复 KB 被当成 0 进展
         "storefront_web_hosts": list(disc.get("storefront_web_hosts") or [])[:20],
         "lookup_kb_search_count": int(facts.get("lookup_kb_search_count") or 0),
+        # 平台写入成功条数：批量 add_testcase 应推进证据签名，避免墙钟误杀
+        "platform_write_n": len(list(facts.get("platform_write_ops") or [])),
+        "platform_write_tail": list(facts.get("platform_write_ops") or [])[-8:],
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
@@ -1180,10 +1195,29 @@ def note_tool_outcome(
                 "tool_call_summary": summarize_tool_call_ledger(facts),
             }
     else:
-        # 成功/跳过：打断同类失败链；副作用成功才算业务进展由阶段推进负责
+        # 成功/跳过：打断同类失败链；平台写入成功清零无进展计数（批量 add_testcase 不算空转）
         facts["identical_failure"] = {}
         if st in {"succeeded", "skipped"}:
             facts.pop("pending_timeout_reconcile", None)
+        if st == "succeeded" and (
+            category == "business" and _PLATFORM_WRITE_CALL_RE.search(command or "")
+        ):
+            writes = list(facts.get("platform_write_ops") or [])
+            writes.append(
+                {
+                    "skill_name": (skill_name or "")[:40],
+                    "command": (command or "")[:120],
+                    "summary": (summary or "")[:120],
+                    "operation_id": (operation_id or "")[:64],
+                    "at": timezone.now().isoformat(),
+                }
+            )
+            facts["platform_write_ops"] = writes[-40:]
+            facts["tools_since_business_progress"] = 0
+            facts["tools_since_stage_progress"] = 0
+            tools_since = 0
+            stage_tools = 0
+            progress_metric = 0
         _save_facts(task, facts)
 
     # 已有唯一阻塞则不再叠加 stall / 无进展诊断

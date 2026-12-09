@@ -390,3 +390,53 @@ class ExecutionLoopControlAcceptance(TestCase):
             f"bad_ok={bad.get('ok')} stall={exit_stall.get('blocker_code')} "
             f"status={task.status}",
         )
+
+    def test_v6_add_testcase_is_business_and_resets_stage_progress(self):
+        """平台写入成功归类为 business，并清零同阶段空转计数，避免批量落库误杀。"""
+        from orchestrator_integration.execution_loop_control import (
+            SAME_STAGE_NO_PROGRESS_THRESHOLD,
+            classify_tool_call,
+            note_tool_outcome,
+        )
+
+        sample_cmd = (
+            'python loca_stude_tools.py --action add_testcase '
+            '--project_id 2 --module_id 42 --name "CHK-C03 无权限"'
+        )
+        cat = classify_tool_call(skill_name="loca-stude", command=sample_cmd)
+        task = self._task(current_stage="single")
+        last = {}
+        for i in range(SAME_STAGE_NO_PROGRESS_THRESHOLD + 2):
+            # 每条用例命令不同，避免同调用无证据看门狗（与线上批量落库一致）
+            cmd = (
+                "python loca_stude_tools.py --action add_testcase "
+                f'--project_id 2 --module_id 42 --name "CHK-C{i:02d} 无权限场景{i}"'
+            )
+            last = note_tool_outcome(
+                task,
+                skill_name="loca-stude",
+                command=cmd,
+                status="succeeded",
+                summary=(
+                    f'{{"message":"保存成功","testcase":{{"id":{650 + i},'
+                    f'"name":"CHK-C{i:02d} 无权限场景{i}"}}}}'
+                ),
+            )
+        task.refresh_from_db()
+        facts = dict(task.facts or {})
+        ledger = list(facts.get("tool_call_ledger") or [])
+        business_n = sum(
+            1 for x in ledger if str(x.get("category") or "") == "business"
+        )
+        self._record(
+            "ELC-V6-add-testcase-business-progress",
+            cat == "business"
+            and last.get("block") is not True
+            and int(facts.get("tools_since_stage_progress") or 0) == 0
+            and business_n >= SAME_STAGE_NO_PROGRESS_THRESHOLD
+            and int((facts.get("tool_call_category_counts") or {}).get("other") or 0)
+            == 0,
+            f"cat={cat} block={last.get('block')} code={last.get('blocker_code')} "
+            f"stage_tools={facts.get('tools_since_stage_progress')} "
+            f"business_n={business_n} counts={facts.get('tool_call_category_counts')}",
+        )

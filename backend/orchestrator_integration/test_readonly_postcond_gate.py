@@ -212,6 +212,45 @@ class DiscoveryFalseRejectTests(SimpleTestCase):
         self.assertNotEqual(tr.error_code, "business_rejected")
 
 
+class PlatformWriteFalseRejectTests(SimpleTestCase):
+    def test_add_testcase_save_success_with_wu_quan_xian_in_name(self):
+        from orchestrator_integration.tool_result import classify_skill_output
+
+        # 线上：保存成功 + testcase.id，但名称含「无权限」曾被文本启发式误杀
+        text = (
+            '{\n  "message": "保存成功",\n  "testcase": {\n'
+            '    "id": 659,\n'
+            '    "name": "CHK-C03 已选资源部分无权限时弹冲突弹窗且不执行"\n'
+            "  }\n}"
+        )
+        tr = classify_skill_output(
+            text=text,
+            exit_code=0,
+            skill_name="loca-stude",
+            command=(
+                'python loca_stude_tools.py --action add_testcase '
+                '--project_id 2 --module_id 42 '
+                '--name "CHK-C03 已选资源部分无权限时弹冲突弹窗且不执行"'
+            ),
+        )
+        self.assertEqual(tr.status, "succeeded")
+        self.assertNotEqual(tr.error_code, "business_rejected")
+        self.assertNotIn("业务拒绝", tr.summary or "")
+
+    def test_add_testcase_real_reject_still_fails(self):
+        from orchestrator_integration.tool_result import classify_skill_output
+
+        text = '{"message": "无权限创建用例", "error": "权限不足"}'
+        tr = classify_skill_output(
+            text=text,
+            exit_code=0,
+            skill_name="loca-stude",
+            command="python loca_stude_tools.py --action add_testcase --project_id 2",
+        )
+        self.assertEqual(tr.status, "failed")
+        self.assertEqual(tr.error_code, "business_rejected")
+
+
 class CanonicalCheckpointStageTests(SimpleTestCase):
     def test_modules_evidence_binds_query_modules_not_current_stage(self):
         from orchestrator_integration.execute_flow_guard import (
