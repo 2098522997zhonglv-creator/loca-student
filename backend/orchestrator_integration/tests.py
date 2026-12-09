@@ -783,6 +783,30 @@ class AgentSmartnessTests(SimpleTestCase):
         self.assertLess(len(out), len(long))
         self.assertIn("已截断", out)
 
+    def test_compact_discovery_keeps_full_case_index(self):
+        import json
+        from orchestrator_integration.builtin_tools.skill_tools import (
+            compact_skill_tool_output,
+        )
+
+        cases = [
+            {
+                "case_id": i,
+                "name": f"case-{i}",
+                "module_id": 42,
+                "steps": [{"action": "x" * 200, "expected": "y" * 200}],
+            }
+            for i in range(1, 54)
+        ]
+        raw = json.dumps({"cases": cases, "total": 53}, ensure_ascii=False)
+        out = compact_skill_tool_output(raw, max_chars=500)
+        data = json.loads(out)
+        self.assertEqual(data.get("total"), 53)
+        self.assertEqual(data.get("_full_count"), 53)
+        self.assertEqual(len(data.get("index") or []), 53)
+        self.assertLessEqual(len(data.get("cases") or []), 3)
+        self.assertNotIn("steps", (data.get("index") or [{}])[0])
+
     def test_needs_confirmation_not_compacted_away(self):
         from orchestrator_integration.builtin_tools.skill_tools import (
             compact_skill_tool_output,
@@ -795,6 +819,39 @@ class AgentSmartnessTests(SimpleTestCase):
         )
         self.assertEqual(compact_skill_tool_output(payload), payload)
         self.assertIn("needs_confirmation", payload)
+
+    def test_needs_confirmation_pending_ref_roundtrip(self):
+        import json
+        from orchestrator_integration.builtin_tools.skill_tools import (
+            _needs_write_confirmation_payload,
+        )
+        from orchestrator_integration.write_confirmation import parse_needs_confirmation
+
+        cmds = [
+            {
+                "skill_name": "loca-stude",
+                "command": f"python loca_stude_tools.py --action add_testcase --name c{i} --steps '"
+                + ("[" + '{"a":1},' * 40 + "]")
+                + "'",
+            }
+            for i in range(14)
+        ]
+        raw = _needs_write_confirmation_payload(
+            skill_name=None,
+            command=None,
+            pending_commands=cmds,
+        )
+        payload = json.loads(raw)
+        self.assertEqual(payload.get("pending_count"), 14)
+        self.assertTrue(payload.get("pending_ref"))
+        # 模型侧不应夹带完整 commands 大数组
+        self.assertFalse(
+            isinstance((payload.get("pending") or {}).get("commands"), list)
+        )
+        parsed = parse_needs_confirmation(raw)
+        self.assertIsNotNone(parsed)
+        pending = parsed.get("pending") or {}
+        self.assertEqual(len(pending.get("commands") or []), 14)
 
     def test_mutating_detection_covers_ui_automation_actions(self):
         from orchestrator_integration.builtin_tools.skill_tools import (
@@ -1345,6 +1402,10 @@ class AgentSmartnessTests(SimpleTestCase):
         parsed = parse_needs_confirmation(raw)
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed["status"], "needs_confirmation")
+        self.assertIn(
+            "add_testcase",
+            str((parsed.get("pending") or {}).get("command") or ""),
+        )
 
         events, emitted = _tool_result_sse_events(
             tool_name="execute_skill_script",
@@ -1363,6 +1424,10 @@ class AgentSmartnessTests(SimpleTestCase):
 
         pending = get_write_confirm_store().get(interrupt["interrupt_id"])
         self.assertIsNotNone(pending)
+        self.assertIn(
+            "add_testcase",
+            str(((pending or {}).get("pending") or {}).get("command") or ""),
+        )
         approve_msg = build_resume_user_message("approve", pending)
         self.assertTrue(detect_user_write_approval(approve_msg))
         self.assertIn("pending_json", approve_msg)

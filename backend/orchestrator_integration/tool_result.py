@@ -465,19 +465,69 @@ def classify_skill_output(
     documents = [] if reference_text else json_documents(raw)
     parsed = None if reference_text else (_try_parse_json_blob(raw) or (documents[-1] if documents else None))
 
-    # needs_confirmation JSON
+    # needs_confirmation JSON：模型侧只留 pending 摘要，完整 pending 放 evidence 供确认门解析
     if parsed and (
         parsed.get("status") == "needs_confirmation"
         or "needs_confirmation" in raw
     ):
         if parsed.get("status") == "needs_confirmation":
+            pending = parsed.get("pending") if isinstance(parsed.get("pending"), dict) else {}
+            commands = pending.get("commands") if isinstance(pending.get("commands"), list) else []
+            pending_ref = str(parsed.get("pending_ref") or pending.get("pending_ref") or "")
+            if pending_ref and not commands:
+                try:
+                    from orchestrator_integration.write_confirmation import (
+                        take_stashed_pending,
+                    )
+
+                    stashed = take_stashed_pending(pending_ref)
+                    if isinstance(stashed, dict):
+                        pending = stashed
+                        commands = (
+                            pending.get("commands")
+                            if isinstance(pending.get("commands"), list)
+                            else []
+                        )
+                except Exception:
+                    pass
+            pending_count = int(
+                parsed.get("pending_count")
+                or (len(commands) if commands else (1 if pending.get("command") else 0))
+            )
+            preview_cmds = list(parsed.get("pending_preview") or [])
+            if not preview_cmds:
+                for item in commands[:3]:
+                    if not isinstance(item, dict):
+                        continue
+                    cmd = str(item.get("command") or "")
+                    preview_cmds.append(
+                        {
+                            "skill_name": item.get("skill_name"),
+                            "command": (cmd[:160] + "…") if len(cmd) > 160 else cmd,
+                        }
+                    )
+            slim_data = {
+                "status": "needs_confirmation",
+                "mode": parsed.get("mode") or "confirm",
+                "message": parsed.get("message") or "需要写入确认",
+                "pending_ref": pending_ref,
+                "pending_count": pending_count,
+                "pending_preview": preview_cmds,
+                "executed_readonly_count": len(parsed.get("executed_readonly") or [])
+                if isinstance(parsed.get("executed_readonly"), list)
+                else 0,
+            }
             return ToolResult(
                 status="needs_confirmation",
                 operation_id=op_id,
-                data=parsed,
+                data=slim_data,
                 error_code="needs_confirmation",
                 retryable=False,
-                evidence={"pending": parsed.get("pending")},
+                evidence={
+                    "pending": pending,
+                    "pending_ref": pending_ref,
+                    "pending_count": pending_count,
+                },
                 duration_ms=duration_ms,
                 summary=str(parsed.get("message") or "需要写入确认")[:500],
                 observed_at=observed,

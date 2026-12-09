@@ -18,6 +18,41 @@ logger = logging.getLogger(__name__)
 WRITE_CONFIRM_PREFIX = "write_confirm_"
 _PENDING_TTL_SECONDS = 1800
 
+# 大体积 pending 暂存：工具返回给模型的文本只带 pending_ref，完整 commands 在此取回
+_pending_ref_store: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_pending_ref_lock = threading.Lock()
+
+
+def stash_pending_commands(pending: Dict[str, Any]) -> str:
+    """缓存完整 pending，返回 pending_ref。"""
+    ref = uuid.uuid4().hex
+    with _pending_ref_lock:
+        now = time.time()
+        expired = [
+            k for k, (ts, _) in _pending_ref_store.items() if now - ts > _PENDING_TTL_SECONDS
+        ]
+        for k in expired:
+            del _pending_ref_store[k]
+        _pending_ref_store[ref] = (now, pending if isinstance(pending, dict) else {})
+    return ref
+
+
+def take_stashed_pending(ref: Optional[str]) -> Optional[Dict[str, Any]]:
+    """按 pending_ref 取回完整 pending（不删除，允许 SSE/落库各读一次）。"""
+    key = str(ref or "").strip()
+    if not key:
+        return None
+    with _pending_ref_lock:
+        now = time.time()
+        entry = _pending_ref_store.get(key)
+        if not entry:
+            return None
+        ts, payload = entry
+        if now - ts > _PENDING_TTL_SECONDS:
+            _pending_ref_store.pop(key, None)
+            return None
+        return dict(payload) if isinstance(payload, dict) else None
+
 
 class WriteConfirmStore:
     """线程安全的待写入确认缓存（进程内）。"""
@@ -94,6 +129,18 @@ def _coerce_needs_confirmation_dict(data: Dict[str, Any]) -> Optional[Dict[str, 
                 break
         else:
             pending = pending if isinstance(pending, dict) else {}
+
+    # 模型侧精简载荷：用 pending_ref 取回完整 commands
+    pending_ref = (
+        data.get("pending_ref")
+        or nested.get("pending_ref")
+        or (pending.get("pending_ref") if isinstance(pending, dict) else None)
+        or evidence.get("pending_ref")
+    )
+    if pending_ref:
+        stashed = take_stashed_pending(str(pending_ref))
+        if isinstance(stashed, dict) and stashed:
+            pending = stashed
 
     mode = data.get("mode") or nested.get("mode") or "confirm"
     message = data.get("message") or nested.get("message") or data.get("summary") or ""
