@@ -609,21 +609,49 @@ defineExpose({
 .tree-tools {
   display: flex;
   align-items: center;
-  gap: 4px;
-  min-height: 42px;
-  padding: 5px 10px;
-  border-bottom: 1px solid var(--theme-card-border);
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-height: 44px;
+  margin: 8px 10px 0;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 12px;
+  background: #e5e5ea;
   flex-shrink: 0;
 }
 
 .tree-tools-label {
-  color: var(--theme-text-secondary);
+  color: #6c6c70;
   font-size: 12px;
+  font-weight: 700;
   white-space: nowrap;
+  padding-left: 4px;
 }
 
 .tree-tools-spacer {
   flex: 1;
+}
+
+.tree-tools :deep(.arco-btn-group .arco-btn) {
+  background: rgba(255, 255, 255, 0.92);
+  border-color: transparent;
+  color: #1c1c1e;
+  font-weight: 700;
+}
+
+.tree-tools :deep(.arco-btn-group .arco-btn:hover) {
+  background: #fff;
+  color: #007aff;
+}
+
+.tree-tools :deep(.arco-btn-text) {
+  color: #007aff;
+  font-weight: 650;
+  border-radius: 8px;
+}
+
+.tree-tools :deep(.arco-btn-text:hover) {
+  background: rgba(0, 122, 255, 0.12);
 }
 
 .tree-container {
