@@ -302,9 +302,9 @@ function formatTime(date: Date) {
   flex-direction: column;
   min-height: 0;
   height: 100%;
-  background:
-    linear-gradient(180deg, #f8fbfa 0%, #f3f7f5 48%, #eef4f1 100%);
-  border-right: 1px solid rgba(15, 61, 56, 0.07);
+  background: rgba(242, 242, 247, 0.92);
+  border-right: 1px solid rgba(60, 60, 67, 0.12);
+  backdrop-filter: saturate(180%) blur(20px);
 }
 
 .sidebar-top {
@@ -326,9 +326,8 @@ function formatTime(date: Date) {
   margin: 0;
   font-size: 12px;
   font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: #0f3d38;
+  letter-spacing: -0.01em;
+  color: rgba(60, 60, 67, 0.6);
 }
 
 .count {
@@ -362,24 +361,24 @@ function formatTime(date: Date) {
   height: 38px;
   border: 0;
   border-radius: 12px;
-  background: linear-gradient(160deg, #12857c, #0f766e 55%, #0b5f59);
+  background: #007aff;
   color: #fff;
   font: inherit;
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 650;
   cursor: pointer;
-  box-shadow: 0 8px 18px rgba(15, 118, 110, 0.22);
+  box-shadow: 0 6px 16px rgba(0, 122, 255, 0.22);
   transition: filter 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
 }
 
 .new-chat:hover {
   filter: brightness(1.05);
-  box-shadow: 0 10px 22px rgba(15, 118, 110, 0.26);
+  box-shadow: 0 8px 18px rgba(0, 122, 255, 0.26);
 }
 
 .new-chat:active {
   transform: translateY(1px);
-  box-shadow: 0 4px 12px rgba(15, 118, 110, 0.18);
+  box-shadow: 0 4px 12px rgba(0, 122, 255, 0.18);
 }
 
 .session-list {
@@ -414,8 +413,8 @@ function formatTime(date: Date) {
 }
 
 .session.is-active {
-  background: rgba(255, 255, 255, 0.92);
-  box-shadow: 0 6px 16px rgba(15, 61, 56, 0.05);
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.05);
 }
 
 .session.is-active::before {
@@ -426,7 +425,7 @@ function formatTime(date: Date) {
   bottom: 10px;
   width: 3px;
   border-radius: 3px;
-  background: #0f766e;
+  background: #007aff;
 }
 
 .session.is-checked {

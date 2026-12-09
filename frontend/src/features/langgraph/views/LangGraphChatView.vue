@@ -2831,8 +2831,8 @@ export default {
   min-height: 0;
   width: 100%;
   background:
-    radial-gradient(900px 380px at 0% 0%, rgba(126, 224, 200, 0.12), transparent 55%),
-    #f5f8f7;
+    radial-gradient(900px 380px at 8% -8%, rgba(0, 122, 255, 0.08), transparent 55%),
+    #f2f2f7;
   overflow: hidden;
 }
 
