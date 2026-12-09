@@ -90,13 +90,12 @@
       :pagination="paginationConfig"
       :loading="loading"
       :scroll="tableScroll"
-      :bordered="{ cell: true }"
+      :bordered="false"
+      row-class="testcase-row"
       class="test-case-table"
       @page-change="onPageChange"
       @page-size-change="onPageSizeChange"
       @sorter-change="onSorterChange"
-
-
     >
       <template #selection="{ record }">
         <div data-checkbox>
@@ -151,20 +150,30 @@
         <span v-else class="text-gray">{{ pageText.unassigned }}</span>
       </template>
       <template #operations="{ record }">
-        <a-space :size="4" class="row-actions">
-          <a-button type="primary" size="mini" @click.stop="handleViewTestCase(record)">{{ pageText.view }}</a-button>
-          <a-button type="outline" size="mini" @click.stop="handleEditTestCase(record)">{{ pageText.edit }}</a-button>
-          <a-button type="outline" size="mini" @click.stop="handleExecuteTestCase(record)">{{ pageText.execute }}</a-button>
-          <a-dropdown trigger="click" @select="(value: string) => value === 'copy' ? handleCopyTestCase(record) : handleDeleteTestCase(record)">
-            <a-button type="text" size="mini" @click.stop>
-              {{ isEnglish ? 'More' : '更多' }} <icon-down />
-            </a-button>
+        <div class="row-actions" @click.stop>
+          <button type="button" class="row-action row-action-view" @click="handleViewTestCase(record)">
+            {{ pageText.view }}
+          </button>
+          <button type="button" class="row-action row-action-edit" @click="handleEditTestCase(record)">
+            {{ pageText.edit }}
+          </button>
+          <button type="button" class="row-action row-action-run" @click="handleExecuteTestCase(record)">
+            {{ pageText.execute }}
+          </button>
+          <a-dropdown
+            trigger="click"
+            @select="(value: string) => value === 'copy' ? handleCopyTestCase(record) : handleDeleteTestCase(record)"
+          >
+            <button type="button" class="row-action row-action-more" aria-label="more">
+              {{ isEnglish ? 'More' : '更多' }}
+              <icon-down />
+            </button>
             <template #content>
               <a-doption value="copy">{{ pageText.copy }}</a-doption>
               <a-doption value="delete" class="danger-option">{{ pageText.delete }}</a-doption>
             </template>
           </a-dropdown>
-        </a-space>
+        </div>
       </template>
     </a-table>
 
@@ -201,7 +210,7 @@ import {
   type TestCase,
   type ReviewStatus,
 } from '@/services/testcaseService';
-import { formatDate, getLevelColor, getReviewStatusColor } from '@/utils/formatters';
+import { getLevelColor, getReviewStatusColor } from '@/utils/formatters';
 import type { TreeNodeData } from '@arco-design/web-vue';
 
 const props = defineProps<{
@@ -432,7 +441,8 @@ const handleResize = () => {
 
 // 表格滚动配置
 const tableScroll = computed(() => ({
-  x: 1070,
+  // 必须 ≥ 列宽总和，否则 fixed 操作列会与表头错位
+  x: 1280,
   y: tableContainerHeight.value,
 }));
 
@@ -523,48 +533,74 @@ const columns = computed(() => [
   {
     title: pageText.value.select,
     slotName: 'selection',
-    width: 36,
+    width: 48,
     dataIndex: 'selection',
     titleSlotName: 'selectAll',
-    align: 'center'
+    align: 'center',
+    fixed: 'left',
   },
   {
     title: 'ID',
     dataIndex: 'id',
-    width: 50,
+    width: 72,
     align: 'center',
+    fixed: 'left',
     sortable: { sortDirections: ['ascend', 'descend'], sortOrder: getSortOrder('id') },
   },
-  { title: pageText.value.caseName, dataIndex: 'name', slotName: 'name', width: 180, ellipsis: true, tooltip: false, align: 'center' },
-  { title: pageText.value.precondition, dataIndex: 'precondition', width: 120, ellipsis: true, tooltip: true, align: 'center' },
-  { title: pageText.value.priority, dataIndex: 'level', slotName: 'level', width: 80, align: 'center' },
-  { title: pageText.value.testType, dataIndex: 'test_type', slotName: 'testType', width: 90, align: 'center' },
-  { title: pageText.value.reviewStatus, dataIndex: 'review_status', slotName: 'reviewStatus', width: 120, align: 'center' },
-  { title: pageText.value.module, dataIndex: 'module_detail', slotName: 'module', width: 100, ellipsis: true, tooltip: true, align: 'center' },
   {
-    title: pageText.value.creator,
-    dataIndex: 'creator_detail',
-    render: ({ record }: { record: TestCase }) => record.creator_detail?.username || '-',
-    width: 80,
+    title: pageText.value.caseName,
+    dataIndex: 'name',
+    slotName: 'name',
+    width: 280,
+    ellipsis: true,
+    tooltip: false,
+    align: 'left',
+  },
+  {
+    title: pageText.value.precondition,
+    dataIndex: 'precondition',
+    width: 180,
+    ellipsis: true,
+    tooltip: true,
+    align: 'left',
+  },
+  {
+    title: pageText.value.priority,
+    dataIndex: 'level',
+    slotName: 'level',
+    width: 88,
     align: 'center',
   },
   {
-    title: pageText.value.createdAt,
-    dataIndex: 'created_at',
-    render: ({ record }: { record: TestCase }) => formatDate(record.created_at),
-    width: 130,
+    title: pageText.value.testType,
+    dataIndex: 'test_type',
+    slotName: 'testType',
+    width: 108,
     align: 'center',
-    sortable: { sortDirections: ['ascend', 'descend'], sortOrder: getSortOrder('created_at') },
   },
   {
-    title: pageText.value.updatedAt,
-    dataIndex: 'updated_at',
-    render: ({ record }: { record: TestCase }) => formatDate(record.updated_at),
-    width: 130,
+    title: pageText.value.reviewStatus,
+    dataIndex: 'review_status',
+    slotName: 'reviewStatus',
+    width: 120,
     align: 'center',
-    sortable: { sortDirections: ['ascend', 'descend'], sortOrder: getSortOrder('updated_at') },
   },
-  { title: pageText.value.actions, slotName: 'operations', width: 210, fixed: 'right', align: 'center' },
+  {
+    title: pageText.value.module,
+    dataIndex: 'module_detail',
+    slotName: 'module',
+    width: 148,
+    ellipsis: true,
+    tooltip: true,
+    align: 'left',
+  },
+  {
+    title: pageText.value.actions,
+    slotName: 'operations',
+    width: 236,
+    fixed: 'right',
+    align: 'right',
+  },
 ]);
 
 const fetchTestCases = async () => {
@@ -904,13 +940,20 @@ defineExpose({
   align-items: center;
   margin-bottom: 12px;
   padding: 12px 14px;
-  background: var(--theme-card-bg);
-  border: 1px solid var(--theme-card-border);
-  border-radius: 12px;
-  box-shadow: 0 4px 14px rgba(22, 58, 48, 0.04);
+  background: #e5e5ea;
+  border: 0;
+  border-radius: 16px;
+  box-shadow: none;
   flex-shrink: 0;
   flex-wrap: wrap;
   gap: 12px;
+}
+
+.page-header :deep(.arco-input-wrapper),
+.page-header :deep(.arco-select-view-single) {
+  background: rgba(255, 255, 255, 0.96) !important;
+  border-color: transparent !important;
+  border-radius: 10px !important;
 }
 
 .search-box {
@@ -1042,101 +1085,99 @@ defineExpose({
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--theme-card-bg);
-  border: 1px solid var(--theme-card-border);
-  border-radius: 10px;
+  background: #fff;
+  border: 0;
+  border-radius: 16px;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.9) inset,
+    0 10px 28px rgba(15, 23, 42, 0.08);
 }
 
-:deep(.test-case-table .arco-table-container) { border-radius: 10px 10px 0 0; }
-:deep(.test-case-table .arco-table-header) { background: var(--theme-surface-soft, #f5f8f7); }
+:deep(.test-case-table .arco-table-container) {
+  border-radius: 16px 16px 0 0;
+  overflow: visible !important;
+}
+
+:deep(.test-case-table .arco-table-header) {
+  background: #f2f2f7;
+}
+
 :deep(.test-case-table .arco-table-th) {
   height: 44px;
-  color: var(--theme-text-secondary);
+  color: #6c6c70;
   font-size: 12px;
-  font-weight: 650;
+  font-weight: 700;
   letter-spacing: 0.01em;
-}
-:deep(.test-case-table .arco-table-td) { height: 48px; }
-
-:deep(.test-case-table .arco-table) {
-  width: 100%;
+  background: #f2f2f7 !important;
+  white-space: nowrap;
 }
 
-:deep(.test-case-table .arco-table-content-scroll) {
-  overflow-x: auto !important;
+:deep(.test-case-table .arco-table-td) {
+  height: 52px;
+  white-space: nowrap;
+  border-bottom: 1px solid rgba(60, 60, 67, 0.12) !important;
+  vertical-align: middle;
+}
+
+:deep(.test-case-table .arco-table-tr:hover .arco-table-td) {
+  background: rgba(0, 122, 255, 0.04) !important;
+}
+
+:deep(.test-case-table .arco-table-cell) {
+  padding: 8px 12px;
+}
+
+:deep(.test-case-table .arco-table-cell-align-left) {
+  text-align: left;
+}
+
+:deep(.test-case-table .arco-table-element) {
+  table-layout: fixed;
 }
 
 .text-gray {
   color: var(--theme-text-tertiary);
 }
 
-:deep(.test-case-table .arco-table-td) {
-  white-space: nowrap;
-}
-
-:deep(.row-actions .arco-btn-text) {
-  padding-inline: 5px;
-}
-
 :deep(.danger-option) {
-  color: #d14343;
-}
-
-:deep(.test-case-table .arco-table-container) {
-  height: 100% !important;
-  display: flex;
-  flex-direction: column;
-}
-
-/* 强制显示单元格下边框 */
-:deep(.test-case-table .arco-table-td) {
-  border-bottom: 1px solid var(--color-neutral-3) !important;
-}
-
-:deep(.test-case-table .arco-table-header) {
-  flex-shrink: 0;
-}
-
-:deep(.test-case-table .arco-table-body) {
-  flex: 1;
-  min-height: 0;
-  padding-bottom: 16px;
+  color: #ff3b30;
 }
 
 :deep(.test-case-table .arco-pagination) {
   flex-shrink: 0;
-  margin-top: 8px;
+  margin-top: 0;
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
   align-items: center;
   gap: 6px;
-  position: sticky;
-  bottom: 0;
-  background-color: var(--theme-card-bg);
+  background-color: #fff;
   z-index: 1;
-  padding: 10px 14px;
-  border-top: 1px solid var(--theme-card-border);
-  border-radius: 0 0 10px 10px;
+  padding: 12px 14px;
+  border-top: 1px solid rgba(60, 60, 67, 0.12);
+  border-radius: 0 0 16px 16px;
   box-shadow: none;
 }
 
+:deep(.test-case-table .arco-table-cell-fixed-left),
 :deep(.test-case-table .arco-table-cell-fixed-right) {
-  padding: 6px 4px;
+  background: #fff;
 }
 
-:deep(.test-case-table .arco-space-compact) {
-  display: flex;
-  flex-wrap: nowrap;
+:deep(.test-case-table .arco-table-th.arco-table-col-fixed-left),
+:deep(.test-case-table .arco-table-th.arco-table-col-fixed-right) {
+  background: #f2f2f7 !important;
 }
 
-:deep(.test-case-table .arco-btn-size-mini) {
-  padding: 0 6px;
-  font-size: 12px;
-  min-width: 36px;
+:deep(.test-case-table .arco-table-tr:hover .arco-table-cell-fixed-left),
+:deep(.test-case-table .arco-table-tr:hover .arco-table-cell-fixed-right) {
+  background: rgba(0, 122, 255, 0.04);
 }
 
-/* 勾选框居中显示 */
+:deep(.test-case-table .arco-table-cell-fixed-right) {
+  padding: 8px 12px 8px 8px;
+}
+
 :deep(.test-case-table [data-checkbox]) {
   display: flex;
   justify-content: center;
@@ -1145,12 +1186,77 @@ defineExpose({
   height: 100%;
 }
 
+.row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  width: 100%;
+  white-space: nowrap;
+}
+
+.row-action {
+  appearance: none;
+  border: 0;
+  cursor: pointer;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 28px;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.row-action-view {
+  background: #007aff;
+  color: #fff;
+}
+
+.row-action-view:hover {
+  background: #0066d6;
+}
+
+.row-action-edit {
+  background: #fff;
+  color: #1c1c1e;
+  border: 1.5px solid rgba(60, 60, 67, 0.28);
+}
+
+.row-action-edit:hover {
+  background: #f2f2f7;
+}
+
+.row-action-run {
+  background: rgba(0, 122, 255, 0.12);
+  color: #007aff;
+}
+
+.row-action-run:hover {
+  background: rgba(0, 122, 255, 0.2);
+}
+
+.row-action-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: transparent;
+  color: #8e8e93;
+  padding-inline: 8px;
+}
+
+.row-action-more:hover {
+  background: rgba(118, 118, 128, 0.12);
+  color: #1c1c1e;
+}
+
 .testcase-name-link {
-  display: inline-block;
-  max-width: 160px;
-  color: var(--theme-accent);
+  display: block;
+  max-width: 100%;
+  color: #007aff;
   cursor: pointer;
   text-decoration: none;
+  font-weight: 600;
   transition: color 0.2s;
   white-space: nowrap;
   overflow: hidden;
@@ -1158,9 +1264,7 @@ defineExpose({
 }
 
 .testcase-name-link:hover {
-  color: var(--theme-accent-hover);
+  color: #0066d6;
   text-decoration: underline;
 }
-
-/* 移除重复的样式定义 */
 </style>

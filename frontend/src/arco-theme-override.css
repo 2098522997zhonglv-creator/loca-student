@@ -946,8 +946,7 @@ body:not([arco-theme='dark']) .content-frame .page-shell {
   font-family: var(--kc-sans);
 }
 
-/* Data surfaces */
-body:not([arco-theme='dark']) .content-frame .arco-table-container,
+/* Data surfaces — 勿给 .arco-table-container 设 overflow:hidden / flex，否则 fixed 列会表头错位 */
 body:not([arco-theme='dark']) .content-frame .content-section,
 body:not([arco-theme='dark']) .content-frame .content-card,
 body:not([arco-theme='dark']) .content-frame .apikey-management .arco-table-wrapper,
@@ -959,7 +958,18 @@ body:not([arco-theme='dark']) .content-frame .arco-table-wrapper {
   box-shadow:
     0 1px 0 rgba(255, 255, 255, 0.9) inset,
     0 10px 28px rgba(15, 23, 42, 0.08) !important;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-table-wrapper {
   overflow: hidden;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-table-container {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  overflow: visible !important;
 }
 
 body:not([arco-theme='dark']) .content-frame .testcase-management-container .right-content-area {
