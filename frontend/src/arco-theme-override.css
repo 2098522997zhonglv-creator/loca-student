@@ -845,10 +845,15 @@ body .arco-trigger-popup .arco-picker-container .arco-picker-cell-selected .arco
   margin: 0;
   color: #1c1c1e;
   font-family: var(--kc-display);
-  font-size: 28px;
-  font-weight: 700;
-  line-height: 1.15;
-  letter-spacing: -0.03em;
+  font-size: 30px;
+  font-weight: 780;
+  line-height: 1.12;
+  letter-spacing: -0.035em;
+}
+
+.page-heading > div:first-child {
+  padding-left: 12px;
+  border-left: 4px solid #007aff;
 }
 
 .page-heading p,
@@ -868,12 +873,12 @@ body:not([arco-theme='dark']) .content-frame .filter-box {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
-  margin: 0 0 14px;
-  padding: 12px;
-  background: rgba(118, 118, 128, 0.08);
+  gap: 12px;
+  margin: 0 0 16px;
+  padding: 14px 16px;
+  background: #e5e5ea;
   border: 0;
-  border-radius: 14px;
+  border-radius: 16px;
   box-shadow: none;
 }
 
@@ -894,8 +899,19 @@ body:not([arco-theme='dark']) .content-frame .filter-section .arco-btn,
 body:not([arco-theme='dark']) .content-frame .toolbar .arco-btn,
 body:not([arco-theme='dark']) .content-frame .action-buttons .arco-btn,
 body:not([arco-theme='dark']) .content-frame .header-actions .arco-btn {
-  border-radius: 10px !important;
-  font-weight: 600 !important;
+  border-radius: 12px !important;
+  font-weight: 700 !important;
+  min-height: 36px !important;
+}
+
+body:not([arco-theme='dark']) .content-frame .page-header .arco-btn-primary,
+body:not([arco-theme='dark']) .content-frame .filter-section .arco-btn-primary,
+body:not([arco-theme='dark']) .content-frame .toolbar .arco-btn-primary,
+body:not([arco-theme='dark']) .content-frame .action-buttons .arco-btn-primary,
+body:not([arco-theme='dark']) .content-frame .header-actions .arco-btn-primary {
+  background: #007aff !important;
+  border-color: #007aff !important;
+  box-shadow: 0 6px 16px rgba(0, 122, 255, 0.28) !important;
 }
 
 body:not([arco-theme='dark']) .content-frame .project-management .page-header .arco-input-wrapper,
@@ -935,13 +951,14 @@ body:not([arco-theme='dark']) .content-frame .arco-table-container,
 body:not([arco-theme='dark']) .content-frame .content-section,
 body:not([arco-theme='dark']) .content-frame .content-card,
 body:not([arco-theme='dark']) .content-frame .apikey-management .arco-table-wrapper,
-body:not([arco-theme='dark']) .content-frame .testcase-management-container .right-content-area {
+body:not([arco-theme='dark']) .content-frame .testcase-management-container .right-content-area,
+body:not([arco-theme='dark']) .content-frame .arco-table-wrapper {
   background: #fff !important;
   border: 0 !important;
-  border-radius: 14px !important;
+  border-radius: 16px !important;
   box-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.85) inset,
-    0 8px 24px rgba(15, 23, 42, 0.04) !important;
+    0 1px 0 rgba(255, 255, 255, 0.9) inset,
+    0 10px 28px rgba(15, 23, 42, 0.08) !important;
   overflow: hidden;
 }
 
@@ -950,81 +967,91 @@ body:not([arco-theme='dark']) .content-frame .testcase-management-container .rig
 }
 
 body:not([arco-theme='dark']) .content-frame .arco-table-th {
-  background: rgba(242, 242, 247, 0.92) !important;
-  color: #8e8e93 !important;
+  background: #f2f2f7 !important;
+  color: #6c6c70 !important;
   font-size: 12px !important;
-  font-weight: 650 !important;
-  letter-spacing: 0.01em;
+  font-weight: 700 !important;
+  letter-spacing: 0.02em;
+  text-transform: none;
 }
 
 body:not([arco-theme='dark']) .content-frame .arco-table-td {
-  border-bottom-color: rgba(60, 60, 67, 0.12) !important;
+  border-bottom-color: rgba(60, 60, 67, 0.14) !important;
+  padding-top: 12px !important;
+  padding-bottom: 12px !important;
 }
 
 body:not([arco-theme='dark']) .content-frame .arco-table-tr:hover .arco-table-td {
-  background: rgba(0, 122, 255, 0.04) !important;
+  background: rgba(0, 122, 255, 0.06) !important;
 }
 
-/* Row operation buttons: quieter iOS pills */
+/* Row operation buttons: high-contrast iOS pills */
 body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini {
-  border-radius: 8px !important;
-  font-weight: 600 !important;
-  height: 28px !important;
-  padding: 0 10px !important;
+  border-radius: 999px !important;
+  font-weight: 700 !important;
+  height: 30px !important;
+  min-height: 30px !important;
+  padding: 0 12px !important;
+  letter-spacing: 0.01em;
 }
 
 body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini.arco-btn-primary:not(.arco-btn-status-danger) {
-  background: rgba(0, 122, 255, 0.1) !important;
-  border-color: transparent !important;
-  color: #007aff !important;
+  background: #007aff !important;
+  border-color: #007aff !important;
+  color: #fff !important;
   box-shadow: none !important;
 }
 
 body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini.arco-btn-primary:not(.arco-btn-status-danger):hover {
-  background: rgba(0, 122, 255, 0.16) !important;
-  color: #0066d6 !important;
+  background: #0066d6 !important;
+  border-color: #0066d6 !important;
+  color: #fff !important;
 }
 
 body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini.arco-btn-status-danger {
-  background: rgba(255, 69, 58, 0.1) !important;
-  border-color: transparent !important;
-  color: #ff3b30 !important;
+  background: #ff3b30 !important;
+  border-color: #ff3b30 !important;
+  color: #fff !important;
   box-shadow: none !important;
 }
 
 body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini.arco-btn-status-danger:hover {
-  background: rgba(255, 69, 58, 0.16) !important;
+  background: #e0342b !important;
+  border-color: #e0342b !important;
 }
 
 body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini.arco-btn-outline {
-  background: rgba(118, 118, 128, 0.1) !important;
-  border-color: transparent !important;
-  color: #3a3a3c !important;
+  background: #fff !important;
+  border: 1.5px solid rgba(60, 60, 67, 0.28) !important;
+  color: #1c1c1e !important;
   box-shadow: none !important;
 }
 
 body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini.arco-btn-outline:hover {
-  background: rgba(118, 118, 128, 0.16) !important;
-  color: #1c1c1e !important;
+  background: #f2f2f7 !important;
+  border-color: rgba(60, 60, 67, 0.4) !important;
+  color: #000 !important;
 }
 
 body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini.arco-btn-text {
   color: #007aff !important;
-  font-weight: 600 !important;
-  padding: 0 8px !important;
+  font-weight: 700 !important;
+  padding: 0 10px !important;
+  background: rgba(0, 122, 255, 0.08) !important;
 }
 
 body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini.arco-btn-text:hover {
-  background: rgba(0, 122, 255, 0.08) !important;
+  background: rgba(0, 122, 255, 0.16) !important;
   color: #0066d6 !important;
 }
 
 body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini.arco-btn-text.arco-btn-status-danger {
   color: #ff3b30 !important;
+  background: rgba(255, 59, 48, 0.1) !important;
 }
 
 body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini.arco-btn-text.arco-btn-status-danger:hover {
-  background: rgba(255, 69, 58, 0.1) !important;
+  background: rgba(255, 59, 48, 0.18) !important;
 }
 
 /* Detail / form surfaces inside content frame */
@@ -1557,30 +1584,32 @@ body:not([arco-theme='dark']) .arco-picker {
 }
 
 body:not([arco-theme='dark']) .arco-table-wrapper {
-  border: 1px solid #e5eae8;
-  border-radius: 9px;
-  box-shadow: none;
+  border: 0;
+  border-radius: 16px;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.9) inset,
+    0 10px 28px rgba(15, 23, 42, 0.08);
 }
 
 body:not([arco-theme='dark']) .arco-table-th,
 body:not([arco-theme='dark']) .arco-table-header {
-  height: 42px;
-  background: #f6f8f7 !important;
-  color: #52615c !important;
+  height: 44px;
+  background: #f2f2f7 !important;
+  color: #6c6c70 !important;
   font-size: 12px;
-  font-weight: 650;
-  border-color: #e8edeb !important;
+  font-weight: 700;
+  border-color: rgba(60, 60, 67, 0.12) !important;
 }
 
 body:not([arco-theme='dark']) .arco-table-td {
-  height: 44px;
+  height: 48px;
   background: #fff !important;
-  color: #293a35;
-  border-color: #edf0ef !important;
+  color: #1c1c1e;
+  border-color: rgba(60, 60, 67, 0.12) !important;
 }
 
 body:not([arco-theme='dark']) .arco-table-tr:hover .arco-table-td {
-  background: #f8fbfa !important;
+  background: rgba(0, 122, 255, 0.06) !important;
 }
 
 .arco-pagination {
