@@ -34,9 +34,9 @@
         </a-tag>
       </template>
       <template #operations="{ record }">
-        <a-space :size="4">
+        <a-space :size="6">
           <a-button type="primary" size="mini" @click="viewUserPermissions(record)">{{ pageText.permissions }}</a-button>
-          <a-button type="primary" size="mini" @click="editUser(record)">{{ pageText.edit }}</a-button>
+          <a-button type="outline" size="mini" @click="editUser(record)">{{ pageText.edit }}</a-button>
           <a-button type="primary" status="danger" size="mini" @click="deleteUser(record)">{{ pageText.delete }}</a-button>
         </a-space>
       </template>
@@ -401,7 +401,7 @@ const columns = computed(() => [
   {
     title: pageText.value.actions,
     slotName: 'operations',
-    width: 220,
+    width: 240,
     fixed: 'right',
     align: 'center',
   },
@@ -759,10 +759,10 @@ const deleteUser = (user: User) => {
 
 <style scoped>
 .user-management {
-  background-color: #fff;
-  border-radius: 8px;
-  padding: 20px;
-  box-shadow: 0 0 10px rgba(0, 0, 0, 0.15);
+  background: transparent;
+  border-radius: 0;
+  padding: 20px 22px 16px;
+  box-shadow: none;
   height: 100%;
   box-sizing: border-box;
 }
@@ -771,7 +771,7 @@ const deleteUser = (user: User) => {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 20px;
+  margin-bottom: 14px;
 }
 
 .search-box {

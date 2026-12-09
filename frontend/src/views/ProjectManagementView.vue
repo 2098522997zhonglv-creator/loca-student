@@ -58,9 +58,9 @@
           </a-tooltip>
         </template>
         <template #operations="{ record }">
-          <a-space class="project-operations" :size="[4, 4]">
+          <a-space class="project-operations" :size="[6, 6]">
             <a-button type="primary" size="mini" @click="viewProjectMembers(record, $event)">{{ pageText.members }}</a-button>
-            <a-button type="primary" size="mini" @click="editProject(record, $event)">{{ pageText.edit }}</a-button>
+            <a-button type="outline" size="mini" @click="editProject(record, $event)">{{ pageText.edit }}</a-button>
             <a-button type="primary" status="danger" size="mini" @click="deleteProject(record, $event)">{{ pageText.delete }}</a-button>
           </a-space>
         </template>
@@ -491,8 +491,8 @@ const formatDateTime = (dateValue: string) => (
 );
 
 const projectIdColumnWidth = computed(() => (isEnglish.value ? 110 : 80));
-const projectOperationsColumnWidth = computed(() => (isEnglish.value ? 230 : 180));
-const memberOperationsColumnWidth = computed(() => (isEnglish.value ? 190 : 150));
+const projectOperationsColumnWidth = computed(() => (isEnglish.value ? 280 : 240));
+const memberOperationsColumnWidth = computed(() => (isEnglish.value ? 220 : 180));
 
 const getRoleLabel = (role: string) => {
   if (role === 'owner') return pageText.value.ownerRole;
@@ -1142,10 +1142,10 @@ const deleteProject = (project: Project, event?: Event) => {
 
 <style scoped>
 .project-management {
-  background-color: #fff;
-  border-radius: 8px;
-  padding: 20px;
-  box-shadow: 0 0 10px rgba(0, 0, 0, 0.15);
+  background: transparent;
+  border-radius: 0;
+  padding: 20px 22px 16px;
+  box-shadow: none;
   height: 100%;
   box-sizing: border-box;
 }
@@ -1154,7 +1154,7 @@ const deleteProject = (project: Project, event?: Event) => {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 20px;
+  margin-bottom: 14px;
 }
 
 .action-buttons {
@@ -1268,10 +1268,10 @@ const deleteProject = (project: Project, event?: Event) => {
 :deep(.project-operations.arco-space),
 :deep(.member-operations.arco-space) {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: flex-start;
-  gap: 4px;
+  gap: 6px;
 }
 
 :deep(.project-operations.arco-space .arco-space-item),

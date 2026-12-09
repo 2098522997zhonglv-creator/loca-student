@@ -126,9 +126,11 @@ const onModuleUpdated = async () => {
   display: flex;
   flex-direction: column;
   background-color: #fff;
-  border-radius: 8px;
-  box-shadow: 4px 0 10px rgba(0, 0, 0, 0.2), 0 4px 10px rgba(0, 0, 0, 0.2), 0 0 10px rgba(0, 0, 0, 0.15);
-  padding: 20px;
+  border-radius: 14px;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.85) inset,
+    0 8px 24px rgba(15, 23, 42, 0.04);
+  padding: 16px 18px;
 }
 
 :deep(.arco-tabs) {

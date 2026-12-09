@@ -1007,12 +1007,12 @@ const handleBatchDeleteScreenshots = () => {
 
 <style scoped>
 .testcase-form-container { /* 复用 TestCaseForm.vue 的样式 */
-  background-color: var(--theme-card-bg);
+  background: transparent;
   color: var(--theme-page-text);
-  border: 1px solid var(--theme-card-border);
-  border-radius: 8px;
-  padding: 20px;
-  box-shadow: var(--theme-card-shadow);
+  border: 0;
+  border-radius: 0;
+  padding: 8px 4px 16px;
+  box-shadow: none;
   height: 100%;
   max-height: 100vh; /* 确保不超过视口高度 */
   box-sizing: border-box;
@@ -1025,19 +1025,22 @@ const handleBatchDeleteScreenshots = () => {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 24px;
+  margin-bottom: 16px;
   flex-shrink: 0;
 }
 
 .form-header .form-title { /* 复用 TestCaseForm.vue 的样式 */
   display: flex;
   align-items: center;
+  gap: 4px;
 }
 
 .form-header .form-title h2 { /* 复用 TestCaseForm.vue 的样式 */
-  margin: 0 0 0 12px;
-  font-size: 18px;
-  font-weight: 500;
+  margin: 0 0 0 8px;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: #1c1c1e;
 }
 
 .form-header .form-actions { /* 复用 TestCaseForm.vue 的样式 */
@@ -1082,71 +1085,95 @@ const handleBatchDeleteScreenshots = () => {
 }
 
 .precondition-section {
-  margin-top: 24px;
+  margin-top: 14px;
 }
 
 .precondition-section h3 {
-  margin: 0 0 16px 0;
-  font-size: 16px;
-  font-weight: bold;
+  margin: 0 0 10px 0;
+  font-size: 15px;
+  font-weight: 650;
   text-align: left;
+  letter-spacing: -0.01em;
+  color: #1c1c1e;
 }
 
 .precondition-content {
-  padding: 16px;
-  background-color: #f9fafb;
-  border: 1px solid #e5e6eb;
-  border-radius: 4px;
+  padding: 12px 14px;
+  background-color: rgba(118, 118, 128, 0.08);
+  border: 0;
+  border-radius: 10px;
   min-height: 60px;
+  color: #3a3a3c;
+  line-height: 1.55;
 }
 
 .steps-section {
-  margin-top: 24px;
+  margin-top: 14px;
 }
 
 .steps-section h3 {
-  margin: 0 0 16px 0;
-  font-size: 16px;
-  font-weight: bold;
+  margin: 0 0 10px 0;
+  font-size: 15px;
+  font-weight: 650;
   text-align: left;
+  letter-spacing: -0.01em;
+  color: #1c1c1e;
 }
 
 .notes-section {
-  margin-top: 24px;
+  margin-top: 14px;
+  padding: 14px 16px;
+  background: #fff;
+  border-radius: 14px;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.85) inset,
+    0 8px 24px rgba(15, 23, 42, 0.04);
 }
 
 .notes-section h3 {
-  margin: 0 0 16px 0;
-  font-size: 16px;
-  font-weight: bold;
+  margin: 0 0 10px 0;
+  font-size: 15px;
+  font-weight: 650;
   text-align: left;
+  letter-spacing: -0.01em;
+  color: #1c1c1e;
 }
 
 .notes-content {
-  padding: 16px;
-  background-color: #f9fafb;
-  border: 1px solid #e5e6eb;
-  border-radius: 4px;
+  padding: 12px 14px;
+  background-color: rgba(118, 118, 128, 0.08);
+  border: 0;
+  border-radius: 10px;
   min-height: 60px;
+  color: #3a3a3c;
+  line-height: 1.55;
 }
 
 .screenshots-section {
-  margin-top: 24px;
-  margin-bottom: 40px; /* 底部留出更多空间 */
+  margin-top: 14px;
+  margin-bottom: 32px;
+  padding: 14px 16px;
+  background: #fff;
+  border-radius: 14px;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.85) inset,
+    0 8px 24px rgba(15, 23, 42, 0.04);
 }
 
 .screenshots-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 16px;
+  margin-bottom: 12px;
 }
 
 .screenshots-header h3 {
   margin: 0;
-  font-size: 16px;
-  font-weight: bold;
+  font-size: 15px;
+  font-weight: 650;
   text-align: left;
+  letter-spacing: -0.01em;
+  color: #1c1c1e;
 }
 
 .screenshots-grid {
@@ -1158,22 +1185,22 @@ const handleBatchDeleteScreenshots = () => {
 .screenshot-item {
   display: flex;
   flex-direction: column;
-  border: 1px solid #e5e6eb;
-  border-radius: 8px;
-  background-color: #fff;
-  transition: all 0.3s ease;
+  border: 0;
+  border-radius: 12px;
+  background-color: rgba(118, 118, 128, 0.08);
+  transition: background-color 0.2s ease, box-shadow 0.2s ease;
   overflow: hidden;
   position: relative;
 }
 
 .screenshot-item:hover {
-  border-color: #165dff;
-  box-shadow: 0 2px 8px rgba(22, 93, 255, 0.15);
+  background-color: rgba(0, 122, 255, 0.08);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.06);
 }
 
 .screenshot-item.selected {
-  border-color: #165dff;
-  box-shadow: 0 0 0 2px rgba(22, 93, 255, 0.2);
+  background-color: rgba(0, 122, 255, 0.12);
+  box-shadow: 0 0 0 2px rgba(0, 122, 255, 0.28);
 }
 
 .screenshot-checkbox {

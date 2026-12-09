@@ -532,8 +532,11 @@ onMounted(loadFiles);
 </script>
 
 <style scoped>
-.file-management-page { padding: 16px; }
-.file-card { margin-top: 12px; }
+.file-management-page {
+  padding: 20px 22px 16px;
+  background: transparent;
+}
+.file-card { margin-top: 12px; border-radius: 14px; overflow: hidden; }
 .hidden-file-input { display: none; }
 .mb-16 { margin-bottom: 16px; }
 .preview-frame { width: 100%; height: 70vh; border: 0; border-radius: 4px; border: 1px solid var(--color-border-2); }

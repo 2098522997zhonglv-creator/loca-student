@@ -831,60 +831,71 @@ body .arco-trigger-popup .arco-picker-container .arco-picker-cell-selected .arco
   }
 }
 
-/* ===== Page-level layouts: hierarchy, toolbars and data surfaces ===== */
+/* ===== Page-level layouts: iOS-aligned lists, toolbars, tables, details ===== */
 .page-heading {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
-  margin: 2px 0 14px;
+  margin: 0 0 16px;
 }
 
-.page-heading h1 {
+.page-heading h1,
+.page-heading .page-title {
   margin: 0;
-  color: var(--theme-text);
-  font-family: var(--kc-sans);
-  font-size: 22px;
-  font-weight: 650;
-  line-height: 1.3;
-  letter-spacing: -0.02em;
+  color: #1c1c1e;
+  font-family: var(--kc-display);
+  font-size: 28px;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.03em;
 }
 
-.page-heading p {
-  margin: 4px 0 0;
-  color: var(--theme-text-secondary);
-  font-size: 13px;
-  line-height: 1.5;
+.page-heading p,
+.page-heading .page-subtitle {
+  margin: 6px 0 0;
+  color: #8e8e93;
+  font-size: 14px;
+  line-height: 1.45;
 }
 
-body:not([arco-theme='dark']) .content-frame .project-management,
-body:not([arco-theme='dark']) .content-frame .user-management,
-body:not([arco-theme='dark']) .content-frame .organization-management,
-body:not([arco-theme='dark']) .content-frame .operation-log-page {
-  height: 100%;
-  padding: 16px;
-  overflow: auto;
-  color: var(--theme-page-text);
-  background: transparent !important;
-  border: 0 !important;
-  border-radius: 0 !important;
-  box-shadow: none !important;
-}
-
-body:not([arco-theme='dark']) .content-frame .project-management .page-header,
-body:not([arco-theme='dark']) .content-frame .user-management .page-header,
-body:not([arco-theme='dark']) .content-frame .organization-management .page-header,
-body:not([arco-theme='dark']) .content-frame .operation-log-page .page-header,
-body:not([arco-theme='dark']) .content-frame .apikey-management .page-header {
+/* Shared toolbar / filter strip */
+body:not([arco-theme='dark']) .content-frame .page-header,
+body:not([arco-theme='dark']) .content-frame .filter-section,
+body:not([arco-theme='dark']) .content-frame .toolbar,
+body:not([arco-theme='dark']) .content-frame .filter-box {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  margin: 0 0 12px;
-  padding: 10px 12px;
-  background: #fff;
-  border: 1px solid #e5eae8;
-  border-radius: 10px;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 0 0 14px;
+  padding: 12px;
+  background: rgba(118, 118, 128, 0.08);
+  border: 0;
+  border-radius: 14px;
+  box-shadow: none;
+}
+
+body:not([arco-theme='dark']) .content-frame .page-header .arco-input-wrapper,
+body:not([arco-theme='dark']) .content-frame .page-header .arco-select-view-single,
+body:not([arco-theme='dark']) .content-frame .page-header .arco-picker,
+body:not([arco-theme='dark']) .content-frame .filter-section .arco-input-wrapper,
+body:not([arco-theme='dark']) .content-frame .filter-section .arco-select-view-single,
+body:not([arco-theme='dark']) .content-frame .toolbar .arco-input-wrapper,
+body:not([arco-theme='dark']) .content-frame .toolbar .arco-select-view-single {
+  border-radius: 10px !important;
+  background: rgba(255, 255, 255, 0.94) !important;
+  border-color: transparent !important;
+}
+
+body:not([arco-theme='dark']) .content-frame .page-header .arco-btn,
+body:not([arco-theme='dark']) .content-frame .filter-section .arco-btn,
+body:not([arco-theme='dark']) .content-frame .toolbar .arco-btn,
+body:not([arco-theme='dark']) .content-frame .action-buttons .arco-btn,
+body:not([arco-theme='dark']) .content-frame .header-actions .arco-btn {
+  border-radius: 10px !important;
+  font-weight: 600 !important;
 }
 
 body:not([arco-theme='dark']) .content-frame .project-management .page-header .arco-input-wrapper,
@@ -893,71 +904,224 @@ body:not([arco-theme='dark']) .content-frame .organization-management .page-head
   width: min(360px, 42vw) !important;
 }
 
+/* Page shells */
+body:not([arco-theme='dark']) .content-frame .project-management,
+body:not([arco-theme='dark']) .content-frame .user-management,
+body:not([arco-theme='dark']) .content-frame .organization-management,
+body:not([arco-theme='dark']) .content-frame .operation-log-page,
+body:not([arco-theme='dark']) .content-frame .permission-management,
 body:not([arco-theme='dark']) .content-frame .test-suite-management-view,
-body:not([arco-theme='dark']) .content-frame .test-execution-history-view {
-  padding: 16px;
-}
-
-body:not([arco-theme='dark']) .content-frame .test-suite-management-view .filter-section,
-body:not([arco-theme='dark']) .content-frame .test-execution-history-view .filter-section {
-  margin: 0 0 12px;
-  padding: 10px 12px;
-  background: #fff;
-  border: 1px solid #e5eae8;
-  border-radius: 10px;
-  box-shadow: none;
-}
-
-body:not([arco-theme='dark']) .content-frame .test-suite-management-view .content-section,
-body:not([arco-theme='dark']) .content-frame .test-execution-history-view .content-section {
-  background: #fff;
-  border: 1px solid #e5eae8;
-  border-radius: 10px;
-  box-shadow: none;
-}
-
+body:not([arco-theme='dark']) .content-frame .test-execution-history-view,
 body:not([arco-theme='dark']) .content-frame .remote-mcp-management,
 body:not([arco-theme='dark']) .content-frame .runtime-log-page,
-body:not([arco-theme='dark']) .content-frame .apikey-management {
+body:not([arco-theme='dark']) .content-frame .apikey-management,
+body:not([arco-theme='dark']) .content-frame .file-management-page,
+body:not([arco-theme='dark']) .content-frame .knowledge-management,
+body:not([arco-theme='dark']) .content-frame .page-shell {
   height: 100%;
   min-height: 0;
-  padding: 16px;
+  padding: 20px 22px 16px;
   overflow: auto;
   color: var(--theme-page-text);
   background: transparent !important;
   border: 0 !important;
   border-radius: 0 !important;
   box-shadow: none !important;
+  font-family: var(--kc-sans);
 }
 
-body:not([arco-theme='dark']) .content-frame .remote-mcp-management .page-header,
-body:not([arco-theme='dark']) .content-frame .runtime-log-page .toolbar {
+/* Data surfaces */
+body:not([arco-theme='dark']) .content-frame .arco-table-container,
+body:not([arco-theme='dark']) .content-frame .content-section,
+body:not([arco-theme='dark']) .content-frame .content-card,
+body:not([arco-theme='dark']) .content-frame .apikey-management .arco-table-wrapper,
+body:not([arco-theme='dark']) .content-frame .testcase-management-container .right-content-area {
+  background: #fff !important;
+  border: 0 !important;
+  border-radius: 14px !important;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.85) inset,
+    0 8px 24px rgba(15, 23, 42, 0.04) !important;
+  overflow: hidden;
+}
+
+body:not([arco-theme='dark']) .content-frame .testcase-management-container .right-content-area {
+  padding: 14px !important;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-table-th {
+  background: rgba(242, 242, 247, 0.92) !important;
+  color: #8e8e93 !important;
+  font-size: 12px !important;
+  font-weight: 650 !important;
+  letter-spacing: 0.01em;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-table-td {
+  border-bottom-color: rgba(60, 60, 67, 0.12) !important;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-table-tr:hover .arco-table-td {
+  background: rgba(0, 122, 255, 0.04) !important;
+}
+
+/* Row operation buttons: quieter iOS pills */
+body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini {
+  border-radius: 8px !important;
+  font-weight: 600 !important;
+  height: 28px !important;
+  padding: 0 10px !important;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini.arco-btn-primary:not(.arco-btn-status-danger) {
+  background: rgba(0, 122, 255, 0.1) !important;
+  border-color: transparent !important;
+  color: #007aff !important;
+  box-shadow: none !important;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini.arco-btn-primary:not(.arco-btn-status-danger):hover {
+  background: rgba(0, 122, 255, 0.16) !important;
+  color: #0066d6 !important;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini.arco-btn-status-danger {
+  background: rgba(255, 69, 58, 0.1) !important;
+  border-color: transparent !important;
+  color: #ff3b30 !important;
+  box-shadow: none !important;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini.arco-btn-status-danger:hover {
+  background: rgba(255, 69, 58, 0.16) !important;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini.arco-btn-outline {
+  background: rgba(118, 118, 128, 0.1) !important;
+  border-color: transparent !important;
+  color: #3a3a3c !important;
+  box-shadow: none !important;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini.arco-btn-outline:hover {
+  background: rgba(118, 118, 128, 0.16) !important;
+  color: #1c1c1e !important;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini.arco-btn-text {
+  color: #007aff !important;
+  font-weight: 600 !important;
+  padding: 0 8px !important;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini.arco-btn-text:hover {
+  background: rgba(0, 122, 255, 0.08) !important;
+  color: #0066d6 !important;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini.arco-btn-text.arco-btn-status-danger {
+  color: #ff3b30 !important;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-table .arco-btn-size-mini.arco-btn-text.arco-btn-status-danger:hover {
+  background: rgba(255, 69, 58, 0.1) !important;
+}
+
+/* Detail / form surfaces inside content frame */
+body:not([arco-theme='dark']) .content-frame .testcase-form-container,
+body:not([arco-theme='dark']) .content-frame .detail-panel,
+body:not([arco-theme='dark']) .content-frame .arco-drawer-body .audit-section {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
+body:not([arco-theme='dark']) .content-frame .form-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin: 0 0 12px;
-  padding: 10px 12px;
-  background: #fff;
-  border: 1px solid #e5eae8;
-  border-radius: 10px;
-  box-shadow: none;
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  background: rgba(118, 118, 128, 0.08);
+  border-radius: 14px;
 }
 
-body:not([arco-theme='dark']) .content-frame .remote-mcp-management .content-card,
-body:not([arco-theme='dark']) .content-frame .apikey-management .arco-table-wrapper {
-  background: #fff;
-  border: 1px solid #e5eae8;
-  border-radius: 10px;
-  box-shadow: none;
+body:not([arco-theme='dark']) .content-frame .form-header h2 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: #1c1c1e;
 }
 
-body:not([arco-theme='dark']) .content-frame .testcase-management-container .right-content-area {
+body:not([arco-theme='dark']) .content-frame .form-header .arco-btn {
+  border-radius: 10px !important;
+  font-weight: 600 !important;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-descriptions,
+body:not([arco-theme='dark']) .content-frame .precondition-section,
+body:not([arco-theme='dark']) .content-frame .steps-section,
+body:not([arco-theme='dark']) .content-frame .screenshot-section,
+body:not([arco-theme='dark']) .content-frame .screenshots-section,
+body:not([arco-theme='dark']) .content-frame .notes-section,
+body:not([arco-theme='dark']) .content-frame .detail-panel,
+body:not([arco-theme='dark']) .content-frame .arco-drawer-body .arco-descriptions {
   background: #fff;
-  border-color: #e5eae8;
-  border-radius: 10px;
-  box-shadow: none;
-  padding: 12px;
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.85) inset,
+    0 8px 24px rgba(15, 23, 42, 0.04);
+}
+
+body:not([arco-theme='dark']) .content-frame .precondition-section,
+body:not([arco-theme='dark']) .content-frame .steps-section,
+body:not([arco-theme='dark']) .content-frame .screenshot-section,
+body:not([arco-theme='dark']) .content-frame .screenshots-section,
+body:not([arco-theme='dark']) .content-frame .notes-section {
+  margin-top: 14px;
+  padding: 14px 16px;
+}
+
+body:not([arco-theme='dark']) .content-frame .precondition-section h3,
+body:not([arco-theme='dark']) .content-frame .steps-section h3,
+body:not([arco-theme='dark']) .content-frame .screenshot-section h3,
+body:not([arco-theme='dark']) .content-frame .screenshots-section h3,
+body:not([arco-theme='dark']) .content-frame .notes-section h3 {
+  margin: 0 0 10px;
+  font-size: 15px;
+  font-weight: 650;
+  color: #1c1c1e;
+  letter-spacing: -0.01em;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-drawer .arco-drawer-body {
+  background: #f2f2f7;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-modal .arco-modal-body {
+  background: #f2f2f7;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-modal .arco-table-container {
+  background: #fff !important;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-descriptions-item-label {
+  background: rgba(242, 242, 247, 0.9) !important;
+  color: #8e8e93 !important;
+  font-weight: 600 !important;
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-drawer .arco-drawer-header {
+  border-bottom: 0.5px solid rgba(60, 60, 67, 0.18);
+}
+
+body:not([arco-theme='dark']) .content-frame .arco-drawer .arco-drawer-title {
+  font-weight: 700;
+  letter-spacing: -0.02em;
 }
 
 :root[data-theme='black'] .content-frame .project-management,
@@ -965,32 +1129,32 @@ body:not([arco-theme='dark']) .content-frame .testcase-management-container .rig
 :root[data-theme='black'] .content-frame .organization-management,
 :root[data-theme='black'] .content-frame .operation-log-page,
 :root[data-theme='black'] .content-frame .test-suite-management-view,
-:root[data-theme='black'] .content-frame .test-execution-history-view {
+:root[data-theme='black'] .content-frame .test-execution-history-view,
+:root[data-theme='black'] .content-frame .remote-mcp-management,
+:root[data-theme='black'] .content-frame .runtime-log-page,
+:root[data-theme='black'] .content-frame .apikey-management,
+:root[data-theme='black'] .content-frame .file-management-page {
   color: var(--theme-page-text);
   background: transparent !important;
   border: 0 !important;
   box-shadow: none !important;
 }
 
-:root[data-theme='black'] .content-frame .project-management .page-header,
-:root[data-theme='black'] .content-frame .user-management .page-header,
-:root[data-theme='black'] .content-frame .organization-management .page-header,
-:root[data-theme='black'] .content-frame .operation-log-page .page-header,
-:root[data-theme='black'] .content-frame .apikey-management .page-header,
-:root[data-theme='black'] .content-frame .test-suite-management-view .filter-section,
-:root[data-theme='black'] .content-frame .test-execution-history-view .filter-section,
-:root[data-theme='black'] .content-frame .test-suite-management-view .content-section,
-:root[data-theme='black'] .content-frame .test-execution-history-view .content-section {
-  background: #172235 !important;
-  border-color: #2c3a4d !important;
+:root[data-theme='black'] .content-frame .page-header,
+:root[data-theme='black'] .content-frame .filter-section,
+:root[data-theme='black'] .content-frame .toolbar,
+:root[data-theme='black'] .content-frame .form-header {
+  background: rgba(255, 255, 255, 0.04) !important;
+  border-color: transparent !important;
   box-shadow: none !important;
 }
 
-:root[data-theme='black'] .content-frame .remote-mcp-management .page-header,
-:root[data-theme='black'] .content-frame .runtime-log-page .toolbar,
+:root[data-theme='black'] .content-frame .arco-table-container,
+:root[data-theme='black'] .content-frame .content-section,
+:root[data-theme='black'] .content-frame .content-card,
+:root[data-theme='black'] .content-frame .apikey-management .arco-table-wrapper,
 :root[data-theme='black'] .content-frame .remote-mcp-management .content-card,
-:root[data-theme='black'] .content-frame .runtime-log-page .log-panel,
-:root[data-theme='black'] .content-frame .apikey-management .arco-table-wrapper {
+:root[data-theme='black'] .content-frame .runtime-log-page .log-panel {
   background: #172235 !important;
   border-color: #2c3a4d !important;
   box-shadow: none !important;
@@ -1420,7 +1584,35 @@ body:not([arco-theme='dark']) .arco-table-tr:hover .arco-table-td {
 }
 
 .arco-pagination {
-  gap: 3px;
+  gap: 6px;
+  align-items: center;
+  color: #8e8e93;
+  font-size: 13px;
+}
+
+body:not([arco-theme='dark']) .arco-pagination .arco-pagination-item,
+body:not([arco-theme='dark']) .arco-pagination .arco-pagination-jumper .arco-input-wrapper,
+body:not([arco-theme='dark']) .arco-pagination .arco-select-view-single {
+  border-radius: 8px !important;
+  background: rgba(118, 118, 128, 0.1) !important;
+  border-color: transparent !important;
+  color: #1c1c1e !important;
+  min-width: 28px;
+}
+
+body:not([arco-theme='dark']) .arco-pagination .arco-pagination-item-active {
+  background: rgba(0, 122, 255, 0.14) !important;
+  color: #007aff !important;
+}
+
+body:not([arco-theme='dark']) .arco-pagination .arco-pagination-jumper .arco-input {
+  text-align: center;
+  color: #1c1c1e !important;
+}
+
+body:not([arco-theme='dark']) .arco-pagination .arco-pagination-jumper .arco-input-wrapper {
+  width: 44px !important;
+  min-height: 28px !important;
 }
 
 .arco-modal {

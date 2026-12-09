@@ -682,7 +682,8 @@ const toggleKeyVisibility = (record: ApiKeyItem) => {
 
 <style scoped>
 .apikey-management {
-  padding: 20px;
+  padding: 20px 22px 16px;
+  background: transparent;
 }
 
 .page-header {
@@ -690,7 +691,7 @@ const toggleKeyVisibility = (record: ApiKeyItem) => {
   justify-content: space-between;
   align-items: flex-start;
   gap: 16px;
-  margin-bottom: 16px;
+  margin-bottom: 14px;
   flex-wrap: wrap;
 }
 

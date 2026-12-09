@@ -32,8 +32,8 @@
       <template #operations="{ record }">
         <a-space wrap :size="[4, 4]">
           <a-button type="primary" size="mini" @click="viewOrganizationMembers(record, $event)">{{ pageText.members }}</a-button>
-          <a-button type="primary" size="mini" @click="viewOrganizationPermissions(record, $event)">{{ pageText.permissions }}</a-button>
-          <a-button type="primary" size="mini" @click="editOrganization(record, $event)">{{ pageText.edit }}</a-button>
+          <a-button type="outline" size="mini" @click="viewOrganizationPermissions(record, $event)">{{ pageText.permissions }}</a-button>
+          <a-button type="outline" size="mini" @click="editOrganization(record, $event)">{{ pageText.edit }}</a-button>
           <a-button type="primary" status="danger" size="mini" @click="deleteOrganization(record, $event)">{{ pageText.delete }}</a-button>
         </a-space>
       </template>
@@ -513,10 +513,10 @@ const deleteOrganization = (organization: Organization, event?: Event) => {
 
 <style scoped>
 .organization-management {
-  background-color: #fff;
-  border-radius: 8px;
-  padding: 20px;
-  box-shadow: 0 0 10px rgba(0, 0, 0, 0.15);
+  background: transparent;
+  border-radius: 0;
+  padding: 20px 22px 16px;
+  box-shadow: none;
   height: 100%;
   box-sizing: border-box;
 }
@@ -525,7 +525,7 @@ const deleteOrganization = (organization: Organization, event?: Event) => {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 20px;
+  margin-bottom: 14px;
 }
 
 .search-box {
