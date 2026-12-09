@@ -311,7 +311,7 @@ async function logout() {
 
 .brand-block:hover,
 .brand-block:focus-visible {
-  background: rgba(15, 118, 110, 0.06);
+  background: rgba(118, 118, 128, 0.12);
   outline: none;
 }
 
@@ -319,7 +319,7 @@ async function logout() {
   width: 28px;
   height: 28px;
   border-radius: 8px;
-  box-shadow: 0 3px 10px rgba(15, 61, 56, 0.12);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
   flex-shrink: 0;
 }
 
@@ -334,8 +334,8 @@ async function logout() {
   font-family: var(--kc-display);
   font-size: 15px;
   font-weight: 700;
-  color: var(--kc-forest);
-  letter-spacing: 0.01em;
+  color: #1c1c1e;
+  letter-spacing: -0.02em;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -343,8 +343,8 @@ async function logout() {
 
 .brand-sub {
   font-size: 9px;
-  color: var(--theme-text-tertiary);
-  letter-spacing: 0.08em;
+  color: #8e8e93;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
 }
 
@@ -382,7 +382,7 @@ async function logout() {
 .project-label {
   font-size: 12px;
   font-weight: 600;
-  color: #6b7c76;
+  color: #8e8e93;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -394,17 +394,18 @@ async function logout() {
 }
 
 .project-select :deep(.arco-select-view-single) {
-  border-radius: 8px;
-  background: rgba(15, 61, 56, 0.04);
+  border-radius: 10px;
+  background: rgba(118, 118, 128, 0.12);
   border-color: transparent;
   font-weight: 600;
-  color: #0f3d38;
+  color: #1c1c1e;
 }
 
 .project-select :deep(.arco-select-view-single:hover),
 .project-select :deep(.arco-select-view-focus) {
-  background: #fff;
-  border-color: rgba(15, 118, 110, 0.28);
+  background: rgba(118, 118, 128, 0.18);
+  border-color: transparent;
+  box-shadow: 0 0 0 3px rgba(0, 122, 255, 0.18);
 }
 
 .spacer {
@@ -423,10 +424,10 @@ async function logout() {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 10px;
+  padding: 5px 11px;
   border-radius: 999px;
-  background: rgba(15, 61, 56, 0.05);
-  color: var(--theme-text-secondary);
+  background: rgba(118, 118, 128, 0.12);
+  color: #3a3a3c;
   font-size: 13px;
   max-width: 120px;
 }
@@ -442,17 +443,18 @@ async function logout() {
   height: 7px;
   flex-shrink: 0;
   border-radius: 50%;
-  background: #0f766e;
-  box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.14);
+  background: #34c759;
+  box-shadow: 0 0 0 3px rgba(52, 199, 89, 0.18);
 }
 
 .logout-btn {
-  color: var(--kc-forest) !important;
-  border-radius: 8px !important;
+  color: #007aff !important;
+  border-radius: 10px !important;
+  font-weight: 600 !important;
 }
 
 .logout-btn:hover {
-  background: rgba(15, 118, 110, 0.08) !important;
+  background: rgba(0, 122, 255, 0.08) !important;
 }
 
 .body {
@@ -679,7 +681,7 @@ async function logout() {
 }
 
 .content {
-  padding: 14px 16px 16px;
+  padding: 12px 14px 14px;
   min-width: 0;
   min-height: 0 !important;
   height: 100% !important;
@@ -687,22 +689,26 @@ async function logout() {
   display: flex;
   flex-direction: column;
   align-self: stretch;
+  background: #f2f2f7;
 }
 
 .shell.is-chat .content {
   padding: 0;
+  background: transparent;
 }
 
 .content-frame {
   flex: 1 1 auto;
   min-height: 0;
   height: auto;
-  background: rgba(255, 255, 255, 0.82);
-  border: 1px solid rgba(15, 61, 56, 0.06);
+  background: rgba(255, 255, 255, 0.96);
+  border: 0;
   border-radius: 16px;
   padding: 0;
   overflow: auto;
-  box-shadow: 0 8px 24px rgba(15, 61, 56, 0.04);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.85) inset,
+    0 8px 24px rgba(15, 23, 42, 0.045);
   animation: rise-in 0.35s ease both;
 }
 

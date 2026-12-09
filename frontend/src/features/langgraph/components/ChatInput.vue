@@ -1064,9 +1064,9 @@ const handlePaste = (e: ClipboardEvent) => {
   height: 36px;
   flex-shrink: 0;
   font-weight: 600;
-  background: #0f766e !important;
+  background: #007aff !important;
   border: none !important;
-  box-shadow: 0 6px 14px rgba(15, 118, 110, 0.2);
+  box-shadow: 0 6px 14px rgba(0, 122, 255, 0.22);
 }
 
 .stop-button {

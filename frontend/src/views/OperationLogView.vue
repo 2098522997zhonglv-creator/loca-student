@@ -601,24 +601,48 @@ const getStatusTagColor = (code: number | null) => {
 
 <style scoped>
 .operation-log-page {
-  background-color: var(--theme-card-bg, #fff);
-  color: var(--theme-page-text, var(--color-text-1));
-  border: 1px solid var(--theme-card-border, transparent);
-  border-radius: 8px;
-  padding: 20px;
-  box-shadow: var(--theme-card-shadow, 0 0 10px rgba(0, 0, 0, 0.15));
+  background: transparent;
+  color: var(--theme-page-text, #1c1c1e);
+  border: 0;
+  border-radius: 0;
+  padding: 22px 22px 16px;
+  box-shadow: none;
   height: 100%;
   box-sizing: border-box;
   overflow: hidden;
+  font-family: var(--kc-sans);
+}
+
+.page-heading {
+  margin-bottom: 14px;
+}
+
+.page-heading h1 {
+  margin: 0;
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  color: #1c1c1e;
+  line-height: 1.15;
+}
+
+.page-heading p {
+  margin: 6px 0 0;
+  font-size: 14px;
+  color: #8e8e93;
+  line-height: 1.45;
 }
 
 .page-header {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
-  gap: 16px;
-  margin-bottom: 20px;
+  gap: 12px;
+  margin-bottom: 16px;
   flex-wrap: wrap;
+  padding: 12px;
+  border-radius: 14px;
+  background: rgba(118, 118, 128, 0.08);
 }
 
 .filter-box {
@@ -627,10 +651,42 @@ const getStatusTagColor = (code: number | null) => {
   flex: 1;
 }
 
+.filter-box :deep(.arco-input-wrapper),
+.filter-box :deep(.arco-select-view-single),
+.filter-box :deep(.arco-picker) {
+  border-radius: 10px !important;
+  background: rgba(255, 255, 255, 0.92) !important;
+  border-color: transparent !important;
+}
+
+.filter-box :deep(.arco-btn) {
+  border-radius: 10px !important;
+}
+
 .header-actions {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
+}
+
+.header-actions :deep(.arco-btn) {
+  border-radius: 10px !important;
+}
+
+.operation-log-table {
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+.operation-log-table :deep(.arco-table-th) {
+  background: rgba(242, 242, 247, 0.92) !important;
+  color: #8e8e93 !important;
+  font-weight: 600 !important;
+  font-size: 12px !important;
+}
+
+.operation-log-table :deep(.arco-table-td) {
+  border-bottom-color: rgba(60, 60, 67, 0.12) !important;
 }
 
 .duration-text {

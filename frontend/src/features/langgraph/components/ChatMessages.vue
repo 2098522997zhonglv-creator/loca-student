@@ -235,9 +235,9 @@ defineExpose({
   flex-direction: column;
   gap: 18px;
   background:
-    radial-gradient(920px 320px at 18% -8%, rgba(126, 224, 200, 0.16), transparent 58%),
-    radial-gradient(720px 280px at 92% 8%, rgba(15, 118, 110, 0.08), transparent 55%),
-    linear-gradient(180deg, #f3f7f5 0%, #f7faf9 42%, #f5f8f7 100%);
+    radial-gradient(920px 320px at 18% -8%, rgba(10, 132, 255, 0.1), transparent 58%),
+    radial-gradient(720px 280px at 92% 8%, rgba(0, 122, 255, 0.06), transparent 55%),
+    linear-gradient(180deg, #f2f2f7 0%, #f7f7fa 42%, #f2f2f7 100%);
 }
 
 .load-more-container {
@@ -344,7 +344,7 @@ defineExpose({
   height: 160px;
   left: 18%;
   top: 10%;
-  background: radial-gradient(circle at 30% 30%, rgba(126, 224, 200, 0.55), rgba(15, 118, 110, 0.05));
+  background: radial-gradient(circle at 30% 30%, rgba(10, 132, 255, 0.28), rgba(0, 122, 255, 0.04));
 }
 
 .empty-orb--b {
@@ -352,7 +352,7 @@ defineExpose({
   height: 120px;
   right: 16%;
   top: 28%;
-  background: radial-gradient(circle at 40% 40%, rgba(15, 118, 110, 0.28), transparent 70%);
+  background: radial-gradient(circle at 40% 40%, rgba(0, 122, 255, 0.2), transparent 70%);
   animation-delay: -2.5s;
 }
 
@@ -388,7 +388,7 @@ defineExpose({
   font-weight: 700;
   letter-spacing: -0.03em;
   line-height: 1.15;
-  color: #0f3d38;
+  color: #1c1c1e;
 }
 
 .empty-title {
@@ -399,7 +399,7 @@ defineExpose({
   font-size: 16px;
   font-weight: 500;
   line-height: 1.5;
-  color: #3d5a52;
+  color: #3a3a3c;
 }
 
 .empty-hint {
@@ -409,6 +409,6 @@ defineExpose({
   max-width: 24rem;
   font-size: 13px;
   line-height: 1.55;
-  color: #7b8984;
+  color: #8e8e93;
 }
 </style>

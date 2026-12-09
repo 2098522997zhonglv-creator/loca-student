@@ -1209,7 +1209,7 @@ const formatToolMessage = (content: string) => {
 }
 
 .user-avatar {
-  background: linear-gradient(145deg, #0f766e, #0b5f59);
+  background: linear-gradient(145deg, #0a84ff, #007aff);
 }
 
 .ai-avatar {
@@ -1427,10 +1427,10 @@ const formatToolMessage = (content: string) => {
 }
 
 .user-message .message-bubble {
-  background: linear-gradient(160deg, #12857c 0%, #0f766e 55%, #0b5f59 100%);
+  background: linear-gradient(160deg, #0a84ff 0%, #007aff 60%, #0066d6 100%);
   color: white;
   border-bottom-right-radius: 6px;
-  box-shadow: 0 10px 24px rgba(15, 118, 110, 0.18);
+  box-shadow: 0 10px 24px rgba(0, 122, 255, 0.2);
 }
 
 .ai-message .message-bubble {
