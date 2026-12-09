@@ -621,7 +621,7 @@ async function logout() {
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  background: #f7faf9;
+  background: transparent;
   border: 0;
   border-radius: 0;
   box-shadow: none;

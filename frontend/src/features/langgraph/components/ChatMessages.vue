@@ -15,10 +15,16 @@
     </div>
 
     <div v-if="messages.length === 0" class="empty-chat">
+      <div class="empty-stage" aria-hidden="true">
+        <span class="empty-orb empty-orb--a" />
+        <span class="empty-orb empty-orb--b" />
+      </div>
       <div class="empty-icon">
         <img :src="brandLogoUrl" alt="" class="empty-logo" />
       </div>
-      <p>{{ text.emptyChat }}</p>
+      <h2 class="empty-brand">{{ text.brand }}</h2>
+      <p class="empty-title">{{ text.emptyChat }}</p>
+      <p class="empty-hint">{{ text.emptyHint }}</p>
     </div>
 
     <MessageItem
@@ -98,15 +104,19 @@ const props = withDefaults(defineProps<Props>(), {
 const { isEnglish } = useAppI18n();
 const text = computed(() => (
   isEnglish.value
-    ? { 
-        emptyChat: 'Start chatting with Knowledge Studio',
+    ? {
+        brand: 'Knowledge Studio',
+        emptyChat: 'Ask about your knowledge, cases, or a live check',
+        emptyHint: 'Pick a session on the left, or type below to begin.',
         loadMore: 'Load older messages',
-        loadingMore: 'Loading...'
+        loadingMore: 'Loading...',
       }
-    : { 
-        emptyChat: '开始与本地知识中心对话',
+    : {
+        brand: '本地知识中心',
+        emptyChat: '询问知识、用例，或发起一次实测',
+        emptyHint: '从左侧打开会话，或在下方直接输入开始。',
         loadMore: '查看更早的历史记录',
-        loadingMore: '正在加载历史记录...'
+        loadingMore: '正在加载历史记录...',
       }
 ));
 
@@ -220,19 +230,21 @@ defineExpose({
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 28px 24px 32px;
+  padding: 28px clamp(16px, 3vw, 36px) 28px;
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 18px;
   background:
-    radial-gradient(680px 240px at 50% 0%, rgba(126, 224, 200, 0.1), transparent 60%);
+    radial-gradient(920px 320px at 18% -8%, rgba(126, 224, 200, 0.16), transparent 58%),
+    radial-gradient(720px 280px at 92% 8%, rgba(15, 118, 110, 0.08), transparent 55%),
+    linear-gradient(180deg, #f3f7f5 0%, #f7faf9 42%, #f5f8f7 100%);
 }
 
 .load-more-container {
   display: flex;
   justify-content: center;
   align-items: center;
-  margin-bottom: 8px;
+  margin-bottom: 4px;
   width: 100%;
 }
 
@@ -241,42 +253,42 @@ defineExpose({
   align-items: center;
   justify-content: center;
   gap: 8px;
-  padding: 8px 18px;
-  font-size: 13px;
-  font-weight: 500;
-  color: #165dff;
-  background: rgba(22, 93, 255, 0.05);
-  border: 1px solid rgba(22, 93, 255, 0.15);
-  border-radius: 20px;
+  padding: 7px 16px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: #0b5f59;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(15, 118, 110, 0.16);
+  border-radius: 10px;
   cursor: pointer;
-  transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+  transition: background 0.2s ease, border-color 0.2s ease, transform 0.2s ease;
   outline: none;
 }
 
 .load-more-btn:hover:not(:disabled) {
-  background: rgba(22, 93, 255, 0.1);
-  border-color: rgba(22, 93, 255, 0.3);
+  background: #fff;
+  border-color: rgba(15, 118, 110, 0.32);
   transform: translateY(-1px);
-  box-shadow: 0 4px 10px rgba(22, 93, 255, 0.08);
 }
 
 .load-more-btn:active:not(:disabled) {
   transform: translateY(0);
-  background: rgba(22, 93, 255, 0.15);
+  background: rgba(15, 118, 110, 0.08);
 }
 
 .load-more-btn:disabled {
-  color: #c9cdd4;
-  background: #f2f3f5;
-  border-color: #e5e6eb;
+  color: #9aada6;
+  background: rgba(255, 255, 255, 0.5);
+  border-color: rgba(15, 61, 56, 0.08);
   cursor: not-allowed;
 }
 
 .loading-spinner {
   width: 14px;
   height: 14px;
-  border: 2px solid rgba(22, 93, 255, 0.15);
-  border-top-color: #165dff;
+  border: 2px solid rgba(15, 118, 110, 0.16);
+  border-top-color: #0f766e;
   border-radius: 50%;
   animation: spin 0.8s linear infinite;
 }
@@ -288,37 +300,115 @@ defineExpose({
 }
 
 .empty-chat {
+  position: relative;
   flex: 1;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  color: #6b7c76;
-  gap: 4px;
+  text-align: center;
+  gap: 8px;
+  padding: 24px 16px 48px;
+  animation: empty-in 0.55s ease both;
 }
 
-.empty-chat p {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 500;
-  letter-spacing: 0.01em;
-  color: #3d5a52;
+@keyframes empty-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.empty-stage {
+  position: absolute;
+  inset: 12% 10% auto;
+  height: 220px;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.empty-orb {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(2px);
+  opacity: 0.55;
+  animation: orb-drift 8s ease-in-out infinite alternate;
+}
+
+.empty-orb--a {
+  width: 160px;
+  height: 160px;
+  left: 18%;
+  top: 10%;
+  background: radial-gradient(circle at 30% 30%, rgba(126, 224, 200, 0.55), rgba(15, 118, 110, 0.05));
+}
+
+.empty-orb--b {
+  width: 120px;
+  height: 120px;
+  right: 16%;
+  top: 28%;
+  background: radial-gradient(circle at 40% 40%, rgba(15, 118, 110, 0.28), transparent 70%);
+  animation-delay: -2.5s;
+}
+
+@keyframes orb-drift {
+  from { transform: translate3d(0, 0, 0) scale(1); }
+  to { transform: translate3d(12px, -10px, 0) scale(1.06); }
 }
 
 .empty-icon {
-  width: 56px;
-  height: 56px;
+  position: relative;
+  z-index: 1;
+  width: 72px;
+  height: 72px;
   display: flex;
   align-items: center;
   justify-content: center;
-  margin-bottom: 12px;
+  margin-bottom: 8px;
 }
 
 .empty-logo {
-  width: 56px;
-  height: 56px;
+  width: 72px;
+  height: 72px;
   object-fit: contain;
-  border-radius: 14px;
-  filter: drop-shadow(0 10px 22px rgba(15, 61, 56, 0.14));
+  border-radius: 18px;
+  filter: drop-shadow(0 14px 28px rgba(15, 61, 56, 0.16));
+}
+
+.empty-brand {
+  position: relative;
+  z-index: 1;
+  margin: 0;
+  font-size: clamp(28px, 4vw, 40px);
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+  color: #0f3d38;
+}
+
+.empty-title {
+  position: relative;
+  z-index: 1;
+  margin: 4px 0 0;
+  max-width: 28rem;
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 1.5;
+  color: #3d5a52;
+}
+
+.empty-hint {
+  position: relative;
+  z-index: 1;
+  margin: 0;
+  max-width: 24rem;
+  font-size: 13px;
+  line-height: 1.55;
+  color: #7b8984;
 }
 </style>
