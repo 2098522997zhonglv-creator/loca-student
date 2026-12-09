@@ -980,6 +980,30 @@ class AgentSmartnessTests(SimpleTestCase):
         self.assertIn('--action="get"', converted)
         self.assertIn('"位置参数"', converted)
 
+        from orchestrator_integration.builtin_tools.skill_tools import (
+            materialize_inline_json_flags,
+        )
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = (
+                "python loca_stude_tools.py --action add_testcase "
+                "--name \"CHK-B05 搜索\" "
+                "--steps '[{\"step_number\":1,\"description\":\"点搜索\","
+                "\"expected_result\":\"出现工具栏\"}]'"
+            )
+            rewritten = materialize_inline_json_flags(raw, tmp)
+            self.assertIn("--steps_file", rewritten)
+            self.assertNotIn("--steps '", rewritten)
+            self.assertNotIn('--steps "', rewritten)
+            # 文件可读且为合法 JSON 数组
+            import re as _re
+            m = _re.search(r'--steps_file\s+"([^"]+)"', rewritten)
+            self.assertIsNotNone(m)
+            import json as _json
+            data = _json.loads(open(m.group(1), encoding="utf-8").read())
+            self.assertEqual(data[0]["step_number"], 1)
+
     def test_execute_testcase_path_skips_kb_and_keeps_tool(self):
         from orchestrator_integration.builtin_tools.skill_tools import (
             is_mutating_skill_command,
