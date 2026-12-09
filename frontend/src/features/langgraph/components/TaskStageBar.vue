@@ -524,16 +524,30 @@ function isDone(stageId: string): boolean {
 
 <style scoped>
 .task-stage-bar {
-  margin: 0 14px 8px;
-  padding: 10px 12px;
-  border-radius: 12px;
+  margin: 0 clamp(14px, 2.5vw, 28px) 10px;
+  padding: 12px 14px;
+  border-radius: 14px;
   border: 1px solid rgba(15, 61, 56, 0.08);
   background:
-    linear-gradient(145deg, rgba(255, 255, 255, 0.96), rgba(243, 248, 246, 0.92));
-  box-shadow: 0 6px 16px rgba(15, 61, 56, 0.04);
+    linear-gradient(155deg, rgba(255, 255, 255, 0.96), rgba(243, 248, 246, 0.9));
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.8) inset,
+    0 10px 24px rgba(15, 61, 56, 0.05);
   font-size: 12.5px;
   color: #334155;
   flex-shrink: 0;
+  animation: stage-in 0.28s ease both;
+}
+
+@keyframes stage-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 .task-stage-bar.is-ok {
@@ -610,8 +624,8 @@ function isDone(stageId: string): boolean {
 .chip {
   display: inline-flex;
   align-items: center;
-  padding: 2px 8px;
-  border-radius: 999px;
+  padding: 3px 8px;
+  border-radius: 8px;
   background: rgba(15, 61, 56, 0.06);
   color: #4a635c;
   font-size: 11px;
@@ -622,12 +636,13 @@ function isDone(stageId: string): boolean {
 .chip--biz {
   background: rgba(15, 118, 110, 0.12);
   color: #0b5f59;
-  font-weight: 600;
+  font-weight: 650;
 }
 
 .chip--stage {
-  background: rgba(37, 99, 235, 0.1);
-  color: #1d4ed8;
+  background: rgba(15, 118, 110, 0.08);
+  color: #0f3d38;
+  font-weight: 600;
 }
 
 .task-stage-bar__toggle {

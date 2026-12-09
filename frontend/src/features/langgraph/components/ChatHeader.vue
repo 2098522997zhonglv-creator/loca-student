@@ -216,15 +216,15 @@ defineExpose({ refreshPrompts: loadUserPrompts });
 .chat-header-container {
   position: relative;
   flex-shrink: 0;
-  background: rgba(255, 255, 255, 0.88);
+  background: rgba(255, 255, 255, 0.78);
   border-bottom: 1px solid rgba(15, 61, 56, 0.06);
-  backdrop-filter: blur(10px);
+  backdrop-filter: blur(14px) saturate(1.1);
   z-index: 2;
 }
 
 .chat-header {
-  height: 48px;
-  padding: 0 16px;
+  height: 52px;
+  padding: 0 clamp(12px, 2vw, 20px);
   display: flex;
   align-items: center;
   justify-content: space-between;

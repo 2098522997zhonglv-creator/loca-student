@@ -296,14 +296,15 @@ function formatTime(date: Date) {
 
 <style scoped>
 .chat-sidebar {
-  width: 260px;
+  width: 268px;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
   min-height: 0;
   height: 100%;
-  background: #fbfcfc;
-  border-right: 1px solid rgba(15, 61, 56, 0.06);
+  background:
+    linear-gradient(180deg, #f8fbfa 0%, #f3f7f5 48%, #eef4f1 100%);
+  border-right: 1px solid rgba(15, 61, 56, 0.07);
 }
 
 .sidebar-top {
@@ -323,9 +324,10 @@ function formatTime(date: Date) {
 
 .sidebar-heading h2 {
   margin: 0;
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 700;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
   color: #0f3d38;
 }
 
@@ -357,24 +359,27 @@ function formatTime(date: Date) {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  height: 36px;
+  height: 38px;
   border: 0;
-  border-radius: 10px;
-  background: #0f766e;
+  border-radius: 12px;
+  background: linear-gradient(160deg, #12857c, #0f766e 55%, #0b5f59);
   color: #fff;
   font: inherit;
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 650;
   cursor: pointer;
-  transition: background 0.15s ease, transform 0.15s ease;
+  box-shadow: 0 8px 18px rgba(15, 118, 110, 0.22);
+  transition: filter 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
 }
 
 .new-chat:hover {
-  background: #0d9488;
+  filter: brightness(1.05);
+  box-shadow: 0 10px 22px rgba(15, 118, 110, 0.26);
 }
 
 .new-chat:active {
   transform: translateY(1px);
+  box-shadow: 0 4px 12px rgba(15, 118, 110, 0.18);
 }
 
 .session-list {
@@ -393,22 +398,35 @@ function formatTime(date: Date) {
 }
 
 .session {
+  position: relative;
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 10px 10px;
-  margin-bottom: 2px;
-  border-radius: 10px;
+  padding: 11px 12px;
+  margin-bottom: 3px;
+  border-radius: 12px;
   cursor: pointer;
-  transition: background 0.14s ease;
+  transition: background 0.14s ease, transform 0.14s ease;
 }
 
 .session:hover {
-  background: rgba(15, 61, 56, 0.04);
+  background: rgba(255, 255, 255, 0.72);
 }
 
 .session.is-active {
-  background: rgba(15, 118, 110, 0.1);
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: 0 6px 16px rgba(15, 61, 56, 0.05);
+}
+
+.session.is-active::before {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 10px;
+  bottom: 10px;
+  width: 3px;
+  border-radius: 3px;
+  background: #0f766e;
 }
 
 .session.is-checked {

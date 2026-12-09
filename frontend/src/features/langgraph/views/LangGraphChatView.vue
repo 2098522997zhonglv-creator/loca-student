@@ -57,7 +57,7 @@
         :style="floatingPanelStyle"
       >
         <div class="floating-panel-header" @mousedown="startDrag">
-          <span class="floating-panel-title">📷 {{ pageText.toolScreenshot }}</span>
+          <span class="floating-panel-title">{{ pageText.toolScreenshot }}</span>
           <button class="floating-panel-close" @click="closeFloatingImage">&times;</button>
         </div>
         <img :src="floatingToolImageSrc" :alt="pageText.toolScreenshot" class="floating-panel-img" />
@@ -2830,7 +2830,9 @@ export default {
   height: 100%;
   min-height: 0;
   width: 100%;
-  background: #f7faf9;
+  background:
+    radial-gradient(900px 380px at 0% 0%, rgba(126, 224, 200, 0.12), transparent 55%),
+    #f5f8f7;
   overflow: hidden;
 }
 
@@ -2841,7 +2843,7 @@ export default {
   display: flex;
   flex-direction: column;
   height: 100%;
-  background: #f7faf9;
+  background: transparent;
   overflow: hidden;
   position: relative;
 }
@@ -2913,27 +2915,29 @@ export default {
 /* 工具图片悬浮面板 */
 .floating-tool-image-panel {
   position: absolute;
-  top: 60px;
+  top: 64px;
   right: 16px;
   z-index: 100;
   width: 320px;
-  background: #fff;
-  border-radius: 10px;
-  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.15);
+  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid rgba(15, 61, 56, 0.1);
+  border-radius: 14px;
+  box-shadow: 0 18px 40px rgba(15, 61, 56, 0.16);
   overflow: hidden;
+  backdrop-filter: blur(10px);
   animation: float-in 0.25s ease;
 }
 @keyframes float-in {
-  from { opacity: 0; transform: translateY(-12px) scale(0.95); }
+  from { opacity: 0; transform: translateY(-12px) scale(0.96); }
   to   { opacity: 1; transform: translateY(0) scale(1); }
 }
 .floating-panel-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 6px 12px;
-  background: #f2f3f5;
-  border-bottom: 1px solid #e5e6eb;
+  padding: 8px 12px;
+  background: linear-gradient(180deg, #f4f8f6, #eef4f1);
+  border-bottom: 1px solid rgba(15, 61, 56, 0.08);
   cursor: grab;
   user-select: none;
 }
@@ -2942,20 +2946,23 @@ export default {
 }
 .floating-panel-title {
   font-size: 12px;
-  color: #4e5969;
-  font-weight: 500;
+  color: #3d5a52;
+  font-weight: 650;
+  letter-spacing: 0.02em;
 }
 .floating-panel-close {
   background: none;
   border: none;
   font-size: 18px;
   line-height: 1;
-  color: #86909c;
+  color: #7b8984;
   cursor: pointer;
   padding: 0 4px;
+  border-radius: 6px;
 }
 .floating-panel-close:hover {
-  color: #1d2129;
+  color: #0f3d38;
+  background: rgba(15, 61, 56, 0.06);
 }
 .floating-panel-img {
   display: block;

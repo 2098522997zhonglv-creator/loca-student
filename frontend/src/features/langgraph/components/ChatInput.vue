@@ -729,10 +729,10 @@ const handlePaste = (e: ClipboardEvent) => {
 }
 
 .chat-input-container {
-  padding: 14px 20px 18px;
+  padding: 10px clamp(14px, 2.5vw, 28px) calc(16px + env(safe-area-inset-bottom, 0px));
   background:
-    linear-gradient(180deg, rgba(247, 250, 249, 0.2), rgba(255, 255, 255, 0.96));
-  border-top: 1px solid rgba(15, 61, 56, 0.06);
+    linear-gradient(180deg, rgba(247, 250, 249, 0), rgba(255, 255, 255, 0.82) 28%, rgba(255, 255, 255, 0.96));
+  border-top: 1px solid transparent;
   flex-shrink: 0;
 }
 
@@ -744,14 +744,16 @@ const handlePaste = (e: ClipboardEvent) => {
   display: flex;
   align-items: center;
   gap: 8px;
+  max-width: 920px;
+  margin: 0 auto;
   padding: 8px 12px;
-  background: linear-gradient(135deg, #f0f5ff 0%, #e8f3ff 100%);
-  border-left: 3px solid #165dff;
-  border-radius: 0 8px 8px 0;
+  background: rgba(15, 118, 110, 0.06);
+  border-left: 3px solid #0f766e;
+  border-radius: 0 10px 10px 0;
 }
 
 .quote-icon {
-  color: #165dff;
+  color: #0f766e;
   font-size: 14px;
   flex-shrink: 0;
 }
@@ -819,7 +821,7 @@ const handlePaste = (e: ClipboardEvent) => {
 
 .attachment-file-icon {
   flex-shrink: 0;
-  color: #165dff;
+  color: #0f766e;
   font-size: 18px;
 }
 
@@ -933,12 +935,22 @@ const handlePaste = (e: ClipboardEvent) => {
   margin: 0 auto;
   gap: 10px;
   position: relative;
-  padding: 8px 8px 8px 12px;
-  border-radius: 16px;
-  background: #fff;
+  padding: 10px 10px 10px 14px;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.96);
   border: 1px solid rgba(15, 61, 56, 0.1);
-  box-shadow: 0 8px 28px rgba(15, 61, 56, 0.05);
-  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.85) inset,
+    0 12px 32px rgba(15, 61, 56, 0.07);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
+}
+
+.input-wrapper:focus-within {
+  border-color: rgba(15, 118, 110, 0.35);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.9) inset,
+    0 0 0 3px rgba(15, 118, 110, 0.1),
+    0 16px 36px rgba(15, 61, 56, 0.08);
 }
 
 .input-wrapper.drag-over {

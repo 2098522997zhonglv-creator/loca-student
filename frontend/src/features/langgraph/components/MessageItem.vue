@@ -1001,7 +1001,19 @@ const formatToolMessage = (content: string) => {
 .message-wrapper {
   display: flex;
   gap: 12px;
-  max-width: 85%;
+  max-width: min(88%, 820px);
+  animation: message-in 0.28s ease both;
+}
+
+@keyframes message-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 .user-message {
@@ -1015,6 +1027,7 @@ const formatToolMessage = (content: string) => {
 
 .tool-message {
   align-self: flex-start;
+  max-width: min(94%, 880px);
 }
 
 .status-lane-message {
@@ -1030,11 +1043,13 @@ const formatToolMessage = (content: string) => {
   gap: 10px;
   width: 100%;
   min-width: 0;
-  padding: 8px 12px;
-  border-radius: 10px;
-  background: rgba(15, 61, 56, 0.04);
-  border: 1px solid rgba(15, 61, 56, 0.06);
+  padding: 9px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(15, 61, 56, 0.07);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.7) inset;
   box-sizing: border-box;
+  backdrop-filter: blur(6px);
 }
 
 .status-lane__pulse {
@@ -1088,19 +1103,19 @@ const formatToolMessage = (content: string) => {
 .step-separator-line {
   flex: 1;
   height: 1px;
-  background: linear-gradient(to right, transparent, #e5e6eb 20%, #e5e6eb 80%, transparent);
+  background: linear-gradient(to right, transparent, rgba(15, 118, 110, 0.18) 20%, rgba(15, 118, 110, 0.18) 80%, transparent);
 }
 
 .step-separator-label {
-  font-size: 13px;
-  font-weight: 600;
-  color: #165dff;
-  background: linear-gradient(135deg, #e8f3ff 0%, #f2f5ff 100%);
-  padding: 6px 16px;
-  border-radius: 20px;
-  border: 1px solid #d4e6ff;
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  color: #0b5f59;
+  background: rgba(255, 255, 255, 0.88);
+  padding: 5px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 118, 110, 0.16);
   white-space: nowrap;
-  box-shadow: 0 2px 4px rgba(22, 93, 255, 0.08);
 }
 
 /* Agent Step 消息样式 - 紧凑的进度指示器 */
@@ -1122,8 +1137,8 @@ const formatToolMessage = (content: string) => {
 }
 
 .agent-step-indicator.is-start {
-  background-color: #e8f3ff;
-  color: #165dff;
+  background-color: rgba(15, 118, 110, 0.1);
+  color: #0f766e;
 }
 
 .agent-step-indicator.is-complete {
@@ -1176,25 +1191,25 @@ const formatToolMessage = (content: string) => {
 }
 
 .avatar {
-  width: 35px;
-  height: 35px;
+  width: 34px;
+  height: 34px;
   flex-shrink: 0;
 }
 
 .avatar-img {
-  width: 35px;
-  height: 35px;
-  border-radius: 50%;
+  width: 34px;
+  height: 34px;
+  border-radius: 11px;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-weight: bold;
+  font-weight: 700;
   color: white;
-  object-fit: cover; /* 确保图片能被正确裁剪和缩放 */
+  object-fit: cover;
 }
 
 .user-avatar {
-  background-color: #165dff;
+  background: linear-gradient(145deg, #0f766e, #0b5f59);
 }
 
 .ai-avatar {
@@ -1275,7 +1290,7 @@ const formatToolMessage = (content: string) => {
   transition: background 0.2s;
 }
 .tool-image-float-placeholder:hover {
-  background: #e8f3ff;
+  background: rgba(15, 118, 110, 0.08);
 }
 .float-placeholder-thumb {
   width: 48px;
@@ -1330,19 +1345,19 @@ const formatToolMessage = (content: string) => {
   min-width: 220px;
   max-width: 100%;
   padding: 8px 10px;
-  border: 1px solid #d7e3ff;
-  border-radius: 8px;
-  background: #f7faff;
+  border: 1px solid rgba(15, 118, 110, 0.14);
+  border-radius: 10px;
+  background: rgba(243, 248, 246, 0.95);
 }
 
 .user-message .message-attachment-item {
   border-color: rgba(255, 255, 255, 0.28);
-  background: rgba(22, 93, 255, 0.08);
+  background: rgba(255, 255, 255, 0.12);
 }
 
 .message-attachment-icon {
   flex-shrink: 0;
-  color: #165dff;
+  color: #0f766e;
   font-size: 18px;
 }
 
@@ -1362,14 +1377,14 @@ const formatToolMessage = (content: string) => {
 
 .message-bubble {
   padding: 12px 16px;
-  border-radius: 12px;
+  border-radius: 16px;
   max-width: 100%;
   word-break: break-word;
   overflow-wrap: anywhere;
   overflow: visible;
   text-align: left;
-  line-height: 1.6;
-  transition: box-shadow 0.2s ease, background-color 0.2s ease;
+  line-height: 1.65;
+  transition: box-shadow 0.2s ease, background-color 0.2s ease, transform 0.2s ease;
 }
 
 /* 加载指示器样式 */
@@ -1412,25 +1427,28 @@ const formatToolMessage = (content: string) => {
 }
 
 .user-message .message-bubble {
-  background-color: #165dff;
+  background: linear-gradient(160deg, #12857c 0%, #0f766e 55%, #0b5f59 100%);
   color: white;
-  border-top-right-radius: 2px;
+  border-bottom-right-radius: 6px;
+  box-shadow: 0 10px 24px rgba(15, 118, 110, 0.18);
 }
 
 .ai-message .message-bubble {
-  background-color: white;
-  color: #1d2129;
-  border-top-left-radius: 2px;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+  background: rgba(255, 255, 255, 0.94);
+  color: #1a2e29;
+  border: 1px solid rgba(15, 61, 56, 0.06);
+  border-bottom-left-radius: 6px;
+  box-shadow: 0 8px 22px rgba(15, 61, 56, 0.05);
+  backdrop-filter: blur(8px);
 }
 
 .tool-message .message-bubble {
   background:
-    linear-gradient(145deg, rgba(255, 255, 255, 0.98), rgba(243, 248, 246, 0.94));
+    linear-gradient(155deg, rgba(255, 255, 255, 0.98), rgba(243, 248, 246, 0.92));
   color: #334155;
   border: 1px solid rgba(15, 61, 56, 0.08);
-  border-top-left-radius: 4px;
-  box-shadow: 0 6px 16px rgba(15, 61, 56, 0.04);
+  border-bottom-left-radius: 8px;
+  box-shadow: 0 8px 18px rgba(15, 61, 56, 0.04);
   /* 增强工具消息的文本换行 */
   word-wrap: break-word;
   overflow-wrap: break-word;
@@ -1589,7 +1607,7 @@ const formatToolMessage = (content: string) => {
 
 .tool-file-link {
   font-size: 12px;
-  color: #165dff;
+  color: #0f766e;
   text-decoration: none;
 }
 
@@ -1679,8 +1697,8 @@ const formatToolMessage = (content: string) => {
 }
 
 .action-btn:hover {
-  background-color: #f2f3f5 !important;
-  color: #165dff !important;
+  background-color: rgba(15, 118, 110, 0.08) !important;
+  color: #0f766e !important;
 }
 
 .action-btn-danger:hover {
@@ -2154,8 +2172,8 @@ const formatToolMessage = (content: string) => {
 .thinking-body {
   margin-top: 8px;
   padding: 12px;
-  background-color: #f9fafb;
-  border-radius: 8px;
-  border-left: 3px solid #165dff;
+  background-color: rgba(243, 248, 246, 0.9);
+  border-radius: 10px;
+  border-left: 3px solid #0f766e;
 }
 </style>
