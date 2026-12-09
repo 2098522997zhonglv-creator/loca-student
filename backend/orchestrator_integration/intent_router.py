@@ -34,6 +34,30 @@ _PLATFORM_READ_VERB_RE = re.compile(
 _PLATFORM_ENTITY_RE = re.compile(
     r"用例|模块|项目|需求|套件|执行记录|执行历史|测试结果|评审|缺陷|页面步骤|元素|ui自动化|UI自动化|截图|附件|文件"
 )
+# “需求”既可以是平台记录，也可以是知识库文档。只有明确问正文/版本内容、
+# 且没有平台数据操作对象时，才从平台只读匹配中排除。其他意图照常判定，
+# 避免影响“查看需求并创建用例”等复合任务。
+_REQUIREMENT_CONTENT_RE = re.compile(
+    r"内容|说明|文档|业务规则|接口设计|写了什么|讲了什么|"
+    r"(?<![a-z0-9])v?\d+\.\d+(?:\.\d+)*",
+    re.IGNORECASE,
+)
+_REQUIREMENT_PLATFORM_RECORD_RE = re.compile(
+    r"用例|模块|项目|套件|执行记录|执行历史|测试结果|评审|缺陷|页面步骤|元素|"
+    r"自动化|截图|附件|文件|平台|列表|统计|多少|有哪些|"
+    r"需求\s*(?:id|编号|详情)",
+    re.IGNORECASE,
+)
+
+
+def _is_requirement_content_query(text: str) -> bool:
+    return bool(
+        "需求" in text
+        and _REQUIREMENT_CONTENT_RE.search(text)
+        and not _REQUIREMENT_PLATFORM_RECORD_RE.search(text)
+    )
+
+
 # 跑用例 / 执行自动化：必须挂上 execute_skill_script（开着知识库也不能裁掉）
 # 窗口放宽到 120：允许「执行项目1中“需求标题”（模块27）的全部用例」这类夹标题话术
 _PLATFORM_RUN_RE = re.compile(
@@ -322,7 +346,11 @@ def classify_user_intent(message: str) -> IntentDecision:
         # 用户点名要跑脚本：至少挂上执行工具（写入仍走确认门）
         found.add(INTENT_PLATFORM)
 
-    if _PLATFORM_READ_VERB_RE.search(text) and _PLATFORM_ENTITY_RE.search(text):
+    if (
+        _PLATFORM_READ_VERB_RE.search(text)
+        and _PLATFORM_ENTITY_RE.search(text)
+        and not _is_requirement_content_query(text)
+    ):
         found.add(INTENT_PLATFORM)
 
     if _PLATFORM_RUN_RE.search(text):
