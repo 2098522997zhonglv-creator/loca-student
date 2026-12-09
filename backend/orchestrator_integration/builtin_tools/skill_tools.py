@@ -255,6 +255,62 @@ def windows_shell_command(command: str) -> str:
     return text
 
 
+# Windows cmd 对内联 JSON 的转义极脆；执行前把这些 flag 落到文件。
+_MATERIALIZE_JSON_FLAGS = ("steps",)
+
+
+def materialize_inline_json_flags(command: str, directory: str) -> str:
+    """把 --steps '[...]' 改写成 --steps_file <path>，避免 shell/cmd 拆坏 JSON。"""
+    text = command or ""
+    if not text.strip() or not directory:
+        return text
+    try:
+        os.makedirs(directory, exist_ok=True)
+    except OSError:
+        return text
+
+    import uuid
+
+    def _rewrite(flag: str, source: str) -> str:
+        patterns = (
+            rf"(--{flag}\s+)(?P<q>')(?P<body>(?:\\'|[^'])*)(?P=q)",
+            rf"(--{flag}\s+)(?P<q>\")(?P<body>(?:\\\"|[^\"])*)(?P=q)",
+            rf"(--{flag}=)(?P<q>')(?P<body>(?:\\'|[^'])*)(?P=q)",
+            rf"(--{flag}=)(?P<q>\")(?P<body>(?:\\\"|[^\"])*)(?P=q)",
+        )
+
+        def repl(match: re.Match) -> str:
+            body = match.group("body") or ""
+            if match.group("q") == '"':
+                body = body.replace('\\"', '"').replace("\\\\", "\\")
+            stripped = body.strip()
+            if not stripped or stripped[0] not in "[{":
+                return match.group(0)
+            path = os.path.join(
+                directory, f"{flag}_{uuid.uuid4().hex[:12]}.json"
+            )
+            try:
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(stripped)
+            except OSError:
+                return match.group(0)
+            # Windows 路径含空格时用双引号；posix 同样安全。
+            return f'--{flag}_file "{path}"'
+
+        out = source
+        for pattern in patterns:
+            out, count = re.subn(pattern, repl, out, count=1, flags=re.DOTALL)
+            if count:
+                break
+        return out
+
+    rewritten = text
+    for flag in _MATERIALIZE_JSON_FLAGS:
+        if re.search(rf"--{flag}(?:\s|=)", rewritten):
+            rewritten = _rewrite(flag, rewritten)
+    return rewritten
+
+
 def merge_no_proxy(existing: str = "") -> str:
     """把内网段和内部域名并进 NO_PROXY，保留已有名单，不把名单收成 *。"""
     parts = [
@@ -3452,16 +3508,23 @@ def get_skill_tools(
                 pass
             artifacts_before = _snapshot_artifact_files(artifacts_dir)
 
-            # Windows 兼容：将单引号包裹的参数转换为双引号（用于 cmd.exe）
-            # 同时处理多行字符串，将换行符转换为单行
+            # 先把内联 --steps JSON 落到文件，再做 Windows cmd 引号转换，
+            # 否则长中文步骤在 cmd.exe 下常被拆成空串（Expecting value char 0）。
             import platform
             import re
 
-            exec_command = command
+            exec_command = materialize_inline_json_flags(
+                command, artifacts_dir or screenshots_dir or skill_dir
+            )
+            if exec_command != command:
+                logger.info(
+                    "[execute_skill_script] 已将内联 JSON 参数落到文件（steps_file）"
+                )
             if platform.system() == "Windows":
-                exec_command = windows_shell_command(command)
-                if exec_command != command:
+                converted = windows_shell_command(exec_command)
+                if converted != exec_command:
                     logger.info("[execute_skill_script] Windows 命令转换完成")
+                exec_command = converted
 
             # 持久化 Playwright 会话路径
             # 仅当 session_id 存在 + skill_name == 'playwright-skill' + 命令是 run.js 调用时启用

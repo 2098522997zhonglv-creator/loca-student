@@ -111,7 +111,8 @@ python loca_stude_tools.py --action add_module --project_id 1 --name "子功能�
 # 获取用例列表
 python loca_stude_tools.py --action get_testcases --project_id 1 --module_id 5
 
-# 新增用例
+# 新增用例（短步骤可用 --steps；Windows / 多步骤 / 中文引号一律用 --steps_file）
+# 若仍传内联 --steps，execute_skill_script 会在执行前自动改写成 --steps_file。
 python loca_stude_tools.py --action add_testcase \
   --project_id 1 \
   --module_id 5 \
@@ -121,8 +122,7 @@ python loca_stude_tools.py --action add_testcase \
   --steps '[{"step_number":1,"description":"输入用户名","expected_result":"用户名显示"}]' \
   --notes "冒烟测试"
 
-# 推荐（Windows / 多步骤 / 含中文引号）：先写 JSON 文件，再用 --steps_file，避免 shell 拆参
-# steps.json 必须用 UTF-8（或系统默认 GBK，工具会自动回退解码）；内容只用英文双引号 "
+# 推荐（Windows 批量写库必用）：先写 UTF-8 的 steps.json，再用 --steps_file
 # [{"step_number":1,"description":"选择 Banana Pro","expected_result":"显示模型价格"}]
 python loca_stude_tools.py --action add_testcase \
   --project_id 1 \

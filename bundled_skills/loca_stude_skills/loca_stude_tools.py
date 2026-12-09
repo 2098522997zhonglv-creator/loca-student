@@ -791,6 +791,11 @@ def preview_file(project_id: int, file_id: int, output_path: str = None):
 
 def _parse_steps(steps_str):
     """解析 steps JSON，支持容错，自动修复常见格式问题"""
+    if steps_str is None:
+        return []
+    if isinstance(steps_str, (list, dict)):
+        return steps_str if isinstance(steps_str, list) else [steps_str]
+    steps_str = str(steps_str).strip()
     if not steps_str:
         return []
 
@@ -832,7 +837,14 @@ def _parse_steps(steps_str):
             return parsed
         return [parsed] if isinstance(parsed, dict) else []
     except json.JSONDecodeError as e:
-        return {"error": f"steps JSON 格式错误，无法解析: {str(e)}。正确格式: [{{\"step_number\":1,\"description\":\"...\",\"expected_result\":\"...\"}}]"}
+        return {
+            "error": (
+                f"steps JSON 格式错误，无法解析: {str(e)}。"
+                "Windows 下长步骤请改用 --steps_file（UTF-8 JSON 文件），"
+                "或让 execute_skill_script 自动落盘；"
+                '正确格式: [{"step_number":1,"description":"...","expected_result":"..."}]'
+            )
+        }
 
 
 def _resolve_steps_arg(args):
