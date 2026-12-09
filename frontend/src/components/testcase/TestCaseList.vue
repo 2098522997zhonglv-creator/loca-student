@@ -151,9 +151,9 @@
         <span v-else class="text-gray">{{ pageText.unassigned }}</span>
       </template>
       <template #operations="{ record }">
-        <a-space :size="6" class="row-actions">
-          <a-button type="text" size="mini" @click.stop="handleViewTestCase(record)">{{ pageText.view }}</a-button>
-          <a-button type="text" size="mini" @click.stop="handleEditTestCase(record)">{{ pageText.edit }}</a-button>
+        <a-space :size="4" class="row-actions">
+          <a-button type="primary" size="mini" @click.stop="handleViewTestCase(record)">{{ pageText.view }}</a-button>
+          <a-button type="outline" size="mini" @click.stop="handleEditTestCase(record)">{{ pageText.edit }}</a-button>
           <a-button type="outline" size="mini" @click.stop="handleExecuteTestCase(record)">{{ pageText.execute }}</a-button>
           <a-dropdown trigger="click" @select="(value: string) => value === 'copy' ? handleCopyTestCase(record) : handleDeleteTestCase(record)">
             <a-button type="text" size="mini" @click.stop>
