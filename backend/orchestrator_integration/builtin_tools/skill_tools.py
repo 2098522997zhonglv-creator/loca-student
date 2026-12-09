@@ -692,6 +692,32 @@ def _mark_skill_content_read(skill_name: str) -> bool:
         return already
 
 
+def _slim_discovery_index(rows: list, *, kind: str) -> list:
+    """保留全量 id/name 索引，去掉 steps 等大字段，避免模型只看到 8 条样本。"""
+    out: list = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        if kind == "modules":
+            out.append(
+                {
+                    "module_id": r.get("module_id", r.get("id")),
+                    "name": r.get("name") or r.get("module_name") or "",
+                    "parent_id": r.get("parent_id"),
+                }
+            )
+        else:
+            out.append(
+                {
+                    "case_id": r.get("case_id", r.get("testcase_id")),
+                    "name": r.get("name") or r.get("title") or "",
+                    "module_id": r.get("module_id"),
+                    "level": r.get("level"),
+                }
+            )
+    return out
+
+
 def compact_skill_tool_output(text: str, max_chars: int = 4000) -> str:
     """压缩过长 skill 输出，保留决策信息，避免撑爆上下文。"""
     raw = text if isinstance(text, str) else str(text or "")
@@ -722,19 +748,21 @@ def compact_skill_tool_output(text: str, max_chars: int = 4000) -> str:
             data["results"] = trimmed_results
             data["_compacted"] = True
             return json.dumps(data, ensure_ascii=False, indent=2)
-        # 模块/用例列表：压缩预览但保留权威 total，避免台账把截断样本当全量
+        # 模块/用例列表：全量精简索引 + 少量详情样本，禁止只留 8 条当全量
         if isinstance(data, list) and data:
             enriched = _enrich_discovery_structured_data(raw)
             if enriched.get("modules") or enriched.get("cases"):
                 key = "modules" if enriched.get("modules") else "cases"
                 rows = list(enriched.get(key) or [])
-                preview_n = min(8, len(rows))
+                detail_n = min(3, len(rows))
                 payload = {
-                    key: rows[:preview_n],
+                    key: rows[:detail_n],
+                    "index": _slim_discovery_index(rows, kind=key),
                     "total": int(enriched.get("total") or len(rows)),
                     "_compacted": True,
-                    "_preview_count": preview_n,
+                    "_preview_count": detail_n,
                     "_full_count": len(rows),
+                    "_index_count": len(rows),
                 }
                 if key == "modules":
                     payload["module_count"] = payload["total"]
@@ -749,12 +777,20 @@ def compact_skill_tool_output(text: str, max_chars: int = 4000) -> str:
         ):
             enriched = _enrich_discovery_structured_data(raw)
             payload = dict(enriched)
-            if isinstance(payload.get("modules"), list) and len(payload["modules"]) > 8:
-                payload["modules"] = payload["modules"][:8]
-                payload["_preview_count"] = 8
-            if isinstance(payload.get("cases"), list) and len(payload["cases"]) > 8:
-                payload["cases"] = payload["cases"][:8]
-                payload["_preview_count"] = 8
+            if isinstance(payload.get("modules"), list):
+                rows = list(payload["modules"])
+                payload["index"] = _slim_discovery_index(rows, kind="modules")
+                payload["modules"] = rows[:3]
+                payload["_preview_count"] = min(3, len(rows))
+                payload["_full_count"] = len(rows)
+                payload["_index_count"] = len(rows)
+            if isinstance(payload.get("cases"), list):
+                rows = list(payload["cases"])
+                payload["index"] = _slim_discovery_index(rows, kind="cases")
+                payload["cases"] = rows[:3]
+                payload["_preview_count"] = min(3, len(rows))
+                payload["_full_count"] = len(rows)
+                payload["_index_count"] = len(rows)
             payload["_compacted"] = True
             return json.dumps(payload, ensure_ascii=False, indent=2)
     except (json.JSONDecodeError, TypeError, ValueError):
@@ -819,15 +855,54 @@ def _needs_write_confirmation_payload(
             "【草稿态】写入未落库，仅生成待确认变更草稿。"
             + message
         )
+    pending_body: dict = {
+        "skill_name": skill_name,
+        "command": command,
+        "commands": pending_commands,
+    }
+    cmd_n = (
+        len(pending_commands)
+        if isinstance(pending_commands, list)
+        else (1 if (skill_name and command) else 0)
+    )
+    from orchestrator_integration.write_confirmation import stash_pending_commands
+
+    pending_ref = stash_pending_commands(pending_body)
+    preview_cmds = []
+    if isinstance(pending_commands, list):
+        for item in pending_commands[:3]:
+            if not isinstance(item, dict):
+                continue
+            cmd = str(item.get("command") or "")
+            preview_cmds.append(
+                {
+                    "skill_name": item.get("skill_name"),
+                    "command": (cmd[:160] + "…") if len(cmd) > 160 else cmd,
+                }
+            )
+    elif command:
+        cmd = str(command)
+        preview_cmds.append(
+            {
+                "skill_name": skill_name,
+                "command": (cmd[:160] + "…") if len(cmd) > 160 else cmd,
+            }
+        )
+    logger.info(
+        "[execute_skill_script] needs_confirmation pending_count=%s draft=%s ref=%s",
+        cmd_n,
+        draft_mode,
+        pending_ref[:8],
+    )
+    # 模型侧不回传完整 commands（避免截断/撑爆）；interrupt 经 pending_ref 取回
     payload = {
         "status": "needs_confirmation",
         "mode": "draft" if draft_mode else "confirm",
         "message": message,
-        "pending": {
-            "skill_name": skill_name,
-            "command": command,
-            "commands": pending_commands,
-        },
+        "pending_ref": pending_ref,
+        "pending_count": cmd_n,
+        "pending_preview": preview_cmds,
+        "pending": {"pending_ref": pending_ref, "skill_name": skill_name},
         "executed_readonly": executed_readonly or [],
     }
     return json.dumps(payload, ensure_ascii=False, indent=2)
@@ -3823,7 +3898,7 @@ def get_skill_tools(
         1. 原始脚本先 read_skill_content(skill_name)；内置 browser_plan 可直接执行，无需读取脚本说明。
         2. 有依赖的多步按序执行；用户已经授权的动作直接执行，仅在缺少必要信息或超出授权时询问。
         3. 多条互相独立的只读命令可用 commands + parallel=true；凡含写入或有先后依赖，必须 parallel=false（默认）。
-        4. 批量写入优先用一条 commands 列表串行组合，而不是多次并行单条调用。
+        4. 批量写入用 commands 串行组合；单次建议 ≤15 条，多批时每批汇报已写入/剩余数量，禁止因上下文截断只落一小部分却宣称全部完成。
 
         ## 写入确认
         含 add/create/update/delete/save 等落库 action 时，必须先征得用户明确同意，

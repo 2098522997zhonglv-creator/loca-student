@@ -808,6 +808,8 @@ def _tool_result_sse_events(
     生成 tool_result SSE，若输出为 needs_confirmation 则追加写库确认 interrupt。
     返回 (events, write_confirm_emitted)。
     """
+    # 先从原始出口解析确认载荷（含完整 pending），再适配给模型看的精简文本
+    confirmation = parse_needs_confirmation(content)
     content, summary = process_mcp_tool_output(content, tool_name=tool_name or "")
     import hashlib
 
@@ -868,9 +870,20 @@ def _tool_result_sse_events(
                 )
     except Exception:
         pass
-    confirmation = parse_needs_confirmation(content)
+    if not confirmation:
+        # 适配后的文本仍可能带 needs_confirmation（兼容旧路径）
+        confirmation = parse_needs_confirmation(content)
     if not confirmation:
         return events, False
+    pending = confirmation.get("pending") if isinstance(confirmation.get("pending"), dict) else {}
+    pending_cmds = pending.get("commands") if isinstance(pending.get("commands"), list) else []
+    logger.info(
+        "AgentLoopStreamAPI: Write confirm pending_count=%s session=%s",
+        len(pending_cmds)
+        if pending_cmds
+        else (1 if pending.get("command") else 0),
+        session_id,
+    )
     events.append(
         build_write_confirm_interrupt(
             session_id=session_id,
@@ -921,6 +934,55 @@ def _build_sanitized_messages(messages: List[Any]) -> tuple[List[Any], int]:
             return True
         return False
 
+    def _stub_oversized_tool_content(content: str) -> str:
+        """过大工具结果改为结构化 stub，保留 total/pending_count，避免模型失忆。"""
+        text = content if isinstance(content, str) else str(content or "")
+        stub: Dict[str, Any] = {
+            "status": "truncated_for_context",
+            "message": "工具输出过大，已保留关键统计；完整内容见服务端日志/output_ref",
+        }
+        try:
+            data = json.loads(text) if text.lstrip().startswith("{") else None
+        except (json.JSONDecodeError, TypeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            status = str(data.get("status") or "").strip()
+            if status:
+                stub["status"] = status
+            for key in (
+                "pending_count",
+                "total",
+                "case_count",
+                "module_count",
+                "_full_count",
+                "_index_count",
+                "summary",
+                "message",
+            ):
+                if data.get(key) is not None:
+                    stub[key] = data.get(key)
+            nested = data.get("data") if isinstance(data.get("data"), dict) else {}
+            for key in ("pending_count", "total", "case_count", "module_count"):
+                if stub.get(key) is None and nested.get(key) is not None:
+                    stub[key] = nested.get(key)
+            evidence = data.get("evidence") if isinstance(data.get("evidence"), dict) else {}
+            pending = (
+                data.get("pending")
+                or nested.get("pending")
+                or evidence.get("pending")
+            )
+            if isinstance(pending, dict):
+                cmds = pending.get("commands")
+                if isinstance(cmds, list):
+                    stub["pending_count"] = stub.get("pending_count") or len(cmds)
+            index = data.get("index")
+            if isinstance(index, list):
+                stub["index_count"] = len(index)
+                stub["index_sample"] = index[:5]
+        elif "needs_confirmation" in text:
+            stub["status"] = "needs_confirmation"
+        return json.dumps(stub, ensure_ascii=False)
+
     for msg in messages:
         # 带 tool_calls 的 AIMessage
         if isinstance(msg, AIMessage) and getattr(msg, "tool_calls", None):
@@ -948,9 +1010,15 @@ def _build_sanitized_messages(messages: List[Any]) -> tuple[List[Any], int]:
             if tc_id in pending_call_ids:
                 pending_call_ids.remove(tc_id)
                 if _is_tool_content_problematic(msg):
+                    raw_content = getattr(msg, "content", None)
+                    stub = (
+                        _stub_oversized_tool_content(raw_content)
+                        if isinstance(raw_content, str)
+                        else "[Tool output removed: content was invalid or too large]"
+                    )
                     result.append(
                         ToolMessage(
-                            content="[Tool output removed: content was invalid or too large]",
+                            content=stub,
                             tool_call_id=tc_id,
                             name=getattr(msg, "name", None)
                             or pending_call_names.get(tc_id, "unknown"),
