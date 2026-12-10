@@ -239,6 +239,22 @@ def commission_task(
         token_cap_override = _bp.max_tokens
         duration_cap_override = _bp.max_duration_seconds * 1000
         model_call_cap_override = _bp.max_model_calls
+    elif pb_id == PLAYBOOK_PLATFORM_WRITE or (
+        zone.zone_id == ZONE_PLATFORM and decision.primary == "write"
+    ):
+        # 批量 add_testcase 按条消耗预算；不得再用 6 步重通道硬帽卡死半截写入
+        from orchestrator_integration.task_orchestrator.budget_presets import (
+            PLAN_KIND_PLATFORM,
+            build_layer_budget_preset,
+        )
+
+        _bp = build_layer_budget_preset(
+            plan_kind=PLAN_KIND_PLATFORM, message=message or ""
+        )
+        step_cap_override = _bp.total_tool_actions()
+        token_cap_override = _bp.max_tokens
+        duration_cap_override = _bp.max_duration_seconds * 1000
+        model_call_cap_override = _bp.max_model_calls
     else:
         step_cap_override = None
     # 工单沉淀入库 / 平台写入：短路提示仍开，但走重量通道 + 草稿写

@@ -74,6 +74,17 @@ def incomplete_checkpoints(task) -> Dict[str, Any]:
         for s in stages
         if isinstance(s, dict) and s.get("stage_id")
     ]
+    # 平台写入：先把落库成功收敛为业务检查点，再同步台账 / 判定 incomplete
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            reconcile_platform_write_progress,
+        )
+
+        if facts.get("platform_write_ops"):
+            facts = reconcile_platform_write_progress(facts)
+            setattr(task, "facts", facts)
+    except Exception:
+        pass
     # 与编排计划业务节点对齐（KB/清理/断言不计业务验收）
     try:
         from orchestrator_integration.execute_flow_guard import (

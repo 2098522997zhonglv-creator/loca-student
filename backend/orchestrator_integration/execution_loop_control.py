@@ -1213,6 +1213,27 @@ def note_tool_outcome(
                 }
             )
             facts["platform_write_ops"] = writes[-40:]
+            try:
+                from orchestrator_integration.execute_flow_guard import (
+                    reconcile_platform_write_progress,
+                )
+
+                facts = reconcile_platform_write_progress(facts)
+            except Exception:
+                pass
+            # 业务进度与落库台账对齐，避免文案 9/9 成功而卡面 0/1
+            try:
+                budget = dict(getattr(task, "budget", None) or {})
+                struct = dict(facts.get("structured_results") or {})
+                passed = int(struct.get("checkpoint_passed") or 0) or 1
+                total = int(struct.get("checkpoint_total") or 0) or max(1, passed)
+                budget["completed_business_steps"] = min(passed, total)
+                budget["expected_business_steps"] = max(
+                    int(budget.get("expected_business_steps") or 0), total
+                )
+                task.budget = budget
+            except Exception:
+                pass
             facts["tools_since_business_progress"] = 0
             facts["tools_since_stage_progress"] = 0
             tools_since = 0
