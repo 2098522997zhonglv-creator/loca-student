@@ -382,6 +382,47 @@ def _write_allowed(user_confirmed: bool, user_write_approved: Optional[bool]) ->
         return bool(user_confirmed)
     return user_write_approved
 
+
+def _platform_read_playbook_active() -> bool:
+    """platform_read 剧本禁止顺手写入；应硬拒绝而非 needs_confirmation。"""
+    try:
+        from orchestrator_integration.telemetry_context import get_telemetry_context
+
+        ctx = get_telemetry_context()
+        commission = getattr(ctx, "commission", None)
+        pb = str(getattr(commission, "playbook_id", "") or "").strip()
+        if pb == "platform_read":
+            return True
+        task = getattr(ctx, "task", None)
+        if task is not None:
+            facts = dict(getattr(task, "facts", None) or {})
+            if str(facts.get("playbook_id") or "").strip() == "platform_read":
+                return True
+            auth = dict(getattr(task, "auth_scope", None) or {})
+            if str(auth.get("playbook_id") or "").strip() == "platform_read":
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _reject_write_on_platform_read(*, count: int = 1) -> str:
+    msg = (
+        "本轮剧本为 platform_read（只读查询），禁止 add_testcase/写入类动作；"
+        f"已跳过 {count} 条写入。请直接汇报已查询到的模块/用例结果；"
+        "若用户明确要求落库，须新开写入意图后再确认。"
+    )
+    logger.info("[execute_skill_script] %s", msg)
+    return json.dumps(
+        {
+            "status": "skipped",
+            "error_code": "platform_read_write_forbidden",
+            "message": msg,
+            "skipped_writes": count,
+        },
+        ensure_ascii=False,
+    )
+
 _HTTP_URL_RE = re.compile(r"https?://[^\s\"'`<>]+", re.IGNORECASE)
 _BROWSER_NAV_HINT_RE = re.compile(
     r"(?i)\b(goto|new_tab|page\.goto|navigate|chromium\.launch|wait_for_load|page_info)\b"
@@ -4167,6 +4208,32 @@ def get_skill_tools(
             write_blocked = bool(mutating_cmds) and not _write_allowed(
                 user_confirmed, user_write_approved
             )
+            if write_blocked and _platform_read_playbook_active():
+                # 只读剧本：硬跳过写入，不挂 needs_confirmation 污染验收
+                skipped_n = len(mutating_cmds)
+                if not readonly_cmds:
+                    _emit_telemetry(
+                        tool_name="execute_skill_script",
+                        skill_name="batch",
+                        success=False,
+                        error_kind="platform_read_write_forbidden",
+                        attribution="planning",
+                    )
+                    return _reject_write_on_platform_read(count=skipped_n)
+                logger.info(
+                    "[execute_skill_script] platform_read 跳过写入 count=%s，仅执行只读",
+                    skipped_n,
+                )
+                commands = [
+                    c
+                    for c in commands
+                    if isinstance(c, dict)
+                    and not is_mutating_skill_command(
+                        c.get("command"), c.get("skill_name")
+                    )
+                ]
+                mutating_cmds = []
+                write_blocked = False
 
             outputs_by_step: dict[str, dict] = {}
 
@@ -5038,6 +5105,15 @@ def get_skill_tools(
         if is_mutating_skill_command(command, skill_name) and not _write_allowed(
             user_confirmed, user_write_approved
         ):
+            if _platform_read_playbook_active():
+                _emit_telemetry(
+                    tool_name="execute_skill_script",
+                    skill_name=skill_name,
+                    success=False,
+                    error_kind="platform_read_write_forbidden",
+                    attribution="planning",
+                )
+                return _reject_write_on_platform_read(count=1)
             logger.info(
                 "[execute_skill_script] 写入未确认，拒绝执行 skill=%s", skill_name
             )

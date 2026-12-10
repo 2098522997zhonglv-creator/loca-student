@@ -212,6 +212,57 @@ class DiscoveryFalseRejectTests(SimpleTestCase):
         self.assertNotEqual(tr.error_code, "business_rejected")
 
 
+class PlatformReadPostconditionTests(SimpleTestCase):
+    def test_platform_read_count_query_passes_without_test_result(self):
+        from orchestrator_integration.execution_policy import evaluate_post_condition
+
+        facts = {
+            "discovery_evidence": {
+                "list_query_ok": True,
+                "list_case_ids": [650, 651, 652],
+                "list_operation_id": "list-op-1",
+                "list_case_count_parsed": 3,
+            },
+            "structured_results": {
+                "list_query_ok": True,
+                "case_ids": [650, 651, 652],
+                "list_operation_id": "list-op-1",
+                "case_count": 3,
+            },
+        }
+        # 工具结果含 succeeded，但只读查数量不得要求 test_result=passed
+        verdict = evaluate_post_condition(
+            post_condition="只读查询有真实工具结果",
+            tool_results=[
+                '{"status":"succeeded","summary":"get_testcases ok total=3"}',
+                "任务完成：该模块共 3 条用例",
+            ],
+            playbook_id="platform_read",
+            facts=facts,
+        )
+        self.assertTrue(verdict.get("ok"), verdict)
+        self.assertFalse(
+            any("弱断言" in str(r) for r in (verdict.get("reasons") or []))
+        )
+        self.assertFalse(
+            any("test_result" in str(r) for r in (verdict.get("reasons") or []))
+        )
+
+    def test_platform_read_without_query_fails(self):
+        from orchestrator_integration.execution_policy import evaluate_post_condition
+
+        verdict = evaluate_post_condition(
+            post_condition="只读查询有真实工具结果",
+            tool_results=['{"status":"succeeded","summary":"knowledge only"}'],
+            playbook_id="platform_read",
+            facts={},
+        )
+        self.assertFalse(verdict.get("ok"))
+        self.assertTrue(
+            any("只读" in str(r) or "查询" in str(r) for r in (verdict.get("reasons") or []))
+        )
+
+
 class PlatformWriteFalseRejectTests(SimpleTestCase):
     def test_add_testcase_save_success_with_wu_quan_xian_in_name(self):
         from orchestrator_integration.tool_result import classify_skill_output
