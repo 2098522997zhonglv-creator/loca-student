@@ -3311,6 +3311,18 @@ class AgentLoopStreamAPIView(View):
                                 enabled=True,
                             )
                             facts["task_plan"] = _orch_plan.to_dict()
+                            # 固化剧本 id，供写入验收 / 落库台账收敛使用
+                            _pb_id = str(
+                                getattr(task_commission, "playbook_id", "")
+                                or (
+                                    active_playbook.playbook_id
+                                    if active_playbook
+                                    else ""
+                                )
+                                or ""
+                            ).strip()
+                            if _pb_id:
+                                facts["playbook_id"] = _pb_id
                             # 并入已有获批，避免覆盖 request_tool_expansion 写入的授权
                             prev_fb = set(facts.get("activated_fallbacks") or [])
                             prev_g = set(facts.get("granted_auxiliary") or [])

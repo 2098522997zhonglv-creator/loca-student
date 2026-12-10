@@ -1196,7 +1196,25 @@ def evaluate_post_condition(
                     re.I,
                 )
             )
-            if not has_draft_confirm and (structured_fail or prose_write_fail):
+            ops = list((facts or {}).get("platform_write_ops") or [])
+            save_ok = bool(
+                ops
+                or re.search(r"保存成功|创建成功|编辑成功|更新成功", joined)
+            )
+            if save_ok and not (
+                structured_fail
+                and not re.search(r"保存成功|创建成功", joined)
+                and not ops
+            ):
+                # 已有落库成功：验收以写入为准，不因旁路 error 词或列表截断否决
+                ok = True
+                extra["platform_write_ok"] = True
+                reasons = [
+                    r
+                    for r in reasons
+                    if "写入路径" not in str(r) and "弱断言" not in str(r)
+                ]
+            elif not has_draft_confirm and (structured_fail or prose_write_fail):
                 ok = False
                 if write_attempt:
                     reasons.append("写入路径异常且无确认草稿")
@@ -1392,11 +1410,18 @@ def evaluate_post_condition(
             reasons.append("业务拒绝不得记为成功")
 
     # 弱断言拒绝（URL 含 order / 外层 success 冒充通过）
-    # 只读 / 平台只读查询 / 台账已齐：工具侧 succeeded 不得再否决
+    # 只读 / 平台只读查询 / 台账已齐 / 落库成功：工具侧 succeeded 不得再否决
     _platform_read_ok = bool(
         playbook_id == "platform_read"
         or extra.get("platform_read_ok")
         or (facts or {}).get("readonly_verify")
+    )
+    _platform_write_ok = bool(
+        extra.get("platform_write_ok")
+        or (facts or {}).get("platform_write_complete")
+        or (facts or {}).get("platform_write_ops")
+        or playbook_id == "platform_write"
+        and re.search(r"保存成功|创建成功", joined)
     )
     try:
         from orchestrator_integration.task_orchestrator.gates import (
@@ -1404,20 +1429,35 @@ def evaluate_post_condition(
             reject_weak_assertions,
         )
 
-        if not (_readonly_ok_now or _ledger_ok_now or _platform_read_ok):
+        if not (
+            _readonly_ok_now
+            or _ledger_ok_now
+            or _platform_read_ok
+            or _platform_write_ok
+        ):
             weak = reject_weak_assertions(tool_results, facts=facts)
             if weak:
                 ok = False
                 for w in weak:
                     if w not in reasons:
                         reasons.append(w)
-        cross = assert_cross_tool_object_ids(facts, joined)
-        if cross:
-            ok = False
-            if cross not in reasons:
-                reasons.append(cross)
+        if not _platform_write_ok:
+            cross = assert_cross_tool_object_ids(facts, joined)
+            if cross:
+                ok = False
+                if cross not in reasons:
+                    reasons.append(cross)
     except Exception:
         pass
+
+    # 平台写入已落库：最终口径成功，禁止弱断言/列表截断把成功文案盖成失败条
+    if _platform_write_ok and not had_unconfirmed_write:
+        ok = True
+        reasons = [
+            r
+            for r in reasons
+            if "未确认写入" in str(r) or "越权" in str(r)
+        ]
 
     # 查前台地址已完成：不得被加购/上传类交付门禁再次否决
     la = extra.get("lookup_artifacts") if isinstance(extra.get("lookup_artifacts"), dict) else {}

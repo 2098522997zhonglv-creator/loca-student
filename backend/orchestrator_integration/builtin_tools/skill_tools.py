@@ -311,6 +311,41 @@ def materialize_inline_json_flags(command: str, directory: str) -> str:
     return rewritten
 
 
+def missing_steps_file_refs(
+    command: str, directory: str = ""
+) -> list:
+    """找出命令里指向不存在文件的 --steps_file（模型臆造文件名）。"""
+    text = command or ""
+    missing: list = []
+    for m in re.finditer(
+        r"""--steps_file(?:\s+|=)(?P<q>["']?)(?P<path>[^\s"']+)(?P=q)""",
+        text,
+    ):
+        path = (m.group("path") or "").strip()
+        if not path:
+            continue
+        candidates = [path]
+        if directory and not os.path.isabs(path):
+            candidates.append(os.path.join(directory, path))
+        if not any(os.path.isfile(p) for p in candidates):
+            missing.append(path)
+    return missing
+
+
+def steps_file_guard_error(command: str, directory: str = "") -> str:
+    """假 steps_file 提前拦截：要求改用内联 --steps JSON。"""
+    missing = missing_steps_file_refs(command, directory)
+    if not missing:
+        return ""
+    names = ", ".join(missing[:4])
+    return (
+        "命令引用了不存在的 steps_file（"
+        f"{names}）。禁止臆造文件名；请改用内联 "
+        "--steps '[{\"step_number\":1,...}]'，"
+        "由运行时自动落到真实 steps_file。"
+    )
+
+
 def merge_no_proxy(existing: str = "") -> str:
     """把内网段和内部域名并进 NO_PROXY，保留已有名单，不把名单收成 *。"""
     parts = [
@@ -3629,12 +3664,39 @@ def get_skill_tools(
             import platform
             import re
 
-            exec_command = materialize_inline_json_flags(
-                command, artifacts_dir or screenshots_dir or skill_dir
-            )
+            _mat_dir = artifacts_dir or screenshots_dir or skill_dir
+            exec_command = materialize_inline_json_flags(command, _mat_dir)
             if exec_command != command:
                 logger.info(
                     "[execute_skill_script] 已将内联 JSON 参数落到文件（steps_file）"
+                )
+            # 模型若直接写 --steps_file foo.json 且文件不存在，勿把 errno 2 当业务失败空转
+            _steps_guard = steps_file_guard_error(exec_command, _mat_dir or "")
+            if _steps_guard:
+                logger.warning(
+                    "[execute_skill_script] steps_file_guard: %s", _steps_guard
+                )
+                return _finalize_skill_result(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "status": "failed",
+                            "error": _steps_guard,
+                            "error_kind": "missing_steps_file",
+                            "recoverable": True,
+                            "recovery": (
+                                "改用内联 --steps JSON；禁止引用未创建的 steps_file。"
+                            ),
+                            "command": (command or "")[:500],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    skill_dir=skill_dir,
+                    artifacts_dir=artifacts_dir,
+                    artifacts_before=artifacts_before,
+                    exit_code=1,
+                    skill_name=skill_name or "",
+                    command=command or "",
                 )
             if platform.system() == "Windows":
                 converted = windows_shell_command(exec_command)

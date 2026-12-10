@@ -106,13 +106,14 @@ _BASE_PRESETS: Dict[str, Dict[str, int]] = {
         "per_case_layer2": 0,
     },
     PLAN_KIND_PLATFORM: {
-        "layer1_preset": 12,
-        "layer2_reserve": 8,
-        "layer3_reserve": 8,
-        "max_tokens": 50_000,
-        "max_duration_seconds": 900,
-        "max_model_calls": 16,
-        "per_case_layer1": 0,
+        # 批量写入：每条 add_testcase 计 1 次工具；预检索/读 skill 另占额度
+        "layer1_preset": 40,
+        "layer2_reserve": 24,
+        "layer3_reserve": 16,
+        "max_tokens": 80_000,
+        "max_duration_seconds": 1200,
+        "max_model_calls": 24,
+        "per_case_layer1": 1,
         "per_case_layer2": 0,
     },
     PLAN_KIND_SIMPLE: {
@@ -194,6 +195,23 @@ def count_testcase_refs(message: str) -> int:
     return min(len(filtered), 80) if filtered else 0
 
 
+_WRITE_BATCH_RE = re.compile(
+    r"(?:缺|再写|写入|新增|补齐|统一写入|批量)\s*(\d{1,3})\s*条"
+    r"|(\d{1,3})\s*条(?:确认写入|也|统一|一并|全部)?"
+)
+
+
+def count_platform_write_batch(message: str) -> int:
+    """估算平台写入批次数（「缺 30 条」「另外30条也统一写入」），上限 120。"""
+    text = message or ""
+    best = 0
+    for m in _WRITE_BATCH_RE.finditer(text):
+        for g in m.groups():
+            if g and g.isdigit():
+                best = max(best, int(g))
+    return min(best, 120) if best else 0
+
+
 def build_layer_budget_preset(
     *,
     plan_kind: str,
@@ -209,6 +227,13 @@ def build_layer_budget_preset(
     if kind == PLAN_KIND_TESTCASE and scale_cases <= 0:
         # 未点名具体 ID：按「一批」预留（约 8 条量级），避免仍用 4 步短路预算
         scale_cases = 8
+    if kind == PLAN_KIND_PLATFORM:
+        write_n = count_platform_write_batch(message)
+        if write_n > 0:
+            scale_cases = max(scale_cases, write_n)
+        elif scale_cases <= 0:
+            # 未点名条数的确认写入：按一批预留，避免 12+8 额度写到一半被掐断
+            scale_cases = 20
     extra = max(0, scale_cases - 1)
     l1 = int(base["layer1_preset"]) + extra * int(base.get("per_case_layer1") or 0)
     l2 = int(base["layer2_reserve"]) + extra * int(base.get("per_case_layer2") or 0)
@@ -227,10 +252,12 @@ def build_layer_budget_preset(
         total = l1 + l2 + l3
     workload_extra = (
         max(0, int(scale_cases) - 1)
-        if kind == PLAN_KIND_TESTCASE
+        if kind in {PLAN_KIND_TESTCASE, PLAN_KIND_PLATFORM}
         else node_extra if kind == PLAN_KIND_BROWSER else 0
     )
-    workload_unit = "case" if kind == PLAN_KIND_TESTCASE else "node"
+    workload_unit = (
+        "case" if kind in {PLAN_KIND_TESTCASE, PLAN_KIND_PLATFORM} else "node"
+    )
     max_tokens = min(
         int(base["max_tokens"])
         + workload_extra * int(base.get(f"per_{workload_unit}_tokens") or 0),
@@ -252,7 +279,12 @@ def build_layer_budget_preset(
         layer2_reserve=l2,
         layer3_reserve=l3,
         estimated_nodes=int(estimated_nodes or 0),
-        case_count=int(n_cases or scale_cases if kind == PLAN_KIND_TESTCASE else n_cases),
+        case_count=int(
+            n_cases
+            or scale_cases
+            if kind in {PLAN_KIND_TESTCASE, PLAN_KIND_PLATFORM}
+            else n_cases
+        ),
         max_tool_actions=total,
         max_tokens=max_tokens,
         max_duration_seconds=max_duration_seconds,
@@ -266,4 +298,6 @@ def topup_add_for_plan_kind(plan_kind: str) -> int:
         return 48
     if plan_kind == PLAN_KIND_BROWSER:
         return 28
+    if plan_kind == PLAN_KIND_PLATFORM or str(plan_kind or "").startswith("platform"):
+        return 40
     return 12
