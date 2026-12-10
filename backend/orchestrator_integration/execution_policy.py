@@ -1203,6 +1203,53 @@ def evaluate_post_condition(
                 else:
                     # 有结构化失败信号但未见写入尝试：勿冒充「写入路径」结论
                     reasons.append("工具返回失败且未产生可确认的写入草稿")
+    elif playbook_id == "platform_read":
+        # 只读查模块/用例数：有列表或模块查询证据即可，禁止套用 test_result=passed
+        fx_r = dict(facts or {})
+        try:
+            from orchestrator_integration.execute_flow_guard import (
+                sync_structured_results,
+            )
+
+            fx_r = sync_structured_results(fx_r)
+        except Exception:
+            pass
+        disc_r = dict(fx_r.get("discovery_evidence") or {})
+        struct_r = dict(fx_r.get("structured_results") or {})
+        list_ok = bool(
+            disc_r.get("list_query_ok")
+            or struct_r.get("list_query_ok")
+            or disc_r.get("list_operation_id")
+            or struct_r.get("list_operation_id")
+            or disc_r.get("list_case_ids")
+            or struct_r.get("case_ids")
+            or re.search(r"(?i)get_testcases|list_testcases", joined)
+        )
+        modules_ok = bool(
+            disc_r.get("modules_operation_id")
+            or struct_r.get("modules_operation_id")
+            or disc_r.get("module_list_ids")
+            or re.search(r"(?i)get_modules\b", joined)
+        )
+        read_hit = bool(
+            list_ok
+            or modules_ok
+            or re.search(
+                r"(?i)\"(?:total|count|total_count)\"\s*:\s*\d+|共\s*\d+\s*条",
+                joined,
+            )
+        )
+        if not joined.strip():
+            ok = False
+            reasons.append("平台只读查询无工具结果")
+        elif not read_hit:
+            ok = False
+            reasons.append(
+                "平台只读查询缺少 get_modules/get_testcases 等真实查询结果"
+            )
+        else:
+            # 标记只读查询已满足，供后续弱断言跳过
+            extra["platform_read_ok"] = True
     elif playbook_id == "browser_act":
         # 查商品前台地址：按 lookup 业务产物验收，禁止套用加购/上传检查点
         lookup_handled = False
@@ -1345,14 +1392,19 @@ def evaluate_post_condition(
             reasons.append("业务拒绝不得记为成功")
 
     # 弱断言拒绝（URL 含 order / 外层 success 冒充通过）
-    # 只读或台账已齐：工具侧 succeeded 不得再否决
+    # 只读 / 平台只读查询 / 台账已齐：工具侧 succeeded 不得再否决
+    _platform_read_ok = bool(
+        playbook_id == "platform_read"
+        or extra.get("platform_read_ok")
+        or (facts or {}).get("readonly_verify")
+    )
     try:
         from orchestrator_integration.task_orchestrator.gates import (
             assert_cross_tool_object_ids,
             reject_weak_assertions,
         )
 
-        if not (_readonly_ok_now or _ledger_ok_now):
+        if not (_readonly_ok_now or _ledger_ok_now or _platform_read_ok):
             weak = reject_weak_assertions(tool_results, facts=facts)
             if weak:
                 ok = False

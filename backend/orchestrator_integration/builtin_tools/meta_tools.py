@@ -372,6 +372,7 @@ def get_meta_tools() -> list:
                     "summarize",
                 }
             )
+            playbook_now = str(getattr(commission, "playbook_id", "") or "").strip()
             if (
                 plan.get("readonly_verify")
                 or plan.get("mode") == "readonly"
@@ -379,6 +380,7 @@ def get_meta_tools() -> list:
                 or auth_scope.get("forbid_case_execution")
                 or "execute_testcase" in (auth_scope.get("deny_actions") or [])
                 or readonly_nodes
+                or playbook_now == "platform_read"
             ):
                 auth_scope["readonly_verify"] = True
                 facts.setdefault("readonly_verify", True)
