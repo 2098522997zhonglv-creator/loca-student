@@ -150,12 +150,27 @@ _DISCOVERY_ACTION_RE = re.compile(
     r"get_modules|get_testcases|list_testcases|get_testcase_detail|"
     r"get_case_detail|get_testcase(?:\s|$)|get_env)"
 )
+_PLATFORM_WRITE_ACTION_RE = re.compile(
+    r"(?i)(?:--action\s+)?(?:"
+    r"add_testcase|update_testcase|edit_testcase|delete_testcase|"
+    r"batch_delete_testcases|add_module|update_module|delete_module|"
+    r"upload_screenshot|add_screenshots|upload_screenshots"
+    r")\b"
+)
 _DISCOVERY_PAYLOAD_RE = re.compile(
     r"(?i)\"(?:total|count|total_count)\"\s*:\s*\d+"
     r"|\"(?:case_id|testcase_id|module_id)\"\s*:\s*\d+"
     r"|\"(?:modules|testcases|cases|list)\"\s*:\s*\["
     r"|共\s*\d+\s*(?:条用例|个模块|条|个)"
     r"|返回\s*\d+\s*(?:条|个)"
+)
+# loca-stude 写入成功常只有 message=保存成功 + testcase/module.id，无 success/status
+_WRITE_SUCCESS_PAYLOAD_RE = re.compile(
+    r"(?is)\"message\"\s*:\s*\"[^\"]*(?:保存成功|创建成功|编辑成功|更新成功|上传成功|"
+    r"删除成功)[^\"]*\""
+    r".{0,400}?"
+    r"(?:\"(?:testcase|module|data)\"\s*:\s*\{[^}]{0,200}?\"id\"\s*:\s*\d+"
+    r"|\"id\"\s*:\s*\d+)"
 )
 _SOURCE_URL_RE = re.compile(
     r"(?:source_url|product_url|url)\s*[:=]\s*['\"]?(https?://\S+|/[^\s'\"]+)",
@@ -344,6 +359,18 @@ def _structured_business_status(payload: Dict[str, Any]) -> Optional[str]:
             # 有明确 error 且无 success:true → 失败
             if node.get("success") is not True and node.get("ok") is not True:
                 return "failed"
+        # loca-stude：{"message":"保存成功","testcase":{"id":659,"name":"…无权限…"}}
+        # 用例名可含「无权限」等词，必须先认结构化成功，避免文本启发式误杀
+        msg = str(node.get("message") or "").strip()
+        if msg and ("成功" in msg) and not re.search(
+            r"失败|拒绝|错误|不足|不允许", msg
+        ):
+            for key in ("testcase", "module", "data", "screenshot"):
+                ent = node.get(key)
+                if isinstance(ent, dict) and ent.get("id") not in (None, ""):
+                    return "succeeded"
+            if node.get("id") not in (None, ""):
+                return "succeeded"
     return None
 
 
@@ -404,6 +431,11 @@ def is_discovery_command(command: str = "", skill_name: str = "") -> bool:
     return bool(_DISCOVERY_ACTION_RE.search(blob))
 
 
+def is_platform_write_command(command: str = "", skill_name: str = "") -> bool:
+    blob = f"{command or ''}\n{skill_name or ''}"
+    return bool(_PLATFORM_WRITE_ACTION_RE.search(blob))
+
+
 def looks_like_discovery_success_payload(text: str = "", command: str = "") -> bool:
     """列表/详情有效载荷：不得被「不存在」等启发式误杀。"""
     raw = text or ""
@@ -412,6 +444,20 @@ def looks_like_discovery_success_payload(text: str = "", command: str = "") -> b
     if not is_discovery_command(command) and not _DISCOVERY_PAYLOAD_RE.search(raw):
         return False
     return bool(_DISCOVERY_PAYLOAD_RE.search(raw))
+
+
+def looks_like_platform_write_success_payload(
+    text: str = "", command: str = ""
+) -> bool:
+    """平台写入成功载荷：不得被用例名/步骤里的「无权限」等启发式误杀。"""
+    raw = text or ""
+    if not raw.strip():
+        return False
+    if not is_platform_write_command(command) and not _WRITE_SUCCESS_PAYLOAD_RE.search(
+        raw
+    ):
+        return False
+    return bool(_WRITE_SUCCESS_PAYLOAD_RE.search(raw))
 
 
 def format_business_reject_summary(
@@ -790,6 +836,26 @@ def classify_skill_output(
             )
         )
 
+    # 平台写入成功优先于文本启发式：避免用例名/步骤含「无权限」「不执行」被误判
+    if (
+        structured_status != "failed"
+        and looks_like_platform_write_success_payload(raw, command)
+    ):
+        structured_data["platform_write_payload"] = True
+        return _with_meta(
+            ToolResult(
+                status="succeeded",
+                operation_id=op_id,
+                data=structured_data,
+                evidence=evidence,
+                duration_ms=duration_ms,
+                exit_code=0 if code is None else code,
+                execution_method=method,
+                summary=(raw[:280] + ("…" if len(raw) > 280 else "")),
+                observed_at=observed,
+            )
+        )
+
     # R02：明确 success 时不把「已存在」当失败；文本拒绝仅作兜底
     if structured_status != "succeeded":
         reject_hit = False
@@ -797,6 +863,30 @@ def classify_skill_output(
         has_assertion_payload = '"assertions"' in raw or "'assertions'" in raw
         if is_discovery_command(command):
             reject_hit = bool(_DISCOVERY_HARD_REJECT_RE.search(raw))
+        elif is_platform_write_command(command):
+            # 只扫 message/error，禁止扫 testcase.name（常见「无权限」「不执行」）
+            errish_parts: List[str] = []
+            if isinstance(parsed, dict):
+                for key in (
+                    "message",
+                    "error",
+                    "error_message",
+                    "detail",
+                    "reason",
+                    "root_cause",
+                ):
+                    val = parsed.get(key)
+                    if val not in (None, "", False, {}):
+                        errish_parts.append(str(val))
+            errish = " ".join(errish_parts) if errish_parts else ""
+            if errish and re.search(r"成功", errish) and not re.search(
+                r"失败|拒绝|错误", errish
+            ):
+                reject_hit = False
+            else:
+                reject_hit = bool(
+                    errish and _DISCOVERY_HARD_REJECT_RE.search(errish)
+                )
         else:
             reject_hit = bool(
                 _BUSINESS_REJECT_RE.search(raw) or _EXISTS_REJECT_RE.search(raw)
