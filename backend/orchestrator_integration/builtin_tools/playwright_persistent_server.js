@@ -247,6 +247,12 @@ async function main() {
       if (loginUrl && !String(page.url() || '').includes(loginUrl)) {
         await page.goto(loginUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
       }
+      const detect = typeof helpers.detectVisibleCaptchaFields === 'function'
+        ? helpers.detectVisibleCaptchaFields
+        : (typeof requireFromSkill === 'function'
+          ? (requireFromSkill('./lib/helpers').detectVisibleCaptchaFields)
+          : null);
+      const before = detect ? await detect(page).catch(() => ({ captcha_required: false, captcha_fields: [] })) : { captcha_required: false, captcha_fields: [] };
       const username = String(options.username || '');
       const password = String(options.password || '');
       if (username) {
@@ -263,8 +269,26 @@ async function main() {
       await page.locator(
         'button[type="submit"], button:has-text("登录"), button:has-text("授权"), button:has-text("同意")',
       ).first().click({ timeout: 8000 });
-      return { url: page.url(), cookie_reuse: true };
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      const after = detect ? await detect(page).catch(() => before) : before;
+      const captchaRequired = Boolean(before.captcha_required || after.captcha_required);
+      return {
+        url: page.url(),
+        cookie_reuse: true,
+        captcha_required: captchaRequired,
+        captcha_fields: (after.captcha_fields || before.captcha_fields || []).slice(0, 4),
+        captcha_images: after.captcha_images || before.captcha_images || 0,
+        login_failed_without_captcha: !captchaRequired,
+      };
     };
+    if (typeof helpers.detectVisibleCaptchaFields !== 'function') {
+      try {
+        const lib = requireFromSkill('./lib/helpers');
+        if (typeof lib.detectVisibleCaptchaFields === 'function') {
+          helpers.detectVisibleCaptchaFields = lib.detectVisibleCaptchaFields;
+        }
+      } catch (_) {}
+    }
   }
 
   function instrumentPageClose(page) {

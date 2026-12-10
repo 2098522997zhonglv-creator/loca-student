@@ -196,6 +196,24 @@ async function startObservation(context, page) {
         input_values: [...document.querySelectorAll('input,textarea')]
           .filter(el => el.offsetParent && !/password|email|hidden/.test(el.type || '') && !/token|secret|card|captcha/i.test(el.name || ''))
           .map(el => String(el.value || '').slice(0, 80)).slice(0, 8),
+        // 可见验证码控件单独上报，供编排门禁；不得只靠旁白「验证码」臆测
+        captcha_fields: [...document.querySelectorAll('input,textarea')].filter(el => {
+          const rect = el.getBoundingClientRect();
+          if (rect.width < 2 || rect.height < 2) return false;
+          const meta = [el.name, el.id, el.placeholder, el.getAttribute('aria-label'), el.className].join(' ');
+          return /验证码|captcha|vcode|verify.?code|图形码/i.test(meta);
+        }).map(el => ({
+          name: el.name || '',
+          id: el.id || '',
+          placeholder: String(el.placeholder || '').slice(0, 40),
+          type: el.type || 'text',
+        })).slice(0, 4),
+        captcha_required: [...document.querySelectorAll('input,textarea,img,canvas')].some(el => {
+          const rect = el.getBoundingClientRect();
+          if (rect.width < 2 || rect.height < 2) return false;
+          const meta = [el.name, el.id, el.placeholder, el.alt, el.className, el.getAttribute && el.getAttribute('src')].filter(Boolean).join(' ');
+          return /验证码|captcha|vcode|verify.?code|图形码/i.test(meta);
+        }),
         validation_errors: [...document.querySelectorAll('.text-error,[role="alert"],[aria-invalid="true"],.el-form-item__error')]
           .filter(el => el.offsetParent).map(el => (el.innerText || el.validationMessage || '').trim())
           .filter(Boolean).slice(0, 8),

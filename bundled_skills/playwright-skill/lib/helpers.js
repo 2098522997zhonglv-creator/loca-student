@@ -596,6 +596,62 @@ async function selectOption(page, label, optionText) {
 }
 
 /**
+ * 探测当前页是否真有可见验证码控件/图；禁止凭文案臆测。
+ */
+async function detectVisibleCaptchaFields(page) {
+  try {
+    return await page.evaluate(() => {
+      const re = /验证码|captcha|vcode|verify.?code|check.?code|图形码|校验码/i;
+      const visible = (el) => {
+        if (!el) return false;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 2 || rect.height < 2) return false;
+        const style = window.getComputedStyle(el);
+        if (style.visibility === 'hidden' || style.display === 'none' || Number(style.opacity) === 0) {
+          return false;
+        }
+        return true;
+      };
+      const fields = [];
+      for (const el of document.querySelectorAll('input,textarea,[contenteditable="true"]')) {
+        if (!visible(el)) continue;
+        const meta = [
+          el.name,
+          el.id,
+          el.placeholder,
+          el.getAttribute('aria-label'),
+          el.className,
+          el.getAttribute('data-testid'),
+          el.closest('label') && el.closest('label').innerText,
+          el.closest('.el-form-item') && (el.closest('.el-form-item').innerText || '').slice(0, 48),
+        ].filter(Boolean).join(' ');
+        if (re.test(meta)) {
+          fields.push({
+            name: el.name || '',
+            id: el.id || '',
+            placeholder: String(el.placeholder || '').slice(0, 40),
+            type: el.type || 'text',
+          });
+        }
+      }
+      let captchaImages = 0;
+      for (const img of document.querySelectorAll('img,canvas')) {
+        if (!visible(img)) continue;
+        const meta = [img.alt, img.id, img.className, img.getAttribute('src')].filter(Boolean).join(' ');
+        if (re.test(meta)) captchaImages += 1;
+      }
+      return {
+        captcha_required: fields.length > 0 || captchaImages > 0,
+        captcha_fields: fields.slice(0, 4),
+        captcha_images: captchaImages,
+      };
+    });
+  } catch (_) {
+    return { captcha_required: false, captcha_fields: [], captcha_images: 0 };
+  }
+}
+
+/**
  * 按可见文字、title 或 aria-label 点按钮。不要用鼠标坐标。
  */
 async function loginAdminViaUC(page, adminUrl, username, password) {
@@ -611,6 +667,7 @@ async function loginAdminViaUC(page, adminUrl, username, password) {
   if (await accountTab.count().catch(() => 0)) {
     await accountTab.click({ timeout: 5000 }).catch(() => {});
   }
+  const beforeCaptcha = await detectVisibleCaptchaFields(page);
   await page.locator('#username, input[name="username"], input[name="account"]').first()
     .fill(String(username || ''), { timeout: 8000 });
   await page.locator('#password, input[name="password"], input[type="password"]').first()
@@ -632,6 +689,26 @@ async function loginAdminViaUC(page, adminUrl, username, password) {
       try { body = String(await response.text() || '').slice(0, 400); } catch (err) { body = ''; }
     }
   }
+  const afterCaptcha = await detectVisibleCaptchaFields(page);
+  const challengeInBody = /请输入验证码|请填写验证码|验证码错误|captcha\s*required|invalid\s*captcha/i.test(body);
+  const captchaRequired = Boolean(
+    beforeCaptcha.captcha_required
+    || afterCaptcha.captcha_required
+    || challengeInBody
+  );
+  // 已确认页面要验证码：不要强跳业务页，交给编排暂停等人填码
+  if (captchaRequired) {
+    return {
+      url: page.url(),
+      authenticated: false,
+      still_on_login: true,
+      http_status: httpStatus,
+      login_body: body,
+      captcha_required: true,
+      captcha_fields: (afterCaptcha.captcha_fields || beforeCaptcha.captcha_fields || []).slice(0, 4),
+      captcha_images: afterCaptcha.captcha_images || beforeCaptcha.captcha_images || 0,
+    };
+  }
   const target = new URL(String(adminUrl || page.url()));
   target.hash = '#/goods-list';
   await page.goto(target.toString(), { waitUntil: 'domcontentloaded', timeout: 20000 });
@@ -639,12 +716,18 @@ async function loginAdminViaUC(page, adminUrl, username, password) {
   const url = page.url();
   const bodyText = await page.locator('body').innerText().catch(() => '');
   const stillOnLogin = /\/login/i.test(url) || /前往.*用户中心.*授权登录/.test(bodyText);
+  const finalCaptcha = stillOnLogin ? await detectVisibleCaptchaFields(page) : afterCaptcha;
   return {
     url,
     authenticated: !stillOnLogin,
     still_on_login: stillOnLogin,
     http_status: httpStatus,
     login_body: body,
+    // 明确 false：登录失败也不得被旁白「验证码」误暂停
+    captcha_required: Boolean(finalCaptcha.captcha_required),
+    captcha_fields: finalCaptcha.captcha_fields || [],
+    captcha_images: finalCaptcha.captcha_images || 0,
+    login_failed_without_captcha: Boolean(stillOnLogin && !finalCaptcha.captcha_required),
   };
 }
 
@@ -735,6 +818,7 @@ module.exports = {
   describePageForAI,
   selectOption,
   clickButton,
+  detectVisibleCaptchaFields,
   loginAdminViaUC,
   installRedirectChainCompat,
   redirectChain,

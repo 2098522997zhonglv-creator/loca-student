@@ -271,6 +271,77 @@ class ExecutionEvidenceContractTests(SimpleTestCase):
             self.assertTrue(event["image_data_url"].startswith("data:image/"))
             self.assertTrue(event["attachments"])
 
+    def test_login_without_visible_captcha_does_not_pause(self):
+        """只有用户名密码登录框时，不得因旁白/文件名含「验证码」去要用户填码。"""
+        from orchestrator_integration.execution_evidence import (
+            apply_record_to_facts,
+            captcha_disposition,
+            collect_execution_records,
+        )
+        from orchestrator_integration.task_orchestrator.node_runtime import (
+            orch_node_acceptance,
+        )
+
+        # 纯文本门禁：登录助手 + captcha.png 文件名，无挑战文案
+        self.assertEqual(
+            captcha_disposition(
+                "await helpers.loginWithPassword(page, {username, password}); page.click('登录')",
+                "验证码已截图 captcha.png still_on_login",
+                [],
+                [],
+            ),
+            "",
+        )
+        # 结构化否定：页面明确无验证码控件
+        self.assertEqual(
+            captcha_disposition(
+                "await helpers.loginAdminViaUC(page, url, user, pass)",
+                '{"authenticated":false,"still_on_login":true,"captcha_required":false,"captcha_fields":[]}',
+                [],
+                [],
+            ),
+            "",
+        )
+        with tempfile.NamedTemporaryFile(suffix=".png") as handle:
+            text = json.dumps(
+                {
+                    "status": "succeeded",
+                    "data": {
+                        "execution_audit": {
+                            "tool_call_success": True,
+                            "business_check_passed": False,
+                            "screenshots": [
+                                {"path": handle.name, "exists": True, "bytes": 12},
+                            ],
+                            "stdout_excerpt": (
+                                "await helpers.loginWithPassword(page, {loginUrl, username, password}); "
+                                "await page.click('text=登录')\n"
+                                '{"url":"https://x/login","captcha_required":false,'
+                                '"captcha_fields":[],"still_on_login":true}'
+                            ),
+                        },
+                        "browser_observation": {
+                            "page_url": "https://x/login",
+                            "captcha_required": False,
+                            "captcha_fields": [],
+                            "screenshots": [handle.name],
+                        },
+                        "raw_text": "验证码旁白也不得触发暂停 captcha.png",
+                    },
+                },
+                ensure_ascii=False,
+            )
+            record = collect_execution_records([text])[-1]
+            self.assertNotEqual(record.get("status"), "waiting_captcha")
+            self.assertNotEqual(record.get("captcha_mode"), "pause")
+            facts = apply_record_to_facts(
+                {}, record, stage_id="run_or_browser", step_id="login"
+            )
+            self.assertFalse(facts.get("halt_agent_loop"))
+            self.assertFalse(facts.get("captcha_wait"))
+            node = orch_node_acceptance("run_or_browser", [text])
+            self.assertNotEqual(node.get("reason"), "waiting_user_captcha")
+
     def test_duplicate_write_notice_names_existing_object(self):
         from orchestrator_integration.execution_evidence import duplicate_write_notice
 
