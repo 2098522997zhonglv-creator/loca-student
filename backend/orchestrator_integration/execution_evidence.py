@@ -22,6 +22,19 @@ _ARG_ALIAS = {
 _FUNC_CASE_RE = re.compile(r"(?i)--case_id\s+(\d+)")
 _UI_CASE_RE = re.compile(r"(?i)--testcase_id\s+(\d+)")
 _CAPTCHA_WORD_RE = re.compile(r"验证码|captcha", re.I)
+# 明确挑战：可见控件结构化信号，或登录响应/页面真实提示文案
+_CAPTCHA_CHALLENGE_RE = re.compile(
+    r"请输入验证码|请填写验证码|验证码错误|验证码不正确|验证码已过期|"
+    r"captcha\s*required|invalid\s*captcha|enter\s+(?:the\s+)?captcha|"
+    r'"captcha_required"\s*:\s*true|'
+    r'"captcha_fields"\s*:\s*\[\s*\{',
+    re.I,
+)
+_CAPTCHA_ABSENT_RE = re.compile(
+    r'"captcha_required"\s*:\s*false|'
+    r'"captcha_fields"\s*:\s*\[\s*\]',
+    re.I,
+)
 _LOGIN_ATTEMPT_RE = re.compile(
     r"loginAdminViaUC|loginWithPassword|账号登录|提交登录",
     re.I,
@@ -32,6 +45,14 @@ _LOGIN_CLICK_RE = re.compile(
 )
 
 
+def _login_attempted(command: str, text: str) -> bool:
+    script = "\n".join([command or "", text or ""])
+    return bool(_LOGIN_ATTEMPT_RE.search(script)) and (
+        bool(_LOGIN_CLICK_RE.search(script))
+        or bool(re.search(r"loginAdminViaUC|loginWithPassword", script, re.I))
+    )
+
+
 def captcha_disposition(
     command: str,
     blob: str,
@@ -40,22 +61,37 @@ def captcha_disposition(
     *,
     explicit_status: str = "",
 ) -> str:
-    """登录提交被验证码拦住才暂停；探测页只记推迟，不熔断整批。"""
+    """登录提交被验证码拦住才暂停；必须有挑战证据，禁止凭「验证码」一词误报。
+
+    暂停条件（任一）：
+    - 显式 status=waiting_captcha
+    - 结构化 captcha_required=true / 非空 captcha_fields
+    - 页面或登录响应出现「请输入验证码」等挑战文案，且确有登录提交
+
+    仅有截图文件名 / 旁白含 captcha、或登录失败但 captcha_required=false → 不暂停。
+    """
     if assertions:
         return ""
     status = str(explicit_status or "")
     if status in {"waiting_captcha", "waiting_user_captcha"}:
         return "pause"
     text = "\n".join([command or "", blob or ""])
-    if not _CAPTCHA_WORD_RE.search(text):
+    # 登录助手已探测：页面无验证码控件 → 一律不因旁白误暂停
+    if _CAPTCHA_ABSENT_RE.search(text):
         return ""
-    script = "\n".join([command or "", text])
-    attempted = bool(_LOGIN_ATTEMPT_RE.search(script)) and (
-        bool(_LOGIN_CLICK_RE.search(script))
-        or bool(re.search(r"loginAdminViaUC|loginWithPassword", script, re.I))
-    )
+    has_challenge = bool(_CAPTCHA_CHALLENGE_RE.search(text))
+    if not has_challenge:
+        # 裸词「验证码」/captcha.png 不够成挑战证据
+        if _CAPTCHA_WORD_RE.search(text) and not _login_attempted(command, text):
+            return "defer"
+        return ""
+    attempted = _login_attempted(command, text)
     if attempted:
-        if re.search(r"登录成功|login_ok", text, re.I) and not re.search(
+        if re.search(
+            r"登录成功|login_ok|\"authenticated\"\s*:\s*true",
+            text,
+            re.I,
+        ) and not re.search(
             r"验证码错误|请输入验证码|captcha required|invalid captcha",
             text,
             re.I,
@@ -364,11 +400,29 @@ def record_from_blob(blob: Dict[str, Any], *, raw: str = "", command: str = "") 
         ui_id = int(ui_match.group(1))
     runtime = blob.get("runtime_execution") or nested.get("runtime_execution") or {}
     runtime_failed = isinstance(runtime, dict) and str(runtime.get("status") or "") == "failed"
+    # 把页面探测到的验证码控件/结构化字段并入门禁，禁止只靠截图文件名
+    captcha_obs = ""
+    if observation.get("captcha_required") is True:
+        captcha_obs = json.dumps(
+            {
+                "captcha_required": True,
+                "captcha_fields": observation.get("captcha_fields") or [{"id": "observed"}],
+            },
+            ensure_ascii=False,
+        )
+    elif observation.get("captcha_required") is False or (
+        isinstance(observation.get("captcha_fields"), list)
+        and observation.get("captcha_fields") == []
+        and "captcha_required" in observation
+    ):
+        captcha_obs = '{"captcha_required": false, "captcha_fields": []}'
     captcha_blob = "\n".join(
         [
             command or "",
             page_url,
             str(audit.get("stdout_excerpt") or ""),
+            str(nested.get("raw_text") or blob.get("raw_text") or "")[:1200],
+            captcha_obs,
             " ".join(str(item.get("path") or "") for item in evidence),
         ]
     )
