@@ -1,0 +1,511 @@
+"""P0：用例执行步骤账本——硬推进、冻结后禁回退 discovery、pending 续跑。
+
+与 stage_plan / task_plan 并存：后者管挂载与节点图，本账本管「当前业务步」与命令门禁。
+"""
+from __future__ import annotations
+
+import re
+from typing import Any, Dict, List, Optional, Sequence
+
+STEP_LIST_MODULES = "list_modules"
+STEP_LIST_CASES = "list_cases"
+STEP_LOGIN_READY = "login_ready"
+STEP_RUN_CASES = "run_cases"
+STEP_DELIVER = "deliver"
+
+_PIPELINE: Sequence[str] = (
+    STEP_LIST_MODULES,
+    STEP_LIST_CASES,
+    STEP_LOGIN_READY,
+    STEP_RUN_CASES,
+    STEP_DELIVER,
+)
+
+_EXECUTE_PLAYBOOKS = frozenset(
+    {
+        "testcase_execute",
+        "platform_write",
+        "platform_read",
+    }
+)
+
+_GET_MODULES_RE = re.compile(
+    r"(?i)(--action\s+)?(get_modules|get_module_tree|list_modules)\b"
+)
+_GET_TESTCASES_RE = re.compile(
+    r"(?i)(--action\s+)?(get_testcases|list_testcases)\b"
+)
+_EXECUTE_CASE_RE = re.compile(
+    r"(?i)(--action\s+)?(execute_testcase|run_testcase|batch_run)\b"
+)
+_DISCOVERY_NOISE_RE = re.compile(
+    r"(?i)(--action\s+)?(get_ui_pages|get_actuators|get_execution_records|"
+    r"get_env|list_files|list_task_suites|list_interface_cases|"
+    r"list_api.?testcases)\b"
+)
+_MODULE_ID_RE = re.compile(r"(?i)--module_id(?:\s+|=)(\d+)")
+_CASE_ID_RE = re.compile(
+    r"(?i)--(?:testcase_id|case_id|ui_testcase_id)(?:\s+|=)(\d+)"
+)
+
+
+def is_execute_playbook(facts: Optional[Dict[str, Any]]) -> bool:
+    pb = str((facts or {}).get("playbook_id") or "").strip()
+    if pb in _EXECUTE_PLAYBOOKS:
+        return True
+    # 无 playbook 时：已有执行阶段计划也启用
+    plan = (facts or {}).get("task_plan") or {}
+    nodes = plan.get("nodes") if isinstance(plan, dict) else None
+    if isinstance(nodes, list):
+        ids = {
+            str(n.get("node_id") or n.get("id") or "")
+            for n in nodes
+            if isinstance(n, dict)
+        }
+        if ids & {"query_cases", "run_or_browser", "execute_testcase"}:
+            return True
+    return False
+
+
+def get_execute_ledger(facts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    raw = (facts or {}).get("execute_ledger")
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _frozen_module_id(facts: Dict[str, Any]) -> Optional[int]:
+    ctx = dict(facts.get("query_context") or {})
+    disc = dict(facts.get("discovery_evidence") or {})
+    mid = (
+        ctx.get("frozen_module_id")
+        or ctx.get("module_id")
+        or disc.get("list_module_id")
+    )
+    if mid in (None, ""):
+        return None
+    try:
+        return int(mid)
+    except (TypeError, ValueError):
+        return None
+
+
+def _list_frozen(facts: Dict[str, Any]) -> bool:
+    disc = dict(facts.get("discovery_evidence") or {})
+    return bool(disc.get("list_query_ok") and (disc.get("list_case_ids") or []))
+
+
+def _pending_from_facts(facts: Dict[str, Any]) -> List[Any]:
+    disc = dict(facts.get("discovery_evidence") or {})
+    ledger = get_execute_ledger(facts)
+    done = {
+        str(x)
+        for x in (ledger.get("completed_case_ids") or [])
+        if x is not None
+    }
+    done |= {
+        str(x) for x in (disc.get("detail_reads") or []) if x is not None
+    }
+    pending: List[Any] = []
+    source = list(ledger.get("pending_case_ids") or []) or list(
+        disc.get("list_case_ids") or disc.get("case_ids") or []
+    )
+    for item in source:
+        if item is None or str(item) in done:
+            continue
+        pending.append(item)
+        if len(pending) >= 50:
+            break
+    return pending
+
+
+def _login_ready(facts: Dict[str, Any], ledger: Dict[str, Any]) -> bool:
+    if ledger.get("login_ready") is True:
+        return True
+    if facts.get("captcha_wait") and not (
+        dict(facts.get("captcha_wait") or {}).get("resume_submitted")
+    ):
+        return False
+    unique = dict(facts.get("unique_blocker") or {})
+    code = str(unique.get("blocker_code") or unique.get("wait_kind") or "")
+    if code in {"waiting_user_captcha", "captcha_required"}:
+        return False
+    # 无验证码阻塞且已进入/完成过浏览器或执行证据 → 视为可跑
+    if facts.get("halt_agent_loop_reason") == "waiting_user_captcha":
+        return False
+    return bool(ledger.get("login_ready")) or not bool(facts.get("captcha_wait"))
+
+
+def seed_execute_ledger(
+    facts: Optional[Dict[str, Any]],
+    *,
+    playbook_id: str = "",
+    force: bool = False,
+) -> Dict[str, Any]:
+    """任务启动/立项时写入执行账本。已存在且非 force 则只对齐冻结字段。"""
+    out = dict(facts or {})
+    if playbook_id:
+        out["playbook_id"] = str(playbook_id).strip()
+    if not is_execute_playbook(out) and str(playbook_id or "").strip() not in _EXECUTE_PLAYBOOKS:
+        return out
+
+    existing = get_execute_ledger(out)
+    if existing and not force:
+        # 对齐冻结模块与 pending
+        return sync_execute_ledger_from_discovery(out)
+
+    frozen = _frozen_module_id(out)
+    if frozen is not None:
+        step = STEP_LIST_CASES
+    else:
+        step = STEP_LIST_MODULES
+    if _list_frozen(out):
+        step = STEP_LOGIN_READY if not _login_ready(out, {}) else STEP_RUN_CASES
+
+    out["execute_ledger"] = {
+        "version": 1,
+        "enabled": True,
+        "current_step": step,
+        "pipeline": list(_PIPELINE),
+        "frozen_module_id": frozen,
+        "pending_case_ids": _pending_from_facts(out),
+        "completed_case_ids": list(existing.get("completed_case_ids") or [])[:50],
+        "login_ready": bool(existing.get("login_ready")),
+        "hard_advance": True,
+    }
+    return sync_execute_ledger_from_discovery(out)
+
+
+def sync_execute_ledger_from_discovery(
+    facts: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """discovery / captcha 变化后推进 current_step 与 pending。"""
+    out = dict(facts or {})
+    if not is_execute_playbook(out) and not get_execute_ledger(out).get("enabled"):
+        return out
+    ledger = get_execute_ledger(out)
+    if not ledger.get("enabled") and not is_execute_playbook(out):
+        return out
+    if not ledger:
+        return seed_execute_ledger(out, playbook_id=str(out.get("playbook_id") or ""))
+
+    frozen = _frozen_module_id(out)
+    if frozen is not None:
+        ledger["frozen_module_id"] = frozen
+
+    pending = _pending_from_facts(out)
+    ledger["pending_case_ids"] = pending
+
+    step = str(ledger.get("current_step") or STEP_LIST_MODULES)
+    login_ok = _login_ready(out, ledger)
+    ledger["login_ready"] = bool(login_ok)
+
+    if frozen is None and step == STEP_LIST_MODULES:
+        pass
+    elif frozen is not None and step == STEP_LIST_MODULES:
+        step = STEP_LIST_CASES
+
+    if _list_frozen(out):
+        if step in {STEP_LIST_MODULES, STEP_LIST_CASES}:
+            step = STEP_LOGIN_READY if not login_ok else STEP_RUN_CASES
+        elif step == STEP_LOGIN_READY and login_ok:
+            step = STEP_RUN_CASES
+
+    if step == STEP_RUN_CASES and not pending:
+        # 有列表但 pending 空：全部完成或无可跑 → 交付
+        disc = dict(out.get("discovery_evidence") or {})
+        if disc.get("list_case_ids") or ledger.get("completed_case_ids"):
+            step = STEP_DELIVER
+
+    # 仍卡在验证码：不得跳到 run
+    captcha = dict(out.get("captcha_wait") or {})
+    unique = dict(out.get("unique_blocker") or {})
+    captcha_block = bool(captcha) and not captcha.get("resume_submitted")
+    captcha_block = captcha_block or str(
+        unique.get("blocker_code") or ""
+    ) in {"waiting_user_captcha", "captcha_required"}
+    if captcha_block and step in {STEP_RUN_CASES, STEP_DELIVER}:
+        step = STEP_LOGIN_READY
+        ledger["login_ready"] = False
+
+    ledger["current_step"] = step
+    ledger["enabled"] = True
+    out["execute_ledger"] = ledger
+    return out
+
+
+def mark_case_completed(
+    facts: Optional[Dict[str, Any]],
+    case_id: Any,
+    *,
+    login_ready: Optional[bool] = None,
+) -> Dict[str, Any]:
+    out = dict(facts or {})
+    ledger = get_execute_ledger(out)
+    if not ledger.get("enabled"):
+        out = seed_execute_ledger(out)
+        ledger = get_execute_ledger(out)
+    if case_id is not None and str(case_id).strip():
+        done = [
+            str(x)
+            for x in (ledger.get("completed_case_ids") or [])
+            if x is not None
+        ]
+        cid = str(case_id)
+        if cid not in done:
+            done.append(cid)
+        ledger["completed_case_ids"] = done[:80]
+        pending = [
+            x
+            for x in (ledger.get("pending_case_ids") or [])
+            if str(x) != cid
+        ]
+        ledger["pending_case_ids"] = pending
+    if login_ready is not None:
+        ledger["login_ready"] = bool(login_ready)
+    out["execute_ledger"] = ledger
+    return sync_execute_ledger_from_discovery(out)
+
+
+def mark_login_ready(
+    facts: Optional[Dict[str, Any]], *, ready: bool = True
+) -> Dict[str, Any]:
+    out = dict(facts or {})
+    ledger = get_execute_ledger(out)
+    if not ledger:
+        out = seed_execute_ledger(out)
+        ledger = get_execute_ledger(out)
+    ledger["login_ready"] = bool(ready)
+    out["execute_ledger"] = ledger
+    return sync_execute_ledger_from_discovery(out)
+
+
+def _cmd_module_id(command: str) -> Optional[int]:
+    m = _MODULE_ID_RE.search(command or "")
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except (TypeError, ValueError):
+        return None
+
+
+def _cmd_case_id(command: str) -> Optional[str]:
+    m = _CASE_ID_RE.search(command or "")
+    return m.group(1) if m else None
+
+
+def assert_execute_step_allowed(
+    facts: Optional[Dict[str, Any]],
+    command: str,
+    *,
+    skill_name: str = "",
+) -> Optional[Dict[str, Any]]:
+    """命令门禁：违规返回可 JSON 序列化的 reject dict；放行返回 None。"""
+    blob = dict(facts or {})
+    ledger = get_execute_ledger(blob)
+    if not ledger.get("enabled") and not is_execute_playbook(blob):
+        return None
+    if not ledger.get("hard_advance", True):
+        return None
+    # 懒种子：执行剧本但尚未落账本
+    if not ledger.get("enabled"):
+        blob = seed_execute_ledger(blob)
+        ledger = get_execute_ledger(blob)
+
+    step = str(ledger.get("current_step") or STEP_LIST_MODULES)
+    cmd = command or ""
+    frozen = ledger.get("frozen_module_id")
+    if frozen is None:
+        frozen = _frozen_module_id(blob)
+    list_frozen = _list_frozen(blob)
+    pending = list(ledger.get("pending_case_ids") or []) or _pending_from_facts(blob)
+
+    # ---- 回退 discovery ----
+    if _GET_MODULES_RE.search(cmd):
+        if list_frozen or step in {
+            STEP_LIST_CASES,
+            STEP_LOGIN_READY,
+            STEP_RUN_CASES,
+            STEP_DELIVER,
+        }:
+            # 列表未冻结且仍在 list_modules：允许
+            if step == STEP_LIST_MODULES and not list_frozen and frozen is None:
+                return None
+            if step == STEP_LIST_MODULES and not list_frozen:
+                return None
+            return {
+                "status": "skipped",
+                "reason": "execute_step_no_rediscovery",
+                "blocker_code": "execute_step_gate",
+                "current_step": step,
+                "frozen_module_id": frozen,
+                "message": (
+                    f"执行账本当前步={step}，用例列表已冻结或已越过模块发现。"
+                    "禁止再 get_modules；请按 pending 用例执行或回答阻塞原因。"
+                ),
+            }
+
+    if _GET_TESTCASES_RE.search(cmd):
+        mid = _cmd_module_id(cmd)
+        if mid is None and (frozen is not None or step != STEP_LIST_MODULES):
+            return {
+                "status": "skipped",
+                "reason": "execute_step_module_id_required",
+                "blocker_code": "execute_step_gate",
+                "current_step": step,
+                "frozen_module_id": frozen,
+                "message": (
+                    "get_testcases 必须带 --module_id。"
+                    + (
+                        f"请使用已冻结 module_id={int(frozen)}。"
+                        if frozen is not None
+                        else "请先 get_modules 再传入具体 module_id。"
+                    )
+                ),
+            }
+        if (
+            frozen is not None
+            and mid is not None
+            and int(mid) != int(frozen)
+            and (list_frozen or step in {STEP_RUN_CASES, STEP_LOGIN_READY, STEP_DELIVER})
+        ):
+            return {
+                "status": "skipped",
+                "reason": "stay_on_locked_module",
+                "blocker_code": "execute_step_gate",
+                "current_step": step,
+                "locked_module_id": int(frozen),
+                "command_module_id": int(mid),
+                "message": (
+                    f"已锁定 module_id={int(frozen)}。"
+                    "不要再拉其他模块全量列表；从 pending 用例继续执行。"
+                ),
+            }
+        # 已进入跑用例/交付：禁止再刷列表（同模块也不行）
+        if step in {STEP_RUN_CASES, STEP_DELIVER} and list_frozen:
+            return {
+                "status": "skipped",
+                "reason": "execute_step_list_frozen",
+                "blocker_code": "execute_step_gate",
+                "current_step": step,
+                "pending_case_ids": pending[:12],
+                "message": (
+                    f"用例列表已冻结，当前步={step}。"
+                    "禁止再 get_testcases；请对 pending 调用 execute_testcase "
+                    f"或浏览器实测。pending≈{pending[:8]}"
+                ),
+            }
+
+    if _DISCOVERY_NOISE_RE.search(cmd) and step in {
+        STEP_LOGIN_READY,
+        STEP_RUN_CASES,
+        STEP_DELIVER,
+    }:
+        return {
+            "status": "skipped",
+            "reason": "execute_step_no_noise_discovery",
+            "blocker_code": "execute_step_gate",
+            "current_step": step,
+            "message": (
+                f"当前步={step}：禁止 get_ui_pages/get_actuators/"
+                "get_execution_records 等空转 discovery；"
+                "请执行 pending 用例或处理登录/验证码。"
+            ),
+        }
+
+    if _EXECUTE_CASE_RE.search(cmd):
+        if step == STEP_LOGIN_READY and not _login_ready(blob, ledger):
+            return {
+                "status": "skipped",
+                "reason": "execute_step_login_not_ready",
+                "blocker_code": "waiting_user_captcha"
+                if (blob.get("captcha_wait") or {})
+                else "execute_step_gate",
+                "current_step": step,
+                "message": (
+                    "仍停在 login_ready（验证码/登录未完成）。"
+                    "禁止强行 execute_testcase；先完成登录挑战或等待用户回复验证码。"
+                ),
+            }
+        if step in {STEP_LIST_MODULES, STEP_LIST_CASES} and not list_frozen:
+            return {
+                "status": "skipped",
+                "reason": "execute_step_list_first",
+                "blocker_code": "execute_step_gate",
+                "current_step": step,
+                "message": (
+                    "尚未冻结用例列表，禁止提前 execute_testcase。"
+                    "请先带 module_id 完成 get_testcases。"
+                ),
+            }
+
+    return None
+
+
+def format_execute_ledger_hint(facts: Optional[Dict[str, Any]]) -> str:
+    """注入系统提示：当前步与 pending，禁止回退。"""
+    blob = dict(facts or {})
+    ledger = get_execute_ledger(blob)
+    if not ledger.get("enabled"):
+        return ""
+    step = str(ledger.get("current_step") or "")
+    frozen = ledger.get("frozen_module_id")
+    pending = list(ledger.get("pending_case_ids") or [])[:10]
+    done = list(ledger.get("completed_case_ids") or [])[:8]
+    lines = [
+        "【执行账本·硬推进】",
+        f"- current_step={step} hard_advance=True",
+    ]
+    if frozen is not None:
+        lines.append(f"- frozen_module_id={frozen}（禁止换模块重新 discovery）")
+    if pending:
+        lines.append(
+            "- pending_case_ids="
+            + ",".join(str(x) for x in pending)
+            + "（只跑这些，禁止 get_modules 回流）"
+        )
+    if done:
+        lines.append("- completed_case_ids=" + ",".join(str(x) for x in done))
+    lines.append(f"- login_ready={bool(ledger.get('login_ready'))}")
+    if step == STEP_LIST_MODULES:
+        lines.append("- 本步只允许 get_modules；拿到模块后带 module_id 拉用例。")
+    elif step == STEP_LIST_CASES:
+        lines.append(
+            "- 本步只允许 get_testcases --module_id <冻结或选定模块>；禁止无 module_id。"
+        )
+    elif step == STEP_LOGIN_READY:
+        lines.append(
+            "- 本步处理登录/验证码；未就绪禁止 execute_testcase；禁止再 discovery。"
+        )
+    elif step == STEP_RUN_CASES:
+        lines.append(
+            "- 本步对 pending 逐条 execute_testcase / 浏览器实测；"
+            "禁止 get_modules、禁止再 get_testcases、禁止 get_execution_records 空转。"
+        )
+    elif step == STEP_DELIVER:
+        lines.append("- 本步汇总交付/断言；禁止重新拉模块或列表。")
+    return "\n".join(lines)
+
+
+def absorb_command_into_ledger(
+    facts: Optional[Dict[str, Any]],
+    *,
+    command: str = "",
+    skill_name: str = "",
+    tool_succeeded: bool = False,
+) -> Dict[str, Any]:
+    """工具成功后根据命令类型推进账本（配合 discovery absorb）。"""
+    out = sync_execute_ledger_from_discovery(dict(facts or {}))
+    if not get_execute_ledger(out).get("enabled"):
+        return out
+    cmd = command or ""
+    if tool_succeeded and _EXECUTE_CASE_RE.search(cmd):
+        cid = _cmd_case_id(cmd)
+        if cid:
+            out = mark_case_completed(out, cid, login_ready=True)
+        else:
+            out = mark_login_ready(out, ready=True)
+    if tool_succeeded and re.search(r"(?i)login|填.*验证码|submit.*login", cmd):
+        # 弱信号：登录类命令成功则标 ready（验证码未清时 sync 会拉回）
+        if not (out.get("captcha_wait") or {}):
+            out = mark_login_ready(out, ready=True)
+    return sync_execute_ledger_from_discovery(out)

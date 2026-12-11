@@ -313,6 +313,9 @@ def public_progress_view(task) -> Dict[str, Any]:
     elif wait_kind in {"waiting_approval", "awaiting_approval"}:
         wait_label = "等待用户批准"
         label = wait_label
+    elif wait_kind in {"waiting_user_captcha", "captcha_required"}:
+        wait_label = "等待用户完成验证码/登录挑战"
+        label = wait_label
     elif wait_kind == "fetch_conditions_stall":
         wait_label = "条件检索停滞（未转入下一阶段）"
         label = wait_label
