@@ -49,6 +49,18 @@ class SessionLoginRequiredLedgerTests(SimpleTestCase):
         self.assertFalse(facts["execute_ledger"]["login_ready"])
         self.assertEqual(facts["execute_ledger"]["current_step"], STEP_LOGIN_READY)
 
+        # about:blank（idle 重建会话）→ 强制补登
+        facts = absorb_command_into_ledger(
+            facts,
+            command="console.log(page.url())",
+            skill_name="playwright-skill",
+            tool_succeeded=True,
+            page_url="about:blank",
+            summary="URL=about:blank",
+        )
+        self.assertTrue(facts.get("session_login_required"))
+        self.assertFalse(facts["execute_ledger"]["login_ready"])
+
         # 观测到 /login → 仍强制补登
         facts = absorb_command_into_ledger(
             facts,
@@ -128,6 +140,28 @@ class ClearNoProgressStallOnResumeTests(TestCase):
         )
         defaults.update(kwargs)
         return AgentTask.objects.create(**defaults)
+
+    def test_resume_clears_stall_when_status_still_running(self):
+        """线上常见：halt+unique_blocker 已落，但 status 仍为 running/awaiting_approval。"""
+        from orchestrator_integration.runtime.task_store import TaskStore
+
+        task = self._task(status="awaiting_approval")
+        store = TaskStore()
+        out = store.apply_resume_scope(
+            task,
+            goal="继续",
+            relation="continue",
+            continue_like=True,
+            auth_scope=None,
+            commission=None,
+        )
+        out.refresh_from_db()
+        facts = dict(out.facts or {})
+        self.assertEqual(out.status, "running")
+        self.assertFalse(facts.get("unique_blocker"))
+        self.assertEqual(int(facts.get("tools_since_business_progress", -1)), 0)
+        self.assertTrue(facts.get("session_login_required"))
+        self.assertTrue((facts.get("resume_plan") or {}).get("stall_cleared"))
 
     def test_resume_clears_stall_and_requires_login(self):
         from orchestrator_integration.execution_loop_control import (

@@ -122,7 +122,11 @@ _LOGIN_URL_RE = re.compile(r"/login(?:/|$|\?|#)|#/login", re.I)
 
 def page_looks_like_login(url: str = "", text: str = "") -> bool:
     """URL 或正文是否像登录页（续跑会话失效时强制补登）。"""
-    blob = f"{url or ''}\n{text or ''}"
+    u = (url or "").strip()
+    # 持久会话 idle 后常见空白页，等同会话丢失
+    if not u or u in {"about:blank", "about:blank#blocked", "chrome://newtab/"}:
+        return True
+    blob = f"{u}\n{text or ''}"
     if _LOGIN_URL_RE.search(blob):
         return True
     # SSO / UC 登录落地
