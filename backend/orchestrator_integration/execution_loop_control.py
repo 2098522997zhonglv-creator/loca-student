@@ -1239,6 +1239,29 @@ def note_tool_outcome(
             tools_since = 0
             stage_tools = 0
             progress_metric = 0
+        # Playwright 带 JUDGE_/ASSERT_ 等检查点信号：清无进展计数（≠ 空转截图）
+        elif st == "succeeded" and category == "business" and re.search(
+            r"(?i)\b(?:JUDGE_|ASSERT_|ENTRY_VISIBILITY|RES D0|RES C0|"
+            r"business_check_passed[\"']?\s*[:=]\s*True)",
+            summary or "",
+        ):
+            facts["tools_since_business_progress"] = 0
+            facts["tools_since_stage_progress"] = 0
+            facts["browser_assertion_progress_at"] = timezone.now().isoformat()
+            tools_since = 0
+            stage_tools = 0
+            progress_metric = 0
+            # 离开登录页的断言成功 → 清 session_login_required
+            if not re.search(r"/login(?:/|$|\?|#)|#/login", summary or "", re.I):
+                facts.pop("session_login_required", None)
+                try:
+                    from orchestrator_integration.execute_step_ledger import (
+                        mark_login_ready,
+                    )
+
+                    facts = mark_login_ready(facts, ready=True)
+                except Exception:
+                    pass
         _save_facts(task, facts)
 
     # 已有唯一阻塞则不再叠加 stall / 无进展诊断
@@ -1393,10 +1416,15 @@ def note_tool_outcome(
 
     # 同阶段工具成功但未迁移：暂停，避免 49 次工具仍 0/3 式空转。
     # 执行已入账用例时登录+逐步操作单独放宽，空转仍由同调用/墙钟看门狗收口。
+    # query_cases 已有用例列表却仍在浏览器实测：按执行放宽，避免 8 次探测误杀。
     stage_limit = SAME_STAGE_NO_PROGRESS_THRESHOLD
     try:
         if stage in {"run_or_browser", "execute", "execute_testcase"} and (
             _is_case_execution_task(task, facts)
+        ):
+            stage_limit = CASE_EXEC_STAGE_NO_PROGRESS_THRESHOLD
+        elif stage in {"query_cases", "run_or_browser"} and discovery_cases_ready(
+            facts
         ):
             stage_limit = CASE_EXEC_STAGE_NO_PROGRESS_THRESHOLD
     except Exception:
@@ -3307,6 +3335,126 @@ def block_skill_not_authorized(
     return apply_loop_block(task, decision)
 
 
+def _clear_no_progress_stall_on_resume(
+    task,
+    *,
+    stage: str = "",
+    code: str = "no_business_progress_threshold",
+) -> Dict[str, Any]:
+    """续跑时清除无进展粘滞，并强制会话补登。
+
+    不假装检查点已通过：只给新预算 + 要求先登录；若用例已入账则尝试推进到
+    run_or_browser，避免卡在 query_cases 被同阶段阈值再次误杀。
+    """
+    facts = _facts(task)
+    from_stage = stage or str(getattr(task, "current_stage", "") or "")
+    facts.pop("unique_blocker", None)
+    facts.pop("halt_agent_loop", None)
+    facts.pop("halt_agent_loop_reason", None)
+    facts["tools_since_business_progress"] = 0
+    facts["tools_since_stage_progress"] = 0
+    facts["prep_tool_calls"] = 0
+    facts["identical_failure"] = {}
+    facts["same_call_no_evidence"] = {}
+    facts["stage_at_last_progress"] = from_stage
+    facts["resume_cleared_no_progress"] = {
+        "from_blocker": code,
+        "from_stage": from_stage,
+        "at": timezone.now().isoformat(),
+    }
+    # 持久 Playwright 会话常在 idle 后失效；续跑一律要求重新登录
+    try:
+        from orchestrator_integration.execute_step_ledger import (
+            require_session_relogin,
+            sync_execute_ledger_from_discovery,
+        )
+
+        facts = require_session_relogin(
+            facts, reason=f"resume_after_{code}"
+        )
+        facts = sync_execute_ledger_from_discovery(facts)
+    except Exception:
+        facts["session_login_required"] = True
+    _save_facts(task, facts)
+
+    new_stage = from_stage
+    advanced = False
+    # 用例已入账且仍停在 query_cases：尝试硬推进到浏览器/执行阶段
+    if from_stage in {"query_cases", "query_case_list"} and discovery_cases_ready(
+        facts
+    ):
+        try:
+            from orchestrator_integration.task_orchestrator.node_runtime import (
+                advance_orchestrator_on_task,
+            )
+
+            result = advance_orchestrator_on_task(
+                task,
+                tool_results=list(
+                    [
+                        "resume clear no_progress; cases ready → run_or_browser",
+                        "session_login_required=1",
+                    ]
+                ),
+            )
+            if result.get("advanced"):
+                advanced = True
+                new_stage = str(
+                    result.get("current_stage")
+                    or getattr(task, "current_stage", "")
+                    or from_stage
+                )
+                facts = _facts(task)
+                facts["tools_since_business_progress"] = 0
+                facts["tools_since_stage_progress"] = 0
+                facts["stage_at_last_progress"] = new_stage
+                # 推进后仍需补登
+                try:
+                    from orchestrator_integration.execute_step_ledger import (
+                        require_session_relogin,
+                    )
+
+                    facts = require_session_relogin(
+                        facts, reason=f"resume_after_{code}_stage_advanced"
+                    )
+                except Exception:
+                    facts["session_login_required"] = True
+                _save_facts(task, facts)
+        except Exception:
+            advanced = False
+
+    try:
+        type(task).objects.filter(pk=task.pk).update(status="running")
+        task.status = "running"
+    except Exception:
+        task.status = "running"
+
+    msg = (
+        f"已清除无进展粘滞（原阻塞 {code}）；计数归零。"
+        "浏览器会话可能已失效：先完成登录（离开 /login）再继续业务探测。"
+    )
+    if advanced:
+        msg = (
+            f"已从 {from_stage} 推进到 {new_stage}，并清除无进展粘滞；"
+            "请先补登再执行 pending 用例。"
+        )
+    return {
+        "ok": True,
+        "action": "cleared_stall" if not advanced else "advanced",
+        "advanced": bool(advanced),
+        "from_stage": from_stage,
+        "stage": new_stage,
+        "blocker_code": "",
+        "session_login_required": True,
+        "message": msg,
+        "recovery": (
+            "同一 session_id 打开目标页；若落在 /login 或 SSO，"
+            "立即 helpers.loginAdminViaUC / 表单登录；"
+            "确认业务页后再点复选框/工具栏；禁止未登录重复空转探测。"
+        ),
+    }
+
+
 def attempt_blocker_recovery(
     task,
     *,
@@ -3316,6 +3464,7 @@ def attempt_blocker_recovery(
 
     - 不得仅凭「继续」把 blocked 改成 running 却不改阶段
     - fetch_conditions_stall：有证据且授权齐全 → 真正推进到 check_executable
+    - no_business_progress（非 fetch）：清粘滞计数 + 强制补登，可顺带推进 query_cases
     - waiting_skill_authorization：保持 blocked，说明缺哪个 Skill
     - 恢复成功才清 unique_blocker，并返回 advanced/stage 事实
     """
@@ -3352,6 +3501,22 @@ def attempt_blocker_recovery(
             }
         # 授权已补齐：允许尝试阶段推进
         code = "fetch_conditions_stall"
+
+    wait_kind = str(unique.get("wait_kind") or unique.get("stop_condition") or "")
+    # 无进展粘滞（非 fetch_conditions）：用户「继续」清计数 + 强制补登。
+    # 浏览器持久会话常在 idle_timeout 后掉线，续跑必须先 login 再点业务控件。
+    if (
+        code == "no_business_progress_threshold"
+        or wait_kind
+        in {
+            "no_business_progress_threshold",
+            "same_stage_no_progress",
+            "prep_stall",
+        }
+    ) and stage not in {"fetch_conditions"} and code != "fetch_conditions_stall":
+        return _clear_no_progress_stall_on_resume(
+            task, stage=stage, code=code or "no_business_progress_threshold"
+        )
 
     if stage == "fetch_conditions" or code in {
         "fetch_conditions_stall",

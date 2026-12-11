@@ -117,7 +117,26 @@ def _pending_from_facts(facts: Dict[str, Any]) -> List[Any]:
     return pending
 
 
+_LOGIN_URL_RE = re.compile(r"/login(?:/|$|\?|#)|#/login", re.I)
+
+
+def page_looks_like_login(url: str = "", text: str = "") -> bool:
+    """URL 或正文是否像登录页（续跑会话失效时强制补登）。"""
+    blob = f"{url or ''}\n{text or ''}"
+    if _LOGIN_URL_RE.search(blob):
+        return True
+    # SSO / UC 登录落地
+    if re.search(r"(?i)uc\.|oauth|/authorize|认证登录", blob) and re.search(
+        r"(?i)login|登录|password|密码|username|账号", blob
+    ):
+        return True
+    return False
+
+
 def _login_ready(facts: Dict[str, Any], ledger: Dict[str, Any]) -> bool:
+    # 续跑/会话失效：显式要求重新登录，不得因「无验证码」默认放行
+    if facts.get("session_login_required"):
+        return False
     if ledger.get("login_ready") is True:
         return True
     if facts.get("captcha_wait") and not (
@@ -215,14 +234,18 @@ def sync_execute_ledger_from_discovery(
         if disc.get("list_case_ids") or ledger.get("completed_case_ids"):
             step = STEP_DELIVER
 
-    # 仍卡在验证码：不得跳到 run
+    # 仍卡在验证码 / 会话需补登：不得跳到 run
     captcha = dict(out.get("captcha_wait") or {})
     unique = dict(out.get("unique_blocker") or {})
     captcha_block = bool(captcha) and not captcha.get("resume_submitted")
     captcha_block = captcha_block or str(
         unique.get("blocker_code") or ""
     ) in {"waiting_user_captcha", "captcha_required"}
-    if captcha_block and step in {STEP_RUN_CASES, STEP_DELIVER}:
+    session_relogin = bool(out.get("session_login_required"))
+    if (captcha_block or session_relogin) and step in {
+        STEP_RUN_CASES,
+        STEP_DELIVER,
+    }:
         step = STEP_LOGIN_READY
         ledger["login_ready"] = False
 
@@ -274,8 +297,23 @@ def mark_login_ready(
         out = seed_execute_ledger(out)
         ledger = get_execute_ledger(out)
     ledger["login_ready"] = bool(ready)
+    if ready:
+        out.pop("session_login_required", None)
+    else:
+        out["session_login_required"] = True
     out["execute_ledger"] = ledger
     return sync_execute_ledger_from_discovery(out)
+
+
+def require_session_relogin(
+    facts: Optional[Dict[str, Any]], *, reason: str = ""
+) -> Dict[str, Any]:
+    """续跑或观测到 /login 时：强制 login_ready=False，禁止跳过登录。"""
+    out = dict(facts or {})
+    out["session_login_required"] = True
+    if reason:
+        out["session_login_required_reason"] = str(reason)[:240]
+    return mark_login_ready(out, ready=False)
 
 
 def _cmd_module_id(command: str) -> Optional[int]:
@@ -466,6 +504,12 @@ def format_execute_ledger_hint(facts: Optional[Dict[str, Any]]) -> str:
     if done:
         lines.append("- completed_case_ids=" + ",".join(str(x) for x in done))
     lines.append(f"- login_ready={bool(ledger.get('login_ready'))}")
+    if blob.get("session_login_required"):
+        lines.append(
+            "- session_login_required=True："
+            "浏览器会话可能已失效；先 helpers.loginAdminViaUC / 表单登录到业务页，"
+            "确认 URL 离开 /login 后再跑用例；禁止未登录直接点列表复选框。"
+        )
     if step == STEP_LIST_MODULES:
         lines.append("- 本步只允许 get_modules；拿到模块后带 module_id 拉用例。")
     elif step == STEP_LIST_CASES:
@@ -492,20 +536,61 @@ def absorb_command_into_ledger(
     command: str = "",
     skill_name: str = "",
     tool_succeeded: bool = False,
+    page_url: str = "",
+    summary: str = "",
 ) -> Dict[str, Any]:
     """工具成功后根据命令类型推进账本（配合 discovery absorb）。"""
     out = sync_execute_ledger_from_discovery(dict(facts or {}))
     if not get_execute_ledger(out).get("enabled"):
         return out
     cmd = command or ""
+    skill = (skill_name or "").strip().lower()
+    obs_blob = f"{page_url or ''}\n{summary or ''}"
+
+    # 浏览器落在登录页 / SSO：会话失效，强制补登
+    browserish = skill in {
+        "playwright-skill",
+        "playwright-cli",
+        "browser-use",
+        "execute_skill_script",
+    } or bool(re.search(r"(?i)page\.|helpers\.login|goto\(", cmd))
+    if browserish and page_looks_like_login(page_url, summary):
+        out = require_session_relogin(
+            out, reason=f"observed_login_page:{str(page_url or '')[:120]}"
+        )
+        return sync_execute_ledger_from_discovery(out)
+
     if tool_succeeded and _EXECUTE_CASE_RE.search(cmd):
         cid = _cmd_case_id(cmd)
         if cid:
             out = mark_case_completed(out, cid, login_ready=True)
         else:
             out = mark_login_ready(out, ready=True)
-    if tool_succeeded and re.search(r"(?i)login|填.*验证码|submit.*login", cmd):
-        # 弱信号：登录类命令成功则标 ready（验证码未清时 sync 会拉回）
-        if not (out.get("captcha_wait") or {}):
-            out = mark_login_ready(out, ready=True)
+    if tool_succeeded and re.search(
+        r"(?i)loginAdminViaUC|helpers\.login|填.*验证码|submit.*login|"
+        r"page\.fill\(.*password|getByLabel\(.*密码",
+        cmd,
+    ):
+        # 登录 helper 成功且当前页已离开 /login → ready
+        if not (out.get("captcha_wait") or {}) and not page_looks_like_login(
+            page_url, summary
+        ):
+            # 若仍停在 login URL，不算成功
+            if page_url and page_looks_like_login(page_url, ""):
+                out = require_session_relogin(out, reason="login_helper_still_on_login")
+            else:
+                out = mark_login_ready(out, ready=True)
+    # Playwright 业务页（非 login）且有断言/探测信号 → 视为已登录可跑
+    if (
+        tool_succeeded
+        and browserish
+        and page_url
+        and not page_looks_like_login(page_url, summary)
+        and re.search(
+            r"(?i)JUDGE_|ASSERT_|ENTRY_VISIBILITY|VISIBLE_BUTTONS|"
+            r"business_check|STEP_PASS|用例",
+            obs_blob + "\n" + cmd,
+        )
+    ):
+        out = mark_login_ready(out, ready=True)
     return sync_execute_ledger_from_discovery(out)

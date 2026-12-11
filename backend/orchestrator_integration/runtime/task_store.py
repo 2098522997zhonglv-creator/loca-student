@@ -321,6 +321,28 @@ class TaskStore:
                 )
             elif (
                 task.status in {"blocked", "paused"}
+                and recovery.get("action") == "cleared_stall"
+                and not (facts.get("unique_blocker") or {})
+            ):
+                # 无进展粘滞已清：允许续跑；强制补登写在 resume_plan.hint
+                task.status = "running"
+                task.error_message = ""
+                plan = dict(facts.get("resume_plan") or {})
+                plan["hint"] = recovery.get("message") or plan.get("hint") or ""
+                plan["session_login_required"] = True
+                plan["stall_cleared"] = True
+                facts["resume_plan"] = plan
+                task.facts = facts
+                _log.info(
+                    "blocker_recovery CLEARED_STALL public_task_id=%s task_pk=%s "
+                    "session_id=%s stage=%s session_login_required=1",
+                    _pid,
+                    _pk,
+                    _sess,
+                    getattr(task, "current_stage", ""),
+                )
+            elif (
+                task.status in {"blocked", "paused"}
                 and not (facts.get("unique_blocker") or {})
                 and recovery.get("action") == "no_blocker"
             ):

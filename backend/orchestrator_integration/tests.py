@@ -987,6 +987,11 @@ class AgentSmartnessTests(SimpleTestCase):
             "其他更新了什么",
             "取消",
             "帮我看看这个页面",
+            "继续",
+            "继续执行",
+            "请继续",
+            "接着",
+            "继续吧",
             "",
         ):
             self.assertFalse(detect_user_write_approval(text), text)
