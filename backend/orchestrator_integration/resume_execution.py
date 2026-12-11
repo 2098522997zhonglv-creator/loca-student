@@ -373,6 +373,97 @@ def format_resume_plan_hint(plan: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_execution_diagnosis_hint(task) -> str:
+    """诊断追问：把 prior 任务卡阻塞/未完成原因压成可直接回答的约束提示。"""
+    facts = dict(getattr(task, "facts", None) or {})
+    try:
+        from orchestrator_integration.task_state_closure import public_progress_view
+
+        view = public_progress_view(task) or {}
+    except Exception:
+        view = {}
+    lines = [
+        "【执行诊断·回答约束】",
+        "用户在追问「为什么其余用例没有运行 / 具体原因」。"
+        "本轮禁止重新 get_modules / get_testcases / list_* discovery，"
+        "禁止新开执行批次；必须基于下列任务卡事实用中文给出具体原因。",
+    ]
+    tid = (
+        view.get("task_id")
+        or getattr(task, "public_task_id", None)
+        or getattr(task, "pk", "")
+    )
+    lines.append(
+        f"- task_id={tid} status={view.get('status') or getattr(task, 'status', '')} "
+        f"stage={view.get('current_stage') or getattr(task, 'current_stage', '')}"
+    )
+    wait_label = str(view.get("wait_label") or "").strip()
+    root = str(view.get("root_cause") or view.get("wait_kind") or "").strip()
+    if wait_label or root:
+        lines.append(
+            f"- 主阻塞：{wait_label or root}"
+            + (f"（code={root}）" if root and root != wait_label else "")
+        )
+    reasons = list(view.get("reasons") or [])
+    if reasons:
+        lines.append("- 未完成原因：" + "；".join(str(r) for r in reasons[:8]))
+    remaining = list(view.get("remaining_stages") or [])
+    if remaining:
+        lines.append("- 未完成阶段：" + " → ".join(str(s) for s in remaining[:8]))
+    biz = view.get("business_progress") or {}
+    if isinstance(biz, dict) and (biz.get("expected") or biz.get("text")):
+        lines.append(
+            f"- 业务进度：{biz.get('text') or (str(biz.get('completed')) + '/' + str(biz.get('expected')))}"
+        )
+    unique = dict(facts.get("unique_blocker") or {})
+    if unique:
+        detail = (
+            unique.get("message")
+            or unique.get("reason")
+            or unique.get("detail")
+            or unique.get("stop_condition")
+            or ""
+        )
+        lines.append(
+            "- unique_blocker="
+            + str(unique.get("blocker_code") or unique.get("wait_kind") or "")
+            + (f" detail={detail}" if detail else "")
+        )
+    captcha = dict(facts.get("captcha_wait") or {})
+    if captcha:
+        lines.append(
+            "- captcha_wait："
+            + f"page={captcha.get('page_url') or '当前登录页'} "
+            + f"screenshot={captcha.get('screenshot') or '-'} "
+            + f"resume_submitted={captcha.get('resume_submitted')} "
+            + f"browser_session={captcha.get('browser_session_id') or '当前会话'}。"
+            "其余用例未跑是因为卡在登录/验证码等待，不是被静默跳过。"
+        )
+    halt = str(facts.get("halt_agent_loop_reason") or "").strip()
+    if halt:
+        lines.append(f"- halt_agent_loop_reason={halt}")
+    acceptance = dict(getattr(task, "acceptance", None) or {})
+    if acceptance.get("unique_blocker_code") or acceptance.get("root_cause"):
+        lines.append(
+            "- acceptance："
+            + str(
+                acceptance.get("unique_blocker_code")
+                or acceptance.get("root_cause")
+                or ""
+            )
+            + (
+                f" stop={acceptance.get('stop_condition')}"
+                if acceptance.get("stop_condition")
+                else ""
+            )
+        )
+    lines.append(
+        "- 回答时只引用以上 blocker_code / wait_kind / reasons / captcha_wait；"
+        "不要编造预算门控或未出现在卡片上的原因。"
+    )
+    return "\n".join(lines)
+
+
 def _command_from_input(tool_input: Any) -> str:
     if isinstance(tool_input, dict):
         return str(

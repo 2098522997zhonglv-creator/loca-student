@@ -426,14 +426,34 @@ def looks_like_new_execute_command(text: str) -> bool:
     """完整「执行…用例/模块」指令：即使含「继续推进」也是新任务，不是续跑旧任务。"""
     try:
         from orchestrator_integration.intent_router import (
+            looks_like_execution_diagnosis_ask,
             looks_like_testcase_execute_keywords,
         )
 
+        if looks_like_execution_diagnosis_ask(text):
+            return False
         return bool(looks_like_testcase_execute_keywords(text))
     except Exception:
         return bool(
             re.search(r"执行.{0,120}(全部)?(用例|测试用例|套件)", text)
             or re.search(r"模块\s*\d*.{0,40}(全部)?用例", text)
+        )
+
+
+def looks_like_execution_diagnosis_ask(text: str) -> bool:
+    """跨模块兼容入口：诊断追问绑定 prior 执行卡。"""
+    try:
+        from orchestrator_integration.intent_router import (
+            looks_like_execution_diagnosis_ask as _ask,
+        )
+
+        return bool(_ask(text))
+    except Exception:
+        return bool(
+            re.search(
+                r"(为什么|为何).{0,40}(没有|没|未)(运行|跑|执行)",
+                text or "",
+            )
         )
 
 
@@ -472,6 +492,21 @@ def classify_turn_relation(
         return TURN_NONE
     if any(k in text for k in _CANCEL_CUES):
         return TURN_CANCEL
+
+    # 「为什么其余用例没有运行」：绑回 prior 执行卡，禁止当 new_question 重开 discovery
+    if prior and looks_like_execution_diagnosis_ask(text):
+        if (
+            prior.is_executable_stage
+            or prior.waiting_captcha
+            or prior.status
+            in {
+                "paused",
+                "blocked",
+                "running",
+                "awaiting_approval",
+            }
+        ):
+            return TURN_CONTINUE
 
     new_execute = _looks_like_new_execute_command(text)
     # 完整执行用例指令优先：不因含「继续」被当成续跑/消歧

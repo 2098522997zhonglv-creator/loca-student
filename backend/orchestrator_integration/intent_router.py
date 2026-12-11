@@ -62,7 +62,9 @@ def _is_requirement_content_query(text: str) -> bool:
 # 窗口放宽到 120：允许「执行项目1中“需求标题”（模块27）的全部用例」这类夹标题话术
 _PLATFORM_RUN_RE = re.compile(
     r"(执行|运行|跑一?下|跑一下|跑下|启动|确认执行).{0,120}(全部)?(用例|测试用例|套件|自动化|场景)"
-    r"|(用例|测试用例|套件|自动化).{0,24}(执行|运行|跑一?下|跑一下|跑下)"
+    # 「用例没有运行 / 未执行」是诊断追问，不是「执行用例」指令
+    r"|(用例|测试用例|套件|自动化)(?!.{0,24}(?:没有|并未|未|没)(?:执行|运行|跑)).{0,24}"
+    r"(执行|运行|跑一?下|跑一下|跑下)"
     r"|执行(?:ID为|id\s*=?\s*|编号)?\s*\d+.{0,10}(?:测试)?用例"
     r"|执行用例\s*[#＃]?\s*\d+"
     r"|跑(?:一?下)?用例\s*[#＃]?\s*\d+"
@@ -70,6 +72,15 @@ _PLATFORM_RUN_RE = re.compile(
     r"|执行.{0,80}模块\s*\d+"
     r"|模块\s*\d+.{0,40}(全部)?用例"
     r"|execute_testcase|run_testcase|batch_run"
+)
+# 「为什么其余用例没有运行 / 给我具体原因」：追问 prior 执行卡阻塞，禁止当新执行单
+_EXECUTION_DIAGNOSIS_ASK_RE = re.compile(
+    r"(为什么|为何|怎么|咋).{0,40}(其余|剩下|其他|其它)?.{0,12}"
+    r"(用例|测试用例|任务|执行|自动化).{0,24}(没有|没|未)(运行|跑|执行|完成|跑完)"
+    r"|(其余|剩下|其他|其它).{0,12}(用例|测试用例).{0,24}(没有|没|未)(运行|跑|执行|完成)"
+    r"|(为什么|为何).{0,40}(没有|没|未)(运行|跑完|执行完|跑起来|继续跑)"
+    r"|(具体原因|什么原因).{0,24}(没有|没|未)?(运行|跑|执行)"
+    r"|(没有|没|未)(运行|跑|执行).{0,16}(具体原因|什么原因|原因是)"
 )
 _EXECUTE_APPROVAL_RE = re.compile(
     r"(确认|同意|允许|可以|直接)(执行|运行|跑)"
@@ -508,10 +519,41 @@ def is_ticket_workorder_intent(message: str) -> bool:
     return False
 
 
+def looks_like_execution_diagnosis_ask(message: str) -> bool:
+    """用户在追问「为何其余用例未跑」等执行结果诊断，不是新开执行指令。"""
+    text = (message or "").strip()
+    if not text:
+        return False
+    if _EXECUTION_DIAGNOSIS_ASK_RE.search(text):
+        return True
+    # 短追问：同时含「原因」与「未跑/未运行」语义
+    if ("原因" in text or "为什么" in text or "为何" in text) and any(
+        cue in text
+        for cue in (
+            "没有运行",
+            "没运行",
+            "未运行",
+            "没跑",
+            "未跑",
+            "没执行",
+            "未执行",
+            "其余用例",
+            "剩下用例",
+            "其他用例",
+            "其它用例",
+        )
+    ):
+        return True
+    return False
+
+
 def looks_like_testcase_execute_keywords(message: str) -> bool:
     """仅关键字判定（不调用 classify，可供写入确认门安全使用）。"""
     text = (message or "").strip()
     if not text:
+        return False
+    # 诊断追问优先：避免「用例没有运行」被第二段 PLATFORM_RUN 误伤成新执行
+    if looks_like_execution_diagnosis_ask(text):
         return False
     if _PLATFORM_RUN_RE.search(text):
         return True

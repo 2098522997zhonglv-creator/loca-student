@@ -2520,6 +2520,10 @@ class AgentLoopStreamAPIView(View):
                 try:
                     from orchestrator_integration.resume_execution import (
                         build_resume_plan,
+                        format_execution_diagnosis_hint,
+                    )
+                    from orchestrator_integration.turn_context import (
+                        looks_like_execution_diagnosis_ask as _diag_ask,
                     )
 
                     def _resume_hint_from_task():
@@ -2529,8 +2533,30 @@ class AgentLoopStreamAPIView(View):
                             pk=getattr(_prior_task, "task_pk", None)
                             or getattr(_prior_task, "pk", None)
                         ).first()
-                        plan = build_resume_plan(row or _prior_task)
-                        return (plan or {}).get("hint") or ""
+                        target = row or _prior_task
+                        parts = []
+                        if _diag_ask(user_message or ""):
+                            dhint = format_execution_diagnosis_hint(target)
+                            if dhint:
+                                parts.append(dhint)
+                        plan = build_resume_plan(target)
+                        rh = (plan or {}).get("hint") or ""
+                        if rh and not _diag_ask(user_message or ""):
+                            # 诊断追问优先回答阻塞原因，不叠加「继续跑」操作清单
+                            parts.append(rh)
+                        elif rh and _diag_ask(user_message or ""):
+                            # 仍附带 captcha/冻结目标等关键事实，但标明勿重跑
+                            captcha = ((plan or {}).get("captcha_wait") or {})
+                            if isinstance(captcha, dict) and (
+                                captcha.get("page_url") or captcha.get("screenshot")
+                            ):
+                                parts.append(
+                                    "【停驻点】验证码/登录等待仍有效："
+                                    f"page={captcha.get('page_url') or ''} "
+                                    f"screenshot={captcha.get('screenshot') or ''}。"
+                                    "先解释阻塞，不要擅自恢复执行。"
+                                )
+                        return "\n\n".join(p for p in parts if p)
 
                     _rhint = await sync_to_async(
                         _resume_hint_from_task, thread_sensitive=False
