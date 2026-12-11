@@ -2515,7 +2515,7 @@ class AgentLoopStreamAPIView(View):
                     intent_hint = (
                         f"{intent_hint}\n\n{stage_hint}" if intent_hint else stage_hint
                     )
-            # 阶段2：续跑注入幂等计划（跳过已完成、未知先核对）
+            # 阶段2：续跑注入幂等计划（跳过已完成、未知先核对）+ P0 执行账本
             if _preserve_exec and _prior_task is not None:
                 try:
                     from orchestrator_integration.resume_execution import (
@@ -2524,6 +2524,11 @@ class AgentLoopStreamAPIView(View):
                     )
                     from orchestrator_integration.turn_context import (
                         looks_like_execution_diagnosis_ask as _diag_ask,
+                    )
+                    from orchestrator_integration.execute_step_ledger import (
+                        format_execute_ledger_hint,
+                        seed_execute_ledger,
+                        sync_execute_ledger_from_discovery,
                     )
 
                     def _resume_hint_from_task():
@@ -2535,21 +2540,29 @@ class AgentLoopStreamAPIView(View):
                         ).first()
                         target = row or _prior_task
                         parts = []
+                        facts0 = dict(getattr(target, "facts", None) or {})
+                        facts0 = seed_execute_ledger(
+                            facts0,
+                            playbook_id=str(facts0.get("playbook_id") or "testcase_execute"),
+                        )
+                        facts0 = sync_execute_ledger_from_discovery(facts0)
+                        _led_hint = format_execute_ledger_hint(facts0)
                         if _diag_ask(user_message or ""):
                             dhint = format_execution_diagnosis_hint(target)
                             if dhint:
                                 parts.append(dhint)
-                        plan = build_resume_plan(target)
-                        rh = (plan or {}).get("hint") or ""
-                        if rh and not _diag_ask(user_message or ""):
-                            # 诊断追问优先回答阻塞原因，不叠加「继续跑」操作清单
-                            parts.append(rh)
-                        elif rh and _diag_ask(user_message or ""):
-                            # 仍附带 captcha/冻结目标等关键事实，但标明勿重跑
-                            captcha = ((plan or {}).get("captcha_wait") or {})
-                            if isinstance(captcha, dict) and (
-                                captcha.get("page_url") or captcha.get("screenshot")
-                            ):
+                            if _led_hint:
+                                parts.append(_led_hint)
+                        else:
+                            if _led_hint:
+                                parts.append(_led_hint)
+                            plan = build_resume_plan(target)
+                            rh = (plan or {}).get("hint") or ""
+                            if rh:
+                                parts.append(rh)
+                        if _diag_ask(user_message or ""):
+                            captcha = dict(facts0.get("captcha_wait") or {})
+                            if captcha.get("page_url") or captcha.get("screenshot"):
                                 parts.append(
                                     "【停驻点】验证码/登录等待仍有效："
                                     f"page={captcha.get('page_url') or ''} "
@@ -2567,6 +2580,29 @@ class AgentLoopStreamAPIView(View):
                         )
                 except Exception as _rplan_err:
                     logger.debug("resume plan hint skipped: %s", _rplan_err)
+            elif (
+                str(getattr(active_playbook, "playbook_id", "") or "")
+                == "testcase_execute"
+                or str(getattr(task_commission, "playbook_id", "") or "")
+                == "testcase_execute"
+            ):
+                try:
+                    from orchestrator_integration.execute_step_ledger import (
+                        format_execute_ledger_hint,
+                        seed_execute_ledger,
+                    )
+
+                    _seed_facts = seed_execute_ledger(
+                        dict(_prior_facts or {}),
+                        playbook_id="testcase_execute",
+                    )
+                    _led = format_execute_ledger_hint(_seed_facts)
+                    if _led:
+                        intent_hint = (
+                            f"{intent_hint}\n\n{_led}" if intent_hint else _led
+                        )
+                except Exception as _led_err:
+                    logger.debug("execute ledger hint skipped: %s", _led_err)
             elif not _preserve_exec:
                 try:
                     from orchestrator_integration.target_module_resolution import (
@@ -3349,6 +3385,22 @@ class AgentLoopStreamAPIView(View):
                             ).strip()
                             if _pb_id:
                                 facts["playbook_id"] = _pb_id
+                            # P0：用例执行硬推进账本（冻结模块 / pending / current_step）
+                            try:
+                                from orchestrator_integration.execute_step_ledger import (
+                                    format_execute_ledger_hint,
+                                    seed_execute_ledger,
+                                )
+
+                                if _pb_id == "testcase_execute" or _preserve_exec:
+                                    facts = seed_execute_ledger(
+                                        facts, playbook_id=_pb_id or "testcase_execute"
+                                    )
+                                    _lh = format_execute_ledger_hint(facts)
+                                    if _lh:
+                                        facts["execute_ledger_hint"] = _lh
+                            except Exception:
+                                pass
                             # 并入已有获批，避免覆盖 request_tool_expansion 写入的授权
                             prev_fb = set(facts.get("activated_fallbacks") or [])
                             prev_g = set(facts.get("granted_auxiliary") or [])

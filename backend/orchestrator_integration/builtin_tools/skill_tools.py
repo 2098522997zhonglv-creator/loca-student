@@ -16,7 +16,7 @@ import json
 import time
 import mimetypes
 import re
-from typing import Optional, Union
+from typing import Any, Dict, Optional, Union
 
 from langchain_core.tools import tool as langchain_tool
 from django.conf import settings
@@ -1601,6 +1601,20 @@ def _finalize_skill_result(
                                         getattr(tr, "operation_id", "") or ""
                                     ),
                                 )
+                                try:
+                                    from orchestrator_integration.execute_step_ledger import (
+                                        absorb_command_into_ledger,
+                                    )
+
+                                    facts = absorb_command_into_ledger(
+                                        facts,
+                                        command=command or "",
+                                        skill_name=skill_name or "",
+                                        tool_succeeded=tr.status
+                                        in {"succeeded", "success", "ok"},
+                                    )
+                                except Exception:
+                                    pass
                             except Exception:
                                 pass
                             # 列表/详情归属冲突 → 保留原文并记入 note，后续阻塞核验
@@ -4249,6 +4263,51 @@ def get_skill_tools(
                         result_text=priv,
                     )
                     return priv
+            # P0：批量命令走执行账本硬门禁（与单命令 stay_on_locked_module 同级）
+            try:
+                from orchestrator_integration.execute_step_ledger import (
+                    assert_execute_step_allowed,
+                    seed_execute_ledger,
+                )
+                from orchestrator_integration.models import AgentTask as _ATGate
+                from orchestrator_integration.telemetry_context import (
+                    get_telemetry_context as _gtc_gate,
+                )
+
+                _ctx_gate = _gtc_gate()
+                _tfacts: Dict[str, Any] = {}
+                if getattr(_ctx_gate, "runtime_task_id", None):
+                    _tg = _ATGate.objects.filter(
+                        pk=_ctx_gate.runtime_task_id
+                    ).first()
+                    if _tg is not None:
+                        _tfacts = seed_execute_ledger(dict(_tg.facts or {}))
+                for c in commands:
+                    if not isinstance(c, dict):
+                        continue
+                    _brej = assert_execute_step_allowed(
+                        _tfacts,
+                        str(c.get("command") or ""),
+                        skill_name=str(c.get("skill_name") or ""),
+                    )
+                    if isinstance(_brej, dict) and _brej:
+                        _msg = json.dumps(_brej, ensure_ascii=False)
+                        logger.info(
+                            "[execute_skill_script] 执行账本拒绝批量: %s",
+                            _brej.get("reason"),
+                        )
+                        _emit_telemetry(
+                            tool_name="execute_skill_script",
+                            skill_name=str(c.get("skill_name") or ""),
+                            success=False,
+                            error_kind="execute_step_gate",
+                            result_text=_msg,
+                        )
+                        return _msg
+            except Exception as _batch_gate_err:
+                logger.debug(
+                    "batch execute_step_gate skipped: %s", _batch_gate_err
+                )
             _clear_auth_gate_streak()
 
             mutating_cmds = [
@@ -4770,6 +4829,14 @@ def get_skill_tools(
                             getattr(_ctxb, "current_stage", None) or "query_cases"
                         ),
                     )
+                    try:
+                        from orchestrator_integration.execute_step_ledger import (
+                            sync_execute_ledger_from_discovery,
+                        )
+
+                        _facts_b = sync_execute_ledger_from_discovery(_facts_b)
+                    except Exception:
+                        pass
                     _taskb.facts = _facts_b
                     _taskb.save(update_fields=["facts", "updated_at"])
                     # 成功子项可推进编排（不等整批全成功）
@@ -4986,6 +5053,28 @@ def get_skill_tools(
                         },
                         ensure_ascii=False,
                     )
+                # P0：执行账本硬门禁（回退 discovery / 无 module_id / 登录未就绪）
+                try:
+                    from orchestrator_integration.execute_step_ledger import (
+                        assert_execute_step_allowed,
+                        seed_execute_ledger,
+                    )
+
+                    _facts_gate = seed_execute_ledger(dict(_facts_p or {}))
+                    _step_rej = assert_execute_step_allowed(
+                        _facts_gate,
+                        command or "",
+                        skill_name=str(skill_name or ""),
+                    )
+                    if isinstance(_step_rej, dict) and _step_rej:
+                        if _facts_gate.get("execute_ledger") and not (
+                            _facts_p or {}
+                        ).get("execute_ledger"):
+                            _taskp.facts = _facts_gate
+                            _taskp.save(update_fields=["facts", "updated_at"])
+                        return json.dumps(_step_rej, ensure_ascii=False)
+                except Exception:
+                    pass
                 _reads = list(_disc.get("detail_reads") or [])
                 _is_detail = bool(
                     re.search(

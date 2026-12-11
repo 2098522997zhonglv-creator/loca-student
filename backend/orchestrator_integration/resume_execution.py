@@ -439,6 +439,16 @@ def format_execution_diagnosis_hint(task) -> str:
             + f"browser_session={captcha.get('browser_session_id') or '当前会话'}。"
             "其余用例未跑是因为卡在登录/验证码等待，不是被静默跳过。"
         )
+    ledger = dict(facts.get("execute_ledger") or {})
+    if ledger.get("enabled"):
+        lines.append(
+            "- execute_ledger："
+            f"step={ledger.get('current_step')} "
+            f"frozen_module={ledger.get('frozen_module_id')} "
+            f"pending={list(ledger.get('pending_case_ids') or [])[:8]} "
+            f"completed={list(ledger.get('completed_case_ids') or [])[:8]} "
+            f"login_ready={ledger.get('login_ready')}"
+        )
     halt = str(facts.get("halt_agent_loop_reason") or "").strip()
     if halt:
         lines.append(f"- halt_agent_loop_reason={halt}")
