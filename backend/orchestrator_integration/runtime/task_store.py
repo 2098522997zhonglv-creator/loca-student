@@ -251,16 +251,65 @@ class TaskStore:
                 "side_effect_keys": plan.get("side_effect_idempotency_keys") or [],
                 "hint": plan.get("hint") or "",
             }
-            # blocked 续跑：先按唯一阻塞码尝试真实恢复；不得空改 running 却不改阶段
+            # 续跑恢复：不限 blocked——halt/粘滞常留在 running|awaiting_approval
             recovery = {"ok": True, "action": "no_blocker", "advanced": False}
-            if task.status in {"blocked", "paused"} and facts.get("unique_blocker"):
+            _status_now = str(getattr(task, "status", "") or "")
+            _blocker_code = str(blocker.get("blocker_code") or "")
+            _wait_kind = str(
+                blocker.get("wait_kind") or blocker.get("stop_condition") or ""
+            )
+            _stall_codes = {
+                "no_business_progress_threshold",
+                "same_stage_no_progress",
+                "prep_stall",
+                "no_evidence_progress",
+                "same_call_no_evidence",
+                "no_progress_wall_clock",
+            }
+            _tools_since = int(facts.get("tools_since_business_progress") or 0)
+            _stage_since = int(facts.get("tools_since_stage_progress") or 0)
+            _needs_stall_clear = (
+                _blocker_code in _stall_codes
+                or _wait_kind in _stall_codes
+                or (
+                    bool(facts.get("halt_agent_loop"))
+                    and _blocker_code in (_stall_codes | {""})
+                )
+                or _tools_since >= 8
+                or _stage_since >= 8
+            )
+            _should_recover = bool(facts.get("unique_blocker")) or _needs_stall_clear
+            if _should_recover and _status_now in {
+                "blocked",
+                "paused",
+                "awaiting_approval",
+                "running",
+                "cancelling",
+            }:
                 try:
                     from orchestrator_integration.execution_loop_control import (
                         attempt_blocker_recovery,
+                        _clear_no_progress_stall_on_resume,
                     )
 
-                    recovery = attempt_blocker_recovery(task)
+                    # 无 unique_blocker 但计数已超阈：直接清粘滞（避免一步再拦）
+                    if (
+                        not facts.get("unique_blocker")
+                        and _needs_stall_clear
+                        and _status_now
+                        in {"running", "awaiting_approval", "cancelling"}
+                    ):
+                        recovery = _clear_no_progress_stall_on_resume(
+                            task,
+                            stage=str(getattr(task, "current_stage", "") or ""),
+                            code="no_business_progress_threshold",
+                        )
+                    else:
+                        recovery = attempt_blocker_recovery(task)
+                    # recovery 会 _save_facts，可能丢掉上面刚写的 resume_plan
+                    prior_plan = dict(facts.get("resume_plan") or {})
                     facts = dict(task.facts or {})
+                    rp = dict(facts.get("resume_plan") or prior_plan or {})
                     facts["last_blocker_recovery"] = {
                         "action": recovery.get("action"),
                         "advanced": bool(recovery.get("advanced")),
@@ -271,22 +320,32 @@ class TaskStore:
                         "public_task_id": getattr(task, "public_task_id", "")
                         or "",
                         "task_pk": getattr(task, "pk", None),
+                        "from_status": _status_now,
                     }
                     if recovery.get("advanced"):
-                        facts["resume_plan"]["hint"] = (
+                        rp["hint"] = (
                             recovery.get("message")
                             or "阶段已真实推进；勿再重复条件检索。"
                         )
-                        facts["resume_plan"]["stage_advanced"] = True
-                        facts["resume_plan"]["to_stage"] = recovery.get("stage")
+                        rp["stage_advanced"] = True
+                        rp["to_stage"] = recovery.get("stage")
                     else:
-                        facts["resume_plan"]["hint"] = (
+                        rp["hint"] = (
                             recovery.get("message")
                             or recovery.get("recovery")
-                            or facts["resume_plan"].get("hint")
+                            or rp.get("hint")
                             or ""
                         )
-                        facts["resume_plan"]["stage_advanced"] = False
+                        rp["stage_advanced"] = False
+                    if recovery.get("session_login_required") or recovery.get(
+                        "action"
+                    ) in {"cleared_stall", "advanced"}:
+                        rp["session_login_required"] = True
+                        rp["stall_cleared"] = recovery.get("action") in {
+                            "cleared_stall",
+                            "advanced",
+                        }
+                    facts["resume_plan"] = rp
                 except Exception:
                     recovery = {
                         "ok": False,
@@ -307,20 +366,56 @@ class TaskStore:
             import logging as _logging
 
             _log = _logging.getLogger("orchestrator_integration")
-            if task.status in {"blocked", "paused"} and recovery.get("advanced") is True:
+            _resume_statuses = {
+                "blocked",
+                "paused",
+                "awaiting_approval",
+                "running",
+                "cancelling",
+            }
+            if (
+                task.status in _resume_statuses
+                and recovery.get("advanced") is True
+            ):
                 task.status = "running"
+                task.error_message = ""
                 _log.info(
                     "blocker_recovery SUCCEEDED public_task_id=%s task_pk=%s "
-                    "session_id=%s action=%s stage=%s→%s",
+                    "session_id=%s action=%s stage=%s→%s from_status=%s",
                     _pid,
                     _pk,
                     _sess,
                     recovery.get("action"),
                     recovery.get("from_stage") or "",
                     recovery.get("stage") or getattr(task, "current_stage", ""),
+                    _status_now,
                 )
             elif (
-                task.status in {"blocked", "paused"}
+                task.status in _resume_statuses
+                and recovery.get("action") == "cleared_stall"
+                and not (facts.get("unique_blocker") or {})
+            ):
+                # 无进展粘滞已清：允许续跑；强制补登写在 resume_plan.hint
+                task.status = "running"
+                task.error_message = ""
+                plan = dict(facts.get("resume_plan") or {})
+                plan["hint"] = recovery.get("message") or plan.get("hint") or ""
+                plan["session_login_required"] = True
+                plan["stall_cleared"] = True
+                facts["resume_plan"] = plan
+                task.facts = facts
+                _log.info(
+                    "blocker_recovery CLEARED_STALL public_task_id=%s task_pk=%s "
+                    "session_id=%s stage=%s session_login_required=1 "
+                    "from_status=%s",
+                    _pid,
+                    _pk,
+                    _sess,
+                    getattr(task, "current_stage", ""),
+                    _status_now,
+                )
+            elif (
+                task.status in {"blocked", "paused", "awaiting_approval"}
                 and not (facts.get("unique_blocker") or {})
                 and recovery.get("action") == "no_blocker"
             ):

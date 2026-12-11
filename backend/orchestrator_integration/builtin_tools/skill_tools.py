@@ -220,12 +220,19 @@ _DEFAULT_NO_PROXY = (
 # 授权门连续拒绝升阈：过低会两步锁死；扩权后仍拒仍立即升级
 _AUTH_GATE_ESCALATE_STREAK = 4
 # 肯定词后须紧跟标点/空白/结尾，避免“可以帮我执行用例35吗”被当成同意
+# 注意：裸「继续/接着/往下」是续跑指令，不是写入授权（见 _BARE_CONTINUE_RE）
 _SHORT_APPROVAL_RE = re.compile(
     r"^\s*(?:(?:确认|同意|可以|好的?|好滴|行|是的?|对的?|没问题|ok|okay|yes|y)(?:$|[\s。.!！~，,、;；])"
-    r"|(?:执行|写入|保存|继续|开始|写)吧?\s*[。.!！~]*\s*$)",
+    r"|(?:执行|写入|保存|开始|写)吧?\s*[。.!！~]*\s*$)",
     re.IGNORECASE,
 )
 _SHORT_APPROVAL_MAX_CHARS = 20
+# 裸续跑短句：不得因 _SHORT_APPROVAL 误开写入授权
+_BARE_CONTINUE_RE = re.compile(
+    r"^\s*(?:继续|接着|往下|继续执行|接着执行|请继续|继续吧|接着吧)"
+    r"(?:执行|跑|测|测试|用例)?\s*[。.!！~]*\s*$",
+    re.IGNORECASE,
+)
 _WRITE_REJECT_RE = re.compile(r"不要|不用了|别写|先不|暂不|取消|不同意|不确认|不可以|不行|算了")
 
 
@@ -372,6 +379,9 @@ def detect_user_write_approval(message: Optional[str]) -> bool:
     if _NO_ASK_APPROVAL_RE.search(text):
         return True
     if _WRITE_REJECT_RE.search(text):
+        return False
+    # 裸「继续」= 续跑同一任务，不等于同意平台写入
+    if _BARE_CONTINUE_RE.match(text):
         return False
     # 执行用例意图且未说写入/保存/创建：不算写入授权（防执行区越权）
     # 用关键字判定，避免与 classify→detect_user_write_approval 递归
@@ -1606,12 +1616,30 @@ def _finalize_skill_result(
                                         absorb_command_into_ledger,
                                     )
 
+                                    _page_url = ""
+                                    _sum = str(getattr(tr, "summary", "") or "")
+                                    try:
+                                        _obs = (
+                                            (tr.data or {}).get("browser_observation")
+                                            if isinstance(getattr(tr, "data", None), dict)
+                                            else None
+                                        )
+                                        if isinstance(_obs, dict):
+                                            _page_url = str(
+                                                _obs.get("page_url")
+                                                or _obs.get("url")
+                                                or ""
+                                            )
+                                    except Exception:
+                                        _page_url = ""
                                     facts = absorb_command_into_ledger(
                                         facts,
                                         command=command or "",
                                         skill_name=skill_name or "",
                                         tool_succeeded=tr.status
                                         in {"succeeded", "success", "ok"},
+                                        page_url=_page_url,
+                                        summary=_sum,
                                     )
                                 except Exception:
                                     pass

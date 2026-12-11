@@ -199,9 +199,17 @@ def build_resume_plan(task) -> Dict[str, Any]:
                 "frozen_query_target": _frozen_query_target_from_task(task),
                 "captcha_wait": facts.get("captcha_wait") or {},
                 "write_ledger": facts.get("write_ledger") or [],
+                "session_login_required": bool(
+                    facts.get("session_login_required")
+                    or (
+                        isinstance(facts.get("resume_plan"), dict)
+                        and facts["resume_plan"].get("session_login_required")
+                    )
+                ),
             }
         ),
         "frozen_query_target": _frozen_query_target_from_task(task),
+        "session_login_required": bool(facts.get("session_login_required")),
     }
 
 
@@ -355,6 +363,11 @@ def format_resume_plan_hint(plan: Dict[str, Any]) -> str:
             + "。本轮用户原文就是验证码。留在当前 page 上填写用户名、密码和验证码并点击登录。"
             + "禁止 page.goto、page.reload 和 location 跳转，刷新后验证码会变。"
         )
+    if plan.get("session_login_required"):
+        lines.append(
+            "- session_login_required=True：先登录到业务页（离开 /login），"
+            "再继续用例/工具栏探测；未登录的 checkbox 超时不算进展。"
+        )
     writes = [
         row
         for row in (plan.get("write_ledger") or [])
@@ -448,6 +461,24 @@ def format_execution_diagnosis_hint(task) -> str:
             f"pending={list(ledger.get('pending_case_ids') or [])[:8]} "
             f"completed={list(ledger.get('completed_case_ids') or [])[:8]} "
             f"login_ready={ledger.get('login_ready')}"
+        )
+    if facts.get("session_login_required") or (
+        isinstance(facts.get("resume_plan"), dict)
+        and facts["resume_plan"].get("session_login_required")
+    ):
+        lines.append(
+            "- session_login_required=True：持久浏览器会话可能已 idle 掉线。"
+            "续跑第一步必须登录（helpers.loginAdminViaUC 或表单），"
+            "确认 URL 离开 /login / SSO 后再点列表/工具栏；"
+            "未登录时的 checkbox 超时不算业务进展。"
+        )
+    if isinstance(facts.get("resume_cleared_no_progress"), dict):
+        cleared = facts["resume_cleared_no_progress"]
+        lines.append(
+            "- 已清除无进展粘滞："
+            f"from_blocker={cleared.get('from_blocker') or '-'} "
+            f"from_stage={cleared.get('from_stage') or '-'}；"
+            "计数已归零，请先补登再推进检查点。"
         )
     halt = str(facts.get("halt_agent_loop_reason") or "").strip()
     if halt:
