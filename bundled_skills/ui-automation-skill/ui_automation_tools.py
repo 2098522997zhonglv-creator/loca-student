@@ -381,8 +381,13 @@ def resolve_elements(
     query: str = None,
     limit: int = 20,
 ):
-    """项目隔离解析元素：名称/描述/标签结构化检索（向量二期）。"""
-    params = {"project_id": project_id, "limit": limit or 20, "status": "active"}
+    """项目隔离解析元素：结构化 + 向量旁路（默认 include_vector=1）。"""
+    params = {
+        "project_id": project_id,
+        "limit": limit or 20,
+        "status": "active",
+        "include_vector": 1,
+    }
     if page_id:
         params["page"] = page_id
     if name:
@@ -390,7 +395,33 @@ def resolve_elements(
     if query:
         params["q"] = query
     result = _request("GET", "elements/resolve/", params=params)
-    return result.get("data", result)
+    if isinstance(result, dict) and (
+        result.get("data") is not None or result.get("catalog") is not None
+    ):
+        return result
+    return result.get("data", result) if isinstance(result, dict) else result
+
+
+def note_element_ok(element_id: int, page_url: str = None):
+    """验活成功：权威行保持/恢复 active，并返回会话吸收载荷。"""
+    data = {}
+    if page_url:
+        data["page_url"] = page_url
+    return _request("POST", f"elements/{element_id}/note-verified/", data=data)
+
+
+def note_element_fail(element_id: int):
+    """验活失败：权威标 stale + 删向量，并返回会话剔除载荷。"""
+    return _request("POST", f"elements/{element_id}/mark-stale/")
+
+
+def reindex_element_vectors(project_id: int, limit: int = 5000):
+    """按项目重建元素向量（运维/补齐）。"""
+    return _request(
+        "POST",
+        "elements/reindex-vectors/",
+        data={"project_id": project_id, "limit": limit or 5000},
+    )
 
 
 # ==================== 页面步骤管理 ====================
@@ -1294,6 +1325,11 @@ def main():
             args.name,
             args.query,
             args.limit or 20,
+        ),
+        "note_element_ok": lambda: note_element_ok(args.element_id, args.url),
+        "note_element_fail": lambda: note_element_fail(args.element_id),
+        "reindex_element_vectors": lambda: reindex_element_vectors(
+            args.project_id, args.limit or 5000
         ),
         # 页面步骤
         "get_page_steps": lambda: get_page_steps(args.project_id, args.page_id, args.module_id),

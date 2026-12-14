@@ -414,7 +414,21 @@ class UiElementViewSet(viewsets.ModelViewSet):
                 {'error': f'元素已被 {usage_count} 个页面步骤引用，无法删除。请先移除相关步骤中的元素引用'},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        return super().destroy(request, *args, **kwargs)
+        project_id = None
+        element_id = int(instance.id)
+        try:
+            project_id = int(instance.page.project_id)
+        except Exception:
+            project_id = None
+        response = super().destroy(request, *args, **kwargs)
+        if project_id:
+            try:
+                from ui_automation.element_vectors import delete_element_vector
+
+                delete_element_vector(project_id, element_id)
+            except Exception:
+                pass
+        return response
 
     @action(detail=False, methods=['post'], url_path='batch-upsert')
     def batch_upsert(self, request):
@@ -449,8 +463,8 @@ class UiElementViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['get'], url_path='resolve')
     def resolve(self, request):
-        """项目隔离结构化解析：?project_id=&page=&name=&q=&status=active"""
-        from ui_automation.element_registry import resolve_ui_elements
+        """项目隔离解析：结构化 + 可选向量旁路。?project_id=&page=&name=&q=&include_vector=1"""
+        from ui_automation.element_registry import resolve_ui_elements_with_vector
 
         project_id = request.query_params.get('project_id') or request.query_params.get(
             'project'
@@ -458,7 +472,13 @@ class UiElementViewSet(viewsets.ModelViewSet):
         if not project_id:
             return Response({'error': 'project_id 必填'}, status=status.HTTP_400_BAD_REQUEST)
         page_id = request.query_params.get('page') or request.query_params.get('page_id')
-        rows = resolve_ui_elements(
+        include_raw = str(
+            request.query_params.get('include_vector')
+            or request.query_params.get('vector')
+            or '1'
+        ).strip().lower()
+        include_vector = include_raw not in {'0', 'false', 'no', 'off'}
+        packed = resolve_ui_elements_with_vector(
             project_id=int(project_id),
             page_id=int(page_id) if page_id else None,
             name=str(request.query_params.get('name') or ''),
@@ -469,8 +489,82 @@ class UiElementViewSet(viewsets.ModelViewSet):
             ),
             status=str(request.query_params.get('status') or 'active'),
             limit=int(request.query_params.get('limit') or 20),
+            include_vector=include_vector,
         )
-        return Response({'status': 'success', 'data': rows, 'count': len(rows)})
+        return Response(
+            {
+                'status': 'success',
+                'data': packed.get('data') or [],
+                'catalog': packed.get('catalog') or [],
+                'vector': packed.get('vector') or [],
+                'count': packed.get('count') or 0,
+            }
+        )
+
+    @action(detail=True, methods=['post'], url_path='mark-stale')
+    def mark_stale(self, request, pk=None):
+        """验活失败：权威行标 stale，并删向量点。"""
+        from ui_automation.element_registry import mark_element_stale
+
+        row = mark_element_stale(int(pk))
+        if not row:
+            return Response({'error': '元素不存在'}, status=status.HTTP_404_NOT_FOUND)
+        return Response(
+            {
+                'status': 'success',
+                'data': row,
+                'element_verify_outcome': {
+                    'ok': False,
+                    'element_id': row.get('id'),
+                    'element': row,
+                    'page_id': row.get('page_id'),
+                },
+            }
+        )
+
+    @action(detail=True, methods=['post'], url_path='note-verified')
+    def note_verified(self, request, pk=None):
+        """验活成功：返回会话吸收载荷（由 orchestrator 写入 effective_ui_elements）。"""
+        from ui_automation.element_registry import serialize_element
+
+        el = self.get_object()
+        if str(getattr(el, 'status', 'active') or 'active') == 'stale':
+            el.status = 'active'
+            el.save(update_fields=['status', 'updated_at'])
+            try:
+                from ui_automation.element_vectors import upsert_element_vector
+
+                upsert_element_vector(el)
+            except Exception:
+                pass
+        row = serialize_element(el)
+        return Response(
+            {
+                'status': 'success',
+                'data': row,
+                'element_verify_outcome': {
+                    'ok': True,
+                    'element_id': row.get('id'),
+                    'element': row,
+                    'page_id': row.get('page_id'),
+                    'page_url': str(request.data.get('page_url') or ''),
+                },
+            }
+        )
+
+    @action(detail=False, methods=['post'], url_path='reindex-vectors')
+    def reindex_vectors(self, request):
+        """按项目重建元素向量。body: {project_id, limit?}"""
+        from ui_automation.element_vectors import reindex_project_elements
+
+        project_id = request.data.get('project_id') or request.data.get('project')
+        if not project_id:
+            return Response({'error': 'project_id 必填'}, status=status.HTTP_400_BAD_REQUEST)
+        stats = reindex_project_elements(
+            int(project_id),
+            limit=int(request.data.get('limit') or 5000),
+        )
+        return Response({'status': 'success', **stats})
 
 
 class UiPageStepsViewSet(viewsets.ModelViewSet):
