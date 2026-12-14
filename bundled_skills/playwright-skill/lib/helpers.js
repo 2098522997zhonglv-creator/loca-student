@@ -197,17 +197,24 @@ async function extractTexts(page, selector) {
  * @param {Object} options - 截图配置
  */
 async function takeScreenshot(page, name, options = {}) {
+  const pathMod = require('path');
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
   const filename = `${name}-${timestamp}.png`;
-  
+  const dir =
+    process.env.SCREENSHOT_DIR ||
+    process.env.ARTIFACT_DIR ||
+    process.env.SKILL_OUTPUT_DIR ||
+    '.';
+  const fullPath = pathMod.join(dir, filename);
+
   await page.screenshot({
-    path: filename,
+    path: fullPath,
     fullPage: options.fullPage !== false,
     ...options
   });
-  
-  console.log(`Screenshot saved: ${filename}`);
-  return filename;
+
+  console.log(`Screenshot saved: ${fullPath}`);
+  return fullPath;
 }
 
 /**

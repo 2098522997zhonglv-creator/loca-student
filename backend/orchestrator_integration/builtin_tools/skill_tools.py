@@ -1227,6 +1227,8 @@ def _collect_skill_artifacts(
     skill_dir: str,
     artifacts_dir: str,
     artifacts_before: dict[str, str],
+    screenshots_dir: str = "",
+    screenshots_before: Optional[dict[str, str]] = None,
 ) -> list[dict[str, object]]:
     collected: list[dict[str, object]] = []
     seen_urls: set[str] = set()
@@ -1243,10 +1245,17 @@ def _collect_skill_artifacts(
         seen_urls.add(media_url)
         collected.append(payload)
 
-    artifacts_after = _snapshot_artifact_files(artifacts_dir)
-    for rel_path, full_path in artifacts_after.items():
-        if rel_path not in artifacts_before:
-            add_file(full_path)
+    # 截图目录与产物目录分离：两边新文件都要收进前端附件，否则只剩 tool-*.txt
+    for root_dir, before in (
+        (artifacts_dir, artifacts_before or {}),
+        (screenshots_dir, screenshots_before or {}),
+    ):
+        if not root_dir:
+            continue
+        after = _snapshot_artifact_files(root_dir)
+        for rel_path, full_path in after.items():
+            if rel_path not in before:
+                add_file(full_path)
 
     for candidate in _extract_artifact_candidates(output_text):
         lowered = candidate.lower()
@@ -1258,6 +1267,7 @@ def _collect_skill_artifacts(
             add_file(candidate)
             continue
         add_file(_find_named_file(artifacts_dir, candidate))
+        add_file(_find_named_file(screenshots_dir, candidate))
         add_file(_find_named_file(skill_dir, candidate))
 
     return collected
@@ -1310,6 +1320,8 @@ def _finalize_skill_result(
     skill_dir: str,
     artifacts_dir: str,
     artifacts_before: dict[str, str],
+    screenshots_dir: str = "",
+    screenshots_before: Optional[dict[str, str]] = None,
     exit_code: Optional[int] = None,
     skill_name: str = "",
     command: str = "",
@@ -1347,6 +1359,8 @@ def _finalize_skill_result(
         skill_dir=skill_dir,
         artifacts_dir=artifacts_dir,
         artifacts_before=artifacts_before,
+        screenshots_dir=screenshots_dir,
+        screenshots_before=screenshots_before,
     )
     _span("collect_artifacts")
     _cap = 4000
@@ -2100,7 +2114,7 @@ def _finalize_skill_result(
                         build_browser_execution_audit,
                     )
 
-                    shot_dir = ""
+                    shot_dir = screenshots_dir or ""
                     shot_m = re.search(
                         r"\[SCREENSHOT_DIR\]\s*(\S+)", result_output or ""
                     )
@@ -2110,6 +2124,7 @@ def _finalize_skill_result(
                         command or "",
                         result_output or "",
                         screenshot_dir=shot_dir,
+                        extra_dirs=[artifacts_dir] if artifacts_dir else None,
                         tool_call_success=(
                             str(getattr(tr, "status", "") or "") == "succeeded"
                         ),
@@ -3708,6 +3723,7 @@ def get_skill_tools(
             except Exception:
                 pass
             artifacts_before = _snapshot_artifact_files(artifacts_dir)
+            screenshots_before = _snapshot_artifact_files(screenshots_dir)
 
             # 先把内联 --steps JSON 落到文件，再做 Windows cmd 引号转换，
             # 否则长中文步骤在 cmd.exe 下常被拆成空串（Expecting value char 0）。
@@ -3744,6 +3760,8 @@ def get_skill_tools(
                     skill_dir=skill_dir,
                     artifacts_dir=artifacts_dir,
                     artifacts_before=artifacts_before,
+                    screenshots_dir=screenshots_dir,
+                    screenshots_before=screenshots_before,
                     exit_code=1,
                     skill_name=skill_name or "",
                     command=command or "",
@@ -3790,6 +3808,8 @@ def get_skill_tools(
                                     skill_dir=skill_dir,
                                     artifacts_dir=artifacts_dir,
                                     artifacts_before=artifacts_before,
+                                    screenshots_dir=screenshots_dir,
+                                    screenshots_before=screenshots_before,
                                     exit_code=1,
                                     skill_name=skill_name or "",
                                     command=command or "",
@@ -3871,6 +3891,8 @@ def get_skill_tools(
                             skill_dir=skill_dir,
                             artifacts_dir=artifacts_dir,
                             artifacts_before=artifacts_before,
+                            screenshots_dir=screenshots_dir,
+                            screenshots_before=screenshots_before,
                             exit_code=None,
                             skill_name=skill_name or "",
                             command=command or "",
@@ -4022,6 +4044,8 @@ def get_skill_tools(
                 skill_dir=skill_dir,
                 artifacts_dir=artifacts_dir,
                 artifacts_before=artifacts_before,
+                screenshots_dir=screenshots_dir,
+                screenshots_before=screenshots_before,
                 exit_code=result.returncode,
                 skill_name=skill_name or "",
                 command=command or "",
