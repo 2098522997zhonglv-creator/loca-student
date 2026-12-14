@@ -267,6 +267,8 @@ class TaskStore:
                 "no_progress_wall_clock",
                 "missing_evidence",
                 "evidence_gate_failed",
+                "degraded_draft",
+                "draft_human_handoff",
             }
             _tools_since = int(facts.get("tools_since_business_progress") or 0)
             _stage_since = int(facts.get("tools_since_stage_progress") or 0)

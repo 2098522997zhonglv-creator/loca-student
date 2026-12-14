@@ -4948,20 +4948,30 @@ class AgentLoopStreamAPIView(View):
                                                     or _hcode
                                                     or ""
                                                 )
-                                                # missing_evidence：有预览工作页或应自动续跑采集时，
-                                                # 不得在此掐断 astream（否则会变成 awaiting_approval 空等）
+                                                # missing_evidence / degraded_draft：有预览工作页时
+                                                # 不得掐断 astream（否则「继续」一步就 awaiting_approval）
                                                 _halt_flag = bool(
                                                     _hf.get("halt_agent_loop")
                                                 )
-                                                if _halt_flag and _halt_reason in {
-                                                    "missing_evidence",
-                                                    "evidence_gate_failed",
-                                                }:
+                                                if _halt_flag and (
+                                                    _halt_reason
+                                                    in {
+                                                        "missing_evidence",
+                                                        "evidence_gate_failed",
+                                                        "degraded_draft",
+                                                        "draft_human_handoff",
+                                                    }
+                                                    or _hcode
+                                                    in {
+                                                        "degraded_draft",
+                                                        "draft_human_handoff",
+                                                    }
+                                                ):
                                                     _pe = _hf.get("preview_entry")
                                                     _forced = _hf.get(
                                                         "forced_next_action"
                                                     )
-                                                    if (
+                                                    _has_preview = (
                                                         isinstance(_pe, dict)
                                                         and _pe.get("url")
                                                     ) or (
@@ -4969,8 +4979,12 @@ class AgentLoopStreamAPIView(View):
                                                         and str(
                                                             _forced.get("action") or ""
                                                         )
-                                                        == "assert_on_preview"
-                                                    ):
+                                                        in {
+                                                            "assert_on_preview",
+                                                            "click_row_preview",
+                                                        }
+                                                    )
+                                                    if _has_preview:
                                                         _halt_flag = False
                                                 if (
                                                     _halt_flag
