@@ -74,6 +74,58 @@ class CaseDetailCommandClassifyTests(SimpleTestCase):
         disc = facts.get("discovery_evidence") or {}
         self.assertFalse(disc.get("detail_read_failures"))
 
+    def test_sticky_detail_flag_cleared_on_execute(self):
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+        )
+
+        facts = {
+            "detail_read_failed": {
+                "blocker_code": "detail_read_failed",
+                "case_id": 615,
+            },
+            "discovery_evidence": {
+                "list_query_ok": True,
+                "list_case_ids": [615],
+                "detail_read_failures": [
+                    {
+                        "case_id": 615,
+                        "command": "execute_testcase --testcase_id 615",
+                    }
+                ],
+            },
+        }
+        facts = absorb_discovery_into_facts(
+            facts,
+            '{"status":"error","message":"执行功能需要 websocket-client"}',
+            command=(
+                "python ui_automation_tools.py --action execute_testcase "
+                "--testcase_id 615 --wait_result"
+            ),
+            stage_id="query_cases",
+            tool_succeeded=False,
+            operation_id="exec-ws",
+        )
+        self.assertFalse(facts.get("detail_read_failed"))
+        self.assertEqual(
+            (facts.get("discovery_evidence") or {}).get("detail_read_failures"),
+            [],
+        )
+
+    def test_platform_executor_nudge(self):
+        from orchestrator_integration.execute_flow_guard import (
+            append_platform_executor_nudge,
+            looks_like_platform_executor_unavailable,
+        )
+
+        self.assertTrue(
+            looks_like_platform_executor_unavailable(
+                "执行功能需要 websocket-client 模块"
+            )
+        )
+        out = append_platform_executor_nudge("fail")
+        self.assertIn("改 playwright", out)
+
 
 class BrowserAssertionMarksLoginReadyTests(SimpleTestCase):
     def test_assertions_json_marks_login_ready(self):

@@ -134,13 +134,42 @@ FORCE_RUN_NUDGE = (
     "\n\n【编排强制推进】已查到可执行用例线索，但尚未真正执行。"
     "立刻二选一，禁止再堆 get_testcase_detail / list_files / get_env / "
     "get_execution_records / get_actuators：\n"
-    "1) UI 自动化有用例：python ui_automation_tools.py --action execute_testcase "
+    "1) 优先 playwright-skill 按用例步骤对目标环境 goto/登录/断言并截图"
+    "（平台 execute_testcase 缺 websocket-client 等依赖时不要反复重试）。\n"
+    "2) 仅当确认本机执行器可用时："
+    "python ui_automation_tools.py --action execute_testcase "
     "--testcase_id <UiTestCase的id> --wait_result\n"
-    "2) UI 用例为空：playwright-skill 按功能用例步骤对目标环境 goto 实测并截图；"
-    "缺入口 URL 时用 knowledge_search 只查环境地址/账号，取到后立刻打开页面。\n"
     "loca-stude 的功能 case_id 不是 UiTestCase，禁止拿去 execute_testcase。\n"
     "在完成上述其一之前：禁止 report_task_blocked / assert_task_postcondition。"
 )
+
+PLATFORM_EXECUTOR_UNAVAILABLE_NUDGE = (
+    "\n\n【执行器不可用→改 playwright】平台 execute_testcase 依赖缺失"
+    "（如 websocket-client）。不要再重试 execute_testcase，也不要把这当成"
+    "detail_read_failed。同一轮立刻用 playwright-skill + 已授权账号打开"
+    "测试分支后台，按列表用例逐步实测并截图交付。"
+)
+
+
+def looks_like_platform_executor_unavailable(text: str = "") -> bool:
+    blob = text or ""
+    return bool(
+        re.search(
+            r"(?i)websocket-client|pip install websocket|"
+            r"执行功能需要\s*websocket|actuator.*not\s*ready|"
+            r"执行器.*(不可用|未就绪|缺失)",
+            blob,
+        )
+    )
+
+
+def append_platform_executor_nudge(text: str = "", *, enabled: bool = True) -> str:
+    base = text or ""
+    if not enabled:
+        return base
+    if "执行器不可用→改 playwright" in base:
+        return base
+    return base + PLATFORM_EXECUTOR_UNAVAILABLE_NUDGE
 
 # 只读核验：列表命中 ≠ 详情已核；禁止把「列表已观察」当跳过详情的理由
 READONLY_DETAIL_NUDGE = (
@@ -156,9 +185,9 @@ def classify_readonly_operation(command: str = "", skill_name: str = "") -> str:
     cmd = f"{skill_name or ''}\n{command or ''}".lower()
     if "knowledge_search" in cmd:
         return "knowledge_search"
-    if re.search(r"get_testcase_detail|get_case_detail|(?:--action\s+)?get_testcase(?:\s|$)", cmd) and not re.search(
-        r"get_testcases|list_testcases", cmd
-    ):
+    if _EXECUTE_CASE_ACTION_RE.search(cmd):
+        return "other"
+    if is_case_detail_read_command(command or ""):
         return "detail_case"
     if re.search(r"get_testcases|list_testcases", cmd):
         return "list_cases"
@@ -2622,6 +2651,19 @@ def absorb_discovery_into_facts(
             ),
         )
         changed = True
+
+    # 执行类命令：清掉粘滞的详情失败标记，避免 execute_testcase 失败被当成详情读停机
+    if _EXECUTE_CASE_ACTION_RE.search(command or ""):
+        if out.pop("detail_read_failed", None) is not None:
+            changed = True
+        fails = list(disc.get("detail_read_failures") or [])
+        if fails:
+            disc["detail_read_failures"] = [
+                f
+                for f in fails
+                if "execute_testcase" not in str((f or {}).get("command") or "")
+            ]
+            changed = True
 
     # 详情读取计数（跨续跑硬限）；失败不得记入成功详情
     is_detail_cmd = is_case_detail_read_command(command or "")

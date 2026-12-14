@@ -1856,28 +1856,44 @@ def _finalize_skill_result(
                                     },
                                 }
                             elif isinstance(facts.get("detail_read_failed"), dict):
-                                _drf = facts["detail_read_failed"]
-                                _block_payload = {
-                                    "block": True,
-                                    "blocker_code": "detail_read_failed",
-                                    "wait_kind": "detail_read_failed",
-                                    "message": (
-                                        _drf.get("summary")
-                                        or "详情读取业务失败，检查点未完成"
-                                    ),
-                                    "reasons": [
-                                        "列表已读但详情失败：不得标 query_cases 完成",
-                                        f"case_id={_drf.get('case_id')}",
-                                    ],
-                                    "acceptance": {
-                                        "ok": False,
-                                        "root_cause": "detail_read_failed",
-                                    },
-                                    "recovery": (
-                                        "发送「继续」保留原任务，重试首条用例详情；"
-                                        "或 report_task_blocked 写入明确阻塞终态。"
-                                    ),
-                                }
+                                from orchestrator_integration.execute_flow_guard import (
+                                    is_case_detail_read_command as _is_drf_cmd,
+                                )
+
+                                # 仅真实「读详情」失败可停机；execute_testcase /
+                                # 粘滞标记不得再阻断浏览器实测路径
+                                if not _is_drf_cmd(command or ""):
+                                    facts.pop("detail_read_failed", None)
+                                    try:
+                                        task.facts = facts
+                                        task.save(
+                                            update_fields=["facts", "updated_at"]
+                                        )
+                                    except Exception:
+                                        pass
+                                else:
+                                    _drf = facts["detail_read_failed"]
+                                    _block_payload = {
+                                        "block": True,
+                                        "blocker_code": "detail_read_failed",
+                                        "wait_kind": "detail_read_failed",
+                                        "message": (
+                                            _drf.get("summary")
+                                            or "详情读取业务失败，检查点未完成"
+                                        ),
+                                        "reasons": [
+                                            "列表已读但详情失败：不得标 query_cases 完成",
+                                            f"case_id={_drf.get('case_id')}",
+                                        ],
+                                        "acceptance": {
+                                            "ok": False,
+                                            "root_cause": "detail_read_failed",
+                                        },
+                                        "recovery": (
+                                            "发送「继续」保留原任务，重试首条用例详情；"
+                                            "或 report_task_blocked 写入明确阻塞终态。"
+                                        ),
+                                    }
                             if _block_payload:
                                 try:
                                     from orchestrator_integration.execution_loop_control import (
@@ -2948,6 +2964,8 @@ def get_skill_tools(
             from orchestrator_integration.execute_flow_guard import (
                 analyze_execute_progress,
                 append_force_run_nudge,
+                append_platform_executor_nudge,
+                looks_like_platform_executor_unavailable,
                 should_nudge_force_run,
             )
             from orchestrator_integration.telemetry_context import get_telemetry_context
@@ -2963,6 +2981,28 @@ def get_skill_tools(
                     extras.append(str(item.get("command")))
                 elif isinstance(item, str):
                     extras.append(item)
+            # 平台执行器缺依赖：优先改 playwright，勿当详情失败停机
+            cmd_blob = "\n".join(extras + [text or ""])
+            if looks_like_platform_executor_unavailable(cmd_blob) and re.search(
+                r"(?i)execute_testcase|run_testcase", cmd_blob
+            ):
+                try:
+                    from orchestrator_integration.models import AgentTask as _ATPlat
+
+                    if getattr(ctx, "runtime_task_id", None):
+                        _tp = _ATPlat.objects.filter(pk=ctx.runtime_task_id).first()
+                        if _tp is not None:
+                            _fx = dict(_tp.facts or {})
+                            _fx.pop("detail_read_failed", None)
+                            _fx["platform_executor_unavailable"] = {
+                                "reason": "websocket_or_actuator_missing",
+                                "prefer": "playwright-skill",
+                            }
+                            _tp.facts = _fx
+                            type(_tp).objects.filter(pk=_tp.pk).update(facts=_fx)
+                except Exception:
+                    pass
+                return append_platform_executor_nudge(text, enabled=True)
             prior = []
             if ctx.commission is not None:
                 prior = list(getattr(ctx.commission, "last_tool_results", None) or [])
