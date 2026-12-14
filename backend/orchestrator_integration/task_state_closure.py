@@ -394,6 +394,24 @@ def public_progress_view(task) -> Dict[str, Any]:
         evidence_summary = summarize_discovery_evidence(facts)
     except Exception:
         evidence_summary = {"text": "", "has_discovery": False}
+    # 与进度卡明细同一口径：证据摘要已显示全通过时，勿再挂「证据门禁未通过」标题
+    if wait_label == "证据门禁未通过":
+        evidence_text = str(evidence_summary.get("text") or "")
+        biz_failed = str(facts.get("business_check_status") or "") == "failed"
+        evidence_all_ok = (
+            "检查点证据 通过" in evidence_text
+            and "（未全通过）" not in evidence_text
+            and "缺证据" not in evidence_text
+        )
+        if evidence_all_ok and not biz_failed and not chk.get("incomplete"):
+            wait_kind = ""
+            wait_label = ""
+            if st in {"running", "awaiting_approval"}:
+                label = "执行中"
+            elif st == "blocked":
+                label = "未完全完成"
+            elif success_visible:
+                label = "已完成"
     tool_call_summary: Dict[str, Any] = {}
     loop_guard: Dict[str, Any] = {}
     try:
