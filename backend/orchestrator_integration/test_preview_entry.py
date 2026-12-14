@@ -142,7 +142,7 @@ class PreviewEntryTests(SimpleTestCase):
         )
         self.assertEqual(facts["preview_entry"]["product_id"], "264370")
         self.assertNotIn("navigation_guess_blocked", facts)
-        self.assertNotIn("forced_next_action", facts)
+        self.assertEqual(facts["forced_next_action"]["action"], "assert_on_preview")
         same = navigation_refusal(
             facts,
             "await page.goto('https://admin.example/public/admin/index.html#/goods-preview?id=264370&pageType=std_goods')",
@@ -153,7 +153,37 @@ class PreviewEntryTests(SimpleTestCase):
             "await page.goto('https://store.example/product/264370')",
         )
         self.assertIn("264370", other)
-        self.assertIn("url_guess_forbidden=yes", other)
+        self.assertIn("goods-preview", other)
+        console = navigation_refusal(
+            facts,
+            "const site = context.pages().find(p => p.url().includes('callie-us-test')); await site.bringToFront();",
+        )
+        self.assertIn("goods-preview", console)
+        self.assertIn("assert", console.lower())
+
+    def test_page_count_preview_clears_missing_evidence_halt(self):
+        from orchestrator_integration.preview_entry import absorb_navigation_facts
+
+        facts = absorb_navigation_facts(
+            {
+                "unique_blocker": {"blocker_code": "missing_evidence"},
+                "halt_agent_loop": True,
+                "halt_agent_loop_reason": "missing_evidence",
+                "captcha_wait": {"page_url": "https://callie-us.example/login"},
+            },
+            "await page.click('预览')",
+            "PAGE_COUNT: 3\n"
+            "https://ps.example/public/admin/index.html#/goods-list\n"
+            "https://ps.example/public/custom/aggre/index.html#/goods-preview?id=264370&pageType=std_goods\n"
+            "https://callie-us-test.example/wangXIang2020.php/panelboard?ref=addtabs\n"
+            'PRE: {"hasForm":false}',
+            stage="run_or_browser",
+        )
+        self.assertEqual(facts["preview_entry"]["product_id"], "264370")
+        self.assertEqual(facts["forced_next_action"]["action"], "assert_on_preview")
+        self.assertFalse(facts.get("halt_agent_loop"))
+        self.assertNotIn("unique_blocker", facts)
+        self.assertNotIn("captcha_wait", facts)
 
     def test_preview_assertions_do_not_follow_a_missing_image_url(self):
         from orchestrator_integration.failure_logging import (

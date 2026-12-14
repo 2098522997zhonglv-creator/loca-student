@@ -4943,8 +4943,37 @@ class AgentLoopStreamAPIView(View):
                                                     ).get("blocker_code")
                                                     or ""
                                                 )
-                                                if (
+                                                _halt_reason = str(
+                                                    _hf.get("halt_agent_loop_reason")
+                                                    or _hcode
+                                                    or ""
+                                                )
+                                                # missing_evidence：有预览工作页或应自动续跑采集时，
+                                                # 不得在此掐断 astream（否则会变成 awaiting_approval 空等）
+                                                _halt_flag = bool(
                                                     _hf.get("halt_agent_loop")
+                                                )
+                                                if _halt_flag and _halt_reason in {
+                                                    "missing_evidence",
+                                                    "evidence_gate_failed",
+                                                }:
+                                                    _pe = _hf.get("preview_entry")
+                                                    _forced = _hf.get(
+                                                        "forced_next_action"
+                                                    )
+                                                    if (
+                                                        isinstance(_pe, dict)
+                                                        and _pe.get("url")
+                                                    ) or (
+                                                        isinstance(_forced, dict)
+                                                        and str(
+                                                            _forced.get("action") or ""
+                                                        )
+                                                        == "assert_on_preview"
+                                                    ):
+                                                        _halt_flag = False
+                                                if (
+                                                    _halt_flag
                                                     or _hcode
                                                     in {
                                                         "waiting_skill_authorization",
