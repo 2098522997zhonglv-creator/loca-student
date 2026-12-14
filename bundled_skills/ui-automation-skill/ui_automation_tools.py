@@ -351,13 +351,46 @@ def delete_element(element_id: int):
 
 
 def batch_create_elements(page_id: int, elements: list):
-    """批量创建元素"""
+    """批量创建/更新元素（同页主定位去重 upsert）。"""
+    result = _request(
+        "POST",
+        "elements/batch-upsert/",
+        data={
+            "page_id": page_id,
+            "elements": elements,
+            "source": "agent",
+        },
+    )
+    if result.get("status") == "success" or result.get("data") is not None:
+        return result
+    # 兼容旧后端：逐条 POST（服务端 create 亦会 upsert）
     results = []
     for elem in elements:
-        elem["page"] = page_id
-        result = _request("POST", "elements/", data=elem)
-        results.append(result.get("data", result))
-    return {"status": "success", "message": f"批量创建 {len(results)} 个元素", "data": results}
+        payload = dict(elem)
+        payload["page"] = page_id
+        payload.setdefault("source", "agent")
+        one = _request("POST", "elements/", data=payload)
+        results.append(one.get("data", one))
+    return {"status": "success", "message": f"批量写入 {len(results)} 个元素", "data": results}
+
+
+def resolve_elements(
+    project_id: int,
+    page_id: int = None,
+    name: str = None,
+    query: str = None,
+    limit: int = 20,
+):
+    """项目隔离解析元素：名称/描述/标签结构化检索（向量二期）。"""
+    params = {"project_id": project_id, "limit": limit or 20, "status": "active"}
+    if page_id:
+        params["page"] = page_id
+    if name:
+        params["name"] = name
+    if query:
+        params["q"] = query
+    result = _request("GET", "elements/resolve/", params=params)
+    return result.get("data", result)
 
 
 # ==================== 页面步骤管理 ====================
@@ -1167,6 +1200,7 @@ def main():
     
     # 页面/元素参数
     parser.add_argument("--name", help="名称")
+    parser.add_argument("--query", "--q", dest="query", help="元素解析关键词")
     parser.add_argument("--url", help="页面 URL")
     parser.add_argument("--description", help="描述")
     
@@ -1254,6 +1288,13 @@ def main():
         ),
         "delete_element": lambda: delete_element(args.element_id),
         "batch_create_elements": lambda: batch_create_elements(args.page_id, json.loads(args.elements)),
+        "resolve_elements": lambda: resolve_elements(
+            args.project_id,
+            args.page_id,
+            args.name,
+            args.query,
+            args.limit or 20,
+        ),
         # 页面步骤
         "get_page_steps": lambda: get_page_steps(args.project_id, args.page_id, args.module_id),
         "get_page_step": lambda: get_page_step(args.step_id),

@@ -164,10 +164,13 @@ python ui_automation_tools.py --action update_element --element_id <id> --locato
 | Action | 描述 | 必填参数 | 可选参数 |
 |--------|------|----------|----------|
 | `get_elements` | 获取页面元素列表 | `--page_id` | - |
-| `create_element` | 创建元素 | `--page_id`, `--name`, `--locator_type`, `--locator_value` | `--locator_type_2`, `--locator_value_2`, `--wait_time`, `--description` |
+| `create_element` | 创建/更新元素（同页主定位去重） | `--page_id`, `--name`, `--locator_type`, `--locator_value` | `--locator_type_2`, `--locator_value_2`, `--wait_time`, `--description` |
 | `update_element` | 更新元素 | `--element_id` | `--name`, `--locator_type`, `--locator_value`, 等 |
 | `delete_element` | 删除元素 | `--element_id` | - |
-| `batch_create_elements` | 批量创建元素 | `--page_id`, `--elements` (JSON) | - |
+| `batch_create_elements` | 批量 upsert 元素（同页主定位去重） | `--page_id`, `--elements` (JSON) | - |
+| `resolve_elements` | 项目内结构化解析元素 | `--project_id` | `--page_id`, `--name`, `--query`, `--limit` |
+
+读取建议：先会话已生效表 → `resolve_elements` / `get_elements` → 现场 snapshot。向量召回为二期。
 
 **定位类型（locator_type）可选值：**
 - `css` - CSS 选择器
