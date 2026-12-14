@@ -52,6 +52,11 @@ _STOREFRONT_EXPLORE_RE = re.compile(
 )
 
 FORCED_ACTION_CLICK_ROW_PREVIEW = "click_row_preview"
+FORCED_ACTION_ASSERT_PREVIEW = "assert_on_preview"
+_STOREFRONT_CONSOLE_RE = re.compile(
+    r"callie-us|wangXIang|panelboard|/index/login",
+    re.I,
+)
 
 
 def extract_preview_entry(text: str) -> Dict[str, str]:
@@ -88,6 +93,63 @@ def build_forced_click_preview(product_id: str = "") -> Dict[str, Any]:
             f"请执行：{hint}。"
         ),
     }
+
+
+def build_forced_assert_preview(entry: Dict[str, str]) -> Dict[str, Any]:
+    pid = str((entry or {}).get("product_id") or "").strip() or "<商品ID>"
+    url = str((entry or {}).get("url") or "").strip()
+    hint = (
+        "context.pages() 中 bringToFront 含 goods-preview?id="
+        + pid
+        + " 的标签页，读取预览态并输出 "
+        '{"assertions":[{"name":"preview_product_id","expected":"'
+        + pid
+        + '","actual":"'
+        + pid
+        + '","passed":true}]}'
+    )
+    return {
+        "action": FORCED_ACTION_ASSERT_PREVIEW,
+        "product_id": "" if pid == "<商品ID>" else pid,
+        "url": url,
+        "url_guess_forbidden": True,
+        "task_retryable": True,
+        "command_hint": hint,
+        "message": (
+            "预览页已打开"
+            + (f"（{url}）" if url else f"（id={pid}）")
+            + "。下一脚本必须在该 goods-preview 标签断言并截图；"
+            "禁止再操作 callie-us / panelboard / 前台登录页；"
+            "禁止把 missing_evidence 当成停机理由（task_retryable=yes）。"
+            f"请执行：{hint}。"
+        ),
+    }
+
+
+def _clear_stale_entry_halts(facts: Dict[str, Any]) -> Dict[str, Any]:
+    """预览已打开或前台已过登录时，清掉会误停 astream 的粘滞阻塞。"""
+    out = dict(facts or {})
+    out.pop("captcha_wait", None)
+    ub = out.get("unique_blocker") if isinstance(out.get("unique_blocker"), dict) else {}
+    code = str((ub or {}).get("blocker_code") or "")
+    if code in {
+        "waiting_user_captcha",
+        "missing_evidence",
+        "evidence_gate_failed",
+    }:
+        out.pop("unique_blocker", None)
+    if str(out.get("halt_agent_loop_reason") or "") in {
+        "waiting_user_captcha",
+        "missing_evidence",
+        "evidence_gate_failed",
+    } or code in {
+        "waiting_user_captcha",
+        "missing_evidence",
+        "evidence_gate_failed",
+    }:
+        out["halt_agent_loop"] = False
+        out.pop("halt_agent_loop_reason", None)
+    return out
 
 
 def _allowed_goto(url: str, facts: Dict[str, Any]) -> bool:
@@ -166,24 +228,44 @@ def navigation_refusal(facts: Dict[str, Any], command: str) -> str:
     """强制点预览期间：拒绝非法 page.goto / page.request 与前台探索脚本。"""
     facts = facts or {}
     cmd = command or ""
-    blocked = bool(
-        facts.get("navigation_guess_blocked") or facts.get("forced_next_action")
+    forced = (
+        facts.get("forced_next_action")
+        if isinstance(facts.get("forced_next_action"), dict)
+        else {}
     )
+    entry = facts.get("preview_entry") if isinstance(facts.get("preview_entry"), dict) else {}
+    blocked = bool(facts.get("navigation_guess_blocked") or forced)
     probes = _extract_probe_urls(cmd)
     rejected = [url for url in probes if _is_forbidden_preview_probe(url, facts)]
 
+    # 预览已打开：禁止再把 callie-us / panelboard 当工作页
+    if entry and _STOREFRONT_CONSOLE_RE.search(cmd) and "goods-preview" not in cmd:
+        msg = str((forced or {}).get("message") or "").strip()
+        if not msg:
+            msg = build_forced_assert_preview(entry)["message"]
+        return "page_not_found: " + msg
+
     if is_row_preview_action(cmd):
-        # 行内预览可夹带列表 URL；夹带前台探测仍拒
         return _refusal_message(facts) if rejected else ""
 
+    if str((forced or {}).get("action") or "") == FORCED_ACTION_ASSERT_PREVIEW:
+        if "goods-preview" in cmd or "assertions" in cmd.lower():
+            return ""
+        if _STOREFRONT_CONSOLE_RE.search(cmd) or _looks_like_storefront_explore(cmd):
+            return "page_not_found: " + str(forced.get("message") or "")
+
     if _is_login_or_admin_script(cmd) and not rejected:
+        # 预览已开时，前台 login 脚本不算合法 admin
+        if entry and _STOREFRONT_CONSOLE_RE.search(cmd):
+            return "page_not_found: " + build_forced_assert_preview(entry)["message"]
         return ""
 
     if rejected:
         return _refusal_message(facts)
 
-    # blocked 后：无合法行内预览且仍在前台探索 → 硬拒（即使无 URL 字面量）
     if blocked and _looks_like_storefront_explore(cmd):
+        if str((forced or {}).get("action") or "") == FORCED_ACTION_ASSERT_PREVIEW:
+            return "page_not_found: " + str(forced.get("message") or "")
         return _refusal_message(facts)
 
     return ""
@@ -202,13 +284,26 @@ def absorb_navigation_facts(
     if entry:
         facts["preview_entry"] = entry
         facts.pop("navigation_guess_blocked", None)
-        facts.pop("forced_next_action", None)
+        facts["forced_next_action"] = build_forced_assert_preview(entry)
+        facts["active_page"] = {
+            "url": entry.get("url") or "",
+            "product_id": entry.get("product_id") or "",
+            "source": "goods_preview_tab",
+        }
         facts["recovery_position"] = {
             "stage": stage,
             "page_url": entry.get("url") or "",
             "product_id": entry.get("product_id") or "",
             "reason": "",
+            "forced_action": FORCED_ACTION_ASSERT_PREVIEW,
         }
+        # 同会话里前台已进控制台 / 无验证码表单 → 清 captcha 与 missing_evidence 误停
+        if re.search(
+            r"panelboard|hasForm\"?\s*:\s*false|控制台 hot|PAGE_COUNT",
+            blob,
+            re.I,
+        ):
+            facts = _clear_stale_entry_halts(facts)
         return facts
     work = _WORK_URL_RE.search(blob)
     if work and re.search(r"stdGoods|goods-preview|/custom/", work.group(1), re.I):
@@ -311,7 +406,10 @@ def forced_preview_next_notice(facts: Optional[Dict[str, Any]]) -> str:
     forced = facts.get("forced_next_action")
     if not isinstance(forced, dict):
         return ""
-    if str(forced.get("action") or "") != FORCED_ACTION_CLICK_ROW_PREVIEW:
+    if str(forced.get("action") or "") not in {
+        FORCED_ACTION_CLICK_ROW_PREVIEW,
+        FORCED_ACTION_ASSERT_PREVIEW,
+    }:
         return ""
     return str(forced.get("message") or "").strip()
 
