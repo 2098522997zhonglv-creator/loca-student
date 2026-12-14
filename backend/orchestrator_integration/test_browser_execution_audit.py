@@ -100,6 +100,28 @@ class BrowserExecutionAuditTests(SimpleTestCase):
                 "case_604_step0_login.png",
             )
 
+    def test_audit_finds_shot_in_extra_artifact_dir(self):
+        from orchestrator_integration.failure_logging import (
+            build_browser_execution_audit,
+        )
+
+        with tempfile.TemporaryDirectory() as shot_dir:
+            with tempfile.TemporaryDirectory() as art_dir:
+                png = os.path.join(art_dir, "site_login_result.png")
+                with open(png, "wb") as handle:
+                    handle.write(b"png")
+                audit = build_browser_execution_audit(
+                    "await site.screenshot(); fs.writeFileSync('site_login_result.png', buf)",
+                    "saved site_login_result.png",
+                    screenshot_dir=shot_dir,
+                    extra_dirs=[art_dir],
+                    tool_call_success=True,
+                )
+                row = audit["screenshots"][0]
+                self.assertTrue(row["exists"])
+                self.assertEqual(os.path.basename(row["path"]), "site_login_result.png")
+                self.assertGreater(row["bytes"], 0)
+
     def test_remote_image_url_is_not_a_local_screenshot(self):
         from orchestrator_integration.failure_logging import (
             build_browser_execution_audit,

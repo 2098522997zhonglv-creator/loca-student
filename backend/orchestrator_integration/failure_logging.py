@@ -181,12 +181,18 @@ def build_browser_execution_audit(
     output: str = "",
     *,
     screenshot_dir: str = "",
+    extra_dirs: Optional[list[str]] = None,
     tool_call_success: bool = False,
 ) -> Dict[str, Any]:
     """脚本没抛错只说明 tool_call_success；业务验收看断言标记和截图是否落盘。"""
     shots: list[Dict[str, Any]] = []
     seen: set[str] = set()
     blob = f"{command or ''}\n{output or ''}"
+    search_dirs = [
+        d
+        for d in [screenshot_dir, *(extra_dirs or [])]
+        if isinstance(d, str) and d.strip()
+    ]
     for match in _SHOT_RE.finditer(blob):
         raw_path = _SHOT_PREFIX_RE.sub("", match.group(1)).strip()
         if raw_path in seen:
@@ -204,9 +210,9 @@ def build_browser_execution_audit(
                 break
             continue
         candidates = [raw_path]
-        if screenshot_dir:
-            base = os.path.basename(raw_path.replace("\\", "/"))
-            candidates.append(os.path.join(screenshot_dir, base))
+        base = os.path.basename(raw_path.replace("\\", "/"))
+        for folder in search_dirs:
+            candidates.append(os.path.join(folder, base))
         resolved = raw_path
         exists = False
         size = 0

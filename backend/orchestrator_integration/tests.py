@@ -348,6 +348,39 @@ class SkillScreenshotDirectoryTests(SimpleTestCase):
         self.assertEqual(artifacts[0]["name"], "order-payment-flow.drawio")
         self.assertEqual(artifacts[0]["url"], "/media/skills/1/11/order-payment-flow.drawio")
 
+    def test_collect_skill_artifacts_includes_new_screenshots_dir_files(self):
+        with tempfile.TemporaryDirectory() as temp_media_root:
+            with override_settings(MEDIA_ROOT=temp_media_root, MEDIA_URL="/media/"):
+                skill_dir = os.path.join(temp_media_root, "skills", "1", "11")
+                shots_dir = os.path.join(
+                    temp_media_root, "skill_runtime", "screenshots", "1", "s1"
+                )
+                arts_dir = os.path.join(
+                    temp_media_root, "skill_runtime", "artifacts", "1", "s1"
+                )
+                os.makedirs(skill_dir, exist_ok=True)
+                os.makedirs(shots_dir, exist_ok=True)
+                os.makedirs(arts_dir, exist_ok=True)
+                shot = os.path.join(shots_dir, "step1_login.png")
+                with open(shot, "wb") as handle:
+                    handle.write(b"png-bytes")
+                txt = os.path.join(arts_dir, "tool-op1.txt")
+                with open(txt, "w", encoding="utf-8") as handle:
+                    handle.write("long log")
+
+                artifacts = _collect_skill_artifacts(
+                    "截图已保存 step1_login.png",
+                    skill_dir=skill_dir,
+                    artifacts_dir=arts_dir,
+                    artifacts_before={},
+                    screenshots_dir=shots_dir,
+                    screenshots_before={},
+                )
+
+        names = {row["name"] for row in artifacts}
+        self.assertIn("step1_login.png", names)
+        self.assertIn("tool-op1.txt", names)
+
     def test_finalize_skill_result_wraps_output_with_file_payload(self):
         with tempfile.TemporaryDirectory() as temp_media_root:
             with override_settings(MEDIA_ROOT=temp_media_root, MEDIA_URL="/media/"):
