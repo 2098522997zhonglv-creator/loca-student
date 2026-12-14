@@ -1239,10 +1239,12 @@ def note_tool_outcome(
             tools_since = 0
             stage_tools = 0
             progress_metric = 0
-        # Playwright 带 JUDGE_/ASSERT_ 等检查点信号：清无进展计数（≠ 空转截图）
+        # Playwright 带 JUDGE_/ASSERT_/assertions 等检查点信号：清无进展计数
         elif st == "succeeded" and category == "business" and re.search(
             r"(?i)\b(?:JUDGE_|ASSERT_|ENTRY_VISIBILITY|RES D0|RES C0|"
-            r"business_check_passed[\"']?\s*[:=]\s*True)",
+            r"business_check_passed[\"']?\s*[:=]\s*True)|"
+            r"\"assertions\"\s*:\s*\[[^\]]*(?:\"passed\"\s*:\s*true)|"
+            r"goods-preview\?id=\d+|TITLE:\s*商品预览",
             summary or "",
         ):
             facts["tools_since_business_progress"] = 0
@@ -1251,7 +1253,7 @@ def note_tool_outcome(
             tools_since = 0
             stage_tools = 0
             progress_metric = 0
-            # 离开登录页的断言成功 → 清 session_login_required
+            # 离开登录页的断言成功 → 清 session_login_required，推进 login_ready
             if not re.search(r"/login(?:/|$|\?|#)|#/login", summary or "", re.I):
                 facts.pop("session_login_required", None)
                 try:

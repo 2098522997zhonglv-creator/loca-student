@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Optional
 
 from langchain_core.tools import tool as langchain_tool
@@ -729,6 +730,84 @@ def get_meta_tools() -> list:
                     or _disc_ro.get("list_query_failed")
                     or _existing_fail_code
                 )
+                # 已有浏览器断言/预览证据时，禁止再用 login_ready/execute_step_gate
+                # 走 degraded_draft；自动推进 login_ready 并要求继续跑用例
+                _miss_gate = f"{summary or ''}\n{missing_capability or ''}"
+                _cites_login_gate = bool(
+                    re.search(
+                        r"(?i)login_ready|execute_step_gate|session_login|"
+                        r"callie-us|验证码|重新登录",
+                        _miss_gate,
+                    )
+                )
+                _has_browser_progress = bool(
+                    _facts_ro.get("playwright_succeeded")
+                    or _facts_ro.get("browser_ok")
+                    or _facts_ro.get("browser_assertion_progress_at")
+                    or re.search(
+                        r"(?i)goods-preview|preview_product_id|"
+                        r"\"assertions\".*\"passed\"\s*:\s*true|"
+                        r"business_check_passed",
+                        "\n".join(str(x) for x in prior[-8:]),
+                    )
+                )
+                if (
+                    (ctx.zone or "").strip() == "execute"
+                    and _cites_login_gate
+                    and _has_browser_progress
+                ):
+                    try:
+                        from orchestrator_integration.execute_step_ledger import (
+                            mark_login_ready as _mlr_blk,
+                        )
+
+                        _fx_adv = _mlr_blk(dict(_facts_ro), ready=True)
+                        _fx_adv.pop("session_login_required", None)
+                        _uniq_clear = dict(_fx_adv.get("unique_blocker") or {})
+                        if str(_uniq_clear.get("blocker_code") or "") in {
+                            "degraded_draft",
+                            "draft_human_handoff",
+                            "execute_step_gate",
+                        }:
+                            _fx_adv.pop("unique_blocker", None)
+                            _fx_adv.pop("halt_agent_loop", None)
+                            _fx_adv.pop("halt_agent_loop_reason", None)
+                        _tro.facts = _fx_adv
+                        type(_tro).objects.filter(pk=_tro.pk).update(
+                            facts=_fx_adv
+                        )
+                    except Exception:
+                        pass
+                    record_tool_telemetry(
+                        zone=ctx.zone,
+                        playbook=ctx.playbook,
+                        tool_name="report_task_blocked",
+                        skill_name="",
+                        success=False,
+                        error_kind="login_gate_already_satisfied",
+                        attribution="planning",
+                        session_id=ctx.session_id,
+                        user_id=ctx.user_id,
+                    )
+                    return json.dumps(
+                        {
+                            "status": "rejected",
+                            "error_code": "login_gate_already_satisfied",
+                            "ok": False,
+                            "message": (
+                                "浏览器已有预览/断言证据，禁止再用 login_ready/"
+                                "execute_step_gate 做 degraded_draft。"
+                                "账本已标 login_ready；请继续跑队列用例并截图交付。"
+                            ),
+                            "summary": (summary or "").strip()[:2000],
+                            "recovery": (
+                                "同一轮立刻 playwright 或 execute_testcase 推进"
+                                " pending 用例，勿再 report_task_blocked。"
+                            ),
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
         except Exception:
             readonly_verify = False
         if (
