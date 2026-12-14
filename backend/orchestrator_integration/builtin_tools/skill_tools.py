@@ -1935,9 +1935,49 @@ def _finalize_skill_result(
                                 "browser-use",
                             }:
                                 try:
+                                    from orchestrator_integration.ui_element_session import (
+                                        absorb_playwright_executed_elements,
+                                    )
+
                                     _fok = dict(getattr(_tloop, "facts", None) or {})
                                     _fok["playwright_succeeded"] = True
                                     _fok["browser_ok"] = True
+                                    _page_url_el = ""
+                                    try:
+                                        _obs_el = (
+                                            (tr.data or {}).get("browser_observation")
+                                            if isinstance(tr.data, dict)
+                                            else None
+                                        )
+                                        if isinstance(_obs_el, dict):
+                                            _page_url_el = str(
+                                                _obs_el.get("page_url")
+                                                or _obs_el.get("url")
+                                                or ""
+                                            )
+                                    except Exception:
+                                        _page_url_el = ""
+                                    if not _page_url_el:
+                                        _murl = re.search(
+                                            r"(?im)^(?:URL_AFTER|LIST_URL|AUTH_PAGE_URL|"
+                                            r"URL_AFTER_AGREE):\s*(\S+)",
+                                            result_output or "",
+                                        )
+                                        if _murl:
+                                            _page_url_el = _murl.group(1).strip()
+                                    _pid_el = getattr(_tloop, "project_id", None)
+                                    if _pid_el in (None, ""):
+                                        _pi = _fok.get("plan_input")
+                                        if isinstance(_pi, dict):
+                                            _pid_el = _pi.get("project_id")
+                                    _fok = absorb_playwright_executed_elements(
+                                        _fok,
+                                        command=command or "",
+                                        page_url=_page_url_el,
+                                        project_id=_pid_el,
+                                        tool_succeeded=True,
+                                        persist_db=True,
+                                    )
                                     _tloop.facts = _fok
                                     type(_tloop).objects.filter(pk=_tloop.pk).update(
                                         facts=_fok

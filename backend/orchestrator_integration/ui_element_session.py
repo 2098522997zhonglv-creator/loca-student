@@ -1,11 +1,46 @@
 """会话级「已生效 UI 元素」表：agent 进行中优先于权威库 / 向量召回。"""
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import logging
+import re
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 from django.utils import timezone
 
+logger = logging.getLogger(__name__)
+
 EFFECTIVE_KEY = "effective_ui_elements"
+
+# playwright 成功交互：从脚本提取定位，供执行中自动记入会话/权威库
+_PAGE_LOCATOR_INTERACT_RE = re.compile(
+    r"""page\.locator\(\s*(['"])(?P<sel>.*?)\1\s*\)"""
+    r"""(?:\s*\.\s*(?:first|last|nth\(\s*\d+\s*\)))*"""
+    r"""\s*\.\s*(?P<act>click|fill|type|press|check|uncheck|selectOption|setInputFiles)\s*\(""",
+    re.IGNORECASE | re.DOTALL,
+)
+_PAGE_DIRECT_INTERACT_RE = re.compile(
+    r"""page\.(?P<act>fill|click|type|press|check|uncheck)\(\s*(['"])(?P<sel>.*?)\2""",
+    re.IGNORECASE | re.DOTALL,
+)
+_GET_BY_ROLE_RE = re.compile(
+    r"""page\.getByRole\(\s*(['"])(?P<role>[^'"]+)\1\s*,\s*\{\s*name\s*:\s*(['"])(?P<name>.*?)\3""",
+    re.IGNORECASE | re.DOTALL,
+)
+_GET_BY_TEXT_RE = re.compile(
+    r"""page\.getByText\(\s*(['"])(?P<text>.*?)\1""",
+    re.IGNORECASE | re.DOTALL,
+)
+_HELPER_CLICK_RE = re.compile(
+    r"""helpers\.clickButton\(\s*page\s*,\s*(['"])(?P<label>.*?)\1""",
+    re.IGNORECASE | re.DOTALL,
+)
+_HAS_TEXT_NAME_RE = re.compile(
+    r""":(?:has-)?text(?:-is)?\(\s*['"]([^'"]+)['"]\s*\)""",
+    re.IGNORECASE,
+)
+_ID_NAME_RE = re.compile(r"""#([A-Za-z_][\w-]*)""")
+_NAME_ATTR_RE = re.compile(r"""\[name=['"]([^'"]+)['"]\]""", re.IGNORECASE)
 
 
 def _bucket(facts: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]]]:
@@ -320,3 +355,224 @@ def resolve_from_session_then_db(
         "order": ["session", "catalog", "vector", "live_snapshot"],
         "note": "会话已生效优先；权威库结构化；Qdrant 向量旁路需 hydrate 后使用",
     }
+
+
+def _guess_name_from_selector(selector: str) -> str:
+    sel = (selector or "").strip()
+    if not sel:
+        return "unnamed"
+    m = _HAS_TEXT_NAME_RE.search(sel)
+    if m:
+        return (m.group(1) or "").strip()[:64] or "unnamed"
+    m = _NAME_ATTR_RE.search(sel)
+    if m:
+        return (m.group(1) or "").strip()[:64] or "unnamed"
+    m = _ID_NAME_RE.search(sel)
+    if m:
+        return (m.group(1) or "").strip()[:64] or "unnamed"
+    # 纯短文本
+    if len(sel) <= 32 and not re.search(r"[#\.\[\]>=:]", sel):
+        return sel[:64]
+    return sel[:40]
+
+
+def _guess_locator_type(selector: str) -> str:
+    sel = (selector or "").strip()
+    if re.fullmatch(r"#[A-Za-z_][\w-]*", sel):
+        return "id"
+    if sel.startswith("text=") or sel.startswith("text/"):
+        return "text"
+    if sel.startswith("role=") or sel.startswith("internal:role"):
+        return "role"
+    return "css"
+
+
+def extract_playwright_interacted_elements(command: str = "") -> List[Dict[str, Any]]:
+    """从成功执行的 playwright 脚本里提取 click/fill 等交互定位（只读探测不提取）。"""
+    cmd = command or ""
+    if not cmd.strip():
+        return []
+    found: List[Tuple[str, str, str]] = []  # type, value, name hint
+
+    for m in _PAGE_LOCATOR_INTERACT_RE.finditer(cmd):
+        sel = (m.group("sel") or "").strip()
+        if sel:
+            found.append((_guess_locator_type(sel), sel, _guess_name_from_selector(sel)))
+    for m in _PAGE_DIRECT_INTERACT_RE.finditer(cmd):
+        sel = (m.group("sel") or "").strip()
+        if sel:
+            found.append((_guess_locator_type(sel), sel, _guess_name_from_selector(sel)))
+    for m in _GET_BY_ROLE_RE.finditer(cmd):
+        role = (m.group("role") or "").strip()
+        name = (m.group("name") or "").strip()
+        if role and name and re.search(
+            rf"""getByRole\(\s*['"]{re.escape(role)}['"].{{0,120}}"""
+            rf"""name\s*:\s*['"]{re.escape(name)}['"].{{0,80}}"""
+            rf"""\.(?:click|fill|type)\s*\(""",
+            cmd,
+            re.IGNORECASE | re.DOTALL,
+        ):
+            found.append(("role", f"{role}[name={name}]", name[:64] or role))
+    for m in _GET_BY_TEXT_RE.finditer(cmd):
+        text = (m.group("text") or "").strip()
+        if text:
+            # 仅当同脚本里对该文本有 click/fill（避免纯断言 getByText）
+            if re.search(
+                rf"""getByText\(\s*['"]{re.escape(text)}['"].{{0,80}}\.(?:click|fill|type)\s*\(""",
+                cmd,
+                re.IGNORECASE | re.DOTALL,
+            ):
+                found.append(("text", text, text[:64]))
+    for m in _HELPER_CLICK_RE.finditer(cmd):
+        label = (m.group("label") or "").strip()
+        if label:
+            found.append(("text", label, label[:64]))
+
+    # 去重保序
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for loc_type, loc_val, name in found:
+        # 跳过明显非元素定位（URL / 路径）
+        if re.match(r"(?i)^https?://", loc_val) or "/media/" in loc_val:
+            continue
+        if len(loc_val) > 400:
+            continue
+        key = f"{loc_type}|{loc_val}"
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(
+            {
+                "name": name or "unnamed",
+                "locator_type": loc_type,
+                "locator_value": loc_val,
+                "source": "agent",
+                "role_tag": "exec",
+            }
+        )
+    return out[:40]
+
+
+def _match_ui_page_for_url(project_id: int, page_url: str = ""):
+    """按项目 + URL 片段匹配已有 UiPage；找不到不强建，避免污染目录。"""
+    if not project_id or not (page_url or "").strip():
+        return None
+    try:
+        from ui_automation.models import UiPage
+    except Exception:
+        return None
+    raw = (page_url or "").strip()
+    try:
+        parsed = urlparse(raw)
+        path = (parsed.path or "").rstrip("/")
+        fragment = (parsed.fragment or "").split("?")[0]
+    except Exception:
+        path, fragment = "", ""
+    needles = [n for n in (fragment, path, raw) if n and len(n) >= 3]
+    if not needles:
+        return None
+    qs = (
+        UiPage.objects.filter(project_id=int(project_id))
+        .exclude(url__isnull=True)
+        .exclude(url="")
+        .order_by("-id")[:80]
+    )
+    for page in qs:
+        purl = str(page.url or "")
+        for n in needles:
+            if n and n in purl:
+                return page
+            # 页面存的是短 path，当前是完整 URL
+            if purl and purl in raw:
+                return page
+    return None
+
+
+def absorb_playwright_executed_elements(
+    facts: Optional[Dict[str, Any]],
+    *,
+    command: str = "",
+    page_url: str = "",
+    project_id: Any = None,
+    tool_succeeded: bool = True,
+    persist_db: bool = True,
+) -> Dict[str, Any]:
+    """用例/浏览器执行成功后：把交互元素记入会话有效表；能匹配页面则 agent upsert 权威库。"""
+    out = dict(facts or {})
+    if not tool_succeeded:
+        return out
+    elements = extract_playwright_interacted_elements(command)
+    if not elements:
+        return out
+
+    pid = project_id
+    if pid in (None, ""):
+        pid = (
+            (out.get("plan_input") or {}).get("project_id")
+            if isinstance(out.get("plan_input"), dict)
+            else None
+        ) or out.get("project_id")
+    try:
+        pid_int = int(pid) if pid not in (None, "") else None
+    except (TypeError, ValueError):
+        pid_int = None
+
+    page = None
+    if persist_db and pid_int:
+        page = _match_ui_page_for_url(pid_int, page_url)
+
+    remembered = 0
+    persisted = 0
+    for el in elements:
+        payload = {
+            **el,
+            "page_id": getattr(page, "id", None) if page is not None else None,
+            "project_id": pid_int,
+            "source": "agent",
+        }
+        if page is not None and persist_db:
+            try:
+                from ui_automation.element_registry import upsert_ui_element
+
+                row, _created = upsert_ui_element(
+                    page,
+                    name=str(el.get("name") or "unnamed"),
+                    locator_type=str(el.get("locator_type") or "css"),
+                    locator_value=str(el.get("locator_value") or ""),
+                    source="agent",
+                    status="active",
+                    role_tag=str(el.get("role_tag") or "exec"),
+                    description=f"agent-exec@{timezone.now().isoformat()}",
+                )
+                payload["id"] = row.id
+                payload["element_id"] = row.id
+                payload["page_id"] = page.id
+                persisted += 1
+            except Exception as exc:
+                logger.debug("exec element upsert skipped: %s", exc)
+        out = remember_effective_element(
+            out, payload, page_id=payload.get("page_id"), page_url=page_url
+        )
+        remembered += 1
+
+    meta = dict(out.get("exec_ui_element_absorb") or {})
+    meta.update(
+        {
+            "at": timezone.now().isoformat(),
+            "remembered": remembered,
+            "persisted": persisted,
+            "page_url": (page_url or "")[:240],
+            "page_id": getattr(page, "id", None) if page is not None else None,
+            "project_id": pid_int,
+        }
+    )
+    out["exec_ui_element_absorb"] = meta
+    if remembered:
+        logger.info(
+            "exec_ui_element_absorb remembered=%s persisted=%s page_id=%s project_id=%s",
+            remembered,
+            persisted,
+            meta.get("page_id"),
+            pid_int,
+        )
+    return out
