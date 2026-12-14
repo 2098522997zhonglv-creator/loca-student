@@ -2155,6 +2155,13 @@ def _finalize_skill_result(
                                 )
                                 _task_audit.facts = _facts_audit
                                 _task_audit.save(update_fields=["facts", "updated_at"])
+                                from orchestrator_integration.preview_entry import (
+                                    forced_preview_next_notice as _forced_prev_note,
+                                )
+
+                                _force_note = _forced_prev_note(_facts_audit)
+                                if _force_note:
+                                    extra_notices.append(_force_note)
                     except Exception:
                         pass
                     shot_bits = "; ".join(
@@ -2192,7 +2199,8 @@ def _finalize_skill_result(
                             "商品行用 browser_plan action=goods_row_action：tab=常规品，keyword=商品ID，button=定制设置或预览。"
                             "也可 helpers.openGoodsRow(page, {tab, keyword, button})，它会切 Tab、搜索、hover 再点，并接下新标签。"
                             "登录用 helpers.loginWithPassword(page, {loginUrl, username, password})；同一 session_id 会复用 Cookie。"
-                            "商品预览从该行「预览」进入；入口 404 或 retryable=no 后不要再猜 URL。"
+                            "商品预览从该行「预览」进入；入口失败后 url_guess_forbidden=yes，"
+                            "下一调用必须 openGoodsRow/goods_row_action button=预览，禁止再猜前台 URL。"
                             "外部图片地址未命中不能单独判定预览失败，审计不会下载网页图片。"
                             "创建前先读列表：已有同名对象就更新或复用，不要再新增。"
                             "找不到页面时输出 page_not_found。"
@@ -3812,14 +3820,43 @@ def get_skill_tools(
                                 "然后同一轮内继续带同一 session_id 完成加购/校验。"
                             )
                         from orchestrator_integration.preview_entry import (
+                            absorb_navigation_facts as _absorb_nav_live,
                             active_page_notice,
+                            forced_preview_next_notice,
                             navigation_notice,
                         )
 
-                        _nav_note = navigation_notice(result_output)
+                        _facts_live: dict = {}
+                        try:
+                            if getattr(_ctx_nav, "runtime_task_id", None):
+                                _task_live = _ATNav.objects.filter(
+                                    pk=_ctx_nav.runtime_task_id
+                                ).first()
+                                if _task_live is not None:
+                                    from django.db import (
+                                        close_old_connections as _close_nav_live,
+                                    )
+
+                                    _close_nav_live()
+                                    _facts_live = _absorb_nav_live(
+                                        dict(_task_live.facts or {}),
+                                        command or "",
+                                        result_output or "",
+                                        stage=str(_task_live.current_stage or ""),
+                                    )
+                                    _task_live.facts = _facts_live
+                                    _task_live.save(
+                                        update_fields=["facts", "updated_at"]
+                                    )
+                        except Exception:
+                            _facts_live = {}
+                        _nav_note = navigation_notice(result_output, facts=_facts_live)
+                        _force_note = forced_preview_next_notice(_facts_live)
                         _page_note = active_page_notice(result_output)
                         if _nav_note:
                             result_output = f"{result_output}\n{_nav_note}"
+                        if _force_note and _force_note not in result_output:
+                            result_output = f"{result_output}\n{_force_note}"
                         if _page_note:
                             result_output = f"{result_output}\n{_page_note}"
                         result_output = (

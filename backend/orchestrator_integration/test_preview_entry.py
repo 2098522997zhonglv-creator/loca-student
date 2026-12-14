@@ -6,27 +6,77 @@ class PreviewEntryTests(SimpleTestCase):
     def test_failed_goto_is_refused_until_row_preview(self):
         from orchestrator_integration.preview_entry import (
             absorb_navigation_facts,
+            forced_preview_next_notice,
             navigation_refusal,
         )
 
         facts = absorb_navigation_facts(
             {},
             "await page.goto('https://other.example/goods')",
-            "404 Not Found retryable=no",
+            "404 Not Found",
             stage="run_or_browser",
         )
         self.assertEqual(facts["navigation_guess_blocked"]["reason"], "entry_not_found")
+        self.assertTrue(facts["navigation_guess_blocked"]["url_guess_forbidden"])
+        self.assertTrue(facts["navigation_guess_blocked"]["task_retryable"])
+        self.assertEqual(facts["forced_next_action"]["action"], "click_row_preview")
+        self.assertIn("必须点商品行", forced_preview_next_notice(facts))
         refusal = navigation_refusal(
             facts,
             "await page.goto('https://guess.example/product/1')",
         )
-        self.assertIn("不要再猜测", refusal)
-        self.assertIn("retryable=no", refusal)
+        self.assertIn("url_guess_forbidden=yes", refusal)
+        self.assertIn("task_retryable=yes", refusal)
+        self.assertIn("预览", refusal)
         listed = navigation_refusal(
             facts,
             "await page.goto('https://admin.example/public/admin/index.html#/goods-list')",
         )
         self.assertEqual(listed, "")
+        row_ok = navigation_refusal(
+            facts,
+            'await helpers.openGoodsRow(page, {tab: "常规品", keyword: "1", button: "预览"})',
+        )
+        self.assertEqual(row_ok, "")
+
+    def test_storefront_guess_goto_is_refused_proactively(self):
+        from orchestrator_integration.preview_entry import navigation_refusal
+
+        refusal = navigation_refusal(
+            {},
+            "await page.goto('https://nf-custom-test-product-produce-1112.example/goods')",
+        )
+        self.assertIn("url_guess_forbidden=yes", refusal)
+        self.assertIn("task_retryable=yes", refusal)
+        callie = navigation_refusal(
+            {},
+            "await page.goto('https://callie-us-test-product-produce-1112-web.a.callie.cc/')",
+        )
+        self.assertIn("url_guess_forbidden=yes", callie)
+
+    def test_403_and_502_mark_entry_failed(self):
+        from orchestrator_integration.preview_entry import (
+            absorb_navigation_facts,
+            navigation_notice,
+        )
+
+        for status_text in ("HTTP 403 Forbidden", "502 Bad Gateway"):
+            facts = absorb_navigation_facts(
+                {},
+                "await page.goto('https://store.example/product/1')",
+                status_text,
+                stage="run_or_browser",
+            )
+            self.assertEqual(
+                facts["forced_next_action"]["action"],
+                "click_row_preview",
+                status_text,
+            )
+            note = navigation_notice(status_text, facts=facts)
+            self.assertIn("url_guess_forbidden=yes", note)
+            self.assertIn("task_retryable=yes", note)
+            self.assertIn("下一调用必须", note)
+            self.assertNotIn("入口失败且 retryable=no", note)
 
     def test_known_preview_url_is_the_only_extra_goto(self):
         from orchestrator_integration.preview_entry import (
@@ -42,6 +92,7 @@ class PreviewEntryTests(SimpleTestCase):
         )
         self.assertEqual(facts["preview_entry"]["product_id"], "264370")
         self.assertNotIn("navigation_guess_blocked", facts)
+        self.assertNotIn("forced_next_action", facts)
         same = navigation_refusal(
             facts,
             "await page.goto('https://admin.example/public/admin/index.html#/goods-preview?id=264370&pageType=std_goods')",
@@ -52,6 +103,7 @@ class PreviewEntryTests(SimpleTestCase):
             "await page.goto('https://store.example/product/264370')",
         )
         self.assertIn("264370", other)
+        self.assertIn("url_guess_forbidden=yes", other)
 
     def test_preview_assertions_do_not_follow_a_missing_image_url(self):
         from orchestrator_integration.failure_logging import (
