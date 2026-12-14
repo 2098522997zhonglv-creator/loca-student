@@ -665,6 +665,24 @@ async function loginAdminViaUC(page, adminUrl, username, password) {
   if (adminUrl) {
     await page.goto(String(adminUrl), { waitUntil: 'domcontentloaded', timeout: 20000 });
   }
+  // 已在业务 hash（如 #/ 或 #/goods-list）且无用户名框：视为已登录，勿 8s 空等
+  const urlNow = String(page.url() || '');
+  const userBox = page.locator('#username, input[name="username"], input[name="account"]').first();
+  const hasUserBox = (await userBox.count().catch(() => 0)) > 0
+    && (await userBox.isVisible().catch(() => false));
+  if (!hasUserBox && /#\//.test(urlNow) && !/\/login/i.test(urlNow)) {
+    return {
+      url: urlNow,
+      authenticated: true,
+      still_on_login: false,
+      http_status: null,
+      login_body: '',
+      captcha_required: false,
+      captcha_fields: [],
+      captcha_images: 0,
+      already_authenticated: true,
+    };
+  }
   const authorize = page.getByText('前往授权', { exact: false }).first();
   if (await authorize.count().catch(() => 0)) {
     await authorize.click({ timeout: 8000 }).catch(() => {});
@@ -675,8 +693,7 @@ async function loginAdminViaUC(page, adminUrl, username, password) {
     await accountTab.click({ timeout: 5000 }).catch(() => {});
   }
   const beforeCaptcha = await detectVisibleCaptchaFields(page);
-  await page.locator('#username, input[name="username"], input[name="account"]').first()
-    .fill(String(username || ''), { timeout: 8000 });
+  await userBox.fill(String(username || ''), { timeout: 8000 });
   await page.locator('#password, input[name="password"], input[type="password"]').first()
     .fill(String(password || ''), { timeout: 8000 });
   const loginResponse = page.waitForResponse((res) => {

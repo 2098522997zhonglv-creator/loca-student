@@ -3335,15 +3335,41 @@ def block_skill_not_authorized(
     return apply_loop_block(task, decision)
 
 
+def _execute_progress_allows_skip_forced_relogin(facts: Dict[str, Any]) -> bool:
+    """已有预览工作页 / 非登录业务 URL 时，续跑勿强制 loginAdminViaUC。"""
+    pe = facts.get("preview_entry")
+    if isinstance(pe, dict) and str(pe.get("url") or "").startswith("http"):
+        return True
+    forced = facts.get("forced_next_action")
+    if isinstance(forced, dict) and str(forced.get("action") or "") in {
+        "assert_on_preview",
+        "click_row_preview",
+    }:
+        return True
+    urls: list[str] = []
+    disc = facts.get("discovery_evidence")
+    if isinstance(disc, dict):
+        urls.extend(str(u) for u in (disc.get("urls") or []) if u)
+    for key in ("entry_url", "last_page_url", "working_page_url"):
+        val = facts.get(key)
+        if val:
+            urls.append(str(val))
+    blob = " ".join(urls).lower()
+    if "goods-preview" in blob or "/#/" in blob:
+        if "/login" not in blob and "sso" not in blob:
+            return True
+    return False
+
+
 def _clear_no_progress_stall_on_resume(
     task,
     *,
     stage: str = "",
     code: str = "no_business_progress_threshold",
 ) -> Dict[str, Any]:
-    """续跑时清除无进展粘滞，并强制会话补登。
+    """续跑时清除无进展粘滞；默认要求补登，已有预览工作页则跳过强制补登。
 
-    不假装检查点已通过：只给新预算 + 要求先登录；若用例已入账则尝试推进到
+    不假装检查点已通过：只给新预算；若用例已入账则尝试推进到
     run_or_browser，避免卡在 query_cases 被同阶段阈值再次误杀。
     """
     facts = _facts(task)
@@ -3362,19 +3388,28 @@ def _clear_no_progress_stall_on_resume(
         "from_stage": from_stage,
         "at": timezone.now().isoformat(),
     }
-    # 持久 Playwright 会话常在 idle 后失效；续跑一律要求重新登录
+    skip_forced_relogin = _execute_progress_allows_skip_forced_relogin(facts)
     try:
         from orchestrator_integration.execute_step_ledger import (
+            mark_login_ready,
             require_session_relogin,
             sync_execute_ledger_from_discovery,
         )
 
-        facts = require_session_relogin(
-            facts, reason=f"resume_after_{code}"
-        )
+        if skip_forced_relogin:
+            # 预览页/业务 hash 已在：勿逼模型对 #/ 首页 fill username
+            facts = mark_login_ready(facts, ready=True)
+            facts.pop("session_login_required", None)
+            facts.pop("session_login_required_reason", None)
+            facts["resume_skipped_forced_relogin"] = True
+        else:
+            facts = require_session_relogin(
+                facts, reason=f"resume_after_{code}"
+            )
         facts = sync_execute_ledger_from_discovery(facts)
     except Exception:
-        facts["session_login_required"] = True
+        if not skip_forced_relogin:
+            facts["session_login_required"] = True
     _save_facts(task, facts)
 
     new_stage = from_stage
@@ -3429,14 +3464,26 @@ def _clear_no_progress_stall_on_resume(
     except Exception:
         task.status = "running"
 
+    facts_now = _facts(task)
+    need_login = bool(facts_now.get("session_login_required")) and not bool(
+        facts_now.get("resume_skipped_forced_relogin")
+    )
     msg = (
         f"已清除无进展粘滞（原阻塞 {code}）；计数归零。"
-        "浏览器会话可能已失效：先完成登录（离开 /login）再继续业务探测。"
+        + (
+            "浏览器会话可能已失效：先完成登录（离开 /login）再继续业务探测。"
+            if need_login
+            else "已有预览/业务页证据：直接断言或点预览，勿对首页 fill 用户名。"
+        )
     )
     if advanced:
         msg = (
             f"已从 {from_stage} 推进到 {new_stage}，并清除无进展粘滞；"
-            "请先补登再执行 pending 用例。"
+            + (
+                "请先补登再执行 pending 用例。"
+                if need_login
+                else "沿用工作页继续 pending 用例。"
+            )
         )
     return {
         "ok": True,
@@ -3445,14 +3492,33 @@ def _clear_no_progress_stall_on_resume(
         "from_stage": from_stage,
         "stage": new_stage,
         "blocker_code": "",
-        "session_login_required": True,
+        "session_login_required": bool(need_login),
         "message": msg,
         "recovery": (
             "同一 session_id 打开目标页；若落在 /login 或 SSO，"
             "立即 helpers.loginAdminViaUC / 表单登录；"
             "确认业务页后再点复选框/工具栏；禁止未登录重复空转探测。"
+            if need_login
+            else (
+                "同一 session_id 回到 goods-preview / 业务工作页做断言；"
+                "仅当 URL 含 /login 或 SSO 时再 loginAdminViaUC。"
+            )
         ),
     }
+
+
+def _has_execute_progress_for_resume(facts: Dict[str, Any]) -> bool:
+    if _execute_progress_allows_skip_forced_relogin(facts):
+        return True
+    struct = dict(facts.get("structured_results") or {})
+    if int(struct.get("checkpoint_passed") or 0) > 0:
+        return True
+    if struct.get("checkpoint_all_passed"):
+        return True
+    ledger = dict(facts.get("execute_ledger") or {})
+    if ledger.get("pending_case_ids") or ledger.get("completed_case_ids"):
+        return True
+    return False
 
 
 def evidence_gate_blocker_is_stale(task) -> bool:
@@ -3523,6 +3589,14 @@ def attempt_blocker_recovery(
     unique = dict(facts.get("unique_blocker") or {})
     code = str(unique.get("blocker_code") or "")
     stage = str(getattr(task, "current_stage", "") or "")
+
+    # 已有执行进展时：degraded_draft 粘滞不得挡住「继续」
+    if code in {"degraded_draft", "draft_human_handoff"} and _has_execute_progress_for_resume(
+        facts
+    ):
+        return _clear_no_progress_stall_on_resume(
+            task, stage=stage, code=code or "degraded_draft"
+        )
 
     if code in {"evidence_gate_failed", "missing_evidence"} and evidence_gate_blocker_is_stale(
         task

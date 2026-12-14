@@ -181,6 +181,44 @@ class ClearNoProgressStallOnResumeTests(TestCase):
         self.assertTrue(facts.get("session_login_required"))
         self.assertTrue(facts.get("resume_cleared_no_progress"))
 
+    def test_resume_clears_degraded_draft_when_preview_exists(self):
+        from orchestrator_integration.execution_loop_control import (
+            attempt_blocker_recovery,
+        )
+
+        task = self._task(
+            status="running",
+            current_stage="run_or_browser",
+            facts={
+                "playbook_id": "testcase_execute",
+                "unique_blocker": {
+                    "blocker_code": "degraded_draft",
+                    "wait_kind": "degraded_draft",
+                },
+                "halt_agent_loop": True,
+                "halt_agent_loop_reason": "degraded_draft",
+                "preview_entry": {
+                    "url": "https://admin.example/#/goods-preview?id=264370",
+                    "product_id": 264370,
+                },
+                "forced_next_action": {"action": "assert_on_preview"},
+                "discovery_evidence": {
+                    "list_query_ok": True,
+                    "list_case_ids": [671],
+                },
+            },
+        )
+        out = attempt_blocker_recovery(task)
+        task.refresh_from_db()
+        facts = dict(task.facts or {})
+        self.assertTrue(out.get("ok"), out)
+        self.assertEqual(out.get("action"), "cleared_stall")
+        self.assertFalse(facts.get("unique_blocker"))
+        self.assertFalse(facts.get("halt_agent_loop"))
+        self.assertFalse(facts.get("session_login_required"))
+        self.assertTrue(facts.get("resume_skipped_forced_relogin"))
+        self.assertFalse(out.get("session_login_required"))
+
     def test_playwright_judge_resets_progress_counters(self):
         from orchestrator_integration.execution_loop_control import note_tool_outcome
 
