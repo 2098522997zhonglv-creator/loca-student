@@ -3455,6 +3455,55 @@ def _clear_no_progress_stall_on_resume(
     }
 
 
+def evidence_gate_blocker_is_stale(task) -> bool:
+    """检查点台账已全通过时，旧的 evidence_gate/missing_evidence 粘滞视为过期。
+
+    进度卡若仍展示「证据门禁未通过」会与「检查点通过1/1」矛盾。
+    """
+    if task is None:
+        return False
+    facts = _facts(task)
+    unique = dict(facts.get("unique_blocker") or {})
+    code = str(
+        unique.get("blocker_code")
+        or unique.get("wait_kind")
+        or unique.get("stop_condition")
+        or ""
+    )
+    if code not in {"evidence_gate_failed", "missing_evidence"}:
+        return False
+    if str(facts.get("business_check_status") or "") == "failed":
+        return False
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            summarize_discovery_evidence,
+        )
+        from orchestrator_integration.task_state_closure import (
+            incomplete_checkpoints,
+        )
+
+        # 先同步台账再判：与进度卡 evidence_summary 同一套口径
+        chk = incomplete_checkpoints(task)
+        facts = _facts(task)
+        summary = summarize_discovery_evidence(facts)
+        text = str(summary.get("text") or "")
+        evidence_all_ok = (
+            "检查点证据 通过" in text
+            and "（未全通过）" not in text
+            and "缺证据" not in text
+        )
+        return evidence_all_ok and not bool(chk.get("incomplete"))
+    except Exception:
+        struct = dict(facts.get("structured_results") or {})
+        if list(struct.get("checkpoint_missing_evidence") or []):
+            return False
+        total = int(struct.get("checkpoint_total") or 0)
+        passed = int(struct.get("checkpoint_passed") or 0)
+        if total > 0:
+            return bool(struct.get("checkpoint_all_passed")) and passed >= total
+        return bool(struct.get("checkpoint_all_passed"))
+
+
 def attempt_blocker_recovery(
     task,
     *,
@@ -3474,6 +3523,13 @@ def attempt_blocker_recovery(
     unique = dict(facts.get("unique_blocker") or {})
     code = str(unique.get("blocker_code") or "")
     stage = str(getattr(task, "current_stage", "") or "")
+
+    if code in {"evidence_gate_failed", "missing_evidence"} and evidence_gate_blocker_is_stale(
+        task
+    ):
+        return _clear_no_progress_stall_on_resume(
+            task, stage=stage, code=code or "evidence_gate_failed"
+        )
 
     if code == "waiting_skill_authorization":
         skill = str(unique.get("skill_name") or "").strip()
