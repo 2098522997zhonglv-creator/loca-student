@@ -1314,6 +1314,45 @@ def explain_builtin_not_skill(skill_name: str, available: list | None = None) ->
     )
 
 
+def _extract_element_verify_outcome(result_output: str) -> Optional[dict]:
+    """从 ui-automation 工具输出里提取 element_verify_outcome。"""
+    text = (result_output or "").strip()
+    if not text or "element_verify_outcome" not in text:
+        return None
+    candidates: list[str] = []
+    # 整段 JSON
+    if text.startswith("{") or text.startswith("["):
+        candidates.append(text)
+    # 常见：前缀日志 + JSON 对象
+    for marker in ("{",):
+        idx = text.find(marker)
+        if idx >= 0:
+            candidates.append(text[idx:])
+    for blob in candidates:
+        try:
+            parsed = json.loads(blob)
+        except Exception:
+            # 截断时尝试最后一个完整对象
+            try:
+                end = blob.rfind("}")
+                if end > 0:
+                    parsed = json.loads(blob[: end + 1])
+                else:
+                    continue
+            except Exception:
+                continue
+        if isinstance(parsed, dict):
+            outcome = parsed.get("element_verify_outcome")
+            if isinstance(outcome, dict):
+                return outcome
+            data = parsed.get("data")
+            if isinstance(data, dict) and isinstance(
+                data.get("element_verify_outcome"), dict
+            ):
+                return data.get("element_verify_outcome")
+    return None
+
+
 def _finalize_skill_result(
     result_output: str,
     *,
@@ -1889,6 +1928,30 @@ def _finalize_skill_result(
                                     )
                                 except Exception:
                                     pass
+                        # UI 元素验活：吸收 note_element_ok/fail（成败皆可）
+                        if (skill_name or "").strip() in {
+                            "ui-automation",
+                            "ui-automation-skill",
+                        }:
+                            try:
+                                from orchestrator_integration.ui_element_session import (
+                                    apply_element_verify_outcome,
+                                )
+
+                                _el_outcome = _extract_element_verify_outcome(
+                                    result_output
+                                )
+                                if _el_outcome:
+                                    _fx_el = apply_element_verify_outcome(
+                                        dict(getattr(_tloop, "facts", None) or {}),
+                                        _el_outcome,
+                                    )
+                                    _tloop.facts = _fx_el
+                                    type(_tloop).objects.filter(pk=_tloop.pk).update(
+                                        facts=_fx_el
+                                    )
+                            except Exception:
+                                pass
                         _outcome = note_tool_outcome(
                             _tloop,
                             skill_name=skill_name or "",

@@ -88,6 +88,50 @@ def remember_effective_element(
     return out
 
 
+def forget_effective_element(
+    facts: Optional[Dict[str, Any]],
+    *,
+    element_id: Any = None,
+    locator_type: str = "",
+    locator_value: str = "",
+    page_id: Any = None,
+    page_url: str = "",
+) -> Dict[str, Any]:
+    """验活失败：从会话表剔除对应行。"""
+    out = dict(facts or {})
+    buckets = _bucket(out)
+    loc_key = (
+        f"{str(locator_type or '').strip().lower()}|"
+        f"{str(locator_value or '').strip()}"
+    )
+    eid = str(element_id or "").strip()
+
+    def _drop(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        kept: List[Dict[str, Any]] = []
+        for row in rows:
+            row_eid = str(row.get("element_id") or row.get("id") or "").strip()
+            row_key = (
+                f"{str(row.get('locator_type') or '').strip().lower()}|"
+                f"{str(row.get('locator_value') or '').strip()}"
+            )
+            if eid and row_eid == eid:
+                continue
+            if loc_key not in {"|", ""} and row_key == loc_key:
+                continue
+            kept.append(row)
+        return kept
+
+    if page_id not in (None, "") or page_url:
+        key = page_key_from(page_id=page_id, page_url=page_url)
+        if key in buckets:
+            buckets[key] = _drop(buckets.get(key) or [])
+    else:
+        for key in list(buckets.keys()):
+            buckets[key] = _drop(buckets.get(key) or [])
+    out[EFFECTIVE_KEY] = buckets
+    return out
+
+
 def clear_effective_elements(
     facts: Optional[Dict[str, Any]], *, page_id: Any = None, page_url: str = ""
 ) -> Dict[str, Any]:
@@ -118,6 +162,63 @@ def list_effective_elements(
     return list(buckets.get(key) or [])
 
 
+def apply_element_verify_outcome(
+    facts: Optional[Dict[str, Any]],
+    outcome: Dict[str, Any],
+) -> Dict[str, Any]:
+    """统一吸收验活结果：成功入会话表；失败剔会话并标权威 stale。"""
+    out = dict(facts or {})
+    if not isinstance(outcome, dict):
+        return out
+    ok = bool(outcome.get("ok"))
+    element = outcome.get("element") if isinstance(outcome.get("element"), dict) else {}
+    element_id = (
+        outcome.get("element_id")
+        or element.get("id")
+        or element.get("element_id")
+    )
+    page_id = outcome.get("page_id") or element.get("page_id")
+    page_url = str(outcome.get("page_url") or "")
+    if ok:
+        if not element and element_id:
+            element = {
+                "id": element_id,
+                "element_id": element_id,
+                "name": outcome.get("name") or "",
+                "locator_type": outcome.get("locator_type") or "",
+                "locator_value": outcome.get("locator_value") or "",
+                "page_id": page_id,
+                "project_id": outcome.get("project_id"),
+                "source": "live",
+            }
+        if element:
+            return remember_effective_element(
+                out, element, page_id=page_id, page_url=page_url
+            )
+        return out
+
+    out = forget_effective_element(
+        out,
+        element_id=element_id,
+        locator_type=str(
+            outcome.get("locator_type") or element.get("locator_type") or ""
+        ),
+        locator_value=str(
+            outcome.get("locator_value") or element.get("locator_value") or ""
+        ),
+        page_id=page_id,
+        page_url=page_url,
+    )
+    if element_id:
+        try:
+            from ui_automation.element_registry import mark_element_stale
+
+            mark_element_stale(int(element_id))
+        except Exception:
+            pass
+    return out
+
+
 def resolve_from_session_then_db(
     facts: Optional[Dict[str, Any]],
     *,
@@ -128,7 +229,7 @@ def resolve_from_session_then_db(
     query: str = "",
     limit: int = 10,
 ) -> Dict[str, Any]:
-    """读取顺序：会话已生效 → 权威库结构化检索。"""
+    """读取顺序：会话已生效 → 权威库结构化 → 向量旁路。"""
     session_hits = list_effective_elements(
         facts, page_id=page_id, page_url=page_url
     )
@@ -149,43 +250,73 @@ def resolve_from_session_then_db(
             filtered.append(row)
         session_hits = filtered
     session_hits = session_hits[: max(1, min(int(limit or 10), 50))]
-    db_hits: List[Dict[str, Any]] = []
+    catalog: List[Dict[str, Any]] = []
+    vector_hits: List[Dict[str, Any]] = []
     try:
-        from ui_automation.element_registry import resolve_ui_elements
+        from ui_automation.element_registry import resolve_ui_elements_with_vector
 
-        db_hits = resolve_ui_elements(
+        packed = resolve_ui_elements_with_vector(
             project_id=int(project_id),
             page_id=int(page_id) if page_id else None,
             name=name,
             query=query,
             status="active",
             limit=limit,
+            include_vector=True,
         )
+        catalog = list(packed.get("catalog") or [])
+        vector_hits = list(packed.get("vector") or [])
     except Exception:
-        db_hits = []
-    # 会话优先：去掉与会话同 element_id / 同定位的库重复
-    session_keys = {
-        (
-            str(r.get("element_id") or r.get("id") or ""),
-            f"{r.get('locator_type')}|{r.get('locator_value')}",
-        )
-        for r in session_hits
+        try:
+            from ui_automation.element_registry import resolve_ui_elements
+
+            catalog = resolve_ui_elements(
+                project_id=int(project_id),
+                page_id=int(page_id) if page_id else None,
+                name=name,
+                query=query,
+                status="active",
+                limit=limit,
+            )
+        except Exception:
+            catalog = []
+            vector_hits = []
+
+    def _keys(rows: List[Dict[str, Any]]):
+        return {
+            (
+                str(r.get("element_id") or r.get("id") or ""),
+                f"{r.get('locator_type')}|{r.get('locator_value')}",
+            )
+            for r in rows
+        }
+
+    session_keys = _keys(session_hits)
+    session_loc_only = {
+        ("", f"{r.get('locator_type')}|{r.get('locator_value')}") for r in session_hits
     }
-    db_only = []
-    for row in db_hits:
-        k = (
-            str(row.get("id") or ""),
-            f"{row.get('locator_type')}|{row.get('locator_value')}",
-        )
-        if k in session_keys or ("", k[1]) in {
-            ("", f"{r.get('locator_type')}|{r.get('locator_value')}")
-            for r in session_hits
-        }:
-            continue
-        db_only.append(row)
+
+    def _dedupe(rows: List[Dict[str, Any]], prior_keys) -> List[Dict[str, Any]]:
+        out_rows = []
+        for row in rows:
+            k = (
+                str(row.get("id") or row.get("element_id") or ""),
+                f"{row.get('locator_type')}|{row.get('locator_value')}",
+            )
+            if k in prior_keys or ("", k[1]) in session_loc_only:
+                continue
+            out_rows.append(row)
+            prior_keys.add(k)
+        return out_rows
+
+    prior = set(session_keys)
+    db_only = _dedupe(catalog, prior)
+    vec_only = _dedupe(vector_hits, prior)
+    cap = max(1, min(int(limit or 10), 50))
     return {
         "session": session_hits,
-        "catalog": db_only[: max(1, min(int(limit or 10), 50))],
-        "order": ["session", "catalog", "live_snapshot"],
-        "note": "向量召回为二期；当前结构化检索 + 会话已生效表",
+        "catalog": db_only[:cap],
+        "vector": vec_only[:cap],
+        "order": ["session", "catalog", "vector", "live_snapshot"],
+        "note": "会话已生效优先；权威库结构化；Qdrant 向量旁路需 hydrate 后使用",
     }

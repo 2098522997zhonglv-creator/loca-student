@@ -1,9 +1,10 @@
-"""UI 元素注册：定位去重 upsert、按页/项目解析（向量旁路二期）。
+"""UI 元素注册：定位去重 upsert、按页/项目解析、向量旁路同步。
 
 权威仍是 UiElement 表；同 page + 主定位键命中则更新，避免批量写入重复行。
 """
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -11,6 +12,7 @@ from django.db import transaction
 
 from ui_automation.models import UiElement, UiPage
 
+logger = logging.getLogger(__name__)
 _WS_RE = re.compile(r"\s+")
 
 
@@ -22,6 +24,30 @@ def normalize_locator_key(locator_type: str = "", locator_value: str = "") -> st
 
 def _page_project_id(page: UiPage) -> int:
     return int(getattr(page, "project_id", None) or 0)
+
+
+def _schedule_vector_sync(el: UiElement) -> None:
+    """事务提交后再写向量，避免拖住 upsert 锁。"""
+    element_id = int(getattr(el, "id", 0) or 0)
+    if not element_id:
+        return
+
+    def _run() -> None:
+        try:
+            from ui_automation.element_vectors import upsert_element_vector
+            from ui_automation.models import UiElement as _El
+
+            row = _El.objects.select_related("page").filter(pk=element_id).first()
+            if row is None:
+                return
+            upsert_element_vector(row)
+        except Exception as exc:
+            logger.warning("元素向量同步失败 id=%s: %s", element_id, exc)
+
+    try:
+        transaction.on_commit(_run)
+    except Exception:
+        _run()
 
 
 def serialize_element(el: UiElement) -> Dict[str, Any]:
@@ -114,12 +140,14 @@ def upsert_ui_element(
             fields[k] = extra[k]
     if existing is None:
         el = UiElement.objects.create(page=page, creator=creator, **fields)
+        _schedule_vector_sync(el)
         return el, True
     for k, v in fields.items():
         setattr(existing, k, v)
     if creator and not existing.creator_id:
         existing.creator = creator
     existing.save()
+    _schedule_vector_sync(existing)
     return existing, False
 
 
@@ -206,10 +234,84 @@ def resolve_ui_elements(
     return [serialize_element(el) for el in qs]
 
 
+def resolve_ui_elements_with_vector(
+    *,
+    project_id: int,
+    page_id: Optional[int] = None,
+    name: str = "",
+    query: str = "",
+    status: str = "active",
+    limit: int = 20,
+    include_vector: bool = True,
+) -> Dict[str, Any]:
+    """结构化 + 可选向量旁路；向量命中再 hydrate 权威行，跨项目绝不返回。"""
+    catalog = resolve_ui_elements(
+        project_id=project_id,
+        page_id=page_id,
+        name=name,
+        query=query,
+        status=status,
+        limit=limit,
+    )
+    vector_hits: List[Dict[str, Any]] = []
+    search_text = (query or name or "").strip()
+    if include_vector and search_text and status in {"", "active"}:
+        try:
+            from ui_automation.element_vectors import search_element_vectors
+
+            raw_hits = search_element_vectors(
+                int(project_id),
+                search_text,
+                page_id=int(page_id) if page_id else None,
+                top_k=limit,
+            )
+            seen = {int(r.get("id") or 0) for r in catalog}
+            hydrate_ids = [
+                int(h.get("id") or 0)
+                for h in raw_hits
+                if int(h.get("id") or 0) and int(h.get("id") or 0) not in seen
+            ]
+            by_id = {
+                el.id: el
+                for el in UiElement.objects.select_related("page").filter(
+                    id__in=hydrate_ids,
+                    page__project_id=int(project_id),
+                    status="active",
+                )
+            }
+            for hit in raw_hits:
+                eid = int(hit.get("id") or 0)
+                if not eid or eid in seen:
+                    continue
+                el = by_id.get(eid)
+                if el is None:
+                    continue
+                row = serialize_element(el)
+                row["vector_score"] = hit.get("score")
+                row["match"] = "vector"
+                vector_hits.append(row)
+                seen.add(eid)
+        except Exception as exc:
+            logger.warning("元素向量解析旁路失败 project=%s: %s", project_id, exc)
+            vector_hits = []
+    merged = list(catalog)
+    for row in vector_hits:
+        if len(merged) >= max(1, min(int(limit or 20), 100)):
+            break
+        merged.append(row)
+    return {
+        "catalog": catalog,
+        "vector": vector_hits,
+        "data": merged,
+        "count": len(merged),
+    }
+
+
 def mark_element_stale(element_id: int) -> Optional[Dict[str, Any]]:
     el = UiElement.objects.filter(pk=element_id).select_related("page").first()
     if not el:
         return None
     el.status = "stale"
     el.save(update_fields=["status", "updated_at"])
+    _schedule_vector_sync(el)
     return serialize_element(el)

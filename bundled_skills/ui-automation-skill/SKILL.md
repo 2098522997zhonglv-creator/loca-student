@@ -168,9 +168,12 @@ python ui_automation_tools.py --action update_element --element_id <id> --locato
 | `update_element` | 更新元素 | `--element_id` | `--name`, `--locator_type`, `--locator_value`, 等 |
 | `delete_element` | 删除元素 | `--element_id` | - |
 | `batch_create_elements` | 批量 upsert 元素（同页主定位去重） | `--page_id`, `--elements` (JSON) | - |
-| `resolve_elements` | 项目内结构化解析元素 | `--project_id` | `--page_id`, `--name`, `--query`, `--limit` |
+| `resolve_elements` | 项目内解析（结构化 + 向量旁路） | `--project_id` | `--page_id`, `--name`, `--query`, `--limit` |
+| `note_element_ok` | 验活成功 → 会话已生效表吸收 | `--element_id` | `--url`（page_url） |
+| `note_element_fail` | 验活失败 → 标 stale + 剔会话/向量 | `--element_id` | - |
+| `reindex_element_vectors` | 按项目重建元素向量 | `--project_id` | `--limit` |
 
-读取建议：先会话已生效表 → `resolve_elements` / `get_elements` → 现场 snapshot。向量召回为二期。
+读取建议：先会话已生效表 → `resolve_elements`（含向量） / `get_elements` → 现场 snapshot。点击/填写成功后务必 `note_element_ok`；定位失效用 `note_element_fail`。
 
 **定位类型（locator_type）可选值：**
 - `css` - CSS 选择器
