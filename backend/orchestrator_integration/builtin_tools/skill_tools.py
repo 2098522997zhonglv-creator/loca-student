@@ -5228,15 +5228,11 @@ def get_skill_tools(
                 except Exception:
                     pass
                 _reads = list(_disc.get("detail_reads") or [])
-                _is_detail = bool(
-                    re.search(
-                        r"(?i)get_testcase_detail|get_case_detail|"
-                        r"(?:--action\s+)?get_testcase(?:\s|$)",
-                        command or "",
-                    )
-                ) and not re.search(
-                    r"(?i)get_testcases|list_testcases", command or ""
+                from orchestrator_integration.execute_flow_guard import (
+                    is_case_detail_read_command as _is_detail_cmd_fn,
                 )
+
+                _is_detail = _is_detail_cmd_fn(command or "")
                 _cap = detail_read_cap(
                     _facts_p,
                     _cmd_ctx.get("case_id"),

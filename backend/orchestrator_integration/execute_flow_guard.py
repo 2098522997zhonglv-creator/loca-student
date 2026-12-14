@@ -100,6 +100,36 @@ _QUERY_ATTEMPTED_RE = re.compile(
     r"get_testcase_detail|--action\s+get_testcases)"
 )
 
+# 真正「读详情」命令；execute_testcase --testcase_id 不得命中
+_DETAIL_READ_ACTION_RE = re.compile(
+    r"(?i)get_testcase_detail|get_case_detail|"
+    r"(?:--action\s+)?get_testcase(?:\s|$)"
+)
+_EXECUTE_CASE_ACTION_RE = re.compile(
+    r"(?i)(?:--action\s+)?(?:execute_testcase|run_testcase|batch_run_testcases)\b"
+)
+
+
+def is_case_detail_read_command(command: str = "") -> bool:
+    """是否用例详情读取（非列表、非执行）。
+
+    历史坑：`--testcase_id N` 曾把 execute_testcase 误判成详情读，
+    缺 websocket 等执行失败会被标 detail_read_failed 停机。
+    """
+    cmd = command or ""
+    if _EXECUTE_CASE_ACTION_RE.search(cmd):
+        return False
+    if re.search(r"(?i)get_testcases|list_testcases", cmd):
+        return False
+    if _DETAIL_READ_ACTION_RE.search(cmd):
+        return True
+    # 仅当不是 execute_* 时，裸 --testcase_id 才可能是详情
+    if re.search(r"(?i)--(?:case|testcase)_?id\s+\d+", cmd):
+        return not bool(
+            re.search(r"(?i)execute_|run_testcase|batch_run", cmd)
+        )
+    return False
+
 FORCE_RUN_NUDGE = (
     "\n\n【编排强制推进】已查到可执行用例线索，但尚未真正执行。"
     "立刻二选一，禁止再堆 get_testcase_detail / list_files / get_env / "
@@ -862,15 +892,8 @@ def detect_affiliation_conflict(
     cmd_ctx = _extract_cmd_context(cmd)
     expected_module = cmd_ctx.get("module_id") or ctx.get("module_id")
     expected_project = cmd_ctx.get("project_id") or ctx.get("project_id")
-    # 详情类：get_testcase_detail / get_testcase（单数，非 get_testcases）
-    is_detail = bool(
-        re.search(
-            r"(?i)get_testcase_detail|get_case_detail|"
-            r"(?:--action\s+)?get_testcase(?:\s|$)|"
-            r"--(?:case|testcase)_?id\s+\d+",
-            cmd,
-        )
-    )
+    # 详情类：get_testcase_detail / get_testcase（单数）；排除 execute_testcase
+    is_detail = is_case_detail_read_command(cmd)
     if not is_detail:
         return None
     case_id = cmd_ctx.get("case_id")
@@ -2490,13 +2513,7 @@ def absorb_discovery_into_facts(
         (out.get("discovery_evidence") or {}).get("list_query_ok")
         and (out.get("discovery_evidence") or {}).get("list_operation_id")
     )
-    _cmd_is_detail = bool(
-        re.search(
-            r"(?i)get_testcase_detail|get_case_detail|"
-            r"(?:--action\s+)?get_testcase(?:\s|$)",
-            command or "",
-        )
-    ) and not re.search(r"(?i)get_testcases|list_testcases", command or "")
+    _cmd_is_detail = is_case_detail_read_command(command or "")
     _cmd_has_primary_list = bool(
         re.search(r"(?i)--action\s+get_testcases\b|list_testcases", command or "")
     )
@@ -2607,14 +2624,7 @@ def absorb_discovery_into_facts(
         changed = True
 
     # 详情读取计数（跨续跑硬限）；失败不得记入成功详情
-    is_detail_cmd = bool(
-        re.search(
-            r"(?i)get_testcase_detail|get_case_detail|"
-            r"(?:--action\s+)?get_testcase(?:\s|$)|"
-            r"--(?:case|testcase)_?id\s+\d+",
-            command or "",
-        )
-    ) and not re.search(r"(?i)get_testcases|list_testcases", command or "")
+    is_detail_cmd = is_case_detail_read_command(command or "")
     if is_detail_cmd:
         detail_ids = list(disc.get("detail_reads") or [])
         cid = cmd_ctx.get("case_id")
