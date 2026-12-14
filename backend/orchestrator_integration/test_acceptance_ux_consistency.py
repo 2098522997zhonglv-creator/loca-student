@@ -281,3 +281,104 @@ class AcceptanceUxConsistencyTests(TestCase):
             playbook_id="platform_write",
         )
         self.assertTrue(acc["ok"])
+
+    def test_stale_evidence_gate_does_not_contradict_passed_checkpoints(self):
+        """检查点已 1/1 通过时，粘滞 evidence_gate 不得再当进度卡标题。"""
+        from orchestrator_integration.execution_loop_control import (
+            attempt_blocker_recovery,
+            evidence_gate_blocker_is_stale,
+        )
+        from orchestrator_integration.task_state_closure import public_progress_view
+
+        task = self._task(
+            status="running",
+            current_stage="query_case_list",
+            stage_plan=[
+                {
+                    "stage_id": "query_case_list",
+                    "completion_checks": [
+                        {
+                            "criterion_id": "list1",
+                            "description": "用例列表可追溯",
+                            "required_claim": "observed",
+                        }
+                    ],
+                }
+            ],
+            budget={
+                "expected_business_steps": 1,
+                "completed_business_steps": 1,
+                "used_tool_actions": 80,
+                "max_tool_actions": 144,
+            },
+            facts={
+                "business_check_status": "passed",
+                "unique_blocker": {
+                    "blocker_code": "evidence_gate_failed",
+                    "wait_kind": "evidence_gate_failed",
+                    "reasons": ["证据门禁未通过"],
+                },
+                "halt_agent_loop": True,
+                "completed_stage_ids": ["query_case_list"],
+                "discovery_evidence": {
+                    "list_query_ok": True,
+                    "list_case_ids": [264370],
+                    "list_operation_id": "op-list-264370",
+                    "screenshot_paths": [
+                        {"path": "preview.png", "exists": True, "bytes": 12}
+                    ],
+                },
+                "structured_results": {
+                    "list_query_ok": True,
+                    "case_ids": [264370],
+                    "list_operation_id": "op-list-264370",
+                    "checkpoint_all_passed": True,
+                    "checkpoint_passed": 1,
+                    "checkpoint_total": 1,
+                    "checkpoint_expected": ["query_case_list"],
+                    "checkpoint_missing_evidence": [],
+                    "screenshot_confirmed": 1,
+                },
+                "checkpoint_evidence": {
+                    "query_case_list": {
+                        "status": "passed",
+                        "evidence": {
+                            "list_operation_id": "op-list-264370",
+                            "ids": [264370],
+                            "operation_id": "op-list-264370",
+                        },
+                    }
+                },
+                "task_plan": {
+                    "nodes": [
+                        {
+                            "node_id": "query_case_list",
+                            "completion_checks": [
+                                {
+                                    "criterion_id": "list1",
+                                    "description": "用例列表可追溯",
+                                    "required_claim": "observed",
+                                }
+                            ],
+                        }
+                    ]
+                },
+            },
+        )
+        self.assertTrue(evidence_gate_blocker_is_stale(task))
+        view = public_progress_view(task)
+        self.assertNotEqual(view.get("wait_label"), "证据门禁未通过")
+        self.assertNotEqual(view.get("wait_kind"), "evidence_gate_failed")
+        self.assertEqual(view.get("label"), "执行中")
+        self.assertIn("通过1", str((view.get("evidence_summary") or {}).get("text") or ""))
+        self.assertNotIn(
+            "未全通过",
+            str((view.get("evidence_summary") or {}).get("text") or ""),
+        )
+
+        recovered = attempt_blocker_recovery(task)
+        task.refresh_from_db()
+        self.assertTrue(recovered.get("ok"), recovered)
+        self.assertIn(recovered.get("action"), {"cleared_stall", "advanced"})
+        self.assertFalse(dict(task.facts or {}).get("unique_blocker"))
+        self.assertEqual(task.status, "running")
