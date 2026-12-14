@@ -54,6 +54,56 @@ class PreviewEntryTests(SimpleTestCase):
         )
         self.assertIn("url_guess_forbidden=yes", callie)
 
+    def test_page_request_get_is_refused_when_forced(self):
+        from orchestrator_integration.preview_entry import (
+            absorb_navigation_facts,
+            navigation_refusal,
+        )
+
+        facts = absorb_navigation_facts(
+            {},
+            "await page.goto('https://nf-custom-test-product-produce-1112.example/')",
+            "502 Bad Gateway",
+            stage="run_or_browser",
+        )
+        req = navigation_refusal(
+            facts,
+            "await page.request.get('https://nf-custom-test-product-produce-1112-ks-web.example/dpi/system/user/auth/url')",
+        )
+        self.assertIn("page.request.get", req)
+        self.assertIn("url_guess_forbidden=yes", req)
+        explore = navigation_refusal(
+            facts,
+            "const PRODUCT_LINKS=[]; await page.goto('https://callie-us-test-product-produce-1112-web.a.callie.cc/')",
+        )
+        self.assertIn("url_guess_forbidden=yes", explore)
+        login_ok = navigation_refusal(
+            facts,
+            "await helpers.loginWithPassword(page, {loginUrl: 'https://admin.example/login', username: 'u', password: 'p'})",
+        )
+        self.assertEqual(login_ok, "")
+
+    def test_resume_keeps_forced_preview_in_hint(self):
+        from orchestrator_integration.preview_entry import (
+            absorb_navigation_facts,
+            apply_forced_preview_on_resume,
+        )
+
+        facts = absorb_navigation_facts(
+            {},
+            "await page.goto('https://callie-us-test-product-produce-1112-web.a.callie.cc/')",
+            "404 Not Found",
+            stage="run_or_browser",
+        )
+        facts["resume_plan"] = {"hint": "已清除无进展粘滞；先补登。"}
+        out = apply_forced_preview_on_resume(facts)
+        self.assertEqual(out["forced_next_action"]["action"], "click_row_preview")
+        self.assertIn("必须点商品行", out["resume_plan"]["hint"])
+        self.assertTrue(out["resume_plan"]["url_guess_forbidden"])
+        self.assertEqual(
+            out["navigation_guess_blocked"]["reason"], "entry_not_found"
+        )
+
     def test_403_and_502_mark_entry_failed(self):
         from orchestrator_integration.preview_entry import (
             absorb_navigation_facts,

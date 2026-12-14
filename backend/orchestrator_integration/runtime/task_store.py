@@ -346,6 +346,15 @@ class TaskStore:
                             "advanced",
                         }
                     facts["resume_plan"] = rp
+                    try:
+                        from orchestrator_integration.preview_entry import (
+                            apply_forced_preview_on_resume,
+                        )
+
+                        # 「继续」清粘滞后仍保留入口封锁，并把点预览写入 hint
+                        facts = apply_forced_preview_on_resume(facts)
+                    except Exception:
+                        pass
                 except Exception:
                     recovery = {
                         "ok": False,

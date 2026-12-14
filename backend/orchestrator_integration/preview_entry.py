@@ -13,6 +13,10 @@ _PREVIEW_HASH_RE = re.compile(
     re.I,
 )
 _GOTO_RE = re.compile(r"page\.goto\(\s*['\"]([^'\"]+)['\"]", re.I)
+_REQUEST_URL_RE = re.compile(
+    r"page\.request\.(?:get|post|fetch|head)\(\s*['\"]([^'\"]+)['\"]",
+    re.I,
+)
 # 入口失败：404 外亦认 403/502，避免误把网关错误当可继续猜域名
 _FAILED_ENTRY_RE = re.compile(
     r"404|403|502|not found|forbidden|bad gateway|retryable=no|url_guess_forbidden",
@@ -23,7 +27,7 @@ _WORK_URL_RE = re.compile(
     r"(?:FINAL_URL|ACT_URL|page_url)\s*[:\"']+\s*(https?://[^\s\"'\\]+)",
     re.I,
 )
-# 臆造前台域名/路径：未走商品行「预览」时禁止 page.goto
+# 臆造前台域名/路径：未走商品行「预览」时禁止 page.goto / page.request
 _STOREFRONT_GUESS_RE = re.compile(
     r"product-produce|custom-test-product|nf-custom|"
     r"(?:^|://)[^/\s]*callie\.cc(?![^\s]*admin)|"
@@ -34,6 +38,16 @@ _STOREFRONT_GUESS_RE = re.compile(
 _ROW_PREVIEW_ACTION_RE = re.compile(
     r"goods_row_action|openGoodsRow|clickTableAction|"
     r"button\s*[:=]\s*['\"]?预览['\"]?",
+    re.I,
+)
+_LOGIN_OR_ADMIN_RE = re.compile(
+    r"loginWithPassword|loginAdminViaUC|/login|goods-list|admin/index\.html|"
+    r"session_login|helpers\.login",
+    re.I,
+)
+_STOREFRONT_EXPLORE_RE = re.compile(
+    r"page\.goto|page\.request\.|PRODUCT_LINKS|LANG\s*=|"
+    r"nf-custom|product-produce|callie\.cc",
     re.I,
 )
 
@@ -70,7 +84,7 @@ def build_forced_click_preview(product_id: str = "") -> Dict[str, Any]:
         "command_hint": hint,
         "message": (
             "运行时强制下一步：下一调用必须点商品行「预览」（task_retryable=yes）。"
-            "禁止再 page.goto 猜测前台 URL（url_guess_forbidden=yes）。"
+            "禁止再 page.goto / page.request.get 猜测前台 URL（url_guess_forbidden=yes）。"
             f"请执行：{hint}。"
         ),
     }
@@ -86,19 +100,32 @@ def _allowed_goto(url: str, facts: Dict[str, Any]) -> bool:
     return False
 
 
-def _is_forbidden_preview_goto(url: str, facts: Dict[str, Any]) -> bool:
-    """预览步白名单：仅商品列表 / 已知 goods-preview；封锁中禁任何其它 goto。"""
+def _extract_probe_urls(command: str) -> List[str]:
+    urls = list(_GOTO_RE.findall(command or ""))
+    urls.extend(_REQUEST_URL_RE.findall(command or ""))
+    return list(dict.fromkeys(urls))
+
+
+def _is_forbidden_preview_probe(url: str, facts: Dict[str, Any]) -> bool:
+    """预览步白名单：仅商品列表 / 已知 goods-preview；封锁中禁任何其它探测 URL。"""
     if _allowed_goto(url, facts):
         return False
     if facts.get("navigation_guess_blocked") or facts.get("forced_next_action"):
         return True
     if "goods-preview" in (url or ""):
-        # 未知商品 id 的预览 hash 仍算猜路径
         entry = facts.get("preview_entry") if isinstance(facts.get("preview_entry"), dict) else {}
         if not entry:
             return bool(_STOREFRONT_GUESS_RE.search(url or ""))
         return True
     return bool(_STOREFRONT_GUESS_RE.search(url or ""))
+
+
+def _is_login_or_admin_script(command: str) -> bool:
+    return bool(_LOGIN_OR_ADMIN_RE.search(command or ""))
+
+
+def _looks_like_storefront_explore(command: str) -> bool:
+    return bool(_STOREFRONT_EXPLORE_RE.search(command or ""))
 
 
 def _refusal_message(facts: Dict[str, Any]) -> str:
@@ -126,7 +153,8 @@ def _refusal_message(facts: Dict[str, Any]) -> str:
         prefix = "page_not_found: 上一个入口已失败。"
     return (
         prefix
-        + "禁止再猜测前台域名或路径（url_guess_forbidden=yes）。"
+        + "禁止再猜测前台域名或路径（url_guess_forbidden=yes），"
+        + "含 page.goto 与 page.request.get/API 探测。"
         + "这不是整任务不可重试（task_retryable=yes）。"
         + "下一调用必须回到商品列表点击「预览」："
         + hint
@@ -135,24 +163,29 @@ def _refusal_message(facts: Dict[str, Any]) -> str:
 
 
 def navigation_refusal(facts: Dict[str, Any], command: str) -> str:
-    """已有预览入口、强制下一步或臆造前台域名时，拒绝非法 page.goto。"""
+    """强制点预览期间：拒绝非法 page.goto / page.request 与前台探索脚本。"""
     facts = facts or {}
-    gotos = _GOTO_RE.findall(command or "")
-    entry = facts.get("preview_entry") if isinstance(facts.get("preview_entry"), dict) else {}
-    blocked = facts.get("navigation_guess_blocked") or facts.get("forced_next_action")
+    cmd = command or ""
+    blocked = bool(
+        facts.get("navigation_guess_blocked") or facts.get("forced_next_action")
+    )
+    probes = _extract_probe_urls(cmd)
+    rejected = [url for url in probes if _is_forbidden_preview_probe(url, facts)]
 
-    if gotos:
-        rejected = [url for url in gotos if _is_forbidden_preview_goto(url, facts)]
-        if rejected:
-            # 行内预览动作不应夹带猜域名 goto；若有则仍拒
-            return _refusal_message(facts)
-        if not entry and not blocked:
-            return ""
+    if is_row_preview_action(cmd):
+        # 行内预览可夹带列表 URL；夹带前台探测仍拒
+        return _refusal_message(facts) if rejected else ""
+
+    if _is_login_or_admin_script(cmd) and not rejected:
         return ""
 
-    # 已强制点预览时：禁止继续用不含行内预览动作的 goto 探索（无 goto 则放行脚本）
-    if blocked and is_row_preview_action(command or ""):
-        return ""
+    if rejected:
+        return _refusal_message(facts)
+
+    # blocked 后：无合法行内预览且仍在前台探索 → 硬拒（即使无 URL 字面量）
+    if blocked and _looks_like_storefront_explore(cmd):
+        return _refusal_message(facts)
+
     return ""
 
 
@@ -192,10 +225,26 @@ def absorb_navigation_facts(
             "product_id": product.group(1) if product else "",
             "reason": "",
         }
-    failed_entry = bool(
-        _GOTO_RE.search(command or "") and _FAILED_ENTRY_RE.search(output or "")
+    probe_urls = _extract_probe_urls(command or "")
+    probed = bool(probe_urls)
+    storefrontish = bool(
+        _STOREFRONT_GUESS_RE.search(command or "")
+        or any(_STOREFRONT_GUESS_RE.search(u) for u in probe_urls)
     )
-    if failed_entry:
+    already_blocked = bool(
+        facts.get("navigation_guess_blocked") or facts.get("forced_next_action")
+    )
+    # goto/request 失败：前台猜测、已封锁、或非白名单 URL → 设 forced
+    should_block = bool(
+        probed
+        and _FAILED_ENTRY_RE.search(output or "")
+        and (
+            storefrontish
+            or already_blocked
+            or any(not _allowed_goto(u, facts) for u in probe_urls)
+        )
+    )
+    if should_block:
         product_id = str((facts.get("preview_entry") or {}).get("product_id") or "")
         if not product_id:
             m_id = re.search(r"[?&]id=(\d+)", command or "") or re.search(
@@ -247,16 +296,17 @@ def navigation_notice(output: str, facts: Optional[Dict[str, Any]] = None) -> st
         )
     forced = build_forced_click_preview(product_id)
     return (
-        "入口探测失败：禁止再猜测前台 URL（url_guess_forbidden=yes）。"
+        "入口探测失败：禁止再猜测前台 URL（url_guess_forbidden=yes），"
+        "含 page.goto 与 page.request.get。"
         "这不是整任务不可重试（task_retryable=yes）。"
         "下一调用必须回到商品列表，在已找到的商品行上点击「预览」："
         + str(forced["command_hint"])
-        + "。禁止 page.goto 臆造域名。"
+        + "。禁止臆造域名探测。"
     )
 
 
 def forced_preview_next_notice(facts: Optional[Dict[str, Any]]) -> str:
-    """blocked 后由运行时强制下一步文案（写入 runtime_notices）。"""
+    """blocked 后由运行时强制下一步文案（写入 runtime_notices / resume hint）。"""
     facts = facts or {}
     forced = facts.get("forced_next_action")
     if not isinstance(forced, dict):
@@ -264,6 +314,32 @@ def forced_preview_next_notice(facts: Optional[Dict[str, Any]]) -> str:
     if str(forced.get("action") or "") != FORCED_ACTION_CLICK_ROW_PREVIEW:
         return ""
     return str(forced.get("message") or "").strip()
+
+
+def apply_forced_preview_on_resume(facts: Dict[str, Any]) -> Dict[str, Any]:
+    """续跑时保留 forced_next，并把强制点预览写入 resume_plan.hint。"""
+    out = dict(facts or {})
+    note = forced_preview_next_notice(out)
+    if not note:
+        return out
+    # 续跑清粘滞不得清掉入口封锁
+    if not out.get("navigation_guess_blocked"):
+        forced = out.get("forced_next_action")
+        if isinstance(forced, dict):
+            out["navigation_guess_blocked"] = {
+                "reason": "entry_not_found",
+                "recovery": note,
+                "url_guess_forbidden": True,
+                "task_retryable": True,
+            }
+    rp = dict(out.get("resume_plan") or {})
+    prior_hint = str(rp.get("hint") or "").strip()
+    if note not in prior_hint:
+        rp["hint"] = (note + (" " + prior_hint if prior_hint else "")).strip()
+    rp["forced_next_action"] = dict(out.get("forced_next_action") or {})
+    rp["url_guess_forbidden"] = True
+    out["resume_plan"] = rp
+    return out
 
 
 def remember_check_status(
