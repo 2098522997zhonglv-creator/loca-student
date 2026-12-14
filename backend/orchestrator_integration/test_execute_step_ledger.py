@@ -166,3 +166,76 @@ class ExecuteStepLedgerTests(SimpleTestCase):
             skill_name="loca-stude",
         )
         self.assertIsNone(rej)
+
+    def _run_cases_facts(self):
+        facts = seed_execute_ledger(
+            {
+                "query_context": {"frozen_module_id": 14},
+                "discovery_evidence": {
+                    "list_query_ok": True,
+                    "list_case_ids": [101, 102, 103],
+                    "list_module_id": 14,
+                },
+            },
+            playbook_id="testcase_execute",
+        )
+        facts = sync_execute_ledger_from_discovery(facts)
+        facts["execute_ledger"]["current_step"] = STEP_RUN_CASES
+        facts["execute_ledger"]["login_ready"] = True
+        facts["captcha_wait"] = {}
+        facts.pop("session_login_required", None)
+        return sync_execute_ledger_from_discovery(facts)
+
+    def test_pending_queue_rejects_skip_ahead(self):
+        facts = self._run_cases_facts()
+        self.assertEqual(facts["execute_ledger"]["next_case_id"], "101")
+        rej = assert_execute_step_allowed(
+            facts,
+            "python ui_automation_tools.py --action execute_testcase --testcase_id 103",
+            skill_name="ui-automation",
+        )
+        self.assertIsNotNone(rej)
+        self.assertEqual(rej["reason"], "execute_step_pending_head_only")
+        ok = assert_execute_step_allowed(
+            facts,
+            "python ui_automation_tools.py --action execute_testcase --testcase_id 101 --wait_result",
+            skill_name="ui-automation",
+        )
+        self.assertIsNone(ok)
+
+    def test_pending_queue_rejects_long_explore(self):
+        facts = self._run_cases_facts()
+        rej = assert_execute_step_allowed(
+            facts,
+            "await page.goto('https://nf-custom-test-product-produce.example/')",
+            skill_name="playwright-skill",
+        )
+        self.assertIsNotNone(rej)
+        self.assertEqual(rej["reason"], "execute_step_no_long_explore")
+        detail = assert_execute_step_allowed(
+            facts,
+            "python loca_stude_tools.py --action get_testcase_detail --testcase_id 101",
+            skill_name="loca-stude",
+        )
+        self.assertIsNotNone(detail)
+        self.assertIn(
+            detail["reason"],
+            {"execute_step_no_long_explore", "execute_step_no_noise_discovery"},
+        )
+
+    def test_pending_queue_drive_hint_and_resume(self):
+        from orchestrator_integration.execute_step_ledger import (
+            apply_pending_queue_on_resume,
+            format_pending_queue_drive,
+        )
+
+        facts = self._run_cases_facts()
+        drive = format_pending_queue_drive(facts)
+        self.assertIn("testcase_id=101", drive)
+        self.assertIn("禁止跳号", drive)
+        hint = format_execute_ledger_hint(facts)
+        self.assertIn("execute_testcase --testcase_id 101", hint)
+        facts["resume_plan"] = {"hint": "已清除无进展粘滞"}
+        out = apply_pending_queue_on_resume(facts)
+        self.assertTrue(out["resume_plan"]["pending_queue_drive"])
+        self.assertIn("101", out["resume_plan"]["hint"])

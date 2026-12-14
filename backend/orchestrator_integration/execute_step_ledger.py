@@ -41,11 +41,20 @@ _EXECUTE_CASE_RE = re.compile(
 _DISCOVERY_NOISE_RE = re.compile(
     r"(?i)(--action\s+)?(get_ui_pages|get_actuators|get_execution_records|"
     r"get_env|list_files|list_task_suites|list_interface_cases|"
-    r"list_api.?testcases)\b"
+    r"list_api.?testcases|get_testcase_detail)\b"
 )
 _MODULE_ID_RE = re.compile(r"(?i)--module_id(?:\s+|=)(\d+)")
 _CASE_ID_RE = re.compile(
     r"(?i)--(?:testcase_id|case_id|ui_testcase_id)(?:\s+|=)(\d+)"
+)
+# run_cases 步禁止的长探测：再 discovery / 猜前台，而不碰队首用例
+_LONG_EXPLORE_RE = re.compile(
+    r"(?i)page\.goto\s*\(|page\.request\.|PRODUCT_LINKS|"
+    r"get_testcase_detail|list_files|get_env\b|get_actuators|"
+    r"get_execution_records|knowledge_search|get_modules|get_testcases"
+)
+_LOGIN_HELPER_RE = re.compile(
+    r"(?i)loginWithPassword|loginAdminViaUC|helpers\.login|/login"
 )
 
 
@@ -101,9 +110,7 @@ def _pending_from_facts(facts: Dict[str, Any]) -> List[Any]:
         for x in (ledger.get("completed_case_ids") or [])
         if x is not None
     }
-    done |= {
-        str(x) for x in (disc.get("detail_reads") or []) if x is not None
-    }
+    # detail_reads 只表示读过详情，不代表用例已跑完；勿从 pending 剔除
     pending: List[Any] = []
     source = list(ledger.get("pending_case_ids") or []) or list(
         disc.get("list_case_ids") or disc.get("case_ids") or []
@@ -115,6 +122,65 @@ def _pending_from_facts(facts: Dict[str, Any]) -> List[Any]:
         if len(pending) >= 50:
             break
     return pending
+
+
+def next_pending_case_id(facts: Optional[Dict[str, Any]]) -> str:
+    """队首 pending 用例 id（字符串）；无则空串。"""
+    pending = _pending_from_facts(dict(facts or {}))
+    if not pending:
+        ledger = get_execute_ledger(facts)
+        pending = list(ledger.get("pending_case_ids") or [])
+    return str(pending[0]) if pending else ""
+
+
+def pending_drive_command_hint(facts: Optional[Dict[str, Any]]) -> str:
+    cid = next_pending_case_id(facts)
+    if not cid:
+        return ""
+    return (
+        "python ui_automation_tools.py --action execute_testcase "
+        f"--testcase_id {cid} --wait_result"
+    )
+
+
+def format_pending_queue_drive(facts: Optional[Dict[str, Any]]) -> str:
+    """run_cases 步强制队首驱动文案（hint / resume / runtime_notices）。"""
+    blob = dict(facts or {})
+    ledger = get_execute_ledger(blob)
+    if not ledger.get("enabled"):
+        return ""
+    if str(ledger.get("current_step") or "") != STEP_RUN_CASES:
+        return ""
+    if not _login_ready(blob, ledger):
+        return ""
+    cid = next_pending_case_id(blob)
+    if not cid:
+        return ""
+    hint = pending_drive_command_hint(blob)
+    pending = list(ledger.get("pending_case_ids") or [])[:8]
+    return (
+        "【pending 队列驱动】current_step=run_cases。"
+        f"下一调用必须跑队首用例 testcase_id={cid}："
+        f"{hint}。"
+        "禁止 get_testcases/get_modules/长探测 page.goto/page.request；"
+        f"禁止跳号。pending≈{pending}"
+    )
+
+
+def apply_pending_queue_on_resume(facts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """续跑时把队首驱动写入 resume_plan.hint。"""
+    out = dict(facts or {})
+    note = format_pending_queue_drive(out)
+    if not note:
+        return out
+    rp = dict(out.get("resume_plan") or {})
+    prior = str(rp.get("hint") or "").strip()
+    if note not in prior:
+        rp["hint"] = (note + (" " + prior if prior else "")).strip()
+    rp["pending_queue_drive"] = True
+    rp["next_case_id"] = next_pending_case_id(out)
+    out["resume_plan"] = rp
+    return out
 
 
 _LOGIN_URL_RE = re.compile(r"/login(?:/|$|\?|#)|#/login", re.I)
@@ -255,6 +321,10 @@ def sync_execute_ledger_from_discovery(
 
     ledger["current_step"] = step
     ledger["enabled"] = True
+    ledger["next_case_id"] = str(pending[0]) if pending else ""
+    ledger["queue_drive"] = bool(
+        step == STEP_RUN_CASES and pending and ledger.get("login_ready")
+    )
     out["execute_ledger"] = ledger
     return out
 
@@ -479,6 +549,68 @@ def assert_execute_step_allowed(
                     "请先带 module_id 完成 get_testcases。"
                 ),
             }
+        # 队列驱动：只允许队首（或至少在 pending 内且为队首）
+        if step == STEP_RUN_CASES and pending and _login_ready(blob, ledger):
+            head = str(pending[0])
+            cid = _cmd_case_id(cmd) or ""
+            if cid and cid != head:
+                return {
+                    "status": "skipped",
+                    "reason": "execute_step_pending_head_only",
+                    "blocker_code": "execute_step_gate",
+                    "current_step": step,
+                    "next_case_id": head,
+                    "command_case_id": cid,
+                    "pending_case_ids": pending[:12],
+                    "message": (
+                        f"pending 队列驱动：下一用例必须是队首 testcase_id={head}，"
+                        f"禁止跳号执行 {cid}。"
+                        f"请运行：{pending_drive_command_hint(blob)}"
+                    ),
+                }
+            if not cid:
+                return {
+                    "status": "skipped",
+                    "reason": "execute_step_pending_id_required",
+                    "blocker_code": "execute_step_gate",
+                    "current_step": step,
+                    "next_case_id": head,
+                    "message": (
+                        "execute_testcase 必须带 --testcase_id。"
+                        f"下一队首为 {head}："
+                        f"{pending_drive_command_hint(blob)}"
+                    ),
+                }
+
+    # run_cases：禁止长探测/再 discovery，逼回队首执行
+    if (
+        step == STEP_RUN_CASES
+        and pending
+        and _login_ready(blob, ledger)
+        and _LONG_EXPLORE_RE.search(cmd)
+        and not _EXECUTE_CASE_RE.search(cmd)
+        and not _LOGIN_HELPER_RE.search(cmd)
+    ):
+        head = str(pending[0])
+        # 浏览器脚本若明确带队首 id / 行内预览，放行
+        if head and head in cmd:
+            return None
+        if re.search(r"(?i)openGoodsRow|goods_row_action|button\s*[:=]\s*['\"]?预览", cmd):
+            return None
+        return {
+            "status": "skipped",
+            "reason": "execute_step_no_long_explore",
+            "blocker_code": "execute_step_gate",
+            "current_step": step,
+            "next_case_id": head,
+            "pending_case_ids": pending[:12],
+            "message": (
+                "run_cases 步禁止长探测/再 discovery（page.goto、page.request、"
+                "get_testcase_detail、get_execution_records 等）。"
+                f"下一调用必须跑队首 testcase_id={head}："
+                f"{pending_drive_command_hint(blob)}"
+            ),
+        }
 
     return None
 
@@ -525,10 +657,17 @@ def format_execute_ledger_hint(facts: Optional[Dict[str, Any]]) -> str:
             "- 本步处理登录/验证码；未就绪禁止 execute_testcase；禁止再 discovery。"
         )
     elif step == STEP_RUN_CASES:
+        head = next_pending_case_id(blob)
         lines.append(
-            "- 本步对 pending 逐条 execute_testcase / 浏览器实测；"
-            "禁止 get_modules、禁止再 get_testcases、禁止 get_execution_records 空转。"
+            "- 本步 pending 队列驱动：只跑队首，禁止跳号、禁止长探测。"
         )
+        if head:
+            lines.append(
+                f"- 下一调用必须：{pending_drive_command_hint(blob)}"
+            )
+        drive = format_pending_queue_drive(blob)
+        if drive:
+            lines.append("- " + drive)
     elif step == STEP_DELIVER:
         lines.append("- 本步汇总交付/断言；禁止重新拉模块或列表。")
     return "\n".join(lines)

@@ -318,8 +318,19 @@ def append_force_run_nudge(
         if should_nudge_readonly_detail(facts):
             return base + READONLY_DETAIL_NUDGE
         return base
-    if "【编排强制推进】" in base:
+    if "【编排强制推进】" in base or "【pending 队列驱动】" in base:
         return base
+    # 有执行账本队首时，用队列驱动文案替代泛化「二选一」
+    try:
+        from orchestrator_integration.execute_step_ledger import (
+            format_pending_queue_drive,
+        )
+
+        drive = format_pending_queue_drive(facts)
+        if drive:
+            return base + "\n\n" + drive
+    except Exception:
+        pass
     return base + FORCE_RUN_NUDGE
 
 

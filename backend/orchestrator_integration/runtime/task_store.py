@@ -355,6 +355,16 @@ class TaskStore:
                         facts = apply_forced_preview_on_resume(facts)
                     except Exception:
                         pass
+                    try:
+                        from orchestrator_integration.execute_step_ledger import (
+                            apply_pending_queue_on_resume,
+                            sync_execute_ledger_from_discovery,
+                        )
+
+                        facts = sync_execute_ledger_from_discovery(facts)
+                        facts = apply_pending_queue_on_resume(facts)
+                    except Exception:
+                        pass
                 except Exception:
                     recovery = {
                         "ok": False,
