@@ -351,6 +351,10 @@ class UiPageViewSet(viewsets.ModelViewSet):
                     is_iframe=element.is_iframe,
                     iframe_locator=element.iframe_locator,
                     description=element.description,
+                    status=getattr(element, 'status', 'active') or 'active',
+                    source=getattr(element, 'source', 'manual') or 'manual',
+                    role_tag=getattr(element, 'role_tag', '') or '',
+                    biz_tag=getattr(element, 'biz_tag', '') or '',
                     creator=request.user,
                 )
 
@@ -363,10 +367,41 @@ class UiElementViewSet(viewsets.ModelViewSet):
     queryset = UiElement.objects.select_related('page', 'creator')
     serializer_class = UiElementSerializer
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
-    filterset_fields = ['page', 'locator_type', 'is_iframe']
-    search_fields = ['name', 'locator_value']
-    ordering_fields = ['name', 'created_at']
+    filterset_fields = ['page', 'locator_type', 'is_iframe', 'status', 'source', 'role_tag', 'biz_tag']
+    search_fields = ['name', 'locator_value', 'description', 'biz_tag', 'role_tag']
+    ordering_fields = ['name', 'created_at', 'updated_at']
     ordering = ['-id']
+
+    def create(self, request, *args, **kwargs):
+        """创建时按同页主定位去重 upsert，避免批量重复行。"""
+        from ui_automation.element_registry import serialize_element, upsert_ui_element
+
+        page_id = request.data.get('page')
+        if not page_id:
+            return Response({'error': 'page 必填'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            page = UiPage.objects.select_related('project').get(pk=page_id)
+        except UiPage.DoesNotExist:
+            return Response({'error': '页面不存在'}, status=status.HTTP_404_NOT_FOUND)
+        try:
+            el, created = upsert_ui_element(
+                page,
+                name=str(request.data.get('name') or ''),
+                locator_type=str(request.data.get('locator_type') or 'xpath'),
+                locator_value=str(request.data.get('locator_value') or ''),
+                creator=request.user,
+                source=str(request.data.get('source') or 'manual'),
+                status=str(request.data.get('status') or 'active'),
+                role_tag=str(request.data.get('role_tag') or ''),
+                biz_tag=str(request.data.get('biz_tag') or ''),
+                description=request.data.get('description'),
+                extra=dict(request.data),
+            )
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        data = UiElementSerializer(el).data
+        data['upsert'] = 'created' if created else 'updated'
+        return Response(data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
     def perform_create(self, serializer):
         serializer.save(creator=self.request.user)
@@ -380,6 +415,62 @@ class UiElementViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST
             )
         return super().destroy(request, *args, **kwargs)
+
+    @action(detail=False, methods=['post'], url_path='batch-upsert')
+    def batch_upsert(self, request):
+        """批量 upsert：同页主定位去重。body: {page_id, elements:[...], source?}"""
+        from ui_automation.element_registry import batch_upsert_ui_elements
+
+        page_id = request.data.get('page_id') or request.data.get('page')
+        elements = request.data.get('elements') or []
+        if not page_id:
+            return Response({'error': 'page_id 必填'}, status=status.HTTP_400_BAD_REQUEST)
+        if not isinstance(elements, list):
+            return Response({'error': 'elements 须为数组'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            page = UiPage.objects.select_related('project').get(pk=page_id)
+        except UiPage.DoesNotExist:
+            return Response({'error': '页面不存在'}, status=status.HTTP_404_NOT_FOUND)
+        result = batch_upsert_ui_elements(
+            page,
+            elements,
+            creator=request.user,
+            default_source=str(request.data.get('source') or 'agent'),
+        )
+        return Response(
+            {
+                'status': 'success',
+                'message': (
+                    f"upsert 完成：新建 {result['created']}，更新 {result['updated']}"
+                ),
+                **result,
+            }
+        )
+
+    @action(detail=False, methods=['get'], url_path='resolve')
+    def resolve(self, request):
+        """项目隔离结构化解析：?project_id=&page=&name=&q=&status=active"""
+        from ui_automation.element_registry import resolve_ui_elements
+
+        project_id = request.query_params.get('project_id') or request.query_params.get(
+            'project'
+        )
+        if not project_id:
+            return Response({'error': 'project_id 必填'}, status=status.HTTP_400_BAD_REQUEST)
+        page_id = request.query_params.get('page') or request.query_params.get('page_id')
+        rows = resolve_ui_elements(
+            project_id=int(project_id),
+            page_id=int(page_id) if page_id else None,
+            name=str(request.query_params.get('name') or ''),
+            query=str(
+                request.query_params.get('q')
+                or request.query_params.get('query')
+                or ''
+            ),
+            status=str(request.query_params.get('status') or 'active'),
+            limit=int(request.query_params.get('limit') or 20),
+        )
+        return Response({'status': 'success', 'data': rows, 'count': len(rows)})
 
 
 class UiPageStepsViewSet(viewsets.ModelViewSet):

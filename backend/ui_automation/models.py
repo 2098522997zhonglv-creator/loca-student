@@ -132,6 +132,15 @@ class UiElement(models.Model):
         ('id', _('ID')),
         ('name', _('Name')),
     ]
+    STATUS_CHOICES = [
+        ('active', _('有效')),
+        ('stale', _('失效')),
+    ]
+    SOURCE_CHOICES = [
+        ('manual', _('人工')),
+        ('agent', _('Agent')),
+        ('import', _('导入')),
+    ]
 
     page = models.ForeignKey(
         UiPage, on_delete=models.CASCADE,
@@ -155,6 +164,15 @@ class UiElement(models.Model):
     is_iframe = models.BooleanField(_('是否在 iframe 中'), default=False)
     iframe_locator = models.TextField(_('iframe 定位'), null=True, blank=True)
     description = models.TextField(_('元素描述'), blank=True, null=True)
+    # 注册表元数据：有效性 / 来源 / 分类（向量旁路二期）
+    status = models.CharField(
+        _('状态'), max_length=16, choices=STATUS_CHOICES, default='active', db_index=True
+    )
+    source = models.CharField(
+        _('来源'), max_length=16, choices=SOURCE_CHOICES, default='manual', db_index=True
+    )
+    role_tag = models.CharField(_('角色分类'), max_length=32, blank=True, default='')
+    biz_tag = models.CharField(_('业务标签'), max_length=64, blank=True, default='')
     creator = models.ForeignKey(
         User, on_delete=models.SET_NULL, null=True,
         related_name='created_ui_elements', verbose_name=_('创建人')
