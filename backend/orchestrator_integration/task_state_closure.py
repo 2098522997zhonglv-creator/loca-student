@@ -1274,6 +1274,8 @@ def close_task_after_stream(
                                 )
                             ),
                             budget_remaining=budget_remaining(task),
+                            auto_continue_attempted=bool(auto_continue_attempted),
+                            auto_continue_succeeded=bool(auto_continue_succeeded),
                         )
                     except Exception:
                         _rec = str(
@@ -1315,38 +1317,41 @@ def close_task_after_stream(
     if acceptance is not None and not acceptance.get("ok"):
         if st in OPEN_STATUSES or st == "running":
             _acc_recovery = str(acceptance.get("recovery") or "")
-            if not _acc_recovery:
-                try:
-                    from orchestrator_integration.final_response_policy import (
-                        recovery_for_missing_evidence,
-                    )
+            try:
+                from orchestrator_integration.final_response_policy import (
+                    recovery_for_missing_evidence,
+                )
 
-                    _codes = {
-                        str((b or {}).get("blocker_code") or "")
-                        for b in (acceptance.get("blockers") or [])
-                        if isinstance(b, dict)
-                    }
-                    if _codes & {
-                        "missing_evidence",
-                        "verified_without_evidence",
-                        "evidence_gate_failed",
-                        "executor_bind_mismatch",
-                    }:
-                        _acc_recovery = recovery_for_missing_evidence(
-                            executor_mounted=bool(
-                                (getattr(task, "facts", None) or {}).get(
-                                    "executor_mounted", True
-                                )
+                _codes = {
+                    str((b or {}).get("blocker_code") or "")
+                    for b in (acceptance.get("blockers") or [])
+                    if isinstance(b, dict)
+                }
+                # 缺证据文案必须反映本轮是否已尝试续跑，避免「将自动续跑」却已 STREAM_END
+                if _codes & {
+                    "missing_evidence",
+                    "verified_without_evidence",
+                    "evidence_gate_failed",
+                    "executor_bind_mismatch",
+                }:
+                    _acc_recovery = recovery_for_missing_evidence(
+                        executor_mounted=bool(
+                            (getattr(task, "facts", None) or {}).get(
+                                "executor_mounted", True
                             )
-                            and "executor_bind_mismatch" not in _codes,
-                            budget_remaining=budget_remaining(task),
                         )
-                    else:
-                        _acc_recovery = (
-                            "查看 acceptance.reasons 与工具明细；"
-                            "由服务端续跑或恢复挂载，禁止要求用户代为提供执行证据。"
-                        )
-                except Exception:
+                        and "executor_bind_mismatch" not in _codes,
+                        budget_remaining=budget_remaining(task),
+                        auto_continue_attempted=bool(auto_continue_attempted),
+                        auto_continue_succeeded=bool(auto_continue_succeeded),
+                    )
+                elif not _acc_recovery:
+                    _acc_recovery = (
+                        "查看 acceptance.reasons 与工具明细；"
+                        "由服务端续跑或恢复挂载，禁止要求用户代为提供执行证据。"
+                    )
+            except Exception:
+                if not _acc_recovery:
                     _acc_recovery = (
                         "查看 acceptance.reasons 与工具明细；由服务端续跑恢复。"
                     )

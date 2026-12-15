@@ -5311,6 +5311,7 @@ class AgentLoopStreamAPIView(View):
                     requests_user_to_remount_executor,
                     should_attempt_checkpoint_continue,
                     should_attempt_executor_recovery,
+                    task_signals_missing_evidence,
                 )
 
                 # A model can still emit a stale "please remount the executor" answer
@@ -5368,6 +5369,10 @@ class AgentLoopStreamAPIView(View):
                         completed_business_steps=_retry_completed,
                         expected_business_steps=_retry_expected,
                     )
+                    _missing_evidence_flag = bool(
+                        (_retry_expected > 0 and _retry_completed <= 0)
+                        or task_signals_missing_evidence(runtime_task)
+                    )
                     _do_checkpoint_continue = should_attempt_checkpoint_continue(
                         response_text=final_ai_text,
                         executor_mounted=executor_mounted,
@@ -5379,9 +5384,7 @@ class AgentLoopStreamAPIView(View):
                         completed_business_steps=_retry_completed,
                         expected_business_steps=_retry_expected,
                         acceptance_ok=None,
-                        missing_evidence=(
-                            _retry_expected > 0 and _retry_completed <= 0
-                        ),
+                        missing_evidence=_missing_evidence_flag,
                     )
                     if _pure_kb_turn:
                         _do_remount_continue = False
