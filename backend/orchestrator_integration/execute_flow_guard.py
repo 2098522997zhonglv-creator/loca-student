@@ -132,15 +132,18 @@ def is_case_detail_read_command(command: str = "") -> bool:
 
 FORCE_RUN_NUDGE = (
     "\n\n【编排强制推进】已查到可执行用例线索，但尚未真正执行。"
-    "立刻二选一；允许对 pending 用例 get_testcase_detail 取步骤，"
-    "禁止再堆 list_files / get_env / get_execution_records / get_actuators：\n"
-    "1) 优先 playwright-skill 按用例步骤对目标环境 goto/登录/断言并截图"
-    "（平台 execute_testcase 缺 websocket-client 等依赖时不要反复重试）。\n"
+    "立刻二选一；最多对队首 1 条 get_testcase_detail 取步骤，"
+    "禁止批量 get_testcase_detail / 再 get_testcases / list_files / get_env / "
+    "get_execution_records / get_actuators：\n"
+    "1) 优先 playwright-skill 按队首用例步骤对目标环境登录/列表/断言并截图"
+    "（脚本须显式 CASE_id / --testcase_id 绑定队首；"
+    "平台 execute_testcase 缺 websocket-client 等依赖时不要反复重试）。\n"
     "2) 仅当确认本机执行器可用时："
     "python ui_automation_tools.py --action execute_testcase "
     "--testcase_id <UiTestCase的id> --wait_result\n"
-    "loca-stude 的功能 case_id 不是 UiTestCase，禁止拿去 execute_testcase。\n"
-    "在完成上述其一之前：禁止 report_task_blocked / assert_task_postcondition。"
+    "loca-stude 的功能 case_id 不是 UiTestCase，禁止拿去 execute_testcase。"
+    "登录用 helpers.loginAdminViaUC；菜单用 helpers.clickAdminMenuItem。"
+    "\n在完成上述其一之前：禁止 report_task_blocked / assert_task_postcondition。"
 )
 
 PLATFORM_EXECUTOR_UNAVAILABLE_NUDGE = (

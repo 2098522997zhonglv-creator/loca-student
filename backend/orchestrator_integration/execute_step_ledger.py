@@ -106,6 +106,65 @@ def _is_pending_detail_read(command: str, pending: Sequence[Any]) -> bool:
     return cid in allowed
 
 
+def _detail_reads_done(facts: Optional[Dict[str, Any]]) -> set:
+    disc = (facts or {}).get("discovery_evidence")
+    if not isinstance(disc, dict):
+        return set()
+    return {str(x) for x in (disc.get("detail_reads") or []) if x is not None}
+
+
+def _pending_head_detail_gate(
+    facts: Optional[Dict[str, Any]],
+    command: str,
+    pending: Sequence[Any],
+) -> Optional[Dict[str, Any]]:
+    """run_cases 已登录：仅允许队首 1 次详情；已读则硬绑执行，禁止批量扫详情。"""
+    if not pending or not _is_pending_detail_read(command or "", pending):
+        return None
+    blob = dict(facts or {})
+    ledger = get_execute_ledger(blob)
+    step = str(ledger.get("current_step") or "")
+    if step not in {STEP_RUN_CASES, STEP_LOGIN_READY}:
+        return None
+    # 未登录仍允许多条 pending 详情（供登录后实测）
+    if step == STEP_LOGIN_READY and not _login_ready(blob, ledger):
+        return None
+    if step == STEP_RUN_CASES and not _login_ready(blob, ledger):
+        return None
+    head = str(pending[0])
+    cid = _cmd_case_id(command or "") or ""
+    if cid != head:
+        return {
+            "status": "skipped",
+            "reason": "execute_step_detail_head_only",
+            "blocker_code": "execute_step_gate",
+            "current_step": step,
+            "next_case_id": head,
+            "pending_case_ids": list(pending)[:12],
+            "forced_next_action": FORCED_ACTION_EXECUTE_HEAD,
+            "message": (
+                f"当前步={step}：仅允许对队首 testcase_id={head} "
+                "get_testcase_detail；禁止批量扫 pending 详情。"
+                f"下一调用：{pending_drive_command_hint(blob)}"
+            ),
+        }
+    if cid in _detail_reads_done(blob):
+        return {
+            "status": "skipped",
+            "reason": "execute_step_detail_already_read",
+            "blocker_code": "execute_step_gate",
+            "current_step": step,
+            "next_case_id": head,
+            "pending_case_ids": list(pending)[:12],
+            "forced_next_action": FORCED_ACTION_EXECUTE_HEAD,
+            "message": (
+                f"队首 {head} 详情已读过：禁止再 get_testcase_detail。"
+                f"立刻执行：{pending_drive_command_hint(blob)}"
+            ),
+        }
+    return None
+
+
 def is_execute_playbook(facts: Optional[Dict[str, Any]]) -> bool:
     pb = str((facts or {}).get("playbook_id") or "").strip()
     if pb in _EXECUTE_PLAYBOOKS:
@@ -339,9 +398,9 @@ def format_pending_queue_drive(facts: Optional[Dict[str, Any]]) -> str:
         "【pending 队列驱动】current_step=run_cases。"
         f"下一调用优先跑队首用例 testcase_id={cid}："
         f"{hint}。"
-        "允许 get_testcase_detail/--testcase_id 读取 pending 步骤后浏览器实测；"
-        "禁止 get_testcases/get_modules/无目标长探测 page.goto/page.request/"
-        "knowledge_search；"
+        "仅允许对队首 1 次 get_testcase_detail 取步骤，随即必须实测/execute；"
+        "禁止批量扫详情、禁止 get_testcases/get_modules/无目标长探测 "
+        "page.goto/page.request/knowledge_search；"
         f"禁止跳号。可同脚本显式绑定连续批 {batch}。"
         f"pending≈{pending}"
     )
@@ -732,7 +791,10 @@ def assert_execute_step_allowed(
     list_frozen = _list_frozen(blob)
     pending = list(ledger.get("pending_case_ids") or []) or _pending_from_facts(blob)
 
-    # pending 详情读：取步骤供浏览器实测（平台 execute 缺依赖时必需）
+    # pending 详情读：run_cases 已登录时仅队首 1 次；否则放行取步骤
+    _detail_gate = _pending_head_detail_gate(blob, command or "", pending)
+    if isinstance(_detail_gate, dict) and _detail_gate:
+        return _detail_gate
     if _is_pending_detail_read(command or "", pending):
         return None
 

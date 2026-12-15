@@ -226,6 +226,23 @@ class ExecuteStepLedgerTests(SimpleTestCase):
             skill_name="loca-stude",
         )
         self.assertIsNone(detail_ok)
+        # pending 非队首详情：拒（禁止批量扫）
+        detail_skip = assert_execute_step_allowed(
+            facts,
+            "python loca_stude_tools.py --action get_testcase_detail --testcase_id 102",
+            skill_name="loca-stude",
+        )
+        self.assertIsNotNone(detail_skip)
+        self.assertEqual(detail_skip["reason"], "execute_step_detail_head_only")
+        # 队首已读详情后再读：拒，硬绑执行
+        facts["discovery_evidence"]["detail_reads"] = [101]
+        detail_again = assert_execute_step_allowed(
+            facts,
+            "python loca_stude_tools.py --action get_testcase_detail --testcase_id 101",
+            skill_name="loca-stude",
+        )
+        self.assertIsNotNone(detail_again)
+        self.assertEqual(detail_again["reason"], "execute_step_detail_already_read")
         # 非 pending 详情仍拒
         detail_other = assert_execute_step_allowed(
             facts,

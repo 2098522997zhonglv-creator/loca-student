@@ -690,7 +690,75 @@ async function detectVisibleCaptchaFields(page) {
 }
 
 /**
- * 按可见文字、title 或 aria-label 点按钮。不要用鼠标坐标。
+ * 商品中心 UC SSO 跳板按钮文案（常见「前往 [ 用户中心 ] 授权登录」）。
+ * 不可用连续子串「前往授权」匹配——中间夹了「用户中心」。
+ */
+function isUcAuthorizeButtonText(text) {
+  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!t) return false;
+  return /前往.{0,24}授权|用户中心.{0,12}授权|授权登录/.test(t);
+}
+
+async function _clickUcAuthorizeIfPresent(page) {
+  const hit = await page.evaluate(() => {
+    const nodes = Array.from(
+      document.querySelectorAll('button, a, [role="button"], .el-button')
+    );
+    const match = nodes.find((el) => {
+      const raw = `${el.innerText || ''} ${el.getAttribute('aria-label') || ''} ${el.title || ''}`;
+      const t = raw.replace(/\s+/g, ' ').trim();
+      return /前往.{0,24}授权|用户中心.{0,12}授权|授权登录/.test(t);
+    });
+    if (!match) return { clicked: false };
+    match.click();
+    return { clicked: true, text: String(match.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 40) };
+  }).catch(() => ({ clicked: false }));
+  if (hit && hit.clicked) {
+    await page.waitForLoadState('domcontentloaded', { timeout: 12000 }).catch(() => {});
+    await page.waitForTimeout(1200).catch(() => {});
+  }
+  return hit || { clicked: false };
+}
+
+async function _clickAgreeAuthorizeIfPresent(page) {
+  const agree = page.locator(
+    'button:has-text("同意授权"), button:has-text("同意"), a:has-text("同意授权")'
+  ).first();
+  if (!(await agree.isVisible().catch(() => false))) return false;
+  await agree.click({ timeout: 8000 }).catch(() => {});
+  await page.waitForLoadState('domcontentloaded', { timeout: 12000 }).catch(() => {});
+  await page.waitForTimeout(800).catch(() => {});
+  return true;
+}
+
+/**
+ * Element 侧栏/顶栏菜单：DOM 可见性不可靠时用 evaluate 直点，避免「找到但 not visible」。
+ */
+async function clickAdminMenuItem(page, label) {
+  const text = String(label || '').trim();
+  if (!text) throw new Error('clickAdminMenuItem: empty label');
+  const info = await page.evaluate((t) => {
+    const els = Array.from(
+      document.querySelectorAll('.el-menu-item, .el-submenu__title, [role="menuitem"]')
+    );
+    const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+    const el = els.find((e) => {
+      const tx = norm(e.innerText || e.textContent || '');
+      return tx === t || tx.includes(t);
+    });
+    if (!el) return { found: false };
+    el.click();
+    return { found: true, text: norm(el.innerText || '').slice(0, 40) };
+  }, text);
+  if (!info || !info.found) {
+    throw new Error(`menu item not found: ${text}`);
+  }
+  await page.waitForTimeout(600).catch(() => {});
+  return { text, clicked: true, matched: info.text || text };
+}
+
+/**
+ * 商品中心后台 UC SSO 登录。跳板页无本地 #username，须先点「前往…授权登录」。
  */
 async function loginAdminViaUC(page, adminUrl, username, password) {
   if (adminUrl) {
@@ -698,8 +766,8 @@ async function loginAdminViaUC(page, adminUrl, username, password) {
   }
   // 已在业务 hash（如 #/ 或 #/goods-list）且无用户名框：视为已登录，勿 8s 空等
   const urlNow = String(page.url() || '');
-  const userBox = page.locator('#username, input[name="username"], input[name="account"]').first();
-  const hasUserBox = (await userBox.count().catch(() => 0)) > 0
+  let userBox = page.locator('#username, input[name="username"], input[name="account"]').first();
+  let hasUserBox = (await userBox.count().catch(() => 0)) > 0
     && (await userBox.isVisible().catch(() => false));
   if (!hasUserBox && /#\//.test(urlNow) && !/\/login/i.test(urlNow)) {
     return {
@@ -714,15 +782,45 @@ async function loginAdminViaUC(page, adminUrl, username, password) {
       already_authenticated: true,
     };
   }
-  const authorize = page.getByText('前往授权', { exact: false }).first();
-  if (await authorize.count().catch(() => 0)) {
-    await authorize.click({ timeout: 8000 }).catch(() => {});
-    await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
+
+  const bodyProbe = await page.locator('body').innerText().catch(() => '');
+  const looksLikeUcJump = !hasUserBox && (
+    isUcAuthorizeButtonText(bodyProbe)
+    || /前往.*用户中心|授权登录/.test(String(bodyProbe || ''))
+  );
+  let ssoClicked = { clicked: false };
+  if (looksLikeUcJump || !hasUserBox) {
+    ssoClicked = await _clickUcAuthorizeIfPresent(page);
+    await page.waitForURL(/uc\.|oauth|\/login/i, { timeout: 15000 }).catch(() => {});
   }
+
   const accountTab = page.getByText('账号登录', { exact: false }).first();
   if (await accountTab.count().catch(() => 0)) {
     await accountTab.click({ timeout: 5000 }).catch(() => {});
+    await page.waitForTimeout(500).catch(() => {});
   }
+
+  userBox = page.locator('#username, input[name="username"], input[name="account"]').first();
+  hasUserBox = (await userBox.count().catch(() => 0)) > 0
+    && (await userBox.isVisible({ timeout: 5000 }).catch(() => false));
+  if (!hasUserBox) {
+    return {
+      url: page.url(),
+      authenticated: false,
+      still_on_login: true,
+      http_status: null,
+      login_body: '',
+      captcha_required: false,
+      captcha_fields: [],
+      captcha_images: 0,
+      uc_sso_clicked: Boolean(ssoClicked.clicked),
+      error: 'uc_sso_no_username',
+      message:
+        'UC SSO 跳板未出现 #username（勿空等 8s）。'
+        + '请确认已点「前往…授权登录」并切到「账号登录」。',
+    };
+  }
+
   const beforeCaptcha = await detectVisibleCaptchaFields(page);
   await userBox.fill(String(username || ''), { timeout: 8000 });
   await page.locator('#password, input[name="password"], input[type="password"]').first()
@@ -731,8 +829,17 @@ async function loginAdminViaUC(page, adminUrl, username, password) {
     const method = res.request().method();
     return /POST|PUT/.test(method) && /login|auth|token|oauth/i.test(res.url());
   }, { timeout: 12000 }).catch(() => null);
-  await page.locator('button[type="submit"], button:has-text("登录"), button:has-text("授权")').first()
-    .click({ timeout: 8000 });
+  // 优先账号登录面板内 submit，避免点到「获取验证码」或钉钉入口
+  const submitBtn = page.locator(
+    'button.login-button[type="submit"], form button[type="submit"], '
+    + 'button[type="submit"]:has-text("登录")'
+  ).first();
+  if (await submitBtn.count().catch(() => 0)) {
+    await submitBtn.click({ timeout: 8000 });
+  } else {
+    await page.locator('button[type="submit"], button:has-text("登录")').first()
+      .click({ timeout: 8000 });
+  }
   const response = await loginResponse;
   let body = '';
   let httpStatus = null;
@@ -762,15 +869,34 @@ async function loginAdminViaUC(page, adminUrl, username, password) {
       captcha_required: true,
       captcha_fields: (afterCaptcha.captcha_fields || beforeCaptcha.captcha_fields || []).slice(0, 4),
       captcha_images: afterCaptcha.captcha_images || beforeCaptcha.captcha_images || 0,
+      uc_sso_clicked: Boolean(ssoClicked.clicked),
     };
   }
+
+  // OAuth 同意授权页：自动点「同意授权」，回到测试后台
+  for (let i = 0; i < 10; i += 1) {
+    const u = String(page.url() || '');
+    if (/#\/(dashboard|goods-list|goods)/i.test(u) && !/\/login|oauth\/authorize/i.test(u)) {
+      break;
+    }
+    const agreed = await _clickAgreeAuthorizeIfPresent(page);
+    if (!agreed && !/oauth\/authorize|\/login/i.test(u)) break;
+    await page.waitForTimeout(1000).catch(() => {});
+  }
+
   const target = new URL(String(adminUrl || page.url()));
   target.hash = '#/goods-list';
-  await page.goto(target.toString(), { waitUntil: 'domcontentloaded', timeout: 20000 });
-  await page.waitForFunction(() => location.hash.includes('/goods-list'), null, { timeout: 15000 });
+  await page.goto(target.toString(), { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+  await page.waitForFunction(
+    () => /\/(goods-list|dashboard)/i.test(location.hash || ''),
+    null,
+    { timeout: 15000 }
+  ).catch(() => {});
   const url = page.url();
   const bodyText = await page.locator('body').innerText().catch(() => '');
-  const stillOnLogin = /\/login/i.test(url) || /前往.*用户中心.*授权登录/.test(bodyText);
+  const stillOnLogin = /\/login/i.test(url)
+    || /oauth\/authorize/i.test(url)
+    || isUcAuthorizeButtonText(bodyText);
   const finalCaptcha = stillOnLogin ? await detectVisibleCaptchaFields(page) : afterCaptcha;
   return {
     url,
@@ -783,6 +909,7 @@ async function loginAdminViaUC(page, adminUrl, username, password) {
     captcha_fields: finalCaptcha.captcha_fields || [],
     captcha_images: finalCaptcha.captcha_images || 0,
     login_failed_without_captcha: Boolean(stillOnLogin && !finalCaptcha.captcha_required),
+    uc_sso_clicked: Boolean(ssoClicked.clicked),
   };
 }
 
@@ -874,7 +1001,9 @@ module.exports = {
   describePageForAI,
   selectOption,
   clickButton,
+  clickAdminMenuItem,
   detectVisibleCaptchaFields,
+  isUcAuthorizeButtonText,
   loginAdminViaUC,
   installRedirectChainCompat,
   redirectChain,
