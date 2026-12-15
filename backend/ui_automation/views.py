@@ -11,6 +11,7 @@ from django.db.models.deletion import ProtectedError
 from django.db import transaction
 from copy import deepcopy
 from file_management.services import maybe_cleanup_unreferenced_files, sync_file_references
+from loca_stude_django.pagination import PageNumPagination
 
 from .models import (
     UiModule, UiPage, UiElement, UiPageSteps, UiPageStepsDetailed,
@@ -371,6 +372,8 @@ class UiElementViewSet(viewsets.ModelViewSet):
     search_fields = ['name', 'locator_value', 'description', 'biz_tag', 'role_tag']
     ordering_fields = ['name', 'created_at', 'updated_at']
     ordering = ['-id']
+    # 前端用 ?page=<UiPage.id> 过滤；分页页码改走 page_num，避免 DRF「无效页面」404
+    pagination_class = PageNumPagination
 
     def create(self, request, *args, **kwargs):
         """创建时按同页主定位去重 upsert，避免批量重复行。"""
@@ -576,6 +579,8 @@ class UiPageStepsViewSet(viewsets.ModelViewSet):
     search_fields = ['name']
     ordering_fields = ['name', 'created_at']
     ordering = ['-id']
+    # 同 UiElement：?page= 是页面 FK，分页用 page_num
+    pagination_class = PageNumPagination
 
     def get_queryset(self):
         """列表查询时排除大字段"""

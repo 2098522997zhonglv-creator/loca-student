@@ -619,6 +619,39 @@ def should_attempt_executor_recovery(
     )
 
 
+def task_signals_missing_evidence(task: Any = None, *, facts: Optional[Dict[str, Any]] = None) -> bool:
+    """从任务 facts / structured_results 判断是否仍缺本轮证据。
+
+    不能只看 completed_business_steps==0：工具已跑过、进度>0 时仍可能缺截图/页面证据。
+    """
+    src = facts
+    if src is None and task is not None:
+        src = getattr(task, "facts", None)
+    if not isinstance(src, dict):
+        src = {}
+    struct = src.get("structured_results")
+    if not isinstance(struct, dict):
+        struct = {}
+    missing = list(
+        struct.get("checkpoint_missing_evidence")
+        or src.get("checkpoint_missing_evidence")
+        or []
+    )
+    if missing:
+        return True
+    ub = src.get("unique_blocker") if isinstance(src.get("unique_blocker"), dict) else {}
+    code = str(ub.get("blocker_code") or src.get("blocker_code") or "")
+    if code in {"missing_evidence", "evidence_gate_failed", "verified_without_evidence"}:
+        return True
+    halt = str(src.get("halt_agent_loop_reason") or "")
+    if halt in {"missing_evidence", "evidence_gate_failed"}:
+        return True
+    wait = str(src.get("wait_kind") or "")
+    if wait in {"missing_evidence", "evidence_gate_failed"}:
+        return True
+    return False
+
+
 def should_attempt_checkpoint_continue(
     *,
     response_text: str,
@@ -644,10 +677,12 @@ def should_attempt_checkpoint_continue(
         max_tool_actions > 0
         and used_tool_actions + reserved_tool_actions < max_tool_actions
     )
-    has_work = (
+    unfinished_steps = (
         expected_business_steps > 0
         and completed_business_steps < expected_business_steps
     )
+    # 缺证据本身就是未完成工作，即使进度计数已「看起来」推进也要续跑
+    has_work = unfinished_steps or bool(missing_evidence)
     stalled_zero = (
         expected_business_steps > 0 and completed_business_steps <= 0
     )
@@ -671,6 +706,8 @@ def recovery_for_missing_evidence(
     *,
     executor_mounted: bool,
     budget_remaining: bool,
+    auto_continue_attempted: bool = False,
+    auto_continue_succeeded: bool = False,
 ) -> str:
     """缺证据时的恢复文案：有工具+预算 → 服务端续跑；缺挂载 → 挂载阻塞。"""
     if not executor_mounted:
@@ -678,13 +715,18 @@ def recovery_for_missing_evidence(
             "工具挂载阻塞：服务端将恢复绑定 execute_skill_script 后继续采集证据；"
             "禁止要求用户替 Agent 提供执行证据或手动重挂。"
         )
-    if budget_remaining:
+    if not budget_remaining:
         return (
-            "执行工具可用且预算充足：服务端将自动续跑采集本轮页面/截图/工具证据；"
+            "工具预算已耗尽且仍缺本轮证据；提高预算或缩小目标后由服务端续跑，"
             "禁止要求用户代为提供执行证据。"
         )
+    if auto_continue_attempted and not auto_continue_succeeded:
+        return (
+            "服务端已自动续跑但仍缺本轮页面/截图/工具证据；"
+            "将再次由服务端采集，禁止要求用户代为提供执行证据。"
+        )
     return (
-        "工具预算已耗尽且仍缺本轮证据；提高预算或缩小目标后由服务端续跑，"
+        "执行工具可用且预算充足：服务端将自动续跑采集本轮页面/截图/工具证据；"
         "禁止要求用户代为提供执行证据。"
     )
 

@@ -97,6 +97,52 @@ class EvidenceAutoContinuePolicyTests(SimpleTestCase):
         self.assertIn("自动续跑", corr)
         self.assertNotIn("补齐本轮页面/截图/工具证据后发送", corr)
 
+    def test_progress_nonzero_but_missing_evidence_still_continues(self):
+        from orchestrator_integration.final_response_policy import (
+            should_attempt_checkpoint_continue,
+            task_signals_missing_evidence,
+        )
+
+        # 工具已推进 1/3，但仍缺证据 → 必须续跑（不能只看 completed==0）
+        self.assertTrue(
+            should_attempt_checkpoint_continue(
+                response_text="已打开商品列表，继续核对。",
+                executor_mounted=True,
+                user_stopped=False,
+                interrupt_detected=False,
+                used_tool_actions=8,
+                reserved_tool_actions=0,
+                max_tool_actions=20,
+                completed_business_steps=1,
+                expected_business_steps=3,
+                missing_evidence=True,
+            )
+        )
+        self.assertTrue(
+            task_signals_missing_evidence(
+                facts={
+                    "structured_results": {
+                        "checkpoint_missing_evidence": ["query_cases"]
+                    }
+                }
+            )
+        )
+
+    def test_recovery_after_failed_continue_does_not_promise_fresh_auto(self):
+        from orchestrator_integration.final_response_policy import (
+            recovery_for_missing_evidence,
+        )
+
+        rec = recovery_for_missing_evidence(
+            executor_mounted=True,
+            budget_remaining=True,
+            auto_continue_attempted=True,
+            auto_continue_succeeded=False,
+        )
+        self.assertIn("已自动续跑", rec)
+        self.assertNotIn("将自动续跑", rec)
+        self.assertIn("禁止要求用户", rec)
+
 
 class EvidenceAutoContinueGateTests(TestCase):
     def test_gate_recovery_prefers_server_continue(self):
@@ -116,10 +162,10 @@ class EvidenceAutoContinueGateTests(TestCase):
             public_task_id="eac000001",
             goal="商品中心三检查点回归",
             status="running",
-            current_stage="verify_deliver",
+            current_stage="query_cases",
             stage_plan=[
-                {"stage_id": "check_executable", "completion_checks": ["页面可访问"]},
-                {"stage_id": "verify_deliver", "completion_checks": ["证据齐全"]},
+                {"stage_id": "query_cases", "completion_checks": ["用例列表已采集"]},
+                {"stage_id": "open_detail", "completion_checks": ["详情页截图"]},
             ],
             budget={
                 "expected_business_steps": 3,
@@ -175,11 +221,14 @@ class EvidenceAutoContinueGateTests(TestCase):
                 "reasons": ["验收条件缺少合格证据: a (missing_evidence)"],
                 "blockers": [{"blocker_code": "missing_evidence"}],
                 "evidence_gate": {"ok": False, "auto_continue_eligible": True},
+                # 门禁可能已写入「将自动续跑」；闭环应按本轮续跑结果改写
+                "recovery": "执行工具可用且预算充足：服务端将自动续跑采集本轮页面/截图/工具证据；禁止要求用户代为提供执行证据。",
             },
             auto_continue_attempted=True,
             auto_continue_succeeded=False,
         )
         self.assertEqual(result.get("action"), "blocked")
         recovery = str(result.get("recovery") or "")
-        self.assertIn("自动续跑", recovery)
+        self.assertIn("已自动续跑", recovery)
+        self.assertNotIn("将自动续跑", recovery)
         self.assertNotIn("补齐可追溯证据或消除矛盾后发送", recovery)
