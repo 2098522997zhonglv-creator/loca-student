@@ -1197,6 +1197,48 @@ def note_tool_outcome(
     else:
         # 成功/跳过：打断同类失败链；平台写入成功清零无进展计数（批量 add_testcase 不算空转）
         facts["identical_failure"] = {}
+        # 成功即清掉 identical_failure_cap 粘滞，否则下一步 astream 仍被掐成 awaiting_approval
+        _ub_clear = dict(facts.get("unique_blocker") or {})
+        if str(_ub_clear.get("blocker_code") or "") in {
+            "identical_failure_cap",
+            "list_query_failed",
+        }:
+            facts.pop("unique_blocker", None)
+            facts["halt_agent_loop"] = False
+            facts.pop("halt_agent_loop_reason", None)
+            facts["identical_failure_cap_cleared_on_success"] = {
+                "from": str(_ub_clear.get("blocker_code") or ""),
+                "at": timezone.now().isoformat(),
+                "skill": (skill_name or "")[:40],
+            }
+            try:
+                acc = dict(getattr(task, "acceptance", None) or {})
+                if str(acc.get("unique_blocker_code") or "") in {
+                    "identical_failure_cap",
+                    "list_query_failed",
+                }:
+                    acc["unique_blocker_code"] = ""
+                    acc["root_cause"] = ""
+                    acc.pop("recovery", None)
+                    blockers = [
+                        b
+                        for b in (acc.get("blockers") or [])
+                        if isinstance(b, dict)
+                        and str(b.get("blocker_code") or "")
+                        not in {"identical_failure_cap", "list_query_failed"}
+                    ]
+                    acc["blockers"] = blockers
+                    task.acceptance = acc
+                    type(task).objects.filter(pk=task.pk).update(
+                        acceptance=acc,
+                        status="running",
+                        error_message="",
+                        updated_at=timezone.now(),
+                    )
+                    task.status = "running"
+                    task.error_message = ""
+            except Exception:
+                pass
         if st in {"succeeded", "skipped"}:
             facts.pop("pending_timeout_reconcile", None)
         if st == "succeeded" and (
@@ -3598,6 +3640,12 @@ def attempt_blocker_recovery(
     ):
         return _clear_no_progress_stall_on_resume(
             task, stage=stage, code=code or "degraded_draft"
+        )
+
+    # 同类失败熔断：用户已按恢复文案换策略发「继续」→ 清粘滞放行，禁止原样指纹重试由 streak 再拦
+    if code in {"identical_failure_cap", "list_query_failed"}:
+        return _clear_no_progress_stall_on_resume(
+            task, stage=stage, code=code or "identical_failure_cap"
         )
 
     if code in {"evidence_gate_failed", "missing_evidence"} and evidence_gate_blocker_is_stale(

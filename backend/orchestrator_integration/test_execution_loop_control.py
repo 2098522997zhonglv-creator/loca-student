@@ -173,6 +173,76 @@ class ExecutionLoopControlAcceptance(TestCase):
             f"streak={(task.facts or {}).get('identical_failure')}",
         )
 
+    def test_v2b_success_clears_identical_failure_cap(self):
+        """熔断后换策略成功 → 清 unique_blocker，不得再掐 astream。"""
+        from orchestrator_integration.execution_loop_control import (
+            MAX_IDENTICAL_FAILURES,
+            apply_loop_block,
+            note_tool_outcome,
+        )
+
+        task = self._task(current_stage="run_or_browser")
+        last = {}
+        for _ in range(MAX_IDENTICAL_FAILURES):
+            last = note_tool_outcome(
+                task,
+                skill_name="playwright-skill",
+                command="node run.js assert blank",
+                status="failed",
+                error_code="browser_script_error",
+                summary="page_session_lost: about:blank",
+            )
+        apply_loop_block(task, last)
+        task.refresh_from_db()
+        self.assertEqual(task.status, "blocked")
+        self.assertEqual(
+            (task.facts or {}).get("unique_blocker", {}).get("blocker_code"),
+            "identical_failure_cap",
+        )
+        ok = note_tool_outcome(
+            task,
+            skill_name="playwright-skill",
+            command="await page.goto('https://ps.example/#/login')",
+            status="succeeded",
+            summary="OK_GOTO status=200",
+        )
+        task.refresh_from_db()
+        facts = task.facts or {}
+        self.assertFalse(ok.get("already_blocked"))
+        self.assertFalse(facts.get("unique_blocker"))
+        self.assertFalse(facts.get("halt_agent_loop"))
+        self.assertEqual(task.status, "running")
+        self.assertTrue(facts.get("identical_failure_cap_cleared_on_success"))
+
+    def test_v2c_resume_clears_identical_failure_cap(self):
+        """用户「继续」应清 identical_failure_cap 粘滞。"""
+        from orchestrator_integration.execution_loop_control import (
+            MAX_IDENTICAL_FAILURES,
+            apply_loop_block,
+            attempt_blocker_recovery,
+            note_tool_outcome,
+        )
+
+        task = self._task(current_stage="run_or_browser")
+        last = {}
+        for _ in range(MAX_IDENTICAL_FAILURES):
+            last = note_tool_outcome(
+                task,
+                skill_name="playwright-skill",
+                command="node run.js assert blank",
+                status="failed",
+                error_code="browser_script_error",
+                summary="page_session_lost",
+            )
+        apply_loop_block(task, last)
+        task.refresh_from_db()
+        recovery = attempt_blocker_recovery(task)
+        task.refresh_from_db()
+        self.assertTrue(recovery.get("ok"))
+        self.assertEqual(recovery.get("action"), "cleared_stall")
+        self.assertFalse((task.facts or {}).get("unique_blocker"))
+        self.assertEqual(task.status, "running")
+
     def test_v3_tool_calls_not_business_progress(self):
         """工具调用很多但业务 0 → 超阈值 blocked，不得当正常执行。"""
         from orchestrator_integration.execution_loop_control import (
