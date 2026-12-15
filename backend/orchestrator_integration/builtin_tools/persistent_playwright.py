@@ -53,6 +53,33 @@ def null_bringtofront_heal_hint(output: str) -> str:
     )
 
 
+def blank_page_session_heal_hint(output: str) -> str:
+    """续跑落到 about:blank / Illegal invocation（空页 evaluate）时的自愈提示。"""
+    text = output or ""
+    low = text.lower()
+    blankish = (
+        "page_session_lost" in low
+        or ("page_count" in low and "about:blank" in low)
+        or ("pages=about:blank" in low.replace(" ", ""))
+    )
+    illegal = "illegal invocation" in low
+    if not blankish and not (illegal and "about:blank" in low):
+        # Illegal invocation 常见于 blank 上对 null input 调 HTMLInput setter
+        if illegal and ("evaluate" in low or "page.evaluate" in low):
+            return (
+                "[自愈] page.evaluate Illegal invocation：选择器可能未命中（页为 blank 或未登录）。"
+                "先确认 PAGE_COUNT/非 about:blank，再用 bringPageByUrl 或重新 goto/登录；"
+                "evaluate 内对 input 赋值前必须判空。"
+            )
+        if not blankish:
+            return ""
+    return (
+        "[自愈] page_session_lost：持久会话业务标签已丢（仅 about:blank）。"
+        "下一脚本先登录或 page.goto 业务页，再用 bringPageByUrl(/goods-list/)；"
+        "禁止在 blank 上断言表格/填表。"
+    )
+
+
 def _strip_outer_quotes(s: str) -> str:
     """去除字符串外层的引号（Windows shlex 保留引号问题）"""
     if len(s) >= 2:

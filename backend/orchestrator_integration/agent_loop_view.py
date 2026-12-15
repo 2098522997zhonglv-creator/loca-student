@@ -4948,44 +4948,40 @@ class AgentLoopStreamAPIView(View):
                                                     or _hcode
                                                     or ""
                                                 )
-                                                # missing_evidence / degraded_draft：有预览工作页时
-                                                # 不得掐断 astream（否则「继续」一步就 awaiting_approval）
+                                                # missing_evidence：缺证据同轮续采，勿变 awaiting_approval
+                                                # degraded_draft：有预览工作页时同样放行
                                                 _halt_flag = bool(
                                                     _hf.get("halt_agent_loop")
                                                 )
-                                                if _halt_flag and (
-                                                    _halt_reason
-                                                    in {
-                                                        "missing_evidence",
-                                                        "evidence_gate_failed",
-                                                        "degraded_draft",
-                                                        "draft_human_handoff",
-                                                    }
-                                                    or _hcode
-                                                    in {
-                                                        "degraded_draft",
-                                                        "draft_human_handoff",
-                                                    }
-                                                ):
-                                                    _pe = _hf.get("preview_entry")
-                                                    _forced = _hf.get(
-                                                        "forced_next_action"
+                                                try:
+                                                    from orchestrator_integration.preview_entry import (
+                                                        should_skip_astream_halt as _skip_halt,
                                                     )
-                                                    _has_preview = (
-                                                        isinstance(_pe, dict)
-                                                        and _pe.get("url")
-                                                    ) or (
-                                                        isinstance(_forced, dict)
-                                                        and str(
-                                                            _forced.get("action") or ""
+
+                                                    if _skip_halt(
+                                                        halt_flag=_halt_flag,
+                                                        halt_reason=_halt_reason,
+                                                        blocker_code=_hcode,
+                                                        facts=_hf
+                                                        if isinstance(_hf, dict)
+                                                        else {},
+                                                    ):
+                                                        logger.info(
+                                                            "AgentLoopStreamAPI: skip halt "
+                                                            "for evidence gap "
+                                                            "public_task_id=%s reason=%s "
+                                                            "code=%s (continue astream)",
+                                                            getattr(
+                                                                _halt_task,
+                                                                "public_task_id",
+                                                                "",
+                                                            ),
+                                                            _halt_reason,
+                                                            _hcode,
                                                         )
-                                                        in {
-                                                            "assert_on_preview",
-                                                            "click_row_preview",
-                                                        }
-                                                    )
-                                                    if _has_preview:
                                                         _halt_flag = False
+                                                except Exception:
+                                                    pass
                                                 if (
                                                     _halt_flag
                                                     or _hcode
