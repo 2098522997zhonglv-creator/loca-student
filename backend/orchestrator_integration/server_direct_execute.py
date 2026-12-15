@@ -9,6 +9,100 @@ from django.utils import timezone
 logger = logging.getLogger(__name__)
 
 
+def _budget_snapshot(task) -> Dict[str, int]:
+    budget = dict(getattr(task, "budget", None) or {})
+    return {
+        "used": int(budget.get("used_tool_actions") or budget.get("used_tool_steps") or 0),
+        "reserved": int(budget.get("reserved_tool_actions") or 0),
+        "max": int(budget.get("max_tool_actions") or budget.get("max_tool_steps") or 0),
+    }
+
+
+def align_budget_after_server_direct(
+    task,
+    *,
+    soft_ok: bool,
+    used_before: Optional[int] = None,
+    charge_if_unchanged: bool = True,
+) -> Dict[str, Any]:
+    """直调后与 LLM 续跑对齐预算：刷新计数；成功且未入账则补扣 1 次工具步。
+
+    经 execute_skill_script.invoke 的路径通常已扣预算；薄包装 invoke 可能未扣，
+    此时补 consume_budget，避免续跑仍按旧 used 决策。
+    """
+    if task is None:
+        return {"ok": False, "reason": "no_task"}
+    try:
+        # 强制从 DB 拉最新 budget（invoke 可能已写库）
+        row = type(task).objects.filter(pk=task.pk).only("budget").first()
+        if row is not None:
+            task.budget = dict(getattr(row, "budget", None) or {})
+    except Exception:
+        pass
+
+    snap = _budget_snapshot(task)
+    used_before_i = int(used_before) if used_before is not None else snap["used"]
+    charged = snap["used"] > used_before_i
+    charged_now = False
+    charge_detail = ""
+    if soft_ok and charge_if_unchanged and not charged:
+        try:
+            from orchestrator_integration.agent_runtime import consume_budget
+
+            ok_db, detail_db = consume_budget(task, tool_steps=1)
+            charge_detail = str(detail_db or "")[:200]
+            if ok_db:
+                charged_now = True
+                charged = True
+                try:
+                    row = (
+                        type(task)
+                        .objects.filter(pk=task.pk)
+                        .only("budget")
+                        .first()
+                    )
+                    if row is not None:
+                        task.budget = dict(getattr(row, "budget", None) or {})
+                except Exception:
+                    pass
+                snap = _budget_snapshot(task)
+        except Exception as err:
+            charge_detail = str(err)[:200]
+            logger.debug("align_budget consume skipped: %s", err)
+
+    remaining = max(0, snap["max"] - snap["used"] - snap["reserved"]) if snap["max"] else 0
+    out = {
+        "ok": True,
+        "used": snap["used"],
+        "reserved": snap["reserved"],
+        "max": snap["max"],
+        "remaining": remaining,
+        "used_before": used_before_i,
+        "charged": charged,
+        "charged_now": charged_now,
+        "charge_detail": charge_detail,
+        "has_budget": bool(snap["max"] > 0 and remaining > 0),
+    }
+    try:
+        facts = dict(getattr(task, "facts", None) or {})
+        meta = dict(facts.get("server_direct_execute") or {})
+        meta["budget_align"] = {
+            "used": snap["used"],
+            "max": snap["max"],
+            "charged": charged,
+            "charged_now": charged_now,
+            "at": timezone.now().isoformat(),
+        }
+        facts["server_direct_execute"] = meta
+        task.facts = facts
+        type(task).objects.filter(pk=task.pk).update(
+            facts=facts, updated_at=timezone.now()
+        )
+    except Exception:
+        pass
+    return out
+
+
 def build_platform_head_command(facts: Optional[Dict[str, Any]] = None) -> str:
     try:
         from orchestrator_integration.execute_step_ledger import (
@@ -87,6 +181,7 @@ def try_server_execute_pending_head(
                 "reason": "tool_not_bound",
             }
 
+        used_before = _budget_snapshot(task)["used"]
         try:
             raw = invoke_tool(skill_name, cmd)
         except Exception as exc:
@@ -160,11 +255,22 @@ def try_server_execute_pending_head(
         except Exception as abs_err:
             logger.debug("server_direct absorb skipped: %s", abs_err)
 
+        align = {}
+        try:
+            align = align_budget_after_server_direct(
+                task,
+                soft_ok=bool(soft_ok),
+                used_before=used_before,
+            )
+        except Exception as align_err:
+            logger.debug("budget align after direct skipped: %s", align_err)
+
         return {
             "ok": bool(soft_ok),
             "case_id": cid,
             "command": cmd,
             "result_preview": text[:500],
+            "budget": align,
         }
     except Exception as err:
         logger.warning("try_server_execute_pending_head error: %s", err, exc_info=True)

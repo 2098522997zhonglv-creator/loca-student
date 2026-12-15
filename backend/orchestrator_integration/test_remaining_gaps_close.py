@@ -130,23 +130,48 @@ class RediscoveryPendingTests(SimpleTestCase):
 
 
 class _FakeTask:
-    def __init__(self, *, facts, pk=1, status="running"):
+    _store: dict = {}
+
+    def __init__(self, *, facts, pk=1, status="running", budget=None):
         self.facts = facts
         self.pk = pk
         self.status = status
+        self.budget = dict(
+            budget
+            or {"used_tool_actions": 0, "max_tool_actions": 96, "reserved_tool_actions": 0}
+        )
+        self.public_task_id = f"pub-{pk}"
+        type(self)._store[pk] = self
 
     class objects:  # noqa: N801 — mimic Django manager
         @staticmethod
-        def filter(**_kwargs):
+        def filter(**kwargs):
+            task = None
+            if "pk" in kwargs:
+                task = _FakeTask._store.get(kwargs["pk"])
             class _QS:
+                def only(self, *_a):
+                    return self
+
+                def first(self):
+                    return task
+
                 @staticmethod
-                def update(**_u):
+                def update(**u):
+                    if task is not None:
+                        if "facts" in u:
+                            task.facts = u["facts"]
+                        if "budget" in u:
+                            task.budget = u["budget"]
                     return 1
 
             return _QS()
 
 
 class ServerDirectExecuteTests(SimpleTestCase):
+    def setUp(self):
+        _FakeTask._store.clear()
+
     def test_build_command_for_platform_head(self):
         cmd = build_platform_head_command(_pending_facts())
         self.assertIn("execute_testcase", cmd)
@@ -167,15 +192,57 @@ class ServerDirectExecuteTests(SimpleTestCase):
         def _invoke(sk, cmd):
             self.assertEqual(sk, "ui-automation")
             self.assertIn("501", cmd)
+            # 模拟工具路径已扣预算
+            task.budget["used_tool_actions"] = 1
             return "CASE_501 STEP_PASS JUDGE_OK succeeded"
 
         out = try_server_execute_pending_head(task, invoke_tool=_invoke)
         self.assertTrue(out.get("ok"))
         self.assertEqual(str(out.get("case_id")), "501")
         self.assertIn("server_direct_execute", task.facts)
+        budget = out.get("budget") or {}
+        self.assertTrue(budget.get("charged"))
+        self.assertEqual(int(budget.get("used") or 0), 1)
+        self.assertFalse(budget.get("charged_now"))
+
+    def test_align_charges_when_invoke_did_not(self):
+        from orchestrator_integration.server_direct_execute import (
+            align_budget_after_server_direct,
+        )
+
+        task = _FakeTask(
+            facts=_pending_facts(),
+            pk=3,
+            budget={
+                "used_tool_actions": 4,
+                "max_tool_actions": 96,
+                "reserved_tool_actions": 0,
+            },
+        )
+
+        def _fake_consume(t, tool_steps=1, **_k):
+            t.budget["used_tool_actions"] = int(t.budget["used_tool_actions"]) + tool_steps
+            return True, "ok"
+
+        import orchestrator_integration.agent_runtime as ar
+
+        prev = ar.consume_budget
+        ar.consume_budget = _fake_consume
+        try:
+            out = align_budget_after_server_direct(
+                task, soft_ok=True, used_before=4
+            )
+        finally:
+            ar.consume_budget = prev
+        self.assertTrue(out.get("charged_now"))
+        self.assertEqual(int(out.get("used") or 0), 5)
+        self.assertTrue(out.get("has_budget"))
 
 
 class AnomalyForcedNextTests(SimpleTestCase):
+    def setUp(self):
+        _FakeTask._store.clear()
+
     def test_pending_schedules_consume(self):
         from orchestrator_integration.production_observability import (
             apply_anomaly_forced_next,
@@ -189,6 +256,95 @@ class AnomalyForcedNextTests(SimpleTestCase):
         self.assertTrue(out.get("ok"))
         forced = (task.facts or {}).get("forced_next_action") or {}
         self.assertEqual(forced.get("action"), FORCED_ACTION_EXECUTE_HEAD)
+
+    def test_batch_applies_multiple_samples(self):
+        from unittest import mock
+
+        from orchestrator_integration.production_observability import (
+            apply_anomaly_forced_next_batch,
+        )
+
+        t1 = _FakeTask(facts=_pending_facts(), pk=11)
+        t2 = _FakeTask(facts=_pending_facts(), pk=12)
+        t3 = _FakeTask(facts=_pending_facts(), pk=13)
+
+        def _resolve(public_task_id=None, pk=None):
+            class _Chain:
+                def first(self_inner):
+                    if public_task_id:
+                        for t in (t1, t2, t3):
+                            if t.public_task_id == str(public_task_id):
+                                return t
+                    if pk is not None:
+                        return _FakeTask._store.get(pk)
+                    return None
+
+            return _Chain()
+
+        class _Mgr:
+            def filter(self, **kwargs):
+                return _resolve(
+                    public_task_id=kwargs.get("public_task_id"),
+                    pk=kwargs.get("pk"),
+                )
+
+        with mock.patch(
+            "orchestrator_integration.models.AgentTask.objects", _Mgr()
+        ), mock.patch(
+            "orchestrator_integration.production_observability._append_audit",
+            lambda *a, **k: None,
+        ):
+            out = apply_anomaly_forced_next_batch(
+                ["pub-11", "pub-11", "pub-12", "pub-13", "missing"],
+                alerts=[{"code": "hanging_tasks", "message": "悬挂"}],
+                limit=10,
+                audit=True,
+            )
+        self.assertEqual(out.get("applied_count"), 3)
+        self.assertEqual(out.get("skipped_count"), 1)
+        ids = {a["task_id"] for a in out.get("applied") or []}
+        self.assertEqual(ids, {"pub-11", "pub-12", "pub-13"})
+        for t in (t1, t2, t3):
+            self.assertEqual(
+                (t.facts.get("forced_next_action") or {}).get("action"),
+                FORCED_ACTION_EXECUTE_HEAD,
+            )
+
+    def test_batch_respects_limit(self):
+        from unittest import mock
+
+        from orchestrator_integration.production_observability import (
+            apply_anomaly_forced_next_batch,
+        )
+
+        tasks = [_FakeTask(facts=_pending_facts(), pk=i) for i in range(20, 25)]
+
+        class _Mgr:
+            def filter(self, **kwargs):
+                class _Chain:
+                    def first(self_inner):
+                        pid = kwargs.get("public_task_id")
+                        for t in tasks:
+                            if t.public_task_id == str(pid):
+                                return t
+                        return None
+
+                return _Chain()
+
+        with mock.patch(
+            "orchestrator_integration.models.AgentTask.objects", _Mgr()
+        ), mock.patch(
+            "orchestrator_integration.production_observability._append_audit",
+            lambda *a, **k: None,
+        ):
+            out = apply_anomaly_forced_next_batch(
+                [t.public_task_id for t in tasks],
+                alerts=[{"code": "hanging_tasks"}],
+                limit=2,
+                audit=False,
+            )
+        self.assertEqual(out.get("applied_count"), 2)
+        self.assertEqual(out.get("limit"), 2)
 
 
 class BrowserWriteConfirmTests(SimpleTestCase):
