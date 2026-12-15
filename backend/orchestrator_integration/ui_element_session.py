@@ -654,9 +654,20 @@ def absorb_playwright_executed_elements(
     """用例/浏览器执行成功后：交互元素写入会话，并 upsert 到 UI 自动化 UiElement。"""
     out = dict(facts or {})
     if not tool_succeeded:
+        logger.info(
+            "exec_ui_element_absorb skipped reason=tool_not_succeeded "
+            "command_len=%s",
+            len(command or ""),
+        )
         return out
     elements = extract_playwright_interacted_elements(command)
     if not elements:
+        logger.info(
+            "exec_ui_element_absorb skipped reason=no_interacted_elements "
+            "command_len=%s page_url=%s",
+            len(command or ""),
+            (page_url or "")[:120],
+        )
         return out
 
     pid = project_id
@@ -730,13 +741,19 @@ def absorb_playwright_executed_elements(
     )
     out["exec_ui_element_absorb"] = meta
     if remembered:
+        _names = [
+            str(el.get("name") or el.get("locator_value") or "")[:48]
+            for el in elements[:8]
+        ]
         logger.info(
             "exec_ui_element_absorb remembered=%s persisted=%s page_id=%s "
-            "page_created=%s project_id=%s",
+            "page_created=%s project_id=%s page_url=%s names=%s",
             remembered,
             persisted,
             meta.get("page_id"),
             page_created,
             pid_int,
+            (resolved_url or "")[:120],
+            _names,
         )
     return out

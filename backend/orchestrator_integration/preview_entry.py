@@ -153,6 +153,38 @@ def _clear_stale_entry_halts(facts: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def should_skip_astream_halt(
+    *,
+    halt_flag: bool,
+    halt_reason: str = "",
+    blocker_code: str = "",
+    facts: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """缺证据不得掐断 astream；degraded_draft 仅在有预览工作页时放行。
+
+    返回 True 表示应清掉本次 halt，让 agent 同轮续采，避免「继续」一步变 awaiting_approval。
+    """
+    if not halt_flag:
+        return False
+    reason = str(halt_reason or "")
+    code = str(blocker_code or "")
+    evidence_gap = {"missing_evidence", "evidence_gate_failed"}
+    if reason in evidence_gap or code in evidence_gap:
+        return True
+    draftish = {"degraded_draft", "draft_human_handoff"}
+    if reason not in draftish and code not in draftish:
+        return False
+    fx = facts if isinstance(facts, dict) else {}
+    pe = fx.get("preview_entry")
+    forced = fx.get("forced_next_action")
+    has_preview = (isinstance(pe, dict) and pe.get("url")) or (
+        isinstance(forced, dict)
+        and str(forced.get("action") or "")
+        in {"assert_on_preview", "click_row_preview"}
+    )
+    return bool(has_preview)
+
+
 def _allowed_goto(url: str, facts: Dict[str, Any]) -> bool:
     entry = facts.get("preview_entry") if isinstance(facts.get("preview_entry"), dict) else {}
     product_id = str((entry or {}).get("product_id") or "")

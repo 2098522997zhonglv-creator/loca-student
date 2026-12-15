@@ -452,6 +452,55 @@ async function main() {
     if (!state.page || (typeof state.page.isClosed === 'function' && state.page.isClosed())) {
       state.page = await state.context.newPage();
     }
+    await preferWorkingPage();
+  }
+
+  function isBlankUrl(u) {
+    const s = String(u || '').trim();
+    return !s || s === 'about:blank' || s.startsWith('about:blank') || s === 'chrome://newtab/';
+  }
+
+  /** 续跑时 state.page 常停在 about:blank；优先切到仍存活的业务标签。 */
+  async function preferWorkingPage() {
+    if (!state.context || typeof state.context.pages !== 'function') {
+      return { recovered: false, lost: true, url: 'about:blank' };
+    }
+    const pages = state.context.pages() || [];
+    let current = '';
+    try {
+      if (state.page && !(typeof state.page.isClosed === 'function' && state.page.isClosed())) {
+        current = pageUrl(state.page);
+      }
+    } catch (_) {
+      current = '';
+    }
+    if (!isBlankUrl(current)) {
+      return { recovered: false, lost: false, url: current };
+    }
+    for (let i = pages.length - 1; i >= 0; i--) {
+      let u = '';
+      try {
+        u = pageUrl(pages[i]);
+      } catch (_) {
+        continue;
+      }
+      if (isBlankUrl(u)) continue;
+      try {
+        await pages[i].bringToFront();
+      } catch (_) {}
+      state.page = pages[i];
+      serverLog('[preferWorkingPage] recovered from blank →', u);
+      return { recovered: true, lost: false, url: u };
+    }
+    const urls = pages.map((p) => {
+      try {
+        return pageUrl(p);
+      } catch (_) {
+        return '?';
+      }
+    });
+    serverLog('[preferWorkingPage] session lost, only blank tabs', urls.join(' | ') || '(none)');
+    return { recovered: false, lost: true, url: current || 'about:blank', openTabs: urls };
   }
 
   function resolveCodeFromArgs(args) {
@@ -722,6 +771,30 @@ if (page) state.page = page;
 
         if (method === 'exec') {
           await ensureBrowserContextPage();
+          const pref = await preferWorkingPage();
+          if (pref && pref.lost) {
+            const tabs = (pref.openTabs || []).join(' | ') || '(none)';
+            const err = (
+              'page_session_lost: 持久会话仅剩 about:blank，业务页已关闭。'
+              + 'open_tabs=' + tabs
+              + '。下一脚本先 helpers.loginAdminViaUC / page.goto 业务 URL，'
+              + '或 bringPageByUrl(/goods-list/)；禁止在 blank 页上 evaluate 填表/断言。'
+            );
+            serverLog('[pages_before_exec]', 'PAGE_COUNT lost blank-only', tabs);
+            send({
+              id,
+              ok: false,
+              error: err,
+              stdout: ['PAGE_COUNT: ' + ((pref.openTabs || []).length || 1), 'about:blank'],
+              stderr: [err],
+              state: {
+                pageUrl: 'about:blank',
+                pages: pref.openTabs && pref.openTabs.length ? pref.openTabs : ['about:blank'],
+                pageCount: (pref.openTabs || []).length || 1,
+              },
+            });
+            return;
+          }
           const code = resolveCodeFromArgs(params.args);
           if (!code) {
             send({

@@ -1983,6 +1983,22 @@ def _finalize_skill_result(
                                         tool_succeeded=True,
                                         persist_db=True,
                                     )
+                                    _abs_meta = (
+                                        _fok.get("exec_ui_element_absorb")
+                                        if isinstance(_fok, dict)
+                                        else None
+                                    )
+                                    if isinstance(_abs_meta, dict):
+                                        logger.info(
+                                            "[execute_skill_script] 元素入库 "
+                                            "remembered=%s persisted=%s page_id=%s "
+                                            "page_url=%s skill=%s",
+                                            _abs_meta.get("remembered"),
+                                            _abs_meta.get("persisted"),
+                                            _abs_meta.get("page_id"),
+                                            str(_abs_meta.get("page_url") or "")[:120],
+                                            skill_name,
+                                        )
                                     _fok = _abs_exec_cases(
                                         _fok,
                                         command=command or "",
@@ -2009,8 +2025,23 @@ def _finalize_skill_result(
                                         )
                                     except Exception:
                                         pass
-                                except Exception:
-                                    pass
+                                except Exception as _el_exc:
+                                    logger.warning(
+                                        "[execute_skill_script] 元素入库失败 skill=%s err=%s",
+                                        skill_name,
+                                        _el_exc,
+                                    )
+                        elif (skill_name or "").strip() in {
+                            "playwright-skill",
+                            "playwright-cli",
+                            "browser-use",
+                        }:
+                            logger.info(
+                                "[execute_skill_script] 元素入库跳过 "
+                                "reason=tool_status_%s skill=%s",
+                                tr.status,
+                                skill_name,
+                            )
                         # UI 元素验活：吸收 note_element_ok/fail（成败皆可）
                         if (skill_name or "").strip() in {
                             "ui-automation",
@@ -4018,12 +4049,16 @@ def get_skill_tools(
                                 "然后同一轮内继续带同一 session_id 完成加购/校验。"
                             )
                         from .persistent_playwright import (
+                            blank_page_session_heal_hint as _blank_heal,
                             null_bringtofront_heal_hint as _btf_heal,
                         )
 
                         _btf = _btf_heal(result_output)
                         if _btf:
                             heal_hint += "\n" + _btf
+                        _blank = _blank_heal(result_output)
+                        if _blank:
+                            heal_hint += "\n" + _blank
                         from orchestrator_integration.preview_entry import (
                             absorb_navigation_facts as _absorb_nav_live,
                             active_page_notice,
