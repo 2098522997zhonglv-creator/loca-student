@@ -1221,76 +1221,86 @@ const getCurrentTime = () => {
   return `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
 };
 
-// 🔧 固化流式内容到messages.value（发送新消息前调用，避免内容丢失）
+// 🔧 固化流式内容到messages.value（发送新消息前/流结束时调用，避免下一轮冲掉上一轮）
 const solidifyStreamContent = (force = false) => {
   if (!sessionId.value) return;
 
   // 固化普通LLM聊天的流式内容。停止时流还没 complete，也要把已显示的内容留下。
+  // force=true：即使已 snapshotIdle，只要还有 content/messages 也要落盘（再发命令前兜底）
   const stream = activeStreams.value[sessionId.value];
+  if (!stream) return;
   const hasStreamPayload =
-    Boolean(stream?.content?.trim()) ||
-    Boolean(stream?.messages && stream.messages.length > 0);
-  if (stream && !stream.snapshotIdle && (force || stream.isComplete) && hasStreamPayload) {
-    if (stream.isWaitingForApproval && !force) {
-      console.log('⏸️ 流正在等待 HITL 审批，跳过固化和清理');
-      return;
-    }
-
-    // 检查是否已经固化过（避免重复）
-    const lastMsg = messages.value[messages.value.length - 1];
-    const alreadySolidified =
-      lastMsg &&
-      !lastMsg.isUser &&
-      stream.content?.trim() &&
-      lastMsg.content === stream.content;
-
-    if (!alreadySolidified) {
-      // 先添加工具消息和中间消息
-      if (stream.messages && stream.messages.length > 0) {
-        stream.messages.forEach(msg => {
-          const chatMsg: ChatMessage = {
-            content: msg.content,
-            isUser: false,
-            time: msg.time,
-            messageType: msg.type as ChatMessage['messageType'],
-            toolName: msg.toolName,
-            isExpanded: msg.isExpanded,
-            imageDataUrl: msg.imageDataUrl,
-            fileAttachments: msg.fileAttachments,
-            isThinkingProcess: msg.isThinkingProcess,
-            isThinkingExpanded: msg.isThinkingExpanded,
-            isProgress: msg.isProgress,
-            isExecutionLog: msg.isExecutionLog,
-            toolEntries: msg.toolEntries,
-          };
-          // 保留 Agent Step 相关字段
-          if (typeof msg.stepNumber === 'number') {
-            chatMsg.stepNumber = msg.stepNumber;
-          }
-          if (typeof msg.maxSteps === 'number') {
-            chatMsg.maxSteps = msg.maxSteps;
-          }
-          if (msg.stepStatus) {
-            chatMsg.stepStatus = msg.stepStatus;
-          }
-          messages.value.push(chatMsg);
-        });
-      }
-      // 仅固化最终答复（中间英文旁白已在 tool_result 时清空）
-      if (stream.content && stream.content.trim()) {
-        messages.value.push({
-          content: stream.content,
-          isUser: false,
-          time: getCurrentTime(),
-          messageType: 'ai',
-          imageDataUrls: stream.imageDataUrls,
-        });
-      }
-      console.log('✅ 已固化LLM流式内容到messages.value');
-    }
-    if (!force) {
+    Boolean(stream.content?.trim()) ||
+    Boolean(stream.messages && stream.messages.length > 0);
+  if (!hasStreamPayload) {
+    if (!force && stream.isComplete && !stream.snapshotIdle) {
       clearStreamState(sessionId.value);
     }
+    return;
+  }
+  if (stream.snapshotIdle && !force) return;
+  if (!(force || stream.isComplete)) return;
+  if (stream.isWaitingForApproval && !force) {
+    console.log('⏸️ 流正在等待 HITL 审批，跳过固化和清理');
+    return;
+  }
+
+  const lastMsg = messages.value[messages.value.length - 1];
+  const aiAlreadyPresent =
+    Boolean(
+      lastMsg &&
+        !lastMsg.isUser &&
+        stream.content?.trim() &&
+        lastMsg.content === stream.content
+    );
+
+  // 工具/步骤消息：即使终答已在列表，也不能跳过（否则 clearStream 后上一轮过程消失）
+  if (stream.messages && stream.messages.length > 0) {
+    stream.messages.forEach((msg) => {
+      const chatMsg: ChatMessage = {
+        content: msg.content,
+        isUser: false,
+        time: msg.time,
+        messageType: msg.type as ChatMessage['messageType'],
+        toolName: msg.toolName,
+        isExpanded: msg.isExpanded,
+        imageDataUrl: msg.imageDataUrl,
+        fileAttachments: msg.fileAttachments,
+        isThinkingProcess: msg.isThinkingProcess,
+        isThinkingExpanded: msg.isThinkingExpanded,
+        isProgress: msg.isProgress,
+        isExecutionLog: msg.isExecutionLog,
+        toolEntries: msg.toolEntries,
+      };
+      if (typeof msg.stepNumber === 'number') {
+        chatMsg.stepNumber = msg.stepNumber;
+      }
+      if (typeof msg.maxSteps === 'number') {
+        chatMsg.maxSteps = msg.maxSteps;
+      }
+      if (msg.stepStatus) {
+        chatMsg.stepStatus = msg.stepStatus;
+      }
+      messages.value.push(chatMsg);
+    });
+  }
+  // 仅固化最终答复（中间英文旁白已在 tool_result 时清空）
+  if (stream.content && stream.content.trim() && !aiAlreadyPresent) {
+    messages.value.push({
+      content: stream.content,
+      isUser: false,
+      time: getCurrentTime(),
+      messageType: 'ai',
+      imageDataUrls: stream.imageDataUrls,
+    });
+  }
+  console.log('✅ 已固化LLM流式内容到messages.value');
+
+  // 清空流内正文，避免 displayedMessages 再叠一份；force 时仍保留任务条快照字段
+  stream.content = '';
+  stream.messages = [];
+  if (!force) {
+    clearStreamState(sessionId.value);
   }
 };
 
@@ -1990,8 +2000,8 @@ const handleSendMessage = async (data: {
     return;
   }
 
-  // 🔧 发送新消息前，先固化上一轮的流式内容（避免内容丢失）
-  solidifyStreamContent();
+  // 🔧 发送新消息前强制固化上一轮（含已 snapshotIdle 但未落盘的残留），避免 start 事件重置流后看不见历史
+  solidifyStreamContent(true);
 
   // 处理引用消息：将引用内容作为消息前缀
   let finalMessage = message;
@@ -2015,6 +2025,11 @@ const handleSendMessage = async (data: {
     imageBase64List: imageBase64List,
     imageDataUrls: imageDataUrlList,
     attachments: data.files || []
+  });
+
+  // 主动发送：强制贴底看本轮；流式过程中用户上翻仍由 ChatMessages 锁住自动滚底
+  void nextTick(() => {
+    chatMessagesRef.value?.scrollToBottom?.(true);
   });
 
   isLoading.value = true;

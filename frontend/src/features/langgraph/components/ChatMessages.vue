@@ -29,7 +29,7 @@
 
     <MessageItem
       v-for="(message, index) in messages"
-      :key="index"
+      :key="messageKey(message, index)"
       :message="message"
       :floating-tool-image-src="floatingToolImageSrc"
       @toggle-expand="$emit('toggle-expand', $event)"
@@ -133,8 +133,15 @@ const emit = defineEmits<{
 }>();
 
 const messagesContainer = ref<HTMLElement | null>(null);
-const userIsScrolling = ref(false); // 用户是否正在查看历史消息
-let scrollTimeout: number | null = null;
+const userIsScrolling = ref(false); // 用户是否正在查看历史消息（离底则锁住自动滚底）
+
+const messageKey = (message: ChatMessage, index: number): string => {
+  const kind = message.messageType || (message.isUser ? 'human' : 'ai');
+  const step = message.stepNumber != null ? `s${message.stepNumber}` : '';
+  const tool = message.toolName || '';
+  // 稳定一点的 key，避免纯 index 在流式追加时把滚动位置打乱
+  return `${index}-${kind}-${step}-${tool}-${message.time || ''}-${String(message.content || '').slice(0, 24)}`;
+};
 
 // 检测用户是否在底部附近
 const isNearBottom = (): boolean => {
@@ -144,31 +151,23 @@ const isNearBottom = (): boolean => {
   return scrollHeight - scrollTop - clientHeight < 100;
 };
 
-// 滚动到最新消息
-const scrollToBottom = async () => {
+// 滚动到最新消息；force 用于主动发送后强制贴底（并解除上翻锁）
+const scrollToBottom = async (force = false) => {
   await nextTick();
-  if (messagesContainer.value) {
+  if (!messagesContainer.value) return;
+  if (force) {
+    userIsScrolling.value = false;
+  }
+  if (!userIsScrolling.value) {
     messagesContainer.value.scrollTop = messagesContainer.value.scrollHeight;
   }
 };
 
 // 处理滚动事件
 const handleScroll = () => {
-  // 检测用户是否在底部
   const nearBottom = isNearBottom();
+  // 离开底部：立刻锁住自动滚底，方便翻看上一轮；回到底部才解锁
   userIsScrolling.value = !nearBottom;
-  
-  // 清除之前的定时器
-  if (scrollTimeout !== null) {
-    clearTimeout(scrollTimeout);
-  }
-  
-  // 如果用户滚动到底部附近，恢复自动滚动
-  if (nearBottom) {
-    scrollTimeout = window.setTimeout(() => {
-      userIsScrolling.value = false;
-    }, 150);
-  }
 
   // 自动加载更多历史记录：当用户滚动到顶部附近且有更多数据时自动触发
   if (messagesContainer.value) {
@@ -212,9 +211,6 @@ onMounted(() => {
 onUnmounted(() => {
   if (messagesContainer.value) {
     messagesContainer.value.removeEventListener('scroll', handleScroll);
-  }
-  if (scrollTimeout !== null) {
-    clearTimeout(scrollTimeout);
   }
 });
 
