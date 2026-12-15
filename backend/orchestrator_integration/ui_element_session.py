@@ -453,39 +453,124 @@ def extract_playwright_interacted_elements(command: str = "") -> List[Dict[str, 
     return out[:40]
 
 
+_AGENT_EXEC_MODULE_NAME = "Agent执行沉淀"
+_GOTO_URL_RE = re.compile(
+    r"""page\.goto\(\s*(['"])(?P<url>https?://[^'"]+)\1""",
+    re.IGNORECASE,
+)
+
+
+def _normalize_page_url_parts(page_url: str = "") -> Tuple[str, str, str, str]:
+    """返回 (raw, path, fragment, route_key)。route_key 用于页面命名/去重。"""
+    raw = (page_url or "").strip()
+    if not raw:
+        return "", "", "", ""
+    try:
+        parsed = urlparse(raw)
+        path = (parsed.path or "").rstrip("/")
+        fragment = (parsed.fragment or "").split("?")[0].lstrip("#")
+    except Exception:
+        path, fragment = "", ""
+    route = fragment or path or raw
+    # SPA: #/goods-list → goods-list
+    route_key = route.split("/")[-1] if "/" in route else route
+    route_key = (route_key or "page")[:64]
+    return raw, path, fragment, route_key
+
+
+def guess_page_url_from_command(command: str = "", page_url: str = "") -> str:
+    """优先用观测 URL；否则取脚本里最后一次 page.goto。"""
+    if (page_url or "").strip():
+        return page_url.strip()
+    urls = [m.group("url") for m in _GOTO_URL_RE.finditer(command or "")]
+    return (urls[-1] if urls else "").strip()
+
+
 def _match_ui_page_for_url(project_id: int, page_url: str = ""):
-    """按项目 + URL 片段匹配已有 UiPage；找不到不强建，避免污染目录。"""
+    """按项目 + URL 片段匹配已有 UiPage。"""
     if not project_id or not (page_url or "").strip():
         return None
     try:
         from ui_automation.models import UiPage
     except Exception:
         return None
-    raw = (page_url or "").strip()
-    try:
-        parsed = urlparse(raw)
-        path = (parsed.path or "").rstrip("/")
-        fragment = (parsed.fragment or "").split("?")[0]
-    except Exception:
-        path, fragment = "", ""
-    needles = [n for n in (fragment, path, raw) if n and len(n) >= 3]
+    raw, path, fragment, route_key = _normalize_page_url_parts(page_url)
+    needles = [n for n in (fragment, path, route_key, raw) if n and len(n) >= 2]
     if not needles:
         return None
     qs = (
         UiPage.objects.filter(project_id=int(project_id))
         .exclude(url__isnull=True)
         .exclude(url="")
-        .order_by("-id")[:80]
+        .order_by("-id")[:120]
     )
     for page in qs:
         purl = str(page.url or "")
+        pname = str(page.name or "")
         for n in needles:
-            if n and n in purl:
+            if n and (n in purl or n == pname or n in pname):
                 return page
-            # 页面存的是短 path，当前是完整 URL
             if purl and purl in raw:
                 return page
     return None
+
+
+def _ensure_agent_exec_module(project_id: int):
+    from ui_automation.models import UiModule
+
+    mod = (
+        UiModule.objects.filter(
+            project_id=int(project_id), name=_AGENT_EXEC_MODULE_NAME, parent__isnull=True
+        )
+        .order_by("id")
+        .first()
+    )
+    if mod is not None:
+        return mod
+    return UiModule.objects.create(
+        project_id=int(project_id),
+        name=_AGENT_EXEC_MODULE_NAME,
+        parent=None,
+        level=1,
+    )
+
+
+def ensure_ui_page_for_url(project_id: int, page_url: str = "", *, create: bool = True):
+    """匹配或创建 UiPage，保证元素能落到 UI 自动化权威库。"""
+    if not project_id:
+        return None, False
+    page_url = (page_url or "").strip()
+    existing = _match_ui_page_for_url(int(project_id), page_url) if page_url else None
+    if existing is not None:
+        return existing, False
+    if not create or not page_url:
+        return None, False
+    try:
+        from ui_automation.models import UiPage
+    except Exception:
+        return None, False
+    _raw, _path, _fragment, route_key = _normalize_page_url_parts(page_url)
+    name = (route_key or "agent-page")[:64]
+    # 同名已存在则复用并补 URL
+    same_name = (
+        UiPage.objects.filter(project_id=int(project_id), name=name)
+        .order_by("-id")
+        .first()
+    )
+    if same_name is not None:
+        if page_url and not (same_name.url or "").strip():
+            same_name.url = page_url[:2000]
+            same_name.save(update_fields=["url", "updated_at"])
+        return same_name, False
+    module = _ensure_agent_exec_module(int(project_id))
+    page = UiPage.objects.create(
+        project_id=int(project_id),
+        module=module,
+        name=name,
+        url=page_url[:2000],
+        description="agent 执行自动沉淀页面",
+    )
+    return page, True
 
 
 def absorb_playwright_executed_elements(
@@ -497,7 +582,7 @@ def absorb_playwright_executed_elements(
     tool_succeeded: bool = True,
     persist_db: bool = True,
 ) -> Dict[str, Any]:
-    """用例/浏览器执行成功后：把交互元素记入会话有效表；能匹配页面则 agent upsert 权威库。"""
+    """用例/浏览器执行成功后：交互元素写入会话，并 upsert 到 UI 自动化 UiElement。"""
     out = dict(facts or {})
     if not tool_succeeded:
         return out
@@ -517,9 +602,13 @@ def absorb_playwright_executed_elements(
     except (TypeError, ValueError):
         pid_int = None
 
+    resolved_url = guess_page_url_from_command(command, page_url)
     page = None
+    page_created = False
     if persist_db and pid_int:
-        page = _match_ui_page_for_url(pid_int, page_url)
+        page, page_created = ensure_ui_page_for_url(
+            pid_int, resolved_url, create=True
+        )
 
     remembered = 0
     persisted = 0
@@ -549,9 +638,12 @@ def absorb_playwright_executed_elements(
                 payload["page_id"] = page.id
                 persisted += 1
             except Exception as exc:
-                logger.debug("exec element upsert skipped: %s", exc)
+                logger.warning("exec element upsert failed: %s", exc)
         out = remember_effective_element(
-            out, payload, page_id=payload.get("page_id"), page_url=page_url
+            out,
+            payload,
+            page_id=payload.get("page_id"),
+            page_url=resolved_url,
         )
         remembered += 1
 
@@ -561,18 +653,21 @@ def absorb_playwright_executed_elements(
             "at": timezone.now().isoformat(),
             "remembered": remembered,
             "persisted": persisted,
-            "page_url": (page_url or "")[:240],
+            "page_url": (resolved_url or "")[:240],
             "page_id": getattr(page, "id", None) if page is not None else None,
+            "page_created": bool(page_created),
             "project_id": pid_int,
         }
     )
     out["exec_ui_element_absorb"] = meta
     if remembered:
         logger.info(
-            "exec_ui_element_absorb remembered=%s persisted=%s page_id=%s project_id=%s",
+            "exec_ui_element_absorb remembered=%s persisted=%s page_id=%s "
+            "page_created=%s project_id=%s",
             remembered,
             persisted,
             meta.get("page_id"),
+            page_created,
             pid_int,
         )
     return out
