@@ -15,7 +15,13 @@
       </a-button>
     </div>
 
+    <a-empty
+      v-if="!loading && elementData.length === 0"
+      description="该页暂无元素。Agent 执行沉淀的元素在左侧模块「Agent执行沉淀」对应页面下；也可点「新增元素」手动添加。"
+      style="margin: 48px 0"
+    />
     <a-table
+      v-else
       :columns="columns"
       :data="elementData"
       :loading="loading"
