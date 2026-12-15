@@ -49,22 +49,28 @@
         <span v-else class="empty-text">-</span>
       </template>
       <template #element_count="{ record }">
-        <a-tag color="green">{{ record.element_count || 0 }}</a-tag>
+        <a-tag
+          color="green"
+          class="element-count-tag"
+          @click.stop="viewElements(record)"
+        >
+          {{ record.element_count || 0 }}
+        </a-tag>
       </template>
       <template #created_at="{ record }">
         {{ formatDate(record.created_at) }}
       </template>
       <template #operations="{ record }">
         <a-space :size="4">
-          <a-button type="text" size="mini" @click="viewElements(record)">
+          <a-button type="text" size="mini" @click.stop="viewElements(record)">
             <template #icon><icon-eye /></template>
             元素
           </a-button>
-          <a-button type="text" size="mini" @click="editPage(record)">
+          <a-button type="text" size="mini" @click.stop="editPage(record)">
             <template #icon><icon-edit /></template>
             编辑
           </a-button>
-          <a-button type="text" size="mini" @click="copyPage(record)">
+          <a-button type="text" size="mini" @click.stop="copyPage(record)">
             <template #icon><icon-copy /></template>
             复制
           </a-button>
@@ -72,7 +78,7 @@
             content="确定删除该页面？若页面下存在步骤或元素被步骤引用，将无法删除。"
             @ok="deletePage(record)"
           >
-            <a-button type="text" status="danger" size="mini">
+            <a-button type="text" status="danger" size="mini" @click.stop>
               <template #icon><icon-delete /></template>
               删除
             </a-button>
@@ -109,12 +115,15 @@
       </a-form>
     </a-modal>
 
-    <!-- 元素管理抽屉 -->
+    <!-- 元素管理抽屉：挂到 body，避免被 tabs overflow:hidden 挡住点不进去 -->
     <a-drawer
       v-model:visible="elementDrawerVisible"
       :title="`元素管理 - ${currentPage?.name || ''}`"
       :width="800"
       :footer="false"
+      unmount-on-close
+      :render-to-body="true"
+      popup-container="body"
     >
       <ElementList v-if="currentPage" :page="currentPage" />
     </a-drawer>
@@ -341,6 +350,10 @@ const deletePage = async (record: UiPage) => {
 }
 
 const viewElements = (record: UiPage) => {
+  if (!record?.id) {
+    Message.warning('页面无效，无法打开元素')
+    return
+  }
   currentPage.value = record
   elementDrawerVisible.value = true
 }
@@ -371,6 +384,9 @@ defineExpose({ refresh })
 <style scoped>
 .page-management {
   padding: 16px;
+}
+.element-count-tag {
+  cursor: pointer;
 }
 .page-header {
   display: flex;
