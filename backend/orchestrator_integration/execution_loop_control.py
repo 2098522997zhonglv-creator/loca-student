@@ -1390,7 +1390,8 @@ def note_tool_outcome(
             stage_tools = 0
             progress_metric = 0
         # Playwright 带 JUDGE_/ASSERT_/assertions 等检查点信号：清无进展计数
-        elif st == "succeeded" and category == "business" and re.search(
+        # （含 probe 分类：摘要已有断言/预览证据时不得因分类丢失 login_ready）
+        elif st == "succeeded" and category in {"business", "probe"} and re.search(
             r"(?i)\b(?:JUDGE_|ASSERT_|ENTRY_VISIBILITY|RES D0|RES C0|"
             r"business_check_passed[\"']?\s*[:=]\s*True)|"
             r"\"assertions\"\s*:\s*\[[^\]]*(?:\"passed\"\s*:\s*true)|"

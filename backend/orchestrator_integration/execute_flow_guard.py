@@ -147,8 +147,58 @@ PLATFORM_EXECUTOR_UNAVAILABLE_NUDGE = (
     "\n\n【执行器不可用→改 playwright】平台 execute_testcase 依赖缺失"
     "（如 websocket-client）。不要再重试 execute_testcase，也不要把这当成"
     "detail_read_failed。同一轮立刻用 playwright-skill + 已授权账号打开"
-    "测试分支后台，按列表用例逐步实测并截图交付。"
+    "测试分支后台，按 pending 批窗口显式 CASE_id 实测并截图交付"
+    "（executor_channel=playwright，禁止回流平台执行）。"
 )
+
+
+def switch_executor_channel_to_playwright(
+    facts: Optional[Dict[str, Any]] = None,
+    *,
+    reason: str = "websocket_or_actuator_missing",
+) -> Dict[str, Any]:
+    """一次性切到 playwright 通道：落 facts、强制队首批跑、禁回流平台 execute。"""
+    out = dict(facts or {})
+    out["executor_channel"] = "playwright"
+    out["platform_executor_unavailable"] = {
+        "reason": str(reason or "websocket_or_actuator_missing")[:120],
+        "prefer": "playwright-skill",
+        "switched_at": _utcnow_iso(),
+    }
+    out.pop("detail_read_failed", None)
+    try:
+        from orchestrator_integration.execute_step_ledger import (
+            FORCED_ACTION_EXECUTE_HEAD,
+            build_forced_execute_head,
+            format_playwright_batch_template,
+            pending_drive_command_hint,
+            seed_execute_ledger,
+            sync_execute_ledger_from_discovery,
+        )
+
+        out = seed_execute_ledger(
+            out, playbook_id=str(out.get("playbook_id") or "testcase_execute")
+        )
+        out = sync_execute_ledger_from_discovery(out)
+        forced = build_forced_execute_head(out)
+        forced["action"] = FORCED_ACTION_EXECUTE_HEAD
+        forced["executor_channel"] = "playwright"
+        forced["command_hint"] = pending_drive_command_hint(out)
+        tpl = format_playwright_batch_template(out)
+        if tpl:
+            forced["playwright_batch_template"] = tpl
+            out["playwright_batch_template"] = tpl
+        out["forced_next_action"] = forced
+    except Exception:
+        out.setdefault(
+            "forced_next_action",
+            {
+                "action": "execute_head",
+                "executor_channel": "playwright",
+                "message": "平台执行器不可用，请改 playwright 批跑队首用例。",
+            },
+        )
+    return out
 
 MODULE_CASE_COVERAGE_NUDGE = (
     "\n\n【模块用例覆盖未完成】列表已入账 {listed} 条，本轮仅执行/举证 {executed} 条"

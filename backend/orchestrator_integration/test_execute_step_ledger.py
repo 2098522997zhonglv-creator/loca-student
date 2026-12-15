@@ -189,13 +189,20 @@ class ExecuteStepLedgerTests(SimpleTestCase):
     def test_pending_queue_rejects_skip_ahead(self):
         facts = self._run_cases_facts()
         self.assertEqual(facts["execute_ledger"]["next_case_id"], "101")
-        rej = assert_execute_step_allowed(
+        # 批窗口内（101–103）允许；窗外禁止
+        ok_window = assert_execute_step_allowed(
             facts,
             "python ui_automation_tools.py --action execute_testcase --testcase_id 103",
             skill_name="ui-automation",
         )
+        self.assertIsNone(ok_window)
+        rej = assert_execute_step_allowed(
+            facts,
+            "python ui_automation_tools.py --action execute_testcase --testcase_id 199",
+            skill_name="ui-automation",
+        )
         self.assertIsNotNone(rej)
-        self.assertEqual(rej["reason"], "execute_step_pending_head_only")
+        self.assertEqual(rej["reason"], "execute_step_pending_batch_window")
         ok = assert_execute_step_allowed(
             facts,
             "python ui_automation_tools.py --action execute_testcase --testcase_id 101 --wait_result",

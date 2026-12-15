@@ -23,9 +23,17 @@ _pending_ref_store: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _pending_ref_lock = threading.Lock()
 
 
+def _cache_pending_key(ref: str) -> str:
+    return f"write_pending_ref:{ref}"
+
+
 def stash_pending_commands(pending: Dict[str, Any]) -> str:
-    """缓存完整 pending，返回 pending_ref。"""
+    """缓存完整 pending，返回 pending_ref。
+
+    进程内字典 + Django cache 双写，多 worker / 刷新后仍可取回。
+    """
     ref = uuid.uuid4().hex
+    payload = pending if isinstance(pending, dict) else {}
     with _pending_ref_lock:
         now = time.time()
         expired = [
@@ -33,7 +41,13 @@ def stash_pending_commands(pending: Dict[str, Any]) -> str:
         ]
         for k in expired:
             del _pending_ref_store[k]
-        _pending_ref_store[ref] = (now, pending if isinstance(pending, dict) else {})
+        _pending_ref_store[ref] = (now, payload)
+    try:
+        from django.core.cache import cache
+
+        cache.set(_cache_pending_key(ref), payload, timeout=_PENDING_TTL_SECONDS)
+    except Exception as exc:
+        logger.debug("WriteConfirm: cache stash failed: %s", exc)
     return ref
 
 
@@ -45,13 +59,24 @@ def take_stashed_pending(ref: Optional[str]) -> Optional[Dict[str, Any]]:
     with _pending_ref_lock:
         now = time.time()
         entry = _pending_ref_store.get(key)
-        if not entry:
-            return None
-        ts, payload = entry
-        if now - ts > _PENDING_TTL_SECONDS:
-            _pending_ref_store.pop(key, None)
-            return None
-        return dict(payload) if isinstance(payload, dict) else None
+        if entry:
+            ts, payload = entry
+            if now - ts > _PENDING_TTL_SECONDS:
+                _pending_ref_store.pop(key, None)
+            else:
+                return dict(payload) if isinstance(payload, dict) else None
+    try:
+        from django.core.cache import cache
+
+        cached = cache.get(_cache_pending_key(key))
+        if isinstance(cached, dict) and cached:
+            # 回填进程内，减少跨请求抖动
+            with _pending_ref_lock:
+                _pending_ref_store[key] = (time.time(), cached)
+            return dict(cached)
+    except Exception as exc:
+        logger.debug("WriteConfirm: cache take failed: %s", exc)
+    return None
 
 
 class WriteConfirmStore:

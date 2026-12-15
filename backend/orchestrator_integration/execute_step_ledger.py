@@ -179,17 +179,59 @@ def next_pending_case_id(facts: Optional[Dict[str, Any]]) -> str:
     return str(pending[0]) if pending else ""
 
 
+def executor_channel(facts: Optional[Dict[str, Any]]) -> str:
+    """当前执行通道：platform | playwright。"""
+    blob = dict(facts or {})
+    ch = str(blob.get("executor_channel") or "").strip().lower()
+    if ch in {"platform", "playwright"}:
+        return ch
+    if blob.get("platform_executor_unavailable"):
+        return "playwright"
+    return "platform"
+
+
+def format_playwright_batch_template(facts: Optional[Dict[str, Any]]) -> str:
+    """平台执行器不可用时的批跑模板（须显式 CASE_id，含队首）。"""
+    batch = pending_batch_case_ids(facts)
+    if not batch:
+        return ""
+    lines = [
+        "// playwright 批跑模板（executor_channel=playwright）",
+        f"// 须显式绑定队首 CASE_{batch[0]}；可同批：{', '.join('CASE_'+x for x in batch)}",
+        "const cases = [" + ", ".join(batch) + "];",
+        "for (const caseId of cases) {",
+        "  // CASE_${caseId} — 按 get_testcase_detail 步骤：goto/登录后操作并截图",
+        "  console.log('CASE_' + caseId + '_START');",
+        "  // ... 业务步骤 ...",
+        "  console.log('CASE_' + caseId + '_DONE');",
+        "}",
+    ]
+    return "\n".join(lines)
+
+
 def pending_drive_command_hint(facts: Optional[Dict[str, Any]]) -> str:
     cid = next_pending_case_id(facts)
     if not cid:
         return ""
     batch = pending_batch_case_ids(facts)
+    if executor_channel(facts) == "playwright":
+        ids = ",".join(batch) if batch else cid
+        return (
+            f"playwright-skill 单脚本显式绑定 CASE_{cid}"
+            + (f" 起连续批 [{ids}]" if len(batch) > 1 else "")
+            + "；禁止再调 execute_testcase。"
+            + (
+                " 模板：\n" + format_playwright_batch_template(facts)
+                if batch
+                else ""
+            )
+        )
     batch_note = ""
     if len(batch) > 1:
         ids = ",".join(batch)
         batch_note = (
-            f"；或 playwright 单脚本按 CASE_{batch[0]}… 显式绑定连续批跑 "
-            f"pending[:{len(batch)}]=[{ids}]（须含队首）"
+            f"；同窗口可并行/串行跑 pending[:{len(batch)}]=[{ids}]"
+            f"（须带 --testcase_id，禁止窗外跳号）"
         )
     return (
         "python ui_automation_tools.py --action execute_testcase "
@@ -748,22 +790,40 @@ def assert_execute_step_allowed(
                     "请先带 module_id 完成 get_testcases。"
                 ),
             }
-        # 队列驱动：只允许队首（或至少在 pending 内且为队首）
+        # 队列驱动：允许队首起连续批窗口内 id；窗外禁止跳号
         if step == STEP_RUN_CASES and pending and _login_ready(blob, ledger):
             head = str(pending[0])
-            cid = _cmd_case_id(cmd) or ""
-            if cid and cid != head:
+            window = {str(x) for x in pending[:_PENDING_BATCH_WINDOW] if x is not None}
+            cid = _cmd_case_id(command or "") or _cmd_case_id(cmd) or ""
+            # playwright 通道：禁平台 execute，改批跑模板
+            if executor_channel(blob) == "playwright":
                 return {
                     "status": "skipped",
-                    "reason": "execute_step_pending_head_only",
+                    "reason": "execute_step_channel_playwright",
+                    "blocker_code": "platform_executor_unavailable",
+                    "current_step": step,
+                    "next_case_id": head,
+                    "executor_channel": "playwright",
+                    "message": (
+                        "executor_channel=playwright：禁止再调 execute_testcase。"
+                        f"{pending_drive_command_hint(blob)}"
+                    ),
+                }
+            if cid and cid not in window:
+                batch_ids = pending_batch_case_ids(blob)
+                return {
+                    "status": "skipped",
+                    "reason": "execute_step_pending_batch_window",
                     "blocker_code": "execute_step_gate",
                     "current_step": step,
                     "next_case_id": head,
                     "command_case_id": cid,
+                    "batch_case_ids": batch_ids,
                     "pending_case_ids": pending[:12],
                     "message": (
-                        f"pending 队列驱动：下一用例必须是队首 testcase_id={head}，"
-                        f"禁止跳号执行 {cid}。"
+                        f"pending 批窗口驱动：仅允许 {batch_ids} 内的 "
+                        f"testcase_id（队首优先 {head}），"
+                        f"禁止窗外跳号执行 {cid}。"
                         f"请运行：{pending_drive_command_hint(blob)}"
                     ),
                 }
