@@ -52,6 +52,11 @@ _NEW_QUESTION_MARKERS = (
     "无关的",
     "先问一下",
 )
+# pending 未空时禁止「重新 discovery」话术开新单
+_REDISCOVERY_CUES = re.compile(
+    r"(?i)重新(查|拉|枚举|discovery)|再\s*get_modules|重新拉模块|"
+    r"先查(一遍)?模块|重新获取用例列表|再枚举"
+)
 _PURE_QA_TAIL = re.compile(
     r"(是什么|是啥|什么意思|怎么理解|如何理解|为什么|解释一下|有什么区别)[？?\s]*$"
 )
@@ -540,6 +545,14 @@ def classify_turn_relation(
             return TURN_CONTINUE
 
     new_execute = _looks_like_new_execute_command(text)
+    # pending 未完成时：禁止「重新 discovery」话术开新单，绑回 prior
+    if (
+        prior
+        and prior.has_incomplete_execute_ledger
+        and _REDISCOVERY_CUES.search(text)
+        and not any(k in text for k in _NEW_QUESTION_MARKERS)
+    ):
+        return TURN_CONTINUE
     # 完整执行用例指令优先：不因含「继续」被当成续跑/消歧
     if new_execute and not resume_task_id:
         return TURN_NEW if prior else TURN_NONE

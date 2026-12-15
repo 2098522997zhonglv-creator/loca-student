@@ -1917,6 +1917,81 @@ class AgentLoopStreamAPIView(View):
             active_playbook = resolve_playbook(
                 _routing_message, skill_zone, _early_decision, _early_kb_policy
             )
+            # pending 未空：拒新 discovery/KB 剧本，强制续跑执行
+            _prior_facts_early = (
+                dict(getattr(_prior_task, "facts", None) or {})
+                if _prior_task is not None
+                else {}
+            )
+            try:
+                from orchestrator_integration.execute_step_ledger import (
+                    run_cases_pending_active,
+                )
+
+                _prior_pending = bool(
+                    _prior_task is not None
+                    and (
+                        getattr(_prior_task, "has_incomplete_execute_ledger", False)
+                        or run_cases_pending_active(_prior_facts_early)
+                    )
+                )
+            except Exception:
+                _prior_pending = bool(
+                    _prior_task is not None
+                    and getattr(_prior_task, "has_incomplete_execute_ledger", False)
+                )
+            if _prior_pending and not any(
+                k in (user_message or "") for k in ("新任务", "另外问", "换个问题")
+            ):
+                from orchestrator_integration.turn_context import (
+                    TURN_CONTINUE as _TURN_CONTINUE,
+                    TURN_NEW as _TURN_NEW,
+                )
+
+                _pb_id = (
+                    getattr(active_playbook, "playbook_id", None)
+                    if active_playbook
+                    else ""
+                )
+                if _pb_id in {
+                    "",
+                    "kb_qa",
+                    "knowledge_qa",
+                    "platform_read",
+                    "lookup",
+                    "ticket_kb_upsert",
+                } or (
+                    skill_zone.zone_id == "kb_qa" and not skill_zone.allow_execute
+                ):
+                    _preserve_exec = True
+                    if _turn_relation == _TURN_NEW:
+                        _turn_relation = _TURN_CONTINUE
+                    try:
+                        from orchestrator_integration.playbooks import (
+                            PLAYBOOK_TESTCASE_EXECUTE,
+                            Playbook,
+                        )
+
+                        active_playbook = Playbook(
+                            PLAYBOOK_TESTCASE_EXECUTE,
+                            "用例执行（pending 续跑）",
+                            steps=(
+                                "禁止重新 get_modules / knowledge_search discovery",
+                                "按 execute_ledger pending 队首执行",
+                            ),
+                            skip=("knowledge_search", "无关 discovery"),
+                            preferred_skills=(
+                                "ui-automation",
+                                "playwright-skill",
+                                "loca-stude",
+                            ),
+                        )
+                    except Exception:
+                        pass
+                    logger.info(
+                        "AgentLoopStreamAPI: pending 拒新 discovery playbook=%s → testcase_execute",
+                        _pb_id,
+                    )
             task_commission = commission_task(
                 message=_routing_message,
                 zone=skill_zone,
@@ -3252,10 +3327,13 @@ class AgentLoopStreamAPIView(View):
                                 )
                                 or {},
                             }
-                            _facts["env_readiness"] = {
-                                "ok": True,
-                                "missing": [],
-                            }
+                            from orchestrator_integration.task_orchestrator.env_readiness import (
+                                apply_env_readiness_unique_gate,
+                            )
+
+                            _facts = apply_env_readiness_unique_gate(
+                                _facts, _probe
+                            )
                             _facts["executor_mounted"] = bool(
                                 any(
                                     getattr(t, "name", "")
@@ -5455,14 +5533,84 @@ class AgentLoopStreamAPIView(View):
                             _do_checkpoint_continue or _do_pending_consume
                         )
                         _pending_drive_hint = ""
+                        _direct_ok = False
+                        _direct_case = ""
+                        _skip_pending_llm = False
                         if _do_pending_consume:
                             try:
                                 from orchestrator_integration.execute_step_ledger import (
                                     bump_pending_auto_consume_attempt,
                                     pending_drive_command_hint,
+                                    run_cases_pending_active,
                                     schedule_pending_auto_consume,
                                 )
+                                from orchestrator_integration.server_direct_execute import (
+                                    align_budget_after_server_direct,
+                                    try_server_execute_pending_head,
+                                )
 
+                                # 无 LLM：平台通道先直调队首一次
+                                def _invoke_exec_tool(sk: str, cmd: str) -> str:
+                                    for _t in tools or []:
+                                        if getattr(_t, "name", "") != "execute_skill_script":
+                                            continue
+                                        try:
+                                            return _t.invoke(
+                                                {
+                                                    "skill_name": sk,
+                                                    "command": cmd,
+                                                    "user_confirmed": False,
+                                                }
+                                            )
+                                        except TypeError:
+                                            return _t.invoke(
+                                                {"skill_name": sk, "command": cmd}
+                                            )
+                                        except Exception as _inv_err:
+                                            return f"status=error message={_inv_err}"
+                                    return ""
+
+                                _used_before_direct = int(_retry_used or 0)
+                                _direct = await sync_to_async(
+                                    try_server_execute_pending_head
+                                )(
+                                    runtime_task,
+                                    invoke_tool=_invoke_exec_tool,
+                                )
+                                _direct_ok = bool(_direct.get("ok"))
+                                _direct_case = str(_direct.get("case_id") or "")
+                                if _direct_ok:
+                                    logger.info(
+                                        "AgentLoopStreamAPI: server_direct_execute ok case=%s",
+                                        _direct_case,
+                                    )
+                                await sync_to_async(runtime_task.refresh_from_db)(
+                                    fields=["facts", "budget", "status"]
+                                )
+                                _facts_for_pending = dict(
+                                    getattr(runtime_task, "facts", None) or {}
+                                )
+                                # 预算与 LLM 续跑对齐（已扣则只刷新；未扣则补扣）
+                                _align = dict(_direct.get("budget") or {})
+                                if not _align:
+                                    _align = await sync_to_async(
+                                        align_budget_after_server_direct
+                                    )(
+                                        runtime_task,
+                                        soft_ok=_direct_ok,
+                                        used_before=_used_before_direct,
+                                    )
+                                if _align.get("ok"):
+                                    _retry_used = int(
+                                        _align.get("used") or _retry_used or 0
+                                    )
+                                    _retry_reserved = int(
+                                        _align.get("reserved")
+                                        if _align.get("reserved") is not None
+                                        else _retry_reserved
+                                    )
+                                    if int(_align.get("max") or 0) > 0:
+                                        _retry_max = int(_align["max"])
                                 _facts_for_pending = schedule_pending_auto_consume(
                                     _facts_for_pending,
                                     reason="server_same_turn_consume",
@@ -5470,26 +5618,74 @@ class AgentLoopStreamAPIView(View):
                                 _facts_for_pending = bump_pending_auto_consume_attempt(
                                     _facts_for_pending
                                 )
+                                try:
+                                    from orchestrator_integration.production_observability import (
+                                        apply_anomaly_forced_next,
+                                    )
+
+                                    apply_anomaly_forced_next(
+                                        runtime_task, alerts=[]
+                                    )
+                                    _facts_for_pending = dict(
+                                        getattr(runtime_task, "facts", None) or {}
+                                    ) or _facts_for_pending
+                                except Exception:
+                                    pass
                                 runtime_task.facts = _facts_for_pending
                                 await sync_to_async(runtime_task.save)(
-                                    update_fields=["facts", "updated_at"]
+                                    update_fields=["facts", "budget", "updated_at"]
                                 )
                                 _pending_drive_hint = pending_drive_command_hint(
                                     _facts_for_pending
                                 )
+                                _still_pending = bool(
+                                    run_cases_pending_active(_facts_for_pending)
+                                )
+                                _has_budget_left = bool(
+                                    _retry_max > 0
+                                    and _retry_used + _retry_reserved < _retry_max
+                                )
+                                # 直调已成功且无 pending / 无预算：勿再丢 LLM 空转续跑
+                                if _direct_ok and (
+                                    not _still_pending or not _has_budget_left
+                                ):
+                                    _skip_pending_llm = True
+                                    logger.info(
+                                        "AgentLoopStreamAPI: skip pending LLM "
+                                        "after direct ok still_pending=%s budget=%s/%s",
+                                        _still_pending,
+                                        _retry_used,
+                                        _retry_max,
+                                    )
                             except Exception as _pend_err:
                                 logger.debug(
                                     "pending auto-consume schedule skipped: %s",
                                     _pend_err,
                                 )
-                        if _do_pending_consume:
-                            _retry_reason = (
-                                "pending 队列仍有未跑用例，服务端同轮硬消费队首"
-                            )
+                        _retry_instruction = None
+                        if _do_pending_consume and not _skip_pending_llm:
+                            if _direct_ok and _direct_case:
+                                _retry_reason = (
+                                    f"服务端已直调完成 CASE_{_direct_case} 并入账，"
+                                    "pending 仍有未跑用例，继续消费新队首"
+                                )
+                            else:
+                                _retry_reason = (
+                                    "pending 队列仍有未跑用例，服务端同轮硬消费队首"
+                                )
                             _hint_line = (
                                 f"下一调用必须：{_pending_drive_hint}。"
                                 if _pending_drive_hint
                                 else "下一调用必须跑队首 execute_testcase / 显式 CASE_ 绑定。"
+                            )
+                            _budget_line = (
+                                f"当前工具预算 {_retry_used}/{_retry_max}"
+                                + (
+                                    f"（含预留 {_retry_reserved}）"
+                                    if int(_retry_reserved or 0)
+                                    else ""
+                                )
+                                + "；直调已计入实耗，勿重复执行已入账用例。"
                             )
                             _retry_instruction = SystemMessage(
                                 id=f"pending-auto-consume-{uuid.uuid4().hex}",
@@ -5500,6 +5696,7 @@ class AgentLoopStreamAPIView(View):
                                     "失败则 Playwright：detail→login→openGoodsRow/步骤→断言截图→入账）。"
                                     "禁止再 discovery / 无绑定 page.goto / knowledge_search。"
                                     f"{_hint_line}"
+                                    f"{_budget_line}"
                                     "跳过已完成用例；入账成功后可同批窗口继续下一条。"
                                     "若需验证码/批准/授权，报告具体阻塞并停止烧工具。"
                                     "禁止在 pending 未清空时宣称模块回归完成。"
@@ -5524,7 +5721,7 @@ class AgentLoopStreamAPIView(View):
                                     "禁止在业务检查点未齐或无本轮证据时宣称任务完成。"
                                 ),
                             )
-                        else:
+                        elif _do_remount_continue or _do_checkpoint_continue:
                             _retry_reason = "执行工具已挂载且仍有工具预算"
                             _retry_instruction = SystemMessage(
                                 id=f"deferred-execution-retry-{uuid.uuid4().hex}",
@@ -5538,261 +5735,277 @@ class AgentLoopStreamAPIView(View):
                                     "禁止在业务检查点未齐或无本轮证据时宣称任务完成。"
                                 ),
                             )
-                        try:
-                            if agent_runtime and agent_runtime.task is not None:
+                        if _retry_instruction is None:
+                            if _do_pending_consume and _skip_pending_llm:
                                 try:
-                                    from orchestrator_integration.runtime_progress import (
-                                        progress_event,
-                                    )
-
-                                    yield create_sse_data(
-                                        await sync_to_async(progress_event)(
-                                            agent_runtime.task.pk
+                                    if agent_runtime and agent_runtime.task is not None:
+                                        from orchestrator_integration.runtime_progress import (
+                                            progress_event,
                                         )
-                                    )
+
+                                        yield create_sse_data(
+                                            await sync_to_async(progress_event)(
+                                                agent_runtime.task.pk
+                                            )
+                                        )
                                 except Exception:
                                     pass
-                            async for _retry_mode, _retry_chunk in agent.astream(
-                                {"messages": [_retry_instruction]},
-                                config=invoke_config,
-                                stream_mode=["updates"],
-                            ):
-                                if should_stop(session_id):
-                                    user_stopped = True
-                                    clear_stop_signal(session_id)
-                                    break
-                                if (
-                                    _retry_mode == "updates"
-                                    and isinstance(_retry_chunk, dict)
-                                    and "__interrupt__" in _retry_chunk
+                        else:
+                            try:
+                                if agent_runtime and agent_runtime.task is not None:
+                                    try:
+                                        from orchestrator_integration.runtime_progress import (
+                                            progress_event,
+                                        )
+
+                                        yield create_sse_data(
+                                            await sync_to_async(progress_event)(
+                                                agent_runtime.task.pk
+                                            )
+                                        )
+                                    except Exception:
+                                        pass
+                                async for _retry_mode, _retry_chunk in agent.astream(
+                                    {"messages": [_retry_instruction]},
+                                    config=invoke_config,
+                                    stream_mode=["updates"],
                                 ):
-                                    _interrupt_info = _retry_chunk["__interrupt__"]
-                                    _interrupts = (
-                                        list(_interrupt_info)
-                                        if isinstance(_interrupt_info, (list, tuple))
-                                        else [_interrupt_info]
-                                    )
-                                    _action_requests = []
-                                    _interrupt_id = None
-                                    for _intr in _interrupts:
-                                        _interrupt_id = _interrupt_id or getattr(
-                                            _intr, "id", None
+                                    if should_stop(session_id):
+                                        user_stopped = True
+                                        clear_stop_signal(session_id)
+                                        break
+                                    if (
+                                        _retry_mode == "updates"
+                                        and isinstance(_retry_chunk, dict)
+                                        and "__interrupt__" in _retry_chunk
+                                    ):
+                                        _interrupt_info = _retry_chunk["__interrupt__"]
+                                        _interrupts = (
+                                            list(_interrupt_info)
+                                            if isinstance(_interrupt_info, (list, tuple))
+                                            else [_interrupt_info]
                                         )
-                                        _value = getattr(_intr, "value", _intr)
-                                        _requests = (
-                                            _value.get("action_requests", [])
-                                            if isinstance(_value, dict)
-                                            else getattr(_value, "action_requests", [])
-                                        )
-                                        for _request in _requests or []:
-                                            _action_requests.append(
+                                        _action_requests = []
+                                        _interrupt_id = None
+                                        for _intr in _interrupts:
+                                            _interrupt_id = _interrupt_id or getattr(
+                                                _intr, "id", None
+                                            )
+                                            _value = getattr(_intr, "value", _intr)
+                                            _requests = (
+                                                _value.get("action_requests", [])
+                                                if isinstance(_value, dict)
+                                                else getattr(_value, "action_requests", [])
+                                            )
+                                            for _request in _requests or []:
+                                                _action_requests.append(
+                                                    {
+                                                        "name": (
+                                                            _request.get("name", "unknown")
+                                                            if isinstance(_request, dict)
+                                                            else getattr(_request, "name", "unknown")
+                                                        ),
+                                                        "args": (
+                                                            _request.get(
+                                                                "arguments",
+                                                                _request.get("args", {}),
+                                                            )
+                                                            if isinstance(_request, dict)
+                                                            else getattr(
+                                                                _request,
+                                                                "arguments",
+                                                                getattr(_request, "args", {}),
+                                                            )
+                                                        ),
+                                                        "description": (
+                                                            _request.get("description", "")
+                                                            if isinstance(_request, dict)
+                                                            else getattr(
+                                                                _request,
+                                                                "description",
+                                                                "",
+                                                            )
+                                                        ),
+                                                    }
+                                                )
+                                        if _action_requests:
+                                            interrupt_detected = True
+                                            _retry_interrupt_id = str(
+                                                _interrupt_id or uuid.uuid4().hex
+                                            )
+                                            try:
+                                                from orchestrator_integration.agent_runtime import (
+                                                    park_for_approval,
+                                                )
+
+                                                if agent_runtime and agent_runtime.task:
+                                                    await sync_to_async(park_for_approval)(
+                                                        agent_runtime.task,
+                                                        interrupt_id=_retry_interrupt_id,
+                                                    )
+                                            except Exception as park_err:
+                                                logger.warning(
+                                                    "deferred recovery approval park failed: %s",
+                                                    park_err,
+                                                )
+                                            yield create_sse_data(
                                                 {
-                                                    "name": (
-                                                        _request.get("name", "unknown")
-                                                        if isinstance(_request, dict)
-                                                        else getattr(_request, "name", "unknown")
-                                                    ),
-                                                    "args": (
-                                                        _request.get(
-                                                            "arguments",
-                                                            _request.get("args", {}),
-                                                        )
-                                                        if isinstance(_request, dict)
-                                                        else getattr(
-                                                            _request,
-                                                            "arguments",
-                                                            getattr(_request, "args", {}),
-                                                        )
-                                                    ),
-                                                    "description": (
-                                                        _request.get("description", "")
-                                                        if isinstance(_request, dict)
-                                                        else getattr(
-                                                            _request,
-                                                            "description",
-                                                            "",
-                                                        )
-                                                    ),
+                                                    "type": "interrupt",
+                                                    "interrupt_id": _retry_interrupt_id,
+                                                    "action_requests": _action_requests,
+                                                    "session_id": session_id,
+                                                    "thread_id": thread_id,
                                                 }
                                             )
-                                    if _action_requests:
-                                        interrupt_detected = True
-                                        _retry_interrupt_id = str(
-                                            _interrupt_id or uuid.uuid4().hex
-                                        )
-                                        try:
-                                            from orchestrator_integration.agent_runtime import (
-                                                park_for_approval,
-                                            )
-
-                                            if agent_runtime and agent_runtime.task:
-                                                await sync_to_async(park_for_approval)(
-                                                    agent_runtime.task,
-                                                    interrupt_id=_retry_interrupt_id,
+                                        break
+                                if not user_stopped:
+                                    current_state = await agent.aget_state(invoke_config)
+                                    all_messages = (
+                                        current_state.values.get("messages", [])
+                                        if current_state.values
+                                        else []
+                                    )
+                                    for _message in reversed(all_messages):
+                                        if isinstance(_message, AIMessage) and not getattr(
+                                            _message, "tool_calls", None
+                                        ):
+                                            _content = _message.content
+                                            if isinstance(_content, list):
+                                                _content = "".join(
+                                                    c.get("text", "")
+                                                    if isinstance(c, dict)
+                                                    else (c if isinstance(c, str) else "")
+                                                    for c in _content
                                                 )
-                                        except Exception as park_err:
-                                            logger.warning(
-                                                "deferred recovery approval park failed: %s",
-                                                park_err,
+                                            _candidate = str(_content or "").strip()
+                                            if _candidate:
+                                                final_ai_text = _candidate
+                                                break
+                                    try:
+                                        await sync_to_async(runtime_task.refresh_from_db)(
+                                            fields=[
+                                                "budget",
+                                                "status",
+                                                "current_stage",
+                                                "facts",
+                                                "public_task_id",
+                                            ]
+                                        )
+                                    except Exception:
+                                        pass
+                                    _facts_after = dict(
+                                        getattr(runtime_task, "facts", None) or {}
+                                    )
+                                    _budget_after = dict(
+                                        getattr(runtime_task, "budget", None) or {}
+                                    )
+                                    _stage_after_continue = str(
+                                        getattr(runtime_task, "current_stage", "") or ""
+                                    )
+                                    _biz_after_continue = int(
+                                        _budget_after.get("completed_business_steps") or 0
+                                    )
+                                    _pid = str(
+                                        getattr(runtime_task, "public_task_id", "") or ""
+                                    )
+                                    _pk = getattr(runtime_task, "pk", None)
+                                    deferred_execution_recovered = (
+                                        deferred_execution_actually_recovered(
+                                            response_text=final_ai_text,
+                                            task_status=str(
+                                                getattr(runtime_task, "status", "") or ""
+                                            ),
+                                            stage_before=_stage_before_continue
+                                            if "_stage_before_continue" in locals()
+                                            else "",
+                                            stage_after=_stage_after_continue,
+                                            completed_before=_biz_before_continue
+                                            if "_biz_before_continue" in locals()
+                                            else 0,
+                                            completed_after=_biz_after_continue,
+                                            unique_blocker=_facts_after.get(
+                                                "unique_blocker"
                                             )
+                                            or {},
+                                            last_blocker_recovery=_facts_after.get(
+                                                "last_blocker_recovery"
+                                            )
+                                            or {},
+                                        )
+                                    )
+                                    if deferred_execution_recovered:
                                         yield create_sse_data(
                                             {
-                                                "type": "interrupt",
-                                                "interrupt_id": _retry_interrupt_id,
-                                                "action_requests": _action_requests,
-                                                "session_id": session_id,
-                                                "thread_id": thread_id,
+                                                "type": "final_answer",
+                                                "content": final_ai_text,
+                                                "response_locale": (
+                                                    _response_locale
+                                                    if "_response_locale" in locals()
+                                                    else "zh-CN"
+                                                ),
                                             }
                                         )
-                                    break
-                            if not user_stopped:
-                                current_state = await agent.aget_state(invoke_config)
-                                all_messages = (
-                                    current_state.values.get("messages", [])
-                                    if current_state.values
-                                    else []
-                                )
-                                for _message in reversed(all_messages):
-                                    if isinstance(_message, AIMessage) and not getattr(
-                                        _message, "tool_calls", None
-                                    ):
-                                        _content = _message.content
-                                        if isinstance(_content, list):
-                                            _content = "".join(
-                                                c.get("text", "")
-                                                if isinstance(c, dict)
-                                                else (c if isinstance(c, str) else "")
-                                                for c in _content
-                                            )
-                                        _candidate = str(_content or "").strip()
-                                        if _candidate:
-                                            final_ai_text = _candidate
-                                            break
-                                try:
-                                    await sync_to_async(runtime_task.refresh_from_db)(
-                                        fields=[
-                                            "budget",
-                                            "status",
-                                            "current_stage",
-                                            "facts",
-                                            "public_task_id",
-                                        ]
-                                    )
-                                except Exception:
-                                    pass
-                                _facts_after = dict(
-                                    getattr(runtime_task, "facts", None) or {}
-                                )
-                                _budget_after = dict(
-                                    getattr(runtime_task, "budget", None) or {}
-                                )
-                                _stage_after_continue = str(
-                                    getattr(runtime_task, "current_stage", "") or ""
-                                )
-                                _biz_after_continue = int(
-                                    _budget_after.get("completed_business_steps") or 0
-                                )
-                                _pid = str(
-                                    getattr(runtime_task, "public_task_id", "") or ""
-                                )
-                                _pk = getattr(runtime_task, "pk", None)
-                                deferred_execution_recovered = (
-                                    deferred_execution_actually_recovered(
-                                        response_text=final_ai_text,
-                                        task_status=str(
-                                            getattr(runtime_task, "status", "") or ""
-                                        ),
-                                        stage_before=_stage_before_continue
-                                        if "_stage_before_continue" in locals()
-                                        else "",
-                                        stage_after=_stage_after_continue,
-                                        completed_before=_biz_before_continue
-                                        if "_biz_before_continue" in locals()
-                                        else 0,
-                                        completed_after=_biz_after_continue,
-                                        unique_blocker=_facts_after.get(
-                                            "unique_blocker"
+                                        logger.info(
+                                            "AgentLoopStreamAPI: recovered deferred execution "
+                                            "public_task_id=%s task_pk=%s session_id=%s "
+                                            "status=%s stage=%s→%s biz=%s→%s",
+                                            _pid,
+                                            _pk,
+                                            session_id,
+                                            getattr(runtime_task, "status", ""),
+                                            _stage_before_continue
+                                            if "_stage_before_continue" in locals()
+                                            else "",
+                                            _stage_after_continue,
+                                            _biz_before_continue
+                                            if "_biz_before_continue" in locals()
+                                            else 0,
+                                            _biz_after_continue,
                                         )
-                                        or {},
-                                        last_blocker_recovery=_facts_after.get(
-                                            "last_blocker_recovery"
-                                        )
-                                        or {},
-                                    )
-                                )
-                                if deferred_execution_recovered:
-                                    yield create_sse_data(
-                                        {
-                                            "type": "final_answer",
-                                            "content": final_ai_text,
-                                            "response_locale": (
-                                                _response_locale
-                                                if "_response_locale" in locals()
-                                                else "zh-CN"
+                                    else:
+                                        logger.info(
+                                            "AgentLoopStreamAPI: deferred execution NOT recovered "
+                                            "public_task_id=%s task_pk=%s session_id=%s "
+                                            "status=%s stage=%s biz=%s/%s "
+                                            "(text_present=%s unique_blocker=%s)",
+                                            _pid,
+                                            _pk,
+                                            session_id,
+                                            getattr(runtime_task, "status", ""),
+                                            _stage_after_continue,
+                                            _biz_after_continue,
+                                            int(
+                                                _budget_after.get(
+                                                    "expected_business_steps"
+                                                )
+                                                or 0
                                             ),
-                                        }
-                                    )
-                                    logger.info(
-                                        "AgentLoopStreamAPI: recovered deferred execution "
-                                        "public_task_id=%s task_pk=%s session_id=%s "
-                                        "status=%s stage=%s→%s biz=%s→%s",
-                                        _pid,
-                                        _pk,
-                                        session_id,
-                                        getattr(runtime_task, "status", ""),
-                                        _stage_before_continue
-                                        if "_stage_before_continue" in locals()
-                                        else "",
-                                        _stage_after_continue,
-                                        _biz_before_continue
-                                        if "_biz_before_continue" in locals()
-                                        else 0,
-                                        _biz_after_continue,
-                                    )
-                                else:
-                                    logger.info(
-                                        "AgentLoopStreamAPI: deferred execution NOT recovered "
-                                        "public_task_id=%s task_pk=%s session_id=%s "
-                                        "status=%s stage=%s biz=%s/%s "
-                                        "(text_present=%s unique_blocker=%s)",
-                                        _pid,
-                                        _pk,
-                                        session_id,
-                                        getattr(runtime_task, "status", ""),
-                                        _stage_after_continue,
-                                        _biz_after_continue,
-                                        int(
-                                            _budget_after.get(
-                                                "expected_business_steps"
-                                            )
-                                            or 0
-                                        ),
-                                        bool(final_ai_text),
-                                        (
-                                            (_facts_after.get("unique_blocker") or {})
-                                            .get("blocker_code")
-                                            or ""
-                                        ),
-                                    )
-                        except Exception as retry_err:
-                            logger.warning(
-                                "AgentLoopStreamAPI: deferred execution continuation failed session=%s: %s",
-                                session_id,
-                                retry_err,
-                                exc_info=True,
-                            )
-                        finally:
-                            if not interrupt_detected:
-                                try:
-                                    await agent.aupdate_state(
-                                        invoke_config,
-                                        {"messages": [RemoveMessage(id=_retry_instruction.id)]},
-                                    )
-                                except Exception as cleanup_err:
-                                    logger.warning(
-                                        "AgentLoopStreamAPI: failed to remove internal continuation instruction: %s",
-                                        cleanup_err,
-                                    )
+                                            bool(final_ai_text),
+                                            (
+                                                (_facts_after.get("unique_blocker") or {})
+                                                .get("blocker_code")
+                                                or ""
+                                            ),
+                                        )
+                            except Exception as retry_err:
+                                logger.warning(
+                                    "AgentLoopStreamAPI: deferred execution continuation failed session=%s: %s",
+                                    session_id,
+                                    retry_err,
+                                    exc_info=True,
+                                )
+                            finally:
+                                if not interrupt_detected:
+                                    try:
+                                        await agent.aupdate_state(
+                                            invoke_config,
+                                            {"messages": [RemoveMessage(id=_retry_instruction.id)]},
+                                        )
+                                    except Exception as cleanup_err:
+                                        logger.warning(
+                                            "AgentLoopStreamAPI: failed to remove internal continuation instruction: %s",
+                                            cleanup_err,
+                                        )
 
                 final_response_corrected = False
                 _preserve_kb_answer = False

@@ -443,7 +443,7 @@ def detect_anomalies(
                 "message": f"发现 {metrics['hanging_task_count']} 个悬挂任务",
                 "count": metrics["hanging_task_count"],
                 "sample_task_ids": [
-                    h.get("task_id") for h in (metrics.get("hanging_tasks") or [])[:5]
+                    h.get("task_id") for h in (metrics.get("hanging_tasks") or [])[:10]
                 ],
                 "recovery": "运行 reconcile_stale_tasks；或用户发送「继续」恢复。",
             }
@@ -487,12 +487,161 @@ def detect_anomalies(
     }
 
 
+def apply_anomaly_forced_next(task, *, alerts: Optional[Sequence[Dict]] = None) -> Dict[str, Any]:
+    """把可行动异常写成 forced_next_action，驱动队首续跑。"""
+    if task is None:
+        return {"ok": False, "reason": "no_task"}
+    facts = dict(getattr(task, "facts", None) or {})
+    chosen = None
+    for a in alerts or []:
+        if not isinstance(a, dict):
+            continue
+        code = str(a.get("code") or "")
+        if code in {
+            "hanging_tasks",
+            "high_duplicate_op_rate",
+            "low_resume_success_rate",
+            "no_business_progress_threshold",
+            "module_case_coverage_incomplete",
+        }:
+            chosen = a
+            break
+    if chosen is None:
+        # 任务自身 stall / 覆盖未完成
+        ub = facts.get("unique_blocker") if isinstance(facts.get("unique_blocker"), dict) else {}
+        code = str((ub or {}).get("blocker_code") or "")
+        if code in {
+            "no_business_progress_threshold",
+            "no_evidence_progress",
+            "identical_failure_cap",
+            "module_case_coverage_incomplete",
+            "tools_per_case_cap",
+            "probe_without_case_completion",
+        }:
+            chosen = {"code": code, "message": code}
+    if chosen is None:
+        return {"ok": False, "reason": "no_actionable_alert"}
+    try:
+        from orchestrator_integration.execute_step_ledger import (
+            run_cases_pending_active,
+            schedule_pending_auto_consume,
+        )
+
+        if run_cases_pending_active(facts):
+            facts = schedule_pending_auto_consume(
+                facts, reason=f"anomaly:{chosen.get('code')}"
+            )
+        else:
+            facts["forced_next_action"] = {
+                "action": "execute_head",
+                "from_anomaly": str(chosen.get("code") or ""),
+                "message": str(chosen.get("message") or chosen.get("code") or "")[:240],
+            }
+        facts["anomaly_forced_next"] = {
+            "code": str(chosen.get("code") or ""),
+            "at": timezone.now().isoformat(),
+        }
+        task.facts = facts
+        type(task).objects.filter(pk=task.pk).update(
+            facts=facts, updated_at=timezone.now()
+        )
+        return {
+            "ok": True,
+            "forced": dict(facts.get("forced_next_action") or {}),
+            "alert": chosen,
+        }
+    except Exception as err:
+        logger.debug("apply_anomaly_forced_next skipped: %s", err)
+        return {"ok": False, "error": str(err)[:200]}
+
+
+def apply_anomaly_forced_next_batch(
+    sample_ids: Optional[Sequence] = None,
+    *,
+    alerts: Optional[Sequence[Dict]] = None,
+    limit: int = 10,
+    audit: bool = True,
+) -> Dict[str, Any]:
+    """对多个悬挂/异常样本批量写 forced_next（去重，默认最多 10 个）。"""
+    from orchestrator_integration.models import AgentTask
+
+    ordered: List[Any] = []
+    seen = set()
+    for tid in sample_ids or []:
+        key = str(tid)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        ordered.append(tid)
+        if len(ordered) >= max(1, int(limit or 10)):
+            break
+
+    applied: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    alert_list = list(alerts or [])
+    for tid in ordered:
+        task = (
+            AgentTask.objects.filter(public_task_id=str(tid)).first()
+            or (
+                AgentTask.objects.filter(pk=tid).first()
+                if str(tid).isdigit()
+                else None
+            )
+        )
+        if task is None:
+            skipped.append({"task_id": tid, "reason": "not_found"})
+            continue
+        try:
+            out = apply_anomaly_forced_next(task, alerts=alert_list)
+        except Exception as err:
+            skipped.append({"task_id": tid, "reason": str(err)[:200]})
+            continue
+        if out.get("ok"):
+            applied.append(
+                {
+                    "task_id": getattr(task, "public_task_id", None) or str(task.pk),
+                    "forced": out.get("forced") or {},
+                    "alert": (out.get("alert") or {}).get("code"),
+                }
+            )
+            if audit:
+                try:
+                    _append_audit(
+                        task,
+                        AUDIT_ANOMALY_ALERT,
+                        status=task.status,
+                        payload={
+                            "alerts": alert_list,
+                            "forced_next": out.get("forced") or {},
+                            "batch": True,
+                        },
+                    )
+                except Exception as err:
+                    logger.debug("anomaly audit skipped: %s", err)
+        else:
+            skipped.append(
+                {
+                    "task_id": getattr(task, "public_task_id", None) or str(task.pk),
+                    "reason": out.get("reason") or out.get("error") or "no_action",
+                }
+            )
+    return {
+        "ok": True,
+        "applied_count": len(applied),
+        "skipped_count": len(skipped),
+        "applied": applied,
+        "skipped": skipped,
+        "limit": int(limit or 10),
+    }
+
+
 def emit_anomaly_alerts(
     *,
     user_id: Optional[int] = None,
     hanging_older_than_seconds: int = 900,
+    forced_next_limit: int = 10,
 ) -> Dict[str, Any]:
-    """检测异常并写入日志；若有代表性任务则落审计事件。"""
+    """检测异常并写入日志；对样本任务批量落 forced_next + 审计。"""
     result = detect_anomalies(
         user_id=user_id,
         hanging_older_than_seconds=hanging_older_than_seconds,
@@ -505,29 +654,16 @@ def emit_anomaly_alerts(
             alert.get("message"),
             alert.get("recovery"),
         )
-    # 对首个悬挂任务写审计，便于从 task_id 还原
-    hanging = (result.get("metrics_snapshot") or {})
-    sample_ids = []
+    sample_ids: List[Any] = []
     for a in result.get("alerts") or []:
         sample_ids.extend(a.get("sample_task_ids") or [])
-    if sample_ids:
-        from orchestrator_integration.models import AgentTask
-
-        tid = sample_ids[0]
-        task = (
-            AgentTask.objects.filter(public_task_id=str(tid)).first()
-            or AgentTask.objects.filter(pk=tid).first()
-        )
-        if task is not None:
-            try:
-                _append_audit(
-                    task,
-                    AUDIT_ANOMALY_ALERT,
-                    status=task.status,
-                    payload={"alerts": result.get("alerts"), "ok": result.get("ok")},
-                )
-            except Exception as err:
-                logger.debug("anomaly audit skipped: %s", err)
+    batch = apply_anomaly_forced_next_batch(
+        sample_ids,
+        alerts=list(result.get("alerts") or []),
+        limit=forced_next_limit,
+        audit=True,
+    )
+    result["forced_next_batch"] = batch
     return result
 
 

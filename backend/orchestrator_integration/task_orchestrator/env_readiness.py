@@ -4,7 +4,7 @@
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence, Set
+from typing import Any, Dict, List, Optional, Sequence, Set  # noqa: F401 — Optional used by gate
 
 from django.utils import timezone
 
@@ -259,16 +259,96 @@ def resolve_available_skill_names(
     return available
 
 
+def apply_env_readiness_unique_gate(
+    facts: Optional[Dict[str, Any]],
+    probe: Dict[str, Any],
+) -> Dict[str, Any]:
+    """环境探测结果写为唯一启动门：ok 时清能力类粘滞；失败时独占 unique_blocker。"""
+    out = dict(facts or {})
+    code = str(probe.get("blocker_code") or "missing_capability")
+    checked_at = timezone.now().isoformat()
+    if probe.get("ok"):
+        out["env_readiness"] = {
+            "ok": True,
+            "missing": [],
+            "optional_missing": list(probe.get("optional_missing") or []),
+            "checked_at": checked_at,
+            "unique_gate": True,
+        }
+        # 清掉环境类粘滞，避免与其它 unique_blocker 打架
+        ub = out.get("unique_blocker") if isinstance(out.get("unique_blocker"), dict) else {}
+        ub_code = str((ub or {}).get("blocker_code") or "")
+        if ub_code in {
+            "missing_capability",
+            "missing_environment",
+            "env_readiness_probe_error",
+            "executor_not_mounted",
+        }:
+            out.pop("unique_blocker", None)
+        halt = str(out.get("halt_agent_loop_reason") or "")
+        if halt in {
+            "missing_capability",
+            "missing_environment",
+            "env_readiness_probe_error",
+        }:
+            out.pop("halt_agent_loop", None)
+            out.pop("halt_agent_loop_reason", None)
+        return out
+
+    out["env_readiness"] = {
+        "ok": False,
+        "missing": list(probe.get("missing") or []),
+        "recovery": list(probe.get("recovery") or []),
+        "checked_at": checked_at,
+        "unique_gate": True,
+        "blocker_code": code,
+    }
+    # 独占：覆盖其它非人等待阻塞，避免多路并发拦
+    prior = out.get("unique_blocker") if isinstance(out.get("unique_blocker"), dict) else {}
+    prior_code = str((prior or {}).get("blocker_code") or "")
+    humanish = prior_code in {
+        "waiting_user_captcha",
+        "captcha_required",
+        "waiting_approval",
+        "awaiting_approval",
+        "waiting_skill_authorization",
+    }
+    if not humanish:
+        out["unique_blocker"] = {
+            "blocker_code": code,
+            "wait_kind": code,
+            "source": "env_readiness",
+            "unique_gate": True,
+            "missing": list(probe.get("missing") or []),
+            "message": str(probe.get("message") or "missing_capability")[:400],
+            "recovery": "；".join(probe.get("recovery") or [])[:500],
+            "at": checked_at,
+        }
+        out["halt_agent_loop"] = True
+        out["halt_agent_loop_reason"] = code
+    return out
+
+
 def block_task_for_missing_env(
     task,
     probe: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """将任务标为 blocked，并持久化缺口与恢复路径。"""
+    """将任务标为 blocked，并持久化缺口与恢复路径（唯一环境门）。"""
     from orchestrator_integration.agent_runtime import append_event, apply_acceptance
 
     if task is None:
         return {"action": "no_task"}
     if probe.get("ok"):
+        try:
+            facts = apply_env_readiness_unique_gate(
+                dict(getattr(task, "facts", None) or {}), probe
+            )
+            task.facts = facts
+            type(task).objects.filter(pk=task.pk).update(
+                facts=facts, updated_at=timezone.now()
+            )
+        except Exception:
+            pass
         return {"action": "ready", "status": getattr(task, "status", "")}
 
     reasons = [probe.get("message") or "missing_capability"]
@@ -287,10 +367,12 @@ def block_task_for_missing_env(
                 "recovery": recovery,
                 "missing": probe.get("missing") or [],
                 "step": "env_readiness",
+                "unique_gate": True,
             }
         ],
         "recovery": recovery,
         "closure": True,
+        "root_cause": probe.get("blocker_code") or "missing_capability",
     }
     st = str(getattr(task, "status", "") or "")
     if st in {"completed", "failed", "cancelled", "cancelling"}:
@@ -298,13 +380,9 @@ def block_task_for_missing_env(
 
     evt = apply_acceptance(task, acceptance)
     try:
-        facts = dict(getattr(task, "facts", None) or {})
-        facts["env_readiness"] = {
-            "ok": False,
-            "missing": probe.get("missing") or [],
-            "recovery": probe.get("recovery") or [],
-            "checked_at": timezone.now().isoformat(),
-        }
+        facts = apply_env_readiness_unique_gate(
+            dict(getattr(task, "facts", None) or {}), probe
+        )
         task.facts = facts
         type(task).objects.filter(pk=task.pk).update(
             facts=facts, updated_at=timezone.now()
@@ -313,7 +391,7 @@ def block_task_for_missing_env(
             task,
             "env_readiness",
             status="blocked",
-            payload=facts["env_readiness"],
+            payload=facts.get("env_readiness") or {},
         )
     except Exception:
         pass
