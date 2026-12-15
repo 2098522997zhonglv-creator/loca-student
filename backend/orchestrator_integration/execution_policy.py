@@ -999,6 +999,28 @@ def evaluate_post_condition(
             reasons.append(
                 "未执行用例：缺少 execute_testcase / run_testcase / 浏览器实测证据"
             )
+        # 模块列表已入账多条，但执行覆盖明显不足：禁止抽样交付冒充全量
+        if looks_like_case_flow and not readonly_verify:
+            try:
+                from orchestrator_integration.execute_flow_guard import (
+                    assess_module_case_coverage,
+                )
+
+                cov = assess_module_case_coverage(dict(facts or {}))
+                if (
+                    int(cov.get("listed") or 0) >= 2
+                    and not cov.get("complete")
+                    and has_execute_run_evidence(tool_results)
+                ):
+                    ok = False
+                    reasons.append(
+                        "模块用例覆盖未完成："
+                        f"列表 {cov.get('listed')} 条，已执行 {cov.get('executed')} 条，"
+                        f"剩余 {cov.get('remaining')}；禁止抽样交付"
+                    )
+                    extra["module_case_coverage"] = cov
+            except Exception:
+                pass
         if "不在本轮分区" in joined or "越权" in joined:
             ok = False
             reasons.append("执行区门禁拒绝")

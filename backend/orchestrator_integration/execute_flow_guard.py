@@ -150,6 +150,13 @@ PLATFORM_EXECUTOR_UNAVAILABLE_NUDGE = (
     "测试分支后台，按列表用例逐步实测并截图交付。"
 )
 
+MODULE_CASE_COVERAGE_NUDGE = (
+    "\n\n【模块用例覆盖未完成】列表已入账 {listed} 条，本轮仅执行/举证 {executed} 条"
+    "（剩余 {remaining}）。禁止用抽样 10 条冒充「模块全部用例已执行」。"
+    "请按 list_case_ids / index 继续逐条实测并截图，"
+    "直至 executed≥listed 或对跳过项写入明确 skip 理由后再交付。"
+)
+
 
 def looks_like_platform_executor_unavailable(text: str = "") -> bool:
     blob = text or ""
@@ -170,6 +177,126 @@ def append_platform_executor_nudge(text: str = "", *, enabled: bool = True) -> s
     if "执行器不可用→改 playwright" in base:
         return base
     return base + PLATFORM_EXECUTOR_UNAVAILABLE_NUDGE
+
+
+def append_module_case_coverage_nudge(
+    text: str = "",
+    *,
+    facts: Optional[Dict[str, Any]] = None,
+    enabled: bool = True,
+) -> str:
+    base = text or ""
+    if not enabled:
+        return base
+    if "模块用例覆盖未完成" in base:
+        return base
+    cov = assess_module_case_coverage(facts)
+    if cov.get("complete") or int(cov.get("listed") or 0) < 2:
+        return base
+    return base + MODULE_CASE_COVERAGE_NUDGE.format(
+        listed=int(cov.get("listed") or 0),
+        executed=int(cov.get("executed") or 0),
+        remaining=int(cov.get("remaining") or 0),
+    )
+
+
+_EXEC_CASE_ID_RE = re.compile(
+    r"(?i)(?:--(?:case|testcase)_?id\s+|case[_-]?)(\d{2,})"
+)
+
+
+def extract_executed_case_ids(command: str = "", output: str = "") -> List[Any]:
+    """从执行命令/输出提取已触达的 case_id（execute / playwright 截图命名等）。"""
+    blob = f"{command or ''}\n{output or ''}"
+    found: List[Any] = []
+    seen = set()
+    for m in _EXEC_CASE_ID_RE.finditer(blob):
+        try:
+            cid = int(m.group(1))
+        except (TypeError, ValueError):
+            continue
+        if cid <= 0 or cid in seen:
+            continue
+        # 过滤年份/时间戳误伤：用例 id 常见 < 1e6
+        if cid >= 10_000_000:
+            continue
+        seen.add(cid)
+        found.append(cid)
+    return found[:80]
+
+
+def absorb_executed_case_ids(
+    facts: Optional[Dict[str, Any]],
+    *,
+    command: str = "",
+    output: str = "",
+    tool_succeeded: bool = True,
+) -> Dict[str, Any]:
+    """执行成功时把触达的 case_id 记入 discovery_evidence.executed_case_ids。"""
+    out = dict(facts or {})
+    if not tool_succeeded:
+        return out
+    ids = extract_executed_case_ids(command, output)
+    if not ids:
+        return out
+    disc = dict(out.get("discovery_evidence") or {})
+    prior = list(disc.get("executed_case_ids") or [])
+    seen = {str(x) for x in prior}
+    changed = False
+    for cid in ids:
+        if str(cid) in seen:
+            continue
+        prior.append(cid)
+        seen.add(str(cid))
+        changed = True
+    if not changed:
+        return out
+    disc["executed_case_ids"] = prior[-200:]
+    disc["executed_case_count"] = len(disc["executed_case_ids"])
+    disc["updated_at"] = _utcnow_iso()
+    out["discovery_evidence"] = disc
+    try:
+        out = sync_structured_results(out)
+    except Exception:
+        pass
+    return out
+
+
+def assess_module_case_coverage(
+    facts: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """模块列表条数 vs 已执行条数；用于禁止抽样交付冒充全量。"""
+    facts = dict(facts or {})
+    disc = dict(facts.get("discovery_evidence") or {})
+    struct = dict(facts.get("structured_results") or {})
+    listed_ids = [
+        x
+        for x in (disc.get("list_case_ids") or struct.get("case_ids") or [])
+        if x not in (None, "", "browser_fallback")
+    ]
+    listed = int(
+        disc.get("list_case_count_parsed")
+        or struct.get("case_count_parsed")
+        or struct.get("case_count")
+        or len(listed_ids)
+        or 0
+    )
+    if listed <= 0 and listed_ids:
+        listed = len(listed_ids)
+    executed_ids = list(disc.get("executed_case_ids") or [])
+    executed = len({str(x) for x in executed_ids if x not in (None, "")})
+    # 无列表时不拦；列表≥2 才要求覆盖
+    remaining = max(0, listed - executed) if listed >= 2 else 0
+    complete = listed < 2 or executed >= listed
+    return {
+        "listed": listed,
+        "executed": executed,
+        "remaining": remaining,
+        "complete": complete,
+        "list_case_ids": listed_ids[:80],
+        "executed_case_ids": executed_ids[:80],
+    }
+
 
 # 只读核验：列表命中 ≠ 详情已核；禁止把「列表已观察」当跳过详情的理由
 READONLY_DETAIL_NUDGE = (
@@ -1829,6 +1956,12 @@ def sync_structured_results(
     target["structured_results"] = {
         # 展示口径：有成功列表正文即可；闸门仍看 list_query_ok（含 op）
         "case_count": list_case_count if list_observed else 0,
+        "executed_case_count": int(
+            d.get("executed_case_count")
+            or len(d.get("executed_case_ids") or [])
+            or 0
+        ),
+        "executed_case_ids": list(d.get("executed_case_ids") or [])[:80],
         "case_count_parsed": int(d.get("list_case_count_parsed") or 0)
         if list_observed
         else 0,
@@ -2663,6 +2796,12 @@ def absorb_discovery_into_facts(
                 for f in fails
                 if "execute_testcase" not in str((f or {}).get("command") or "")
             ]
+            changed = True
+        if tool_succeeded and not biz_failed:
+            out = absorb_executed_case_ids(
+                out, command=command or "", output=blob, tool_succeeded=True
+            )
+            disc = dict(out.get("discovery_evidence") or {})
             changed = True
 
     # 详情读取计数（跨续跑硬限）；失败不得记入成功详情
@@ -4381,7 +4520,7 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
     return {
         "text": text_out,
         "case_ids": (
-            real_cases[:10]
+            real_cases[:50]
             if real_cases and not list_failed and (list_ok or list_display)
             else []
         ),
@@ -4392,6 +4531,11 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
                 if real_cases and not list_failed and (list_ok or list_display)
                 else 0
             )
+        ),
+        "executed_case_count": int(
+            struct.get("executed_case_count")
+            or len(disc.get("executed_case_ids") or [])
+            or 0
         ),
         "detail_read_count": int(
             struct.get("detail_read_count")
