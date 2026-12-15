@@ -179,6 +179,44 @@ def append_platform_executor_nudge(text: str = "", *, enabled: bool = True) -> s
     return base + PLATFORM_EXECUTOR_UNAVAILABLE_NUDGE
 
 
+def is_platform_execute_command(command: str = "") -> bool:
+    """是否平台 execute_testcase / run_testcase（非 playwright 脚本）。"""
+    return bool(_EXECUTE_CASE_ACTION_RE.search(command or ""))
+
+
+def reject_platform_execute_if_unavailable(
+    facts: Optional[Dict[str, Any]] = None,
+    *,
+    command: str = "",
+) -> Optional[str]:
+    """facts 已标记执行器不可用时，硬拒再次 execute_testcase，迫使改 playwright。"""
+    if not is_platform_execute_command(command):
+        return None
+    facts = dict(facts or {})
+    sticky = facts.get("platform_executor_unavailable")
+    if not sticky:
+        return None
+    import json as _json
+
+    body = {
+        "status": "rejected",
+        "execution_status": "rejected",
+        "reason": "platform_executor_unavailable",
+        "root_cause": "websocket_or_actuator_missing",
+        "retryable": False,
+        "summary": (
+            "平台 execute_testcase 执行器不可用（缺 websocket-client 等），"
+            "禁止再重试；请改用 playwright-skill 实测。"
+        ),
+        "prefer": (sticky.get("prefer") if isinstance(sticky, dict) else None)
+        or "playwright-skill",
+        "soft_reject": True,
+    }
+    return append_platform_executor_nudge(
+        _json.dumps(body, ensure_ascii=False), enabled=True
+    )
+
+
 def append_module_case_coverage_nudge(
     text: str = "",
     *,

@@ -5418,6 +5418,41 @@ def get_skill_tools(
             )
             return blocked
 
+        # 缺 websocket 等已标记后：硬拒再次平台 execute_testcase
+        try:
+            from orchestrator_integration.execute_flow_guard import (
+                reject_platform_execute_if_unavailable as _rej_plat_exec,
+            )
+            from orchestrator_integration.telemetry_context import (
+                get_telemetry_context as _gctx_ws,
+            )
+
+            _ctx_ws = _gctx_ws()
+            _fx_ws: dict = {}
+            if getattr(_ctx_ws, "runtime_task_id", None):
+                from orchestrator_integration.models import AgentTask as _ATWs
+
+                _tw = _ATWs.objects.filter(pk=_ctx_ws.runtime_task_id).first()
+                if _tw is not None:
+                    _fx_ws = dict(_tw.facts or {})
+            _rej_ws = _rej_plat_exec(_fx_ws, command=command or "")
+            if _rej_ws:
+                logger.info(
+                    "[execute_skill_script] platform executor unavailable reject "
+                    "skill=%s",
+                    skill_name,
+                )
+                _emit_telemetry(
+                    tool_name="execute_skill_script",
+                    skill_name=skill_name,
+                    success=False,
+                    error_kind="platform_executor_unavailable",
+                    result_text=_rej_ws,
+                )
+                return _maybe_force_run_nudge(_rej_ws, command=command)
+        except Exception:
+            logger.debug("platform executor preflight skipped", exc_info=True)
+
         catalog_block = catalog_reject_unregistered_write(skill_name, command)
         if catalog_block:
             logger.info("[execute_skill_script] Catalog 拒绝: %s", catalog_block)
