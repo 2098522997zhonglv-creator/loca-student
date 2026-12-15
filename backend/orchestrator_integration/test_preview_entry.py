@@ -161,6 +161,52 @@ class PreviewEntryTests(SimpleTestCase):
         self.assertIn("goods-preview", console)
         self.assertIn("assert", console.lower())
 
+    def test_assert_preview_allows_goods_list_and_admin_api_fetch(self):
+        """预览已开时，goods-list 多语言 + evaluate(fetch nf-custom API) 不得被 page_not_found 误拒。"""
+        from orchestrator_integration.preview_entry import (
+            absorb_navigation_facts,
+            navigation_refusal,
+            remember_check_status,
+        )
+
+        facts = absorb_navigation_facts(
+            {},
+            "await page.click('预览')",
+            "https://ps.example/public/custom/aggre/index.html#/goods-preview?id=264373&pageType=std_goods",
+            stage="query_cases",
+        )
+        self.assertEqual(facts["forced_next_action"]["action"], "assert_on_preview")
+        list_api = """
+        for (const pg of ctx.pages()) { if (/goods-list/.test(pg.url())) list = pg; }
+        await list.bringToFront();
+        const api = await list.evaluate(async () => {
+          const r = await fetch('https://nf-custom-test-product-produce-1112-ks-web.local.bomiv.com/dpi/product_std/translateList?id=264373&site_id=1', { credentials: 'include' });
+          return r.status;
+        });
+        const dlg = list.locator('.el-overlay .el-dialog:visible').filter({ hasText: '多语言翻译' }).last();
+        """
+        self.assertEqual(navigation_refusal(facts, list_api), "")
+        still_block_console = navigation_refusal(
+            facts,
+            "await page.goto('https://callie-us-test.example/wangXIang2020.php/panelboard')",
+        )
+        self.assertIn("goods-preview", still_block_console)
+        cleared = remember_check_status(
+            facts,
+            tool_status="succeeded",
+            business_passed=True,
+            assertions=[
+                {
+                    "name": "preview_product_id",
+                    "expected": "264373",
+                    "actual": "264373",
+                    "passed": True,
+                }
+            ],
+            stage="query_cases",
+        )
+        self.assertNotIn("forced_next_action", cleared)
+
     def test_page_count_preview_clears_missing_evidence_halt(self):
         from orchestrator_integration.preview_entry import absorb_navigation_facts
 

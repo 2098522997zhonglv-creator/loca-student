@@ -199,6 +199,11 @@ const columns = [
 ]
 
 const fetchElements = async () => {
+  if (!props.page?.id) {
+    elementData.value = []
+    Message.warning('页面无效，无法加载元素')
+    return
+  }
   loading.value = true
   try {
     const res = await elementApi.list({ page: props.page.id, search: searchKey.value || undefined })
