@@ -857,9 +857,24 @@ def gate_completion_on_evidence(
     try:
         from orchestrator_integration.execute_flow_guard import (
             assess_module_case_coverage,
+            backfill_executed_case_ids_from_ledger,
         )
 
-        _cov = assess_module_case_coverage(dict(getattr(task, "facts", None) or {}))
+        _facts_cov = dict(getattr(task, "facts", None) or {})
+        _before_exec = list(
+            ((_facts_cov.get("discovery_evidence") or {}).get("executed_case_ids") or [])
+        )
+        _facts_cov = backfill_executed_case_ids_from_ledger(_facts_cov)
+        _after_exec = list(
+            ((_facts_cov.get("discovery_evidence") or {}).get("executed_case_ids") or [])
+        )
+        if _after_exec != _before_exec:
+            try:
+                task.facts = _facts_cov
+                type(task).objects.filter(pk=task.pk).update(facts=_facts_cov)
+            except Exception:
+                pass
+        _cov = assess_module_case_coverage(_facts_cov)
     except Exception:
         _cov = {}
     if (

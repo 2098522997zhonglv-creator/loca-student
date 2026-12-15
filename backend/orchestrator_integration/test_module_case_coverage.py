@@ -16,6 +16,21 @@ class ModuleCaseCoverageTests(SimpleTestCase):
         )
         self.assertIn(615, ids)
         self.assertIn(616, ids)
+        ids2 = extract_executed_case_ids(
+            "跑用例 case_id=617 并截图",
+            "用例ID：618 PASS",
+            allow_ids=[617, 618, 619],
+        )
+        self.assertEqual(ids2, [617, 618])
+        # 不在列表内的商品 id 不得计入
+        self.assertEqual(
+            extract_executed_case_ids(
+                "goto goods?id=264370 case_id=264370",
+                "",
+                allow_ids=[615, 616],
+            ),
+            [],
+        )
 
         facts = {
             "discovery_evidence": {
@@ -50,6 +65,30 @@ class ModuleCaseCoverageTests(SimpleTestCase):
         cov = assess_module_case_coverage(facts)
         self.assertTrue(cov["complete"])
         self.assertEqual(cov["remaining"], 0)
+
+    def test_assess_merges_ledger_and_tool_calls(self):
+        from orchestrator_integration.execute_flow_guard import (
+            assess_module_case_coverage,
+        )
+
+        facts = {
+            "discovery_evidence": {
+                "list_case_ids": [615, 614, 613],
+                "list_case_count_parsed": 3,
+                "executed_case_ids": [615],
+            },
+            "execute_ledger": {"completed_case_ids": [614]},
+            "tool_call_ledger": [
+                {
+                    "status": "succeeded",
+                    "command": "execute_testcase --testcase_id 613",
+                    "summary": "ok",
+                }
+            ],
+        }
+        cov = assess_module_case_coverage(facts)
+        self.assertEqual(cov["executed"], 3)
+        self.assertTrue(cov["complete"])
 
     def test_nudge_and_postcondition_reject_partial(self):
         from orchestrator_integration.execute_flow_guard import (

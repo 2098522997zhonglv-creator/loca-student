@@ -239,13 +239,29 @@ def append_module_case_coverage_nudge(
 
 
 _EXEC_CASE_ID_RE = re.compile(
-    r"(?i)(?:--(?:case|testcase)_?id\s+|case[_-]?)(\d{2,})"
+    r"(?i)(?:"
+    r"--(?:case|testcase)_?id\s*[=\s]\s*"
+    r"|(?:case|testcase)_?id\s*[=:：]\s*"
+    r"|case[_-]"
+    r"|用例\s*(?:ID|id|编号)?\s*[=:：]?\s*"
+    r")(\d{2,6})"
 )
 
 
-def extract_executed_case_ids(command: str = "", output: str = "") -> List[Any]:
-    """从执行命令/输出提取已触达的 case_id（execute / playwright 截图命名等）。"""
+def extract_executed_case_ids(
+    command: str = "",
+    output: str = "",
+    *,
+    allow_ids: Optional[Sequence[Any]] = None,
+) -> List[Any]:
+    """从执行命令/输出提取已触达的 case_id（execute / playwright 截图命名等）。
+
+    有模块列表时只保留列表内 ID，避免商品 id / 时间戳误计入覆盖。
+    """
     blob = f"{command or ''}\n{output or ''}"
+    allow = None
+    if allow_ids:
+        allow = {str(x) for x in allow_ids if x not in (None, "", "browser_fallback")}
     found: List[Any] = []
     seen = set()
     for m in _EXEC_CASE_ID_RE.finditer(blob):
@@ -255,12 +271,34 @@ def extract_executed_case_ids(command: str = "", output: str = "") -> List[Any]:
             continue
         if cid <= 0 or cid in seen:
             continue
-        # 过滤年份/时间戳误伤：用例 id 常见 < 1e6
+        # 过滤过大编号；用例 id 通常 < 1e6，且常见为 2–6 位
         if cid >= 10_000_000:
+            continue
+        if allow is not None and str(cid) not in allow:
             continue
         seen.add(cid)
         found.append(cid)
     return found[:80]
+
+
+def _merge_executed_case_ids(
+    prior: Sequence[Any],
+    extra: Sequence[Any],
+) -> List[Any]:
+    out: List[Any] = []
+    seen = set()
+    for cid in list(prior or []) + list(extra or []):
+        if cid in (None, "", "browser_fallback"):
+            continue
+        key = str(cid)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            out.append(int(cid))
+        except (TypeError, ValueError):
+            out.append(cid)
+    return out[-200:]
 
 
 def absorb_executed_case_ids(
@@ -274,22 +312,18 @@ def absorb_executed_case_ids(
     out = dict(facts or {})
     if not tool_succeeded:
         return out
-    ids = extract_executed_case_ids(command, output)
+    disc = dict(out.get("discovery_evidence") or {})
+    listed = list(disc.get("list_case_ids") or [])
+    ids = extract_executed_case_ids(
+        command, output, allow_ids=listed or None
+    )
     if not ids:
         return out
-    disc = dict(out.get("discovery_evidence") or {})
     prior = list(disc.get("executed_case_ids") or [])
-    seen = {str(x) for x in prior}
-    changed = False
-    for cid in ids:
-        if str(cid) in seen:
-            continue
-        prior.append(cid)
-        seen.add(str(cid))
-        changed = True
-    if not changed:
+    merged = _merge_executed_case_ids(prior, ids)
+    if merged == list(prior)[-200:]:
         return out
-    disc["executed_case_ids"] = prior[-200:]
+    disc["executed_case_ids"] = merged
     disc["executed_case_count"] = len(disc["executed_case_ids"])
     disc["updated_at"] = _utcnow_iso()
     out["discovery_evidence"] = disc
@@ -298,6 +332,77 @@ def absorb_executed_case_ids(
     except Exception:
         pass
     return out
+
+
+def backfill_executed_case_ids_from_ledger(
+    facts: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """从 execute_ledger / tool_call_ledger 回填已执行 case_id（续跑可纠正漏记）。"""
+    out = dict(facts or {})
+    disc = dict(out.get("discovery_evidence") or {})
+    listed = list(disc.get("list_case_ids") or [])
+    prior = list(disc.get("executed_case_ids") or [])
+    extra: List[Any] = []
+    ledger = out.get("execute_ledger")
+    if isinstance(ledger, dict):
+        extra.extend(ledger.get("completed_case_ids") or [])
+    for row in out.get("tool_call_ledger") or []:
+        if not isinstance(row, dict):
+            continue
+        st = str(row.get("status") or "").lower()
+        if st and st not in {"succeeded", "ok", "passed", "skipped"}:
+            continue
+        extra.extend(
+            extract_executed_case_ids(
+                str(row.get("command") or ""),
+                str(row.get("summary") or ""),
+                allow_ids=listed or None,
+            )
+        )
+    merged = _merge_executed_case_ids(prior, extra)
+    if listed:
+        allow = {str(x) for x in listed}
+        merged = [x for x in merged if str(x) in allow]
+    if merged == list(prior)[-200:]:
+        return out
+    disc["executed_case_ids"] = merged[-200:]
+    disc["executed_case_count"] = len(disc["executed_case_ids"])
+    disc["executed_case_backfilled"] = True
+    disc["updated_at"] = _utcnow_iso()
+    out["discovery_evidence"] = disc
+    try:
+        out = sync_structured_results(out)
+    except Exception:
+        pass
+    return out
+
+
+def _executed_ids_for_coverage(facts: Dict[str, Any]) -> List[Any]:
+    """合并 discovery / execute_ledger / tool_call_ledger 中的已执行 case_id（只读）。"""
+    disc = dict(facts.get("discovery_evidence") or {})
+    listed = list(disc.get("list_case_ids") or [])
+    allow = {str(x) for x in listed} if listed else None
+    ids = list(disc.get("executed_case_ids") or [])
+    ledger = facts.get("execute_ledger")
+    if isinstance(ledger, dict):
+        ids = _merge_executed_case_ids(ids, ledger.get("completed_case_ids") or [])
+    for row in facts.get("tool_call_ledger") or []:
+        if not isinstance(row, dict):
+            continue
+        st = str(row.get("status") or "").lower()
+        if st and st not in {"succeeded", "ok", "passed", "skipped"}:
+            continue
+        ids = _merge_executed_case_ids(
+            ids,
+            extract_executed_case_ids(
+                str(row.get("command") or ""),
+                str(row.get("summary") or ""),
+                allow_ids=listed or None,
+            ),
+        )
+    if allow is not None:
+        ids = [x for x in ids if str(x) in allow]
+    return ids
 
 
 def assess_module_case_coverage(
@@ -321,7 +426,7 @@ def assess_module_case_coverage(
     )
     if listed <= 0 and listed_ids:
         listed = len(listed_ids)
-    executed_ids = list(disc.get("executed_case_ids") or [])
+    executed_ids = _executed_ids_for_coverage(facts)
     executed = len({str(x) for x in executed_ids if x not in (None, "")})
     # 无列表时不拦；列表≥2 才要求覆盖
     remaining = max(0, listed - executed) if listed >= 2 else 0
