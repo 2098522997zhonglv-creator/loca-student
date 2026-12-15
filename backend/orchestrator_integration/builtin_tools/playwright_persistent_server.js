@@ -236,11 +236,19 @@ async function main() {
         page_count: (page.context().pages() || []).length,
       };
     };
-    if (typeof helpers.selectOption !== 'function' || typeof helpers.clickButton !== 'function' || typeof helpers.loginAdminViaUC !== 'function') {
+    if (
+      typeof helpers.selectOption !== 'function'
+      || typeof helpers.clickButton !== 'function'
+      || typeof helpers.loginAdminViaUC !== 'function'
+      || typeof helpers.clickAdminMenuItem !== 'function'
+    ) {
       const lib = requireFromSkill('./lib/helpers');
       helpers.selectOption = lib.selectOption;
       helpers.clickButton = lib.clickButton;
       helpers.loginAdminViaUC = lib.loginAdminViaUC;
+      if (typeof lib.clickAdminMenuItem === 'function') {
+        helpers.clickAdminMenuItem = lib.clickAdminMenuItem;
+      }
     }
     helpers.loginWithPassword = async (page, options = {}) => {
       const loginUrl = String(options.loginUrl || options.url || '');
