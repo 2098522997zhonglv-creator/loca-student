@@ -3656,6 +3656,11 @@ class AgentLoopStreamAPIView(View):
                     )
                     _eff["business_assertions"] = _pv.get("business_assertions") or []
                     _eff["recovery_position"] = _pv.get("recovery_position") or {}
+                    _eff["primary_cta"] = _pv.get("primary_cta") or None
+                    _eff["case_coverage"] = _pv.get("case_coverage") or None
+                    _bp = _pv.get("business_progress") or {}
+                    if isinstance(_bp, dict) and _bp.get("source"):
+                        _eff["business_progress"] = _bp
                 except Exception:
                     pass
                 yield create_sse_data(

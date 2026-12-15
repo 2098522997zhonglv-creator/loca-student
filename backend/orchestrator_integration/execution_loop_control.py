@@ -44,6 +44,22 @@ CASE_EXEC_NO_PROGRESS_WALL_SECONDS = 600
 NO_PROGRESS_WALL_MIN_TOOLS = 2
 # 工具调用台账保留条数
 TOOL_CALL_LEDGER_LIMIT = 24
+# 单用例工具上限（自上次用例入账/队首变更起）
+TOOLS_PER_CASE_CAP = 16
+# pending 下无用例入账的探针次数上限
+PROBE_WITHOUT_CASE_COMPLETION_CAP = 6
+# 人等待类阻塞：禁止继续烧业务工具
+_HUMAN_WAIT_BLOCKERS = frozenset(
+    {
+        "waiting_user_captcha",
+        "captcha_required",
+        "waiting_approval",
+        "awaiting_approval",
+        "waiting_skill_authorization",
+        "degraded_draft",
+        "draft_human_handoff",
+    }
+)
 
 _PREP_TOOLS = frozenset(
     {
@@ -75,6 +91,8 @@ _ROOT_CAUSE_PRIORITY = {
     "detail_read_limit": 85,
     "list_query_failed": 86,
     "identical_failure_cap": 84,
+    "tools_per_case_cap": 84,
+    "probe_without_case_completion": 84,
     "no_evidence_progress": 83,
     "report_consistency_conflict": 82,
     "kb_rules_partial_or_miss": 80,
@@ -98,10 +116,80 @@ _STOP_CONDITION_CODES = frozenset(
         "same_call_no_evidence",
         "no_progress_wall_clock",
         "prep_stall",
+        "tools_per_case_cap",
+        "probe_without_case_completion",
     }
 )
 
 _TIMEOUT_RE = re.compile(r"timeout|timed out|超时", re.I)
+
+
+def is_human_wait_blocker(facts: Optional[Dict[str, Any]] = None) -> bool:
+    """验证码/写确认/Skill 授权等人等待态：应停工具，等用户动作。"""
+    fx = dict(facts or {})
+    if fx.get("session_login_required") and fx.get("captcha_wait"):
+        return True
+    if fx.get("captcha_wait") and not (
+        dict(fx.get("captcha_wait") or {}).get("resume_submitted")
+    ):
+        return True
+    unique = dict(fx.get("unique_blocker") or {})
+    code = str(unique.get("blocker_code") or unique.get("wait_kind") or "")
+    if code in _HUMAN_WAIT_BLOCKERS:
+        return True
+    if fx.get("halt_agent_loop_reason") in _HUMAN_WAIT_BLOCKERS:
+        return True
+    return False
+
+
+def reject_tools_while_human_wait(
+    facts: Optional[Dict[str, Any]] = None,
+    *,
+    skill_name: str = "",
+    command: str = "",
+) -> Optional[Dict[str, Any]]:
+    """人等待时硬拒非准备类工具，避免后台空转烧预算。"""
+    if not is_human_wait_blocker(facts):
+        return None
+    name = (skill_name or "").strip().lower()
+    if name in _PREP_TOOLS or name in {
+        "report_task_blocked",
+        "assert_task_postcondition",
+        "request_tool_expansion",
+    }:
+        return None
+    # 允许登录/验证码相关浏览器补登，其余拒
+    cmd = command or ""
+    if re.search(
+        r"(?i)loginAdminViaUC|helpers\.login|captcha|验证码|/login",
+        cmd,
+    ):
+        return None
+    unique = dict((facts or {}).get("unique_blocker") or {})
+    code = str(
+        unique.get("blocker_code")
+        or unique.get("wait_kind")
+        or (facts or {}).get("halt_agent_loop_reason")
+        or "waiting_user_captcha"
+    )
+    try:
+        from orchestrator_integration.blocker_cta import resolve_blocker_cta
+
+        cta = resolve_blocker_cta(blocker_code=code, facts=facts)
+    except Exception:
+        cta = {}
+    return {
+        "status": "skipped",
+        "reason": "human_wait_no_tools",
+        "blocker_code": code,
+        "soft_reject": True,
+        "primary_cta": cta or None,
+        "message": (
+            f"当前处于人等待阻塞（{code}），禁止继续调用业务工具烧预算。"
+            "请按卡面 CTA 完成验证码/批准/授权后再「继续」。"
+        ),
+        "retryable": False,
+    }
 
 
 def loop_guard_config_snapshot() -> Dict[str, Any]:
@@ -126,10 +214,78 @@ def loop_guard_config_snapshot() -> Dict[str, Any]:
         "same_call_no_evidence_limit": SAME_CALL_NO_EVIDENCE_LIMIT,
         "no_progress_wall_seconds": NO_PROGRESS_WALL_SECONDS,
         "no_progress_wall_min_tools": NO_PROGRESS_WALL_MIN_TOOLS,
+        "tools_per_case_cap": TOOLS_PER_CASE_CAP,
+        "probe_without_case_completion_cap": PROBE_WITHOUT_CASE_COMPLETION_CAP,
         "threshold_source": "execution_loop_control.NO_PROGRESS_TOOL_THRESHOLD",
         "runtime_git": git_sha,
         "runtime_instance_id": runtime_id,
     }
+
+
+def reset_case_tool_counters(facts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """用例入账或队首切换后清零单用例/探针计数。"""
+    fx = dict(facts or {})
+    fx["tools_on_current_case"] = 0
+    fx["probe_without_case_completion"] = 0
+    return fx
+
+
+def reject_tools_over_case_cap(
+    facts: Optional[Dict[str, Any]] = None,
+    *,
+    skill_name: str = "",
+    command: str = "",
+) -> Optional[Dict[str, Any]]:
+    """pending 下超单用例/探针上限时硬拒业务工具。"""
+    fx = dict(facts or {})
+    try:
+        from orchestrator_integration.execute_step_ledger import (
+            run_cases_pending_active,
+        )
+
+        if not run_cases_pending_active(fx):
+            return None
+    except Exception:
+        return None
+    name = (skill_name or "").strip().lower()
+    if name in _PREP_TOOLS:
+        return None
+    category = classify_tool_call(skill_name=skill_name, command=command)
+    if category == "tool_prep":
+        return None
+    tools_on = int(fx.get("tools_on_current_case") or 0)
+    probes = int(fx.get("probe_without_case_completion") or 0)
+    if tools_on >= TOOLS_PER_CASE_CAP:
+        return {
+            "status": "skipped",
+            "reason": "tools_per_case_cap",
+            "blocker_code": "tools_per_case_cap",
+            "soft_reject": True,
+            "tools_on_current_case": tools_on,
+            "cap": TOOLS_PER_CASE_CAP,
+            "message": (
+                f"当前队首用例已连续调用 {tools_on} 次工具"
+                f"（上限 {TOOLS_PER_CASE_CAP}）。"
+                "请入账本条或换策略执行队首，禁止继续空转。"
+            ),
+            "retryable": False,
+        }
+    if probes >= PROBE_WITHOUT_CASE_COMPLETION_CAP and category == "probe":
+        return {
+            "status": "skipped",
+            "reason": "probe_without_case_completion",
+            "blocker_code": "probe_without_case_completion",
+            "soft_reject": True,
+            "probe_without_case_completion": probes,
+            "cap": PROBE_WITHOUT_CASE_COMPLETION_CAP,
+            "message": (
+                f"pending 下已连续探针 {probes} 次仍无用例入账"
+                f"（上限 {PROBE_WITHOUT_CASE_COMPLETION_CAP}）。"
+                "请绑定队首执行/断言入账，禁止纯探测。"
+            ),
+            "retryable": False,
+        }
+    return None
 
 
 _PLATFORM_WRITE_CALL_RE = re.compile(
@@ -1119,6 +1275,7 @@ def note_tool_outcome(
         facts["last_evidence_signature"] = evidence_progress_signature(facts)
         facts["last_evidence_progress_at"] = timezone.now().isoformat()
         facts["same_call_no_evidence"] = {}
+        facts = reset_case_tool_counters(facts)
         facts.pop("pending_timeout_reconcile", None)
         _save_facts(task, facts)
         return {"ok": True, "cleared": True, "category": category}
@@ -1181,6 +1338,21 @@ def note_tool_outcome(
             ) + 1
         stage_tools = int(facts.get("tools_since_stage_progress") or 0)
         prep_tools = int(facts.get("prep_tool_calls") or 0)
+
+    # pending 下累计单用例工具数 / 无入账探针数（prep 不计）
+    if (
+        _run_pending
+        and category not in {"tool_prep"}
+        and not reconcile_read
+        and not freeze_discovery
+    ):
+        facts["tools_on_current_case"] = int(
+            facts.get("tools_on_current_case") or 0
+        ) + 1
+        if category == "probe":
+            facts["probe_without_case_completion"] = int(
+                facts.get("probe_without_case_completion") or 0
+            ) + 1
 
     budget = dict(getattr(task, "budget", None) or {})
     biz_done = int(budget.get("completed_business_steps") or 0)
@@ -1472,12 +1644,65 @@ def note_tool_outcome(
             if allow_clear:
                 facts["tools_since_business_progress"] = 0
                 facts["tools_since_stage_progress"] = 0
+                facts = reset_case_tool_counters(facts)
                 tools_since = 0
                 stage_tools = 0
                 progress_metric = 0
     except Exception:
         pass
     _save_facts(task, facts)
+
+    # pending：单用例工具上限 / 无入账探针上限
+    if _run_pending:
+        tools_on_case = int(facts.get("tools_on_current_case") or 0)
+        probes_n = int(facts.get("probe_without_case_completion") or 0)
+        if tools_on_case >= TOOLS_PER_CASE_CAP:
+            return promote_block_decision(
+                task,
+                {
+                    "ok": False,
+                    "block": True,
+                    "blocker_code": "tools_per_case_cap",
+                    "wait_kind": "tools_per_case_cap",
+                    "stop_condition": "tools_per_case_cap",
+                    "reasons": [
+                        f"当前队首用例已连续 {tools_on_case} 次工具调用"
+                        f"（上限 {TOOLS_PER_CASE_CAP}），仍无入账进展。",
+                        f"调用台账：{summarize_tool_call_ledger(facts).get('text') or '无'}",
+                    ],
+                    "recovery": (
+                        "停止对本条空转；入账本条或换策略执行队首，"
+                        "再继续下一条。"
+                    ),
+                    "loop_guard": loop_guard_config_snapshot(),
+                    "tool_call_summary": summarize_tool_call_ledger(facts),
+                },
+            )
+        if (
+            probes_n >= PROBE_WITHOUT_CASE_COMPLETION_CAP
+            and category == "probe"
+        ):
+            return promote_block_decision(
+                task,
+                {
+                    "ok": False,
+                    "block": True,
+                    "blocker_code": "probe_without_case_completion",
+                    "wait_kind": "probe_without_case_completion",
+                    "stop_condition": "probe_without_case_completion",
+                    "reasons": [
+                        f"pending 下已连续探针 {probes_n} 次仍无用例入账"
+                        f"（上限 {PROBE_WITHOUT_CASE_COMPLETION_CAP}）。",
+                        f"调用台账：{summarize_tool_call_ledger(facts).get('text') or '无'}",
+                    ],
+                    "recovery": (
+                        "禁止纯 page.goto/探测；绑定队首 execute/断言并入账。"
+                    ),
+                    "loop_guard": loop_guard_config_snapshot(),
+                    "tool_call_summary": summarize_tool_call_ledger(facts),
+                },
+            )
+
     if wd.get("block"):
         return promote_block_decision(
             task,

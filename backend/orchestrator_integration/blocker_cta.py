@@ -69,6 +69,18 @@ _CTA_BY_BLOCKER: Dict[str, Dict[str, str]] = {
         "cta": "human_handoff",
         "label": "人工接管",
     },
+    "tools_per_case_cap": {
+        "cta": "execute_head",
+        "label": "换策略执行队首",
+    },
+    "probe_without_case_completion": {
+        "cta": "execute_head",
+        "label": "绑定队首入账",
+    },
+    "human_wait_no_tools": {
+        "cta": "provide_captcha",
+        "label": "完成人机等待后继续",
+    },
 }
 
 
