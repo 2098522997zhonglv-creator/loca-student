@@ -117,3 +117,46 @@ class AbsorbPersistDbTests(TestCase):
         self.assertEqual(
             (facts.get("exec_ui_element_absorb") or {}).get("persisted"), 1
         )
+
+    def test_auto_create_page_and_persist_to_ui_automation(self):
+        """无匹配页面时自动建「Agent执行沉淀」模块+页面，元素进权威库。"""
+        from django.contrib.auth.models import User
+
+        from orchestrator_integration.ui_element_session import (
+            _AGENT_EXEC_MODULE_NAME,
+            absorb_playwright_executed_elements,
+        )
+        from projects.models import Project
+        from ui_automation.models import UiElement, UiModule, UiPage
+
+        User.objects.create_user(username="elrec2", password="x")
+        project = Project.objects.create(name="elrec-p2")
+        self.assertFalse(UiPage.objects.filter(project=project).exists())
+        facts = absorb_playwright_executed_elements(
+            {"project_id": project.id},
+            command=(
+                "await page.goto('https://ps-local.example/admin/#/goods-list');\n"
+                "await page.locator('#loginBtn').click();\n"
+                "await page.fill('#username', 'a');\n"
+            ),
+            page_url="",
+            project_id=project.id,
+            tool_succeeded=True,
+            persist_db=True,
+        )
+        meta = facts.get("exec_ui_element_absorb") or {}
+        self.assertTrue(meta.get("page_created"))
+        self.assertGreaterEqual(int(meta.get("persisted") or 0), 2)
+        page = UiPage.objects.get(pk=meta["page_id"])
+        self.assertEqual(page.project_id, project.id)
+        self.assertIn("goods-list", page.url)
+        self.assertTrue(
+            UiModule.objects.filter(
+                project=project, name=_AGENT_EXEC_MODULE_NAME
+            ).exists()
+        )
+        els = list(UiElement.objects.filter(page=page, source="agent"))
+        self.assertGreaterEqual(len(els), 2)
+        vals = {e.locator_value for e in els}
+        self.assertIn("#loginBtn", vals)
+        self.assertIn("#username", vals)
