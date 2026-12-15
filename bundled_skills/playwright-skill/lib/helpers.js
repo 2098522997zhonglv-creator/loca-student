@@ -285,7 +285,17 @@ async function extractTableData(page, tableSelector) {
       th.textContent?.trim()
     );
     
-    const rows = Array.from(table.querySelectorAll('tbody tr')).map(tr => {
+    // 排除 Element Plus 空态行（.el-table__empty-block 内的 tr），避免把「暂无数据」算进数据行数
+    const rows = Array.from(table.querySelectorAll('tbody tr'))
+      .filter((tr) => {
+        if (tr.closest('.el-table__empty-block')) return false;
+        if (tr.querySelector('.el-table__empty-block, .el-table__empty-text')) {
+          return false;
+        }
+        if (tr.classList.contains('el-table__empty-row')) return false;
+        return true;
+      })
+      .map(tr => {
       const cells = Array.from(tr.querySelectorAll('td'));
       if (headers.length > 0) {
         return cells.reduce((obj, cell, index) => {
@@ -297,8 +307,29 @@ async function extractTableData(page, tableSelector) {
       }
     });
     
-    return { headers, rows };
+    return { headers, rows, dataRowCount: rows.length };
   }, tableSelector);
+}
+
+/**
+ * 表格数据行数：优先接口 total；DOM 计数须排除 .el-table__empty-block 空态行。
+ * @param {Object} page
+ * @param {string} tableSelector
+ * @param {{ apiTotal?: number|null }} [opts]
+ */
+async function countTableDataRows(page, tableSelector, opts = {}) {
+  if (opts && opts.apiTotal != null && Number.isFinite(Number(opts.apiTotal))) {
+    return {
+      source: 'api_total',
+      count: Number(opts.apiTotal),
+    };
+  }
+  const data = await extractTableData(page, tableSelector);
+  return {
+    source: 'dom_excluding_empty',
+    count: data ? data.dataRowCount : 0,
+    rows: data ? data.rows : [],
+  };
 }
 
 /**
@@ -832,6 +863,7 @@ module.exports = {
   authenticate,
   scrollPage,
   extractTableData,
+  countTableDataRows,
   handleCookieBanner,
   retryWithBackoff,
   createContext,

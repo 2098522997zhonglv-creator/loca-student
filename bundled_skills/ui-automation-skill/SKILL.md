@@ -11,10 +11,11 @@ description: loca_stude UI 自动化管理工具。用于创建、编辑、删�
 2. **动作以脚本为准**：`--action` 必须以 `ui_automation_tools.py` 内 `actions` 字典为准（含 `create_page_step` / `set_step_details` / `execute_testcase` 等）。Catalog 已同步真实动作；旧名 `get_ui_cases` 等仅作别名。
 3. **本次执行标识**：`execute_testcase` 受理后立即绑定 `record_id` / `execution_id`（`effective_runtime` 回传）；后续 `get_execution_record` / Trace / 报告必须带本次 ID，禁止「超时后取该用例最新记录」交差。
 4. **调用成功 ≠ 测试通过**：CLI 退出 0 或工具 `succeeded` 只表示受理；须等本次记录终态与断言后再判 `passed/failed/error/skipped`。
-5. **临时实测**：无结构化 UI 用例时，用 playwright 按功能步骤实测并交证据；需要回归时再沉淀页面/元素/步骤，勿每次先全量 create。
-6. **步骤类型（P1）**：`0` 元素 / `1` 断言 / `2` SQL / `3` 自定义变量 / `4` 条件判断已打通；`5` Python **执行前明确拒绝**，禁止静默跳过或伪装成定位失败。条件为假 → 本页后续步骤记 `skipped`（不得记 `passed`）。
-7. **前后置 / 参数化（P1）**：`create_testcase` / `update_testcase` 可传 `--front_custom` / `--front_sql` / `--posterior_sql` / `--parametrize`（JSON）。前置失败阻断主流程；主流程失败仍跑后置清理；多数据行结果写入 `parametrize_results` 互不覆盖。
-8. **环境配置映射（P1）**：`browser` / `headless` / `viewport_*` / `timeout` 写入 `extra_config`（后端无同名字段）；真正浏览器策略以执行器配置为准。
+5. **临时实测**：无结构化 UI 用例时，用 playwright 按功能步骤实测并交证据；需要回归时再沉淀页面/元素/步骤，勿每次先全量 create。平台 `execute_testcase` 依赖 `websocket-client`（`pip install websocket-client`）；缺依赖时改 playwright 实测，勿反复重试平台执行。
+6. **run_cases 取步骤**：账本 `current_step=run_cases` 时，允许对 pending/`--testcase_id` 调用 `get_testcase_detail` / `get_testcase` 取步骤后再浏览器实测；禁止再刷 `get_testcases` 全量列表。
+7. **步骤类型（P1）**：`0` 元素 / `1` 断言 / `2` SQL / `3` 自定义变量 / `4` 条件判断已打通；`5` Python **执行前明确拒绝**，禁止静默跳过或伪装成定位失败。条件为假 → 本页后续步骤记 `skipped`（不得记 `passed`）。
+8. **前后置 / 参数化（P1）**：`create_testcase` / `update_testcase` 可传 `--front_custom` / `--front_sql` / `--posterior_sql` / `--parametrize`（JSON）。前置失败阻断主流程；主流程失败仍跑后置清理；多数据行结果写入 `parametrize_results` 互不覆盖。
+9. **环境配置映射（P1）**：`browser` / `headless` / `viewport_*` / `timeout` 写入 `extra_config`（后端无同名字段）；真正浏览器策略以执行器配置为准。
 
 ## 生命周期概览
 

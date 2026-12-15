@@ -132,8 +132,8 @@ def is_case_detail_read_command(command: str = "") -> bool:
 
 FORCE_RUN_NUDGE = (
     "\n\n【编排强制推进】已查到可执行用例线索，但尚未真正执行。"
-    "立刻二选一，禁止再堆 get_testcase_detail / list_files / get_env / "
-    "get_execution_records / get_actuators：\n"
+    "立刻二选一；允许对 pending 用例 get_testcase_detail 取步骤，"
+    "禁止再堆 list_files / get_env / get_execution_records / get_actuators：\n"
     "1) 优先 playwright-skill 按用例步骤对目标环境 goto/登录/断言并截图"
     "（平台 execute_testcase 缺 websocket-client 等依赖时不要反复重试）。\n"
     "2) 仅当确认本机执行器可用时："

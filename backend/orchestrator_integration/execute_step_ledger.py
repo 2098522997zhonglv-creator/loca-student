@@ -41,21 +41,51 @@ _EXECUTE_CASE_RE = re.compile(
 _DISCOVERY_NOISE_RE = re.compile(
     r"(?i)(--action\s+)?(get_ui_pages|get_actuators|get_execution_records|"
     r"get_env|list_files|list_task_suites|list_interface_cases|"
-    r"list_api.?testcases|get_testcase_detail)\b"
+    r"list_api.?testcases)\b"
+)
+# 详情读单独匹配：run_cases 时对 pending 用例放行（取步骤供浏览器实测）
+# get_testcase\b 不会命中 get_testcases（s 前无词界）
+_DETAIL_READ_RE = re.compile(
+    r"(?i)(--action\s+)?(get_testcase_detail|get_case_detail|get_testcase)\b"
 )
 _MODULE_ID_RE = re.compile(r"(?i)--module_id(?:\s+|=)(\d+)")
 _CASE_ID_RE = re.compile(
     r"(?i)--(?:testcase_id|case_id|ui_testcase_id)(?:\s+|=)(\d+)"
 )
 # run_cases 步禁止的长探测：再 discovery / 猜前台，而不碰队首用例
+# （get_testcase_detail 对 pending 另开白名单，不放进本正则）
 _LONG_EXPLORE_RE = re.compile(
     r"(?i)page\.goto\s*\(|page\.request\.|PRODUCT_LINKS|"
-    r"get_testcase_detail|list_files|get_env\b|get_actuators|"
+    r"list_files|get_env\b|get_actuators|"
     r"get_execution_records|knowledge_search|get_modules|get_testcases"
 )
 _LOGIN_HELPER_RE = re.compile(
     r"(?i)loginWithPassword|loginAdminViaUC|helpers\.login|/login"
 )
+
+
+def _is_pending_detail_read(command: str, pending: Sequence[Any]) -> bool:
+    """是否对 pending（含队首）用例读详情——平台执行器不可用时浏览器实测需要步骤。"""
+    cmd = command or ""
+    if not pending:
+        return False
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            is_case_detail_read_command,
+        )
+
+        if not is_case_detail_read_command(cmd):
+            return False
+    except Exception:
+        if not (_DETAIL_READ_RE.search(cmd) and not _GET_TESTCASES_RE.search(cmd)):
+            return False
+        if re.search(r"(?i)execute_testcase|run_testcase|batch_run", cmd):
+            return False
+    cid = _cmd_case_id(cmd)
+    if not cid:
+        return False
+    allowed = {str(x) for x in pending if x is not None}
+    return cid in allowed
 
 
 def is_execute_playbook(facts: Optional[Dict[str, Any]]) -> bool:
@@ -160,9 +190,10 @@ def format_pending_queue_drive(facts: Optional[Dict[str, Any]]) -> str:
     pending = list(ledger.get("pending_case_ids") or [])[:8]
     return (
         "【pending 队列驱动】current_step=run_cases。"
-        f"下一调用必须跑队首用例 testcase_id={cid}："
+        f"下一调用优先跑队首用例 testcase_id={cid}："
         f"{hint}。"
-        "禁止 get_testcases/get_modules/长探测 page.goto/page.request；"
+        "允许 get_testcase_detail/--testcase_id 读取 pending 步骤后浏览器实测；"
+        "禁止 get_testcases/get_modules/无目标长探测 page.goto/page.request；"
         f"禁止跳号。pending≈{pending}"
     )
 
@@ -431,6 +462,10 @@ def assert_execute_step_allowed(
     list_frozen = _list_frozen(blob)
     pending = list(ledger.get("pending_case_ids") or []) or _pending_from_facts(blob)
 
+    # pending 详情读：取步骤供浏览器实测（平台 execute 缺依赖时必需）
+    if _is_pending_detail_read(cmd, pending):
+        return None
+
     # ---- 回退 discovery ----
     if _GET_MODULES_RE.search(cmd):
         if list_frozen or step in {
@@ -506,6 +541,25 @@ def assert_execute_step_allowed(
                     f"或浏览器实测。pending≈{pending[:8]}"
                 ),
             }
+
+    # 非 pending 的详情读：仍视为空转 discovery
+    if (
+        _DETAIL_READ_RE.search(cmd)
+        and not _GET_TESTCASES_RE.search(cmd)
+        and step in {STEP_LOGIN_READY, STEP_RUN_CASES, STEP_DELIVER}
+        and not _is_pending_detail_read(cmd, pending)
+    ):
+        return {
+            "status": "skipped",
+            "reason": "execute_step_no_noise_discovery",
+            "blocker_code": "execute_step_gate",
+            "current_step": step,
+            "pending_case_ids": pending[:12],
+            "message": (
+                f"当前步={step}：仅允许对 pending 用例 get_testcase_detail；"
+                f"请带 pending id（队首优先）。pending≈{pending[:8]}"
+            ),
+        }
 
     if _DISCOVERY_NOISE_RE.search(cmd) and step in {
         STEP_LOGIN_READY,
@@ -606,9 +660,11 @@ def assert_execute_step_allowed(
             "pending_case_ids": pending[:12],
             "message": (
                 "run_cases 步禁止长探测/再 discovery（page.goto、page.request、"
-                "get_testcase_detail、get_execution_records 等）。"
-                f"下一调用必须跑队首 testcase_id={head}："
-                f"{pending_drive_command_hint(blob)}"
+                "get_execution_records、get_testcases 等）。"
+                f"下一调用优先跑队首 testcase_id={head}："
+                f"{pending_drive_command_hint(blob)}；"
+                "若需步骤可先 get_testcase_detail --testcase_id "
+                f"{head}。"
             ),
         }
 

@@ -212,16 +212,29 @@ class ExecuteStepLedgerTests(SimpleTestCase):
         )
         self.assertIsNotNone(rej)
         self.assertEqual(rej["reason"], "execute_step_no_long_explore")
-        detail = assert_execute_step_allowed(
+        # pending 队首详情：放行（浏览器实测取步骤）
+        detail_ok = assert_execute_step_allowed(
             facts,
             "python loca_stude_tools.py --action get_testcase_detail --testcase_id 101",
             skill_name="loca-stude",
         )
-        self.assertIsNotNone(detail)
-        self.assertIn(
-            detail["reason"],
-            {"execute_step_no_long_explore", "execute_step_no_noise_discovery"},
+        self.assertIsNone(detail_ok)
+        # 非 pending 详情仍拒
+        detail_other = assert_execute_step_allowed(
+            facts,
+            "python loca_stude_tools.py --action get_testcase_detail --testcase_id 999",
+            skill_name="loca-stude",
         )
+        self.assertIsNotNone(detail_other)
+        self.assertEqual(detail_other["reason"], "execute_step_no_noise_discovery")
+        # 冻结后禁止再刷列表
+        list_rej = assert_execute_step_allowed(
+            facts,
+            "python ui_automation_tools.py --action get_testcases --module_id 14",
+            skill_name="ui-automation",
+        )
+        self.assertIsNotNone(list_rej)
+        self.assertEqual(list_rej["reason"], "execute_step_list_frozen")
 
     def test_pending_queue_drive_hint_and_resume(self):
         from orchestrator_integration.execute_step_ledger import (
