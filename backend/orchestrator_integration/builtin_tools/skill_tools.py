@@ -1959,7 +1959,7 @@ def _finalize_skill_result(
                                         _page_url_el = ""
                                     if not _page_url_el:
                                         _murl = re.search(
-                                            r"(?im)^(?:URL_AFTER|LIST_URL|AUTH_PAGE_URL|"
+                                            r"(?im)^(?:URL|URL_AFTER|LIST_URL|AUTH_PAGE_URL|"
                                             r"URL_AFTER_AGREE):\s*(\S+)",
                                             result_output or "",
                                         )

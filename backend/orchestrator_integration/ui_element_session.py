@@ -13,27 +13,35 @@ logger = logging.getLogger(__name__)
 EFFECTIVE_KEY = "effective_ui_elements"
 
 # playwright 成功交互：从脚本提取定位，供执行中自动记入会话/权威库
+# 兼容 page / list / dlg / pv 等变量上的 locator 链（含 .filter({hasText})）
+# first()/last() 必须带括号，否则会吞掉后续 `.click(` 导致跨语句误匹配
 _PAGE_LOCATOR_INTERACT_RE = re.compile(
-    r"""page\.locator\(\s*(['"])(?P<sel>.*?)\1\s*\)"""
-    r"""(?:\s*\.\s*(?:first|last|nth\(\s*\d+\s*\)))*"""
+    r"""(?:page|[A-Za-z_][\w]*)\.locator\(\s*(['"])(?P<sel>(?:(?!\1).)*)\1\s*\)"""
+    # filter 体用 [^}]*，避免跨语句吞到下一个 filter().click
+    r"""(?:\s*\.\s*(?:first\(\s*\)|last\(\s*\)|nth\(\s*\d+\s*\)|filter\(\s*\{[^}]*\}\s*\)))*"""
     r"""\s*\.\s*(?P<act>click|fill|type|press|check|uncheck|selectOption|setInputFiles)\s*\(""",
-    re.IGNORECASE | re.DOTALL,
+    re.IGNORECASE,
 )
 _PAGE_DIRECT_INTERACT_RE = re.compile(
     r"""page\.(?P<act>fill|click|type|press|check|uncheck)\(\s*(['"])(?P<sel>.*?)\2""",
     re.IGNORECASE | re.DOTALL,
 )
 _GET_BY_ROLE_RE = re.compile(
-    r"""page\.getByRole\(\s*(['"])(?P<role>[^'"]+)\1\s*,\s*\{\s*name\s*:\s*(['"])(?P<name>.*?)\3""",
+    r"""(?:page|[A-Za-z_][\w]*)\.getByRole\(\s*(['"])(?P<role>[^'"]+)\1\s*,\s*\{\s*name\s*:\s*(['"])(?P<name>.*?)\3""",
     re.IGNORECASE | re.DOTALL,
 )
 _GET_BY_TEXT_RE = re.compile(
-    r"""page\.getByText\(\s*(['"])(?P<text>.*?)\1""",
+    r"""(?:page|[A-Za-z_][\w]*)\.getByText\(\s*(['"])(?P<text>.*?)\1""",
     re.IGNORECASE | re.DOTALL,
 )
 _HELPER_CLICK_RE = re.compile(
     r"""helpers\.clickButton\(\s*page\s*,\s*(['"])(?P<label>.*?)\1""",
     re.IGNORECASE | re.DOTALL,
+)
+# filter({ hasText: '搜索' }) / filter({ hasText: /法语/ }) 补名称
+_FILTER_HAS_TEXT_RE = re.compile(
+    r"""filter\(\s*\{\s*hasText\s*:\s*(?:(['"])(?P<t>[^'"]+)\1|/(?P<re>[^/]+)/)\s*\}""",
+    re.IGNORECASE,
 )
 _HAS_TEXT_NAME_RE = re.compile(
     r""":(?:has-)?text(?:-is)?\(\s*['"]([^'"]+)['"]\s*\)""",
@@ -357,8 +365,12 @@ def resolve_from_session_then_db(
     }
 
 
-def _guess_name_from_selector(selector: str) -> str:
+def _guess_name_from_selector(selector: str, chain: str = "") -> str:
     sel = (selector or "").strip()
+    blob = f"{sel}\n{chain or ''}"
+    m = _FILTER_HAS_TEXT_RE.search(blob)
+    if m:
+        return ((m.group("t") or m.group("re") or "").strip())[:64] or "unnamed"
     if not sel:
         return "unnamed"
     m = _HAS_TEXT_NAME_RE.search(sel)
@@ -397,7 +409,21 @@ def extract_playwright_interacted_elements(command: str = "") -> List[Dict[str, 
     for m in _PAGE_LOCATOR_INTERACT_RE.finditer(cmd):
         sel = (m.group("sel") or "").strip()
         if sel:
-            found.append((_guess_locator_type(sel), sel, _guess_name_from_selector(sel)))
+            chain = m.group(0) or ""
+            # filter(hasText) 时把可读名拼进定位值，便于去重与展示
+            ft = _FILTER_HAS_TEXT_RE.search(chain)
+            loc_val = sel
+            if ft:
+                label = (ft.group("t") or ft.group("re") or "").strip()
+                if label and label not in loc_val:
+                    loc_val = f"{sel}:has-text({label})"
+            found.append(
+                (
+                    _guess_locator_type(sel),
+                    loc_val,
+                    _guess_name_from_selector(sel, chain),
+                )
+            )
     for m in _PAGE_DIRECT_INTERACT_RE.finditer(cmd):
         sel = (m.group("sel") or "").strip()
         if sel:
@@ -478,12 +504,55 @@ def _normalize_page_url_parts(page_url: str = "") -> Tuple[str, str, str, str]:
     return raw, path, fragment, route_key
 
 
+def _remap_spa_hash_route(page_url: str, route: str) -> str:
+    """把观测到的 SPA URL 的 hash 路由改成目标 route（如 goods-list）。"""
+    raw = (page_url or "").strip()
+    route = (route or "").strip().lstrip("#/")
+    if not raw or not route:
+        return ""
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return ""
+    if not (parsed.scheme and parsed.netloc and parsed.path):
+        return ""
+    # 保留 path（…/index.html），只换 fragment；SPA 习惯 #/route
+    frag = route if route.startswith("/") else f"/{route}"
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}#{frag}"
+
+
 def guess_page_url_from_command(command: str = "", page_url: str = "") -> str:
-    """优先用观测 URL；否则取脚本里最后一次 page.goto。"""
-    if (page_url or "").strip():
-        return page_url.strip()
-    urls = [m.group("url") for m in _GOTO_URL_RE.finditer(command or "")]
-    return (urls[-1] if urls else "").strip()
+    """按脚本意图选工作页 URL：goods-list 操作不要落到 goods-preview 观测页上。"""
+    cmd = command or ""
+    observed = (page_url or "").strip()
+    goto_urls = [m.group("url") for m in _GOTO_URL_RE.finditer(cmd)]
+    targets_list = bool(re.search(r"goods-list", cmd, re.I)) and not bool(
+        re.search(r"goods-preview\?id=", cmd, re.I)
+    )
+    targets_preview = bool(re.search(r"goods-preview", cmd, re.I))
+    if targets_list:
+        for u in reversed(goto_urls):
+            if "goods-list" in u:
+                return u
+        if "goods-list" in observed:
+            return observed
+        remapped = _remap_spa_hash_route(observed, "goods-list")
+        if remapped:
+            return remapped
+        m = re.search(r"(https?://[^\s\"']+#/goods-list[^\s\"']*)", cmd)
+        if m:
+            return m.group(1).strip()
+        return observed or (goto_urls[-1] if goto_urls else "")
+    if targets_preview:
+        for u in reversed(goto_urls):
+            if "goods-preview" in u:
+                return u
+        if "goods-preview" in observed:
+            return observed
+        return observed or (goto_urls[-1] if goto_urls else "")
+    if observed:
+        return observed
+    return (goto_urls[-1] if goto_urls else "").strip()
 
 
 def _match_ui_page_for_url(project_id: int, page_url: str = ""):

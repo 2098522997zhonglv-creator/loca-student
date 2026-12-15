@@ -41,6 +41,35 @@ class ExtractPlaywrightInteractedElementsTests(SimpleTestCase):
         self.assertIn("删除", names)
         self.assertIn("确认", names)
 
+    def test_extract_var_locator_and_filter_chain(self):
+        from orchestrator_integration.ui_element_session import (
+            extract_playwright_interacted_elements,
+            guess_page_url_from_command,
+        )
+
+        cmd = """
+        for (const pg of ctx.pages()) { if (/goods-list/.test(pg.url())) list = pg; }
+        await list.bringToFront();
+        const dlg = list.locator('.el-overlay .el-dialog:visible').filter({ hasText: '多语言翻译' }).last();
+        await dlg.locator('button').filter({ hasText: '搜索' }).first().click({ force: true });
+        await list.locator('.el-switch').first().click({ force: true });
+        await list.locator('.el-select-dropdown__item:visible').filter({ hasText: /法语/ }).first().click();
+        """
+        rows = extract_playwright_interacted_elements(cmd)
+        names = {r["name"] for r in rows}
+        vals = {r["locator_value"] for r in rows}
+        self.assertIn("搜索", names)
+        self.assertTrue(any("el-switch" in v for v in vals))
+        self.assertTrue(
+            any("法语" in (r.get("name") or "") or "法语" in (r.get("locator_value") or "") for r in rows)
+        )
+        url = guess_page_url_from_command(
+            cmd,
+            "https://ps.example/public/custom/aggre/index.html#/goods-preview?id=264373",
+        )
+        self.assertIn("goods-list", url)
+        self.assertNotIn("goods-preview", url)
+
     def test_absorb_into_session_facts(self):
         from orchestrator_integration.ui_element_session import (
             EFFECTIVE_KEY,

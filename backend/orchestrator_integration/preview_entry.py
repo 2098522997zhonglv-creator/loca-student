@@ -45,9 +45,10 @@ _LOGIN_OR_ADMIN_RE = re.compile(
     r"session_login|helpers\.login",
     re.I,
 )
+# 仅匹配真正的前台导航/探测；不要把 admin 脚本里的 evaluate(fetch('…nf-custom…')) 当成探店
 _STOREFRONT_EXPLORE_RE = re.compile(
-    r"page\.goto|page\.request\.|PRODUCT_LINKS|LANG\s*=|"
-    r"nf-custom|product-produce|callie\.cc",
+    r"page\.goto\s*\(|page\.request\.|PRODUCT_LINKS|"
+    r"LANG\s*=\s*['\"]",
     re.I,
 )
 
@@ -187,7 +188,29 @@ def _is_login_or_admin_script(command: str) -> bool:
 
 
 def _looks_like_storefront_explore(command: str) -> bool:
-    return bool(_STOREFRONT_EXPLORE_RE.search(command or ""))
+    """是否像在乱探前台：需有 goto/request/PRODUCT_LINKS，且不是纯后台列表操作。"""
+    cmd = command or ""
+    if not _STOREFRONT_EXPLORE_RE.search(cmd):
+        return False
+    # 商品列表 / admin 操作（多语言弹窗、业务 API）不算前台探索
+    if _ADMIN_LIST_RE.search(cmd) and not _STOREFRONT_CONSOLE_RE.search(cmd):
+        probes = _extract_probe_urls(cmd)
+        if not probes:
+            return False
+        # 仅当脚本还 goto/request 了非白名单前台 URL 时才算探索
+        return any(
+            _STOREFRONT_GUESS_RE.search(u or "") and not _ADMIN_LIST_RE.search(u or "")
+            for u in probes
+        )
+    return True
+
+
+def _is_admin_or_list_work(command: str) -> bool:
+    """后台商品列表 / 登录 admin，可与预览标签并存。"""
+    cmd = command or ""
+    if _STOREFRONT_CONSOLE_RE.search(cmd):
+        return False
+    return bool(_LOGIN_OR_ADMIN_RE.search(cmd) or _ADMIN_LIST_RE.search(cmd))
 
 
 def _refusal_message(facts: Dict[str, Any]) -> str:
@@ -251,8 +274,14 @@ def navigation_refusal(facts: Dict[str, Any], command: str) -> str:
     if str((forced or {}).get("action") or "") == FORCED_ACTION_ASSERT_PREVIEW:
         if "goods-preview" in cmd or "assertions" in cmd.lower():
             return ""
-        if _STOREFRONT_CONSOLE_RE.search(cmd) or _looks_like_storefront_explore(cmd):
+        # 预览标签已开：仍允许后台 goods-list / admin 继续（多语言等）；只拦前台控制台与非法探测
+        if _STOREFRONT_CONSOLE_RE.search(cmd):
             return "page_not_found: " + str(forced.get("message") or "")
+        if _is_admin_or_list_work(cmd) and not rejected:
+            return ""
+        if rejected or _looks_like_storefront_explore(cmd):
+            return "page_not_found: " + str(forced.get("message") or "")
+        return ""
 
     if _is_login_or_admin_script(cmd) and not rejected:
         # 预览已开时，前台 login 脚本不算合法 admin
@@ -469,6 +498,23 @@ def remember_check_status(
     elif facts.get("business_check_status") != "passed":
         facts["business_check_status"] = "pending"
     facts["business_assertions"] = list(assertions or [])[:12]
+    # 预览断言已通过：清掉 sticky assert_on_preview，避免后续后台操作被误拒
+    preview_ok = any(
+        str(row.get("name") or "") == "preview_product_id" and row.get("passed")
+        for row in (assertions or [])
+    )
+    forced = facts.get("forced_next_action")
+    if (
+        preview_ok
+        and isinstance(forced, dict)
+        and str(forced.get("action") or "") == FORCED_ACTION_ASSERT_PREVIEW
+    ):
+        facts.pop("forced_next_action", None)
+        rp = dict(facts.get("recovery_position") or {})
+        if str(rp.get("forced_action") or "") == FORCED_ACTION_ASSERT_PREVIEW:
+            rp["forced_action"] = ""
+            rp["reason"] = ""
+            facts["recovery_position"] = rp
     position = dict(facts.get("recovery_position") or {})
     if stage:
         position["stage"] = stage
