@@ -4017,6 +4017,13 @@ def get_skill_tools(
                                 "改为定位隐藏 input[type=file] 后 setInputFiles(真实图片路径)，"
                                 "然后同一轮内继续带同一 session_id 完成加购/校验。"
                             )
+                        from .persistent_playwright import (
+                            null_bringtofront_heal_hint as _btf_heal,
+                        )
+
+                        _btf = _btf_heal(result_output)
+                        if _btf:
+                            heal_hint += "\n" + _btf
                         from orchestrator_integration.preview_entry import (
                             absorb_navigation_facts as _absorb_nav_live,
                             active_page_notice,

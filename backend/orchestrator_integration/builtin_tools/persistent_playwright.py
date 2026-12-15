@@ -33,6 +33,26 @@ class PlaywrightPersistentSessionError(RuntimeError):
     pass
 
 
+def null_bringtofront_heal_hint(output: str) -> str:
+    """脚本对 null 页调用 bringToFront 时的自愈提示。"""
+    low = (output or "").lower()
+    if "bringtofront" not in low:
+        return ""
+    if not (
+        "null" in low
+        or "undefined" in low
+        or "cannot read properties" in low
+        or "page_not_found" in low
+    ):
+        return ""
+    return (
+        "[自愈] page_not_found：目标标签为 null（bringToFront 失败）。"
+        "下一脚本先看 PAGE_COUNT/open_tabs，再用 "
+        "bringPageByUrl(/goods-list/) 或 bringPageByUrl(/goods-preview/)；"
+        "禁止对未匹配到的变量直接 bringToFront。"
+    )
+
+
 def _strip_outer_quotes(s: str) -> str:
     """去除字符串外层的引号（Windows shlex 保留引号问题）"""
     if len(s) >= 2:
