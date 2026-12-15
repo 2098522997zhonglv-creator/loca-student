@@ -527,6 +527,26 @@ async function main() {
       'getContextOptionsWithHeaders',
       `
 let { browser, context, page } = state;
+async function bringPageByUrl(pattern) {
+  const rx = pattern instanceof RegExp ? pattern : new RegExp(String(pattern || ''), 'i');
+  const pages = (context && typeof context.pages === 'function' ? context.pages() : []) || [];
+  let hit = null;
+  for (const pg of pages) {
+    try { if (rx.test(pg.url())) { hit = pg; break; } } catch (_) {}
+  }
+  if (!hit) {
+    const urls = pages.map((p) => { try { return p.url(); } catch (_) { return '?'; } });
+    throw new Error(
+      'page_not_found: no tab matched ' + String(pattern)
+      + '; open_tabs=' + (urls.join(' | ') || '(none)')
+      + '。用 bringPageByUrl(/goods-list/) 或 /goods-preview/ 选标签；勿对 null 调 bringToFront。'
+    );
+  }
+  await hit.bringToFront();
+  page = hit;
+  state.page = hit;
+  return hit;
+}
 try {
 await (async () => {
 ${code}
@@ -569,7 +589,22 @@ if (page) state.page = page;
       }
       return { ok: true, stdout: captured.stdout, stderr: captured.stderr };
     } catch (e) {
-      const msg = e?.stack || e?.message || String(e);
+      let msg = e?.stack || e?.message || String(e);
+      // list/pv 未匹配到标签时常见：Cannot read properties of null (reading 'bringToFront')
+      if (/bringToFront/i.test(msg) && /null|undefined/i.test(msg)) {
+        const urls = (state.context && typeof state.context.pages === 'function')
+          ? (state.context.pages() || []).map((p) => {
+            try { return pageUrl(p); } catch (_) { return '?'; }
+          })
+          : [];
+        msg = (
+          'page_not_found: bringToFront 目标页为 null/undefined。open_tabs='
+          + (urls.join(' | ') || '(none)')
+          + '。下一脚本用 bringPageByUrl(/goods-list/) 或 bringPageByUrl(/goods-preview/)，'
+          + '或先打印 context.pages().map(p=>p.url()) 再选中；禁止对可能为 null 的变量直接 bringToFront。\n'
+          + msg
+        );
+      }
       captured.stderr.push(msg);
       return { ok: false, stdout: captured.stdout, stderr: captured.stderr, error: msg };
     } finally {
