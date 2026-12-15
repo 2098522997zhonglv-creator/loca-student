@@ -53,6 +53,20 @@ def null_bringtofront_heal_hint(output: str) -> str:
     )
 
 
+def code_bootstraps_from_blank(code: str) -> bool:
+    """与 playwright_persistent_server.js codeBootstrapsFromBlank 对齐。"""
+    import re
+
+    s = code or ""
+    return bool(
+        re.search(
+            r"page\.goto\s*\(|\.goto\s*\(|loginAdminViaUC|loginViaUC|"
+            r"bringPageByUrl|helpers\.login|newPage\s*\(",
+            s,
+        )
+    )
+
+
 def blank_page_session_heal_hint(output: str) -> str:
     """续跑落到 about:blank / Illegal invocation（空页 evaluate）时的自愈提示。"""
     text = output or ""
@@ -75,8 +89,8 @@ def blank_page_session_heal_hint(output: str) -> str:
             return ""
     return (
         "[自愈] page_session_lost：持久会话业务标签已丢（仅 about:blank）。"
-        "下一脚本先登录或 page.goto 业务页，再用 bringPageByUrl(/goods-list/)；"
-        "禁止在 blank 上断言表格/填表。"
+        "下一脚本必须含 helpers.loginAdminViaUC 或 page.goto 业务 URL（冷启动 blank 可执行）；"
+        "禁止在 blank 上直接断言表格/填表。"
     )
 
 

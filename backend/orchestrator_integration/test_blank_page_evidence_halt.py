@@ -3,6 +3,27 @@ from django.test import SimpleTestCase
 
 
 class BlankPageSessionHealHintTests(SimpleTestCase):
+    def test_login_and_goto_count_as_bootstrap(self):
+        from orchestrator_integration.builtin_tools.persistent_playwright import (
+            code_bootstraps_from_blank,
+        )
+
+        self.assertTrue(
+            code_bootstraps_from_blank(
+                "const r = await helpers.loginAdminViaUC(page, adminUrl, 't', 't');"
+            )
+        )
+        self.assertTrue(
+            code_bootstraps_from_blank(
+                "await page.goto(adminUrl, { waitUntil: 'domcontentloaded' });"
+            )
+        )
+        self.assertFalse(
+            code_bootstraps_from_blank(
+                "const q = await page.evaluate(() => document.querySelector('input'));"
+            )
+        )
+
     def test_page_session_lost_hint(self):
         from orchestrator_integration.builtin_tools.persistent_playwright import (
             blank_page_session_heal_hint,
@@ -15,7 +36,7 @@ class BlankPageSessionHealHintTests(SimpleTestCase):
         )
         hint = blank_page_session_heal_hint(out)
         self.assertIn("page_session_lost", hint)
-        self.assertIn("bringPageByUrl", hint)
+        self.assertIn("page.goto", hint)
 
     def test_illegal_invocation_on_evaluate(self):
         from orchestrator_integration.builtin_tools.persistent_playwright import (

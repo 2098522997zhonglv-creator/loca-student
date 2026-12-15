@@ -460,6 +460,14 @@ async function main() {
     return !s || s === 'about:blank' || s.startsWith('about:blank') || s === 'chrome://newtab/';
   }
 
+  /** 脚本会自行离开 blank（登录/goto），冷启动仅 about:blank 时必须放行。 */
+  function codeBootstrapsFromBlank(code) {
+    const s = String(code || '');
+    return /page\.goto\s*\(|\.goto\s*\(|loginAdminViaUC|loginViaUC|bringPageByUrl|helpers\.login|newPage\s*\(/.test(
+      s
+    );
+  }
+
   /** 续跑时 state.page 常停在 about:blank；优先切到仍存活的业务标签。 */
   async function preferWorkingPage() {
     if (!state.context || typeof state.context.pages !== 'function') {
@@ -771,8 +779,21 @@ if (page) state.page = page;
 
         if (method === 'exec') {
           await ensureBrowserContextPage();
+          const code = resolveCodeFromArgs(params.args);
+          if (!code) {
+            send({
+              id,
+              ok: false,
+              error: 'No code to execute (args empty)',
+              stdout: [],
+              stderr: [],
+            });
+            return;
+          }
           const pref = await preferWorkingPage();
-          if (pref && pref.lost) {
+          // 仅 blank 且脚本不含 goto/登录：拒跑（避免 Illegal invocation）。
+          // 含 loginAdminViaUC / page.goto 的冷启动必须放行。
+          if (pref && pref.lost && !codeBootstrapsFromBlank(code)) {
             const tabs = (pref.openTabs || []).join(' | ') || '(none)';
             const err = (
               'page_session_lost: 持久会话仅剩 about:blank，业务页已关闭。'
@@ -780,7 +801,7 @@ if (page) state.page = page;
               + '。下一脚本先 helpers.loginAdminViaUC / page.goto 业务 URL，'
               + '或 bringPageByUrl(/goods-list/)；禁止在 blank 页上 evaluate 填表/断言。'
             );
-            serverLog('[pages_before_exec]', 'PAGE_COUNT lost blank-only', tabs);
+            serverLog('[pages_before_exec]', 'PAGE_COUNT lost blank-only (no bootstrap)', tabs);
             send({
               id,
               ok: false,
@@ -795,16 +816,12 @@ if (page) state.page = page;
             });
             return;
           }
-          const code = resolveCodeFromArgs(params.args);
-          if (!code) {
-            send({
-              id,
-              ok: false,
-              error: 'No code to execute (args empty)',
-              stdout: [],
-              stderr: [],
-            });
-            return;
+          if (pref && pref.lost && codeBootstrapsFromBlank(code)) {
+            serverLog(
+              '[pages_before_exec]',
+              'PAGE_COUNT blank-only but bootstrap allowed',
+              (pref.openTabs || []).join(' | ') || 'about:blank'
+            );
           }
 
           const result = await runUserCode(code);
