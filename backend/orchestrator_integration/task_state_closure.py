@@ -382,6 +382,12 @@ def public_progress_view(task) -> Dict[str, Any]:
     elif wait_kind in {"evidence_gate_failed", "missing_evidence"}:
         wait_label = "证据门禁未通过"
         label = wait_label
+    elif wait_kind == "module_case_coverage_incomplete":
+        wait_label = "模块用例覆盖未完成"
+        label = wait_label
+    elif wait_kind == "platform_executor_unavailable":
+        wait_label = "平台执行器不可用（改 Playwright）"
+        label = wait_label
     elif st == "blocked" and unique.get("blocker_code"):
         wait_label = str(unique.get("blocker_code"))
         label = wait_label
@@ -456,6 +462,54 @@ def public_progress_view(task) -> Dict[str, Any]:
         biz_done = max(0, biz_exp - 1)
     else:
         biz_done = biz_done_raw
+    # 模块用例覆盖：卡面主进度优先 executed/listed（工具预算降为次级）
+    progress_source = "structured_results_checkpoint"
+    case_coverage: Dict[str, Any] = {}
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            assess_module_case_coverage,
+        )
+
+        case_coverage = assess_module_case_coverage(facts)
+        listed_n = int(case_coverage.get("listed") or 0)
+        executed_n = int(case_coverage.get("executed") or 0)
+        if listed_n >= 2:
+            biz_done = executed_n
+            biz_exp = listed_n
+            progress_source = "module_case_coverage"
+            # 与 budget 同写，避免卡面与验收分叉
+            try:
+                budget = dict(getattr(task, "budget", None) or {})
+                budget["expected_business_steps"] = max(
+                    int(budget.get("expected_business_steps") or 0), listed_n
+                )
+                budget["completed_business_steps"] = min(executed_n, listed_n)
+                task.budget = budget
+            except Exception:
+                pass
+    except Exception:
+        case_coverage = {}
+    primary_cta: Dict[str, Any] = {}
+    try:
+        from orchestrator_integration.blocker_cta import resolve_blocker_cta
+
+        primary_cta = resolve_blocker_cta(
+            blocker_code=root_cause,
+            wait_kind=wait_kind,
+            facts=facts,
+        )
+        # 覆盖未完成且无其它强阻塞时，默认 CTA=继续跑队首
+        if (
+            not primary_cta
+            and progress_source == "module_case_coverage"
+            and int(case_coverage.get("remaining") or 0) > 0
+        ):
+            primary_cta = resolve_blocker_cta(
+                blocker_code="module_case_coverage_incomplete",
+                facts=facts,
+            )
+    except Exception:
+        primary_cta = {}
     return {
         "task_id": getattr(task, "public_task_id", None) or str(getattr(task, "pk", "")),
         "status": st,
@@ -474,8 +528,16 @@ def public_progress_view(task) -> Dict[str, Any]:
             "completed": biz_done,
             "expected": biz_exp,
             "text": (f"{biz_done}/{biz_exp}" if biz_exp else f"{biz_done}/-"),
-            "source": "structured_results_checkpoint",
+            "source": progress_source,
         },
+        "case_coverage": case_coverage or None,
+        "primary_cta": primary_cta or None,
+        "executor_channel": str(facts.get("executor_channel") or "")
+        or (
+            "playwright"
+            if facts.get("platform_executor_unavailable")
+            else ""
+        ),
         "tool_budget": {
             "used": snap["used_tool_actions"],
             "max": snap["max_tool_actions"],

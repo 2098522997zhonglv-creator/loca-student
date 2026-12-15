@@ -3085,17 +3085,18 @@ def get_skill_tools(
                 r"(?i)execute_testcase|run_testcase", cmd_blob
             ):
                 try:
+                    from orchestrator_integration.execute_flow_guard import (
+                        switch_executor_channel_to_playwright as _switch_pw,
+                    )
                     from orchestrator_integration.models import AgentTask as _ATPlat
 
                     if getattr(ctx, "runtime_task_id", None):
                         _tp = _ATPlat.objects.filter(pk=ctx.runtime_task_id).first()
                         if _tp is not None:
-                            _fx = dict(_tp.facts or {})
-                            _fx.pop("detail_read_failed", None)
-                            _fx["platform_executor_unavailable"] = {
-                                "reason": "websocket_or_actuator_missing",
-                                "prefer": "playwright-skill",
-                            }
+                            _fx = _switch_pw(
+                                dict(_tp.facts or {}),
+                                reason="websocket_or_actuator_missing",
+                            )
                             _tp.facts = _fx
                             type(_tp).objects.filter(pk=_tp.pk).update(facts=_fx)
                 except Exception:
