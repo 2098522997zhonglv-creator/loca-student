@@ -3405,6 +3405,65 @@ def _execute_progress_allows_skip_forced_relogin(facts: Dict[str, Any]) -> bool:
     return False
 
 
+def _clear_identical_failure_cap_on_resume(
+    task,
+    *,
+    stage: str = "",
+    code: str = "identical_failure_cap",
+) -> Dict[str, Any]:
+    """清同类失败熔断粘滞；换策略续跑，默认不强制补登。"""
+    facts = _facts(task)
+    from_stage = stage or str(getattr(task, "current_stage", "") or "")
+    facts.pop("unique_blocker", None)
+    facts.pop("halt_agent_loop", None)
+    facts.pop("halt_agent_loop_reason", None)
+    facts["tools_since_business_progress"] = 0
+    facts["tools_since_stage_progress"] = 0
+    facts["identical_failure"] = {}
+    facts["same_call_no_evidence"] = {}
+    facts["stage_at_last_progress"] = from_stage
+    facts["resume_cleared_identical_failure_cap"] = {
+        "from_blocker": code,
+        "from_stage": from_stage,
+        "at": timezone.now().isoformat(),
+    }
+    # 已有非 blank 业务页 / 预览 → 跳过补登；否则也不强制（由下一脚本自行 login/goto）
+    if _execute_progress_allows_skip_forced_relogin(facts) or facts.get(
+        "playwright_succeeded"
+    ) or facts.get("browser_ok"):
+        facts.pop("session_login_required", None)
+        facts.pop("session_login_required_reason", None)
+        facts["resume_skipped_forced_relogin"] = True
+    _save_facts(task, facts)
+    try:
+        type(task).objects.filter(pk=task.pk).update(
+            status="running",
+            error_message="",
+            updated_at=timezone.now(),
+        )
+        task.status = "running"
+        task.error_message = ""
+    except Exception:
+        task.status = "running"
+    return {
+        "ok": True,
+        "action": "cleared_stall",
+        "advanced": False,
+        "from_stage": from_stage,
+        "stage": from_stage,
+        "blocker_code": "",
+        "session_login_required": False,
+        "message": (
+            f"已清除同类失败熔断（原阻塞 {code}）；请换策略继续执行剩余用例，"
+            "禁止原样重放失败指纹。"
+        ),
+        "recovery": (
+            "同一 session_id 换策略执行（login/goto/断言）；"
+            "模块列表未跑完时禁止交付。"
+        ),
+    }
+
+
 def _clear_no_progress_stall_on_resume(
     task,
     *,
@@ -3642,10 +3701,16 @@ def attempt_blocker_recovery(
             task, stage=stage, code=code or "degraded_draft"
         )
 
-    # 同类失败熔断：用户已按恢复文案换策略发「继续」→ 清粘滞放行，禁止原样指纹重试由 streak 再拦
+    # 同类失败熔断：用户已按恢复文案换策略发「继续」→ 清粘滞放行（勿强制补登）
     if code in {"identical_failure_cap", "list_query_failed"}:
-        return _clear_no_progress_stall_on_resume(
+        return _clear_identical_failure_cap_on_resume(
             task, stage=stage, code=code or "identical_failure_cap"
+        )
+
+    # 模块覆盖未完成：续跑清粘滞，继续跑剩余用例
+    if code == "module_case_coverage_incomplete":
+        return _clear_identical_failure_cap_on_resume(
+            task, stage=stage, code=code
         )
 
     if code in {"evidence_gate_failed", "missing_evidence"} and evidence_gate_blocker_is_stale(

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence
 
+from django.utils import timezone
+
 # 证据声明层级（由弱到强）
 CLAIM_EXECUTED = "executed"  # 工具已调用并返回
 CLAIM_OBSERVED = "observed"  # 观察到外部状态（页面/DB/文件）
@@ -241,20 +243,60 @@ def classify_claim_level(
                 if isinstance(structured.get("data"), dict)
                 else {}
             )
-            if any(
-                data.get(k) or structured.get(k) or evidence.get(k)
-                for k in (
-                    "page_state",
-                    "page_url",
-                    "dom_snapshot",
-                    "db_row",
-                    "file_path",
-                    "resource_id",
-                    "source_url",
+            obs = (
+                evidence.get("browser_observation")
+                if isinstance(evidence.get("browser_observation"), dict)
+                else {}
+            )
+            nested_ev = (
+                structured.get("evidence")
+                if isinstance(structured.get("evidence"), dict)
+                else {}
+            )
+            shots = (
+                evidence.get("screenshots")
+                or nested_ev.get("screenshots")
+                or obs.get("screenshots")
+                or structured.get("screenshots")
+                or data.get("screenshots")
+            )
+            summary_blob = " ".join(
+                str(x)
+                for x in (
+                    evidence.get("summary"),
+                    structured.get("summary"),
+                    data.get("summary"),
+                    evidence.get("stdout_head"),
+                    structured.get("stdout_head"),
                 )
-            ) or _has_query_result_payload(structured, evidence):
+                if x
+            )
+            browser_observed = bool(
+                any(
+                    data.get(k) or structured.get(k) or evidence.get(k) or obs.get(k)
+                    for k in (
+                        "page_state",
+                        "page_url",
+                        "dom_snapshot",
+                        "db_row",
+                        "file_path",
+                        "resource_id",
+                        "source_url",
+                        "url",
+                    )
+                )
+                or shots
+                or evidence.get("screenshot_path")
+                or nested_ev.get("screenshot_path")
+                or (
+                    "OK_GOTO:" in summary_blob
+                    or "FINAL_URL:" in summary_blob
+                    or "PAGE_COUNT:" in summary_blob
+                )
+            )
+            if browser_observed or _has_query_result_payload(structured, evidence):
                 if status in {"succeeded", "ok", "passed", "skipped"}:
-                    # 只读查询成功 → observed（已观察 ≠ verified）
+                    # 页面/截图/查询成功 → observed（已观察 ≠ verified）
                     level = CLAIM_OBSERVED
                 else:
                     level = CLAIM_EXECUTED
@@ -810,26 +852,86 @@ def gate_completion_on_evidence(
             "服务端将在预算内自动续跑采集本轮证据；禁止要求用户代为提供执行证据。"
         )
 
+    # 模块用例覆盖未完成：禁止用「探针/抽样」冒充交付；优先于 claim 缺口
+    _cov = {}
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            assess_module_case_coverage,
+        )
+
+        _cov = assess_module_case_coverage(dict(getattr(task, "facts", None) or {}))
+    except Exception:
+        _cov = {}
+    if (
+        isinstance(_cov, dict)
+        and int(_cov.get("listed") or 0) >= 2
+        and not _cov.get("complete")
+    ):
+        allow_complete = False
+        listed_n = int(_cov.get("listed") or 0)
+        executed_n = int(_cov.get("executed") or 0)
+        remaining_n = int(_cov.get("remaining") or max(0, listed_n - executed_n))
+        reasons.append(
+            f"模块用例覆盖未完成：列表 {listed_n} 条，已执行 {executed_n} 条，"
+            f"剩余 {remaining_n}；禁止抽样交付"
+        )
+        blockers.append(
+            {
+                "blocker_code": "module_case_coverage_incomplete",
+                "step": "evidence_gate",
+                "listed": listed_n,
+                "executed": executed_n,
+                "remaining": remaining_n,
+                "recovery": (
+                    "同一 session 继续执行剩余用例并落截图/断言证据；"
+                    "禁止仅用 goto 探针冒充模块交付。"
+                ),
+            }
+        )
+        # 覆盖缺口时对齐预算，避免任务卡进度 1/1 与「已执行 0/20」矛盾
+        try:
+            budget = dict(getattr(task, "budget", None) or {})
+            budget["expected_business_steps"] = max(
+                int(budget.get("expected_business_steps") or 0), listed_n
+            )
+            budget["completed_business_steps"] = min(
+                executed_n, int(budget.get("expected_business_steps") or listed_n)
+            )
+            task.budget = budget
+            type(task).objects.filter(pk=task.pk).update(
+                budget=budget,
+                updated_at=timezone.now(),
+            )
+        except Exception:
+            pass
+
     # 有明确验收条件时，必须全部 claim_ok
     if bindings and delivery.get("incomplete_items"):
         allow_complete = False
-        for item in delivery["incomplete_items"]:
-            reasons.append(
-                f"验收条件缺少合格证据: {item.get('criterion_id')} "
-                f"({item.get('reason')})"
-            )
-            blockers.append(
-                {
-                    "blocker_code": (
-                        "executor_bind_mismatch"
-                        if not _executor_mounted
-                        else "missing_evidence"
-                    ),
-                    "step": "evidence_gate",
-                    "criterion_id": item.get("criterion_id"),
-                    "recovery": _evidence_recovery,
-                }
-            )
+        # 覆盖未完成时不再叠 missing_evidence，避免假「缺证据停机」掩盖「继续跑用例」
+        _skip_claim_block = any(
+            str((b or {}).get("blocker_code") or "") == "module_case_coverage_incomplete"
+            for b in blockers
+            if isinstance(b, dict)
+        )
+        if not _skip_claim_block:
+            for item in delivery["incomplete_items"]:
+                reasons.append(
+                    f"验收条件缺少合格证据: {item.get('criterion_id')} "
+                    f"({item.get('reason')})"
+                )
+                blockers.append(
+                    {
+                        "blocker_code": (
+                            "executor_bind_mismatch"
+                            if not _executor_mounted
+                            else "missing_evidence"
+                        ),
+                        "step": "evidence_gate",
+                        "criterion_id": item.get("criterion_id"),
+                        "recovery": _evidence_recovery,
+                    }
+                )
 
     # 上游已 ok=False 则保持
     if acceptance.get("ok") is False:
