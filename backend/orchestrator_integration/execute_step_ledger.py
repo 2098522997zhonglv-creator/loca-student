@@ -65,6 +65,8 @@ _LOGIN_HELPER_RE = re.compile(
 # 浏览器批跑：同脚本可覆盖队首起连续若干 pending
 _PENDING_BATCH_WINDOW = 5
 FORCED_ACTION_EXECUTE_HEAD = "execute_head"
+# 同轮服务端自动消费 pending 的上限（避免死循环烧预算）
+PENDING_AUTO_CONSUME_MAX_PER_TURN = 3
 
 
 def _explicit_case_bind_re(cid: str) -> re.Pattern:
@@ -304,12 +306,66 @@ def format_pending_queue_drive(facts: Optional[Dict[str, Any]]) -> str:
     )
 
 
+def schedule_pending_auto_consume(
+    facts: Optional[Dict[str, Any]],
+    *,
+    reason: str = "",
+) -> Dict[str, Any]:
+    """用例入账/空闲后：写入 forced_next_action=execute_head，供同轮续跑硬消费队首。"""
+    out = dict(facts or {})
+    if not run_cases_pending_active(out):
+        return out
+    try:
+        from orchestrator_integration.execution_loop_control import (
+            is_human_wait_blocker,
+        )
+
+        if is_human_wait_blocker(out):
+            return out
+    except Exception:
+        pass
+    prior_forced = out.get("forced_next_action")
+    prior_action = (
+        str((prior_forced or {}).get("action") or "")
+        if isinstance(prior_forced, dict)
+        else ""
+    )
+    # 预览强制优先于队首执行
+    if prior_action not in {"click_row_preview", "assert_on_preview"}:
+        out["forced_next_action"] = build_forced_execute_head(out)
+    meta = dict(out.get("pending_auto_consume") or {})
+    meta["scheduled"] = True
+    meta["reason"] = str(reason or "pending_drive")[:120]
+    meta["next_case_id"] = next_pending_case_id(out)
+    meta["batch_case_ids"] = pending_batch_case_ids(out)
+    try:
+        from django.utils import timezone as _tz
+
+        meta["at"] = _tz.now().isoformat()
+    except Exception:
+        pass
+    out["pending_auto_consume"] = meta
+    return out
+
+
+def bump_pending_auto_consume_attempt(
+    facts: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """同轮每触发一次服务端 pending 续跑 +1。"""
+    out = dict(facts or {})
+    meta = dict(out.get("pending_auto_consume") or {})
+    meta["turn_attempts"] = int(meta.get("turn_attempts") or 0) + 1
+    out["pending_auto_consume"] = meta
+    return out
+
+
 def apply_pending_queue_on_resume(facts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """续跑时把队首驱动写入 resume_plan.hint，并设 forced_next_action=execute_head。"""
     out = dict(facts or {})
     note = format_pending_queue_drive(out)
     if not note:
         return out
+    out = schedule_pending_auto_consume(out, reason="resume_pending_queue")
     # 预览强制优先于队首执行（入口未找到时先点预览）
     prior_forced = out.get("forced_next_action")
     prior_action = (
@@ -550,7 +606,9 @@ def mark_case_completed(
     if login_ready is not None:
         ledger["login_ready"] = bool(login_ready)
     out["execute_ledger"] = ledger
-    return sync_execute_ledger_from_discovery(out)
+    out = sync_execute_ledger_from_discovery(out)
+    # 入账后立刻调度下一队首，减少「等模型再想一步」的空档
+    return schedule_pending_auto_consume(out, reason="case_completed")
 
 
 def mark_login_ready(
@@ -567,7 +625,10 @@ def mark_login_ready(
     else:
         out["session_login_required"] = True
     out["execute_ledger"] = ledger
-    return sync_execute_ledger_from_discovery(out)
+    out = sync_execute_ledger_from_discovery(out)
+    if ready:
+        out = schedule_pending_auto_consume(out, reason="login_ready")
+    return out
 
 
 def require_session_relogin(

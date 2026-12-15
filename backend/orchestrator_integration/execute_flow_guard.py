@@ -377,6 +377,21 @@ def absorb_executed_case_ids(
     disc["executed_case_count"] = len(disc["executed_case_ids"])
     disc["updated_at"] = _utcnow_iso()
     out["discovery_evidence"] = disc
+    # 同步 pending 账本，并为下一队首写 forced_next（同轮可自动消费）
+    try:
+        from orchestrator_integration.execute_step_ledger import (
+            mark_case_completed,
+            schedule_pending_auto_consume,
+            sync_execute_ledger_from_discovery,
+        )
+
+        newly = [x for x in merged if str(x) not in {str(p) for p in prior}]
+        for cid in newly:
+            out = mark_case_completed(out, cid)
+        out = sync_execute_ledger_from_discovery(out)
+        out = schedule_pending_auto_consume(out, reason="absorb_executed")
+    except Exception:
+        pass
     try:
         out = sync_structured_results(out)
     except Exception:

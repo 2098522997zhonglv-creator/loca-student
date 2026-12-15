@@ -5346,6 +5346,7 @@ class AgentLoopStreamAPIView(View):
                     requests_user_to_remount_executor,
                     should_attempt_checkpoint_continue,
                     should_attempt_executor_recovery,
+                    should_attempt_pending_consume,
                     task_signals_missing_evidence,
                 )
 
@@ -5421,32 +5422,120 @@ class AgentLoopStreamAPIView(View):
                         acceptance_ok=None,
                         missing_evidence=_missing_evidence_flag,
                     )
+                    _facts_for_pending = dict(
+                        getattr(runtime_task, "facts", None) or {}
+                    )
+                    _pending_attempts = int(
+                        (
+                            (_facts_for_pending.get("pending_auto_consume") or {})
+                            .get("turn_attempts")
+                            or 0
+                        )
+                    )
+                    _do_pending_consume = should_attempt_pending_consume(
+                        facts=_facts_for_pending,
+                        executor_mounted=executor_mounted,
+                        user_stopped=user_stopped,
+                        interrupt_detected=interrupt_detected,
+                        used_tool_actions=_retry_used,
+                        reserved_tool_actions=_retry_reserved,
+                        max_tool_actions=_retry_max,
+                        already_attempted=_pending_attempts,
+                    )
                     if _pure_kb_turn:
                         _do_remount_continue = False
                         _do_checkpoint_continue = False
-                    if _do_remount_continue or _do_checkpoint_continue:
-                        checkpoint_continue_attempted = bool(_do_checkpoint_continue)
-                        if _do_checkpoint_continue and not _do_remount_continue:
+                        _do_pending_consume = False
+                    if (
+                        _do_remount_continue
+                        or _do_checkpoint_continue
+                        or _do_pending_consume
+                    ):
+                        checkpoint_continue_attempted = bool(
+                            _do_checkpoint_continue or _do_pending_consume
+                        )
+                        _pending_drive_hint = ""
+                        if _do_pending_consume:
+                            try:
+                                from orchestrator_integration.execute_step_ledger import (
+                                    bump_pending_auto_consume_attempt,
+                                    pending_drive_command_hint,
+                                    schedule_pending_auto_consume,
+                                )
+
+                                _facts_for_pending = schedule_pending_auto_consume(
+                                    _facts_for_pending,
+                                    reason="server_same_turn_consume",
+                                )
+                                _facts_for_pending = bump_pending_auto_consume_attempt(
+                                    _facts_for_pending
+                                )
+                                runtime_task.facts = _facts_for_pending
+                                await sync_to_async(runtime_task.save)(
+                                    update_fields=["facts", "updated_at"]
+                                )
+                                _pending_drive_hint = pending_drive_command_hint(
+                                    _facts_for_pending
+                                )
+                            except Exception as _pend_err:
+                                logger.debug(
+                                    "pending auto-consume schedule skipped: %s",
+                                    _pend_err,
+                                )
+                        if _do_pending_consume:
+                            _retry_reason = (
+                                "pending 队列仍有未跑用例，服务端同轮硬消费队首"
+                            )
+                            _hint_line = (
+                                f"下一调用必须：{_pending_drive_hint}。"
+                                if _pending_drive_hint
+                                else "下一调用必须跑队首 execute_testcase / 显式 CASE_ 绑定。"
+                            )
+                            _retry_instruction = SystemMessage(
+                                id=f"pending-auto-consume-{uuid.uuid4().hex}",
+                                content=(
+                                    f"服务端检测到 {_retry_reason}。"
+                                    "这是一次受控自动续跑：立刻执行队首用例，"
+                                    "禁止再 discovery / 无绑定 page.goto / knowledge_search。"
+                                    f"{_hint_line}"
+                                    "跳过已完成用例；入账成功后可同批窗口继续下一条。"
+                                    "若需验证码/批准/授权，报告具体阻塞并停止烧工具。"
+                                    "禁止在 pending 未清空时宣称模块回归完成。"
+                                ),
+                            )
+                        elif _do_checkpoint_continue and not _do_remount_continue:
                             if _retry_expected > 0 and _retry_completed <= 0:
                                 _retry_reason = (
                                     "业务进度仍为 0 且预算充足，缺本轮执行证据"
                                 )
                             else:
                                 _retry_reason = "模型提前终答但业务检查点未齐"
+                            _retry_instruction = SystemMessage(
+                                id=f"deferred-execution-retry-{uuid.uuid4().hex}",
+                                content=(
+                                    f"服务端检测到当前任务尚未完成（{_retry_reason}）。"
+                                    "这是一次受控续跑：立刻用已绑定工具继续完成原用户目标与未完成检查点；"
+                                    "不要要求用户重新挂载、重发、确认，或替你提供截图/执行证据。"
+                                    "先核对已有执行记录/当前状态，跳过已完成动作，禁止重复提交或重复写入。"
+                                    "按原授权边界执行；缺的是本轮页面/截图/工具结果，须自己调用工具采集。"
+                                    "若实际工具调用失败、需要用户授权或预算耗尽，报告具体事实。"
+                                    "禁止在业务检查点未齐或无本轮证据时宣称任务完成。"
+                                ),
+                            )
                         else:
                             _retry_reason = "执行工具已挂载且仍有工具预算"
-                        _retry_instruction = SystemMessage(
-                            id=f"deferred-execution-retry-{uuid.uuid4().hex}",
-                            content=(
-                                f"服务端检测到当前任务尚未完成（{_retry_reason}）。"
-                                "这是一次受控续跑：立刻用已绑定工具继续完成原用户目标与未完成检查点；"
-                                "不要要求用户重新挂载、重发、确认，或替你提供截图/执行证据。"
-                                "先核对已有执行记录/当前状态，跳过已完成动作，禁止重复提交或重复写入。"
-                                "按原授权边界执行；缺的是本轮页面/截图/工具结果，须自己调用工具采集。"
-                                "若实际工具调用失败、需要用户授权或预算耗尽，报告具体事实。"
-                                "禁止在业务检查点未齐或无本轮证据时宣称任务完成。"
-                            ),
-                        )
+                            _retry_instruction = SystemMessage(
+                                id=f"deferred-execution-retry-{uuid.uuid4().hex}",
+                                content=(
+                                    f"服务端检测到当前任务尚未完成（{_retry_reason}）。"
+                                    "这是一次受控续跑：立刻用已绑定工具继续完成原用户目标与未完成检查点；"
+                                    "不要要求用户重新挂载、重发、确认，或替你提供截图/执行证据。"
+                                    "先核对已有执行记录/当前状态，跳过已完成动作，禁止重复提交或重复写入。"
+                                    "按原授权边界执行；缺的是本轮页面/截图/工具结果，须自己调用工具采集。"
+                                    "若实际工具调用失败、需要用户授权或预算耗尽，报告具体事实。"
+                                    "禁止在业务检查点未齐或无本轮证据时宣称任务完成。"
+                                ),
+                            )
                         try:
                             if agent_runtime and agent_runtime.task is not None:
                                 try:
