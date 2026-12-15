@@ -1943,8 +1943,8 @@ def assess_kb_rules_satisfaction(text: str = "") -> Dict[str, Any]:
     """区分知识库「检索命中」与「内容满足检查点」。
 
     full：含模块/用例列表/详情查询规则或动作参数说明
-    partial：仅入口/手册/环境地址，或缺查询规则
-    miss：无关（商城下单/支付等）或空
+    partial：仅入口/手册/环境地址（须可打开 URL/主机），或缺查询规则
+    miss：无关（商城下单/支付等）、空、或仅有文本命中无可打开入口
     """
     blob = text or ""
     # 正向查询规则：动作名/参数说明；单纯「未包含模块列表」等否定叙述不算满足
@@ -1974,17 +1974,29 @@ def assess_kb_rules_satisfaction(text: str = "") -> Dict[str, Any]:
             blob,
         )
     )
+    # 可打开入口：http(s) URL 或明确主机（避免「有文本命中」冒充可进）
+    openable_urls = re.findall(r"https?://[^\s\"'<>]+", blob, flags=re.I)
+    has_openable_host = bool(
+        re.search(
+            r"(?i)\b(?:admin|tm|portal|docs?)[.\-][\w.-]+\.[a-z]{2,}\b|"
+            r"\b[\w.-]+\.(?:com|cn|io|net|cc)\b",
+            blob,
+        )
+    )
+    has_openable_entry = bool(openable_urls) or has_openable_host
     unrelated = bool(
         re.search(
             r"(?i)加购|下单|支付|购物车|商城商品|sku|结算",
             blob,
         )
     )
-    # 入口命中但缺查询规则 → partial（可混有无关商城/支付文档，仍不算满足）
+    # 入口命中但缺查询规则 → partial；入口词有但无可打开 URL/主机 → miss
     if has_query_rules:
         grade = "full"
-    elif has_platform_entry:
+    elif has_platform_entry and has_openable_entry:
         grade = "partial"
+    elif has_platform_entry and not has_openable_entry:
+        grade = "miss"
     elif unrelated or not blob.strip():
         grade = "miss"
     else:
@@ -1993,6 +2005,8 @@ def assess_kb_rules_satisfaction(text: str = "") -> Dict[str, Any]:
         "grade": grade,
         "has_query_rules": has_query_rules,
         "has_platform_entry": has_platform_entry,
+        "has_openable_entry": has_openable_entry,
+        "openable_urls": openable_urls[:5],
         "unrelated_docs": bool(unrelated and not has_query_rules),
         "hit": bool(blob.strip()),
         "satisfies_checkpoint": grade == "full",

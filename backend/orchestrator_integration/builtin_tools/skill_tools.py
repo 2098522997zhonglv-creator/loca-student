@@ -488,22 +488,29 @@ _BROWSER_CMD_RE = re.compile(
 )
 
 
+# 浏览器自由脚本中的平台写 / 不可逆下单支付：仍走写确认 HITL
+_BROWSER_NEEDS_WRITE_CONFIRM_RE = re.compile(
+    r"(?i)(?:--action\s+)?(?:add_testcase|update_testcase|edit_testcase|"
+    r"delete_testcase|batch_delete_testcases|upload_screenshot|"
+    r"add_screenshots|upload_screenshots|add_module|update_module|delete_module)\b|"
+    r"\b(?:submit_order|placeOrder|checkout\b|/\s*pay\b|confirmPay)\b"
+)
+
+
 def is_mutating_skill_command(
     command: Optional[str], skill_name: Optional[str] = None
 ) -> bool:
     """判断 skill 命令是否会写入平台/数据库（用于确认门与串行策略）。
 
-    浏览器 Skill / node run.js 页面操作一律不算平台写入，避免加购/传图/登录
-    被误拦后出现「已点确认写入仍像没放行」的体验。
+    浏览器 Skill 常规页面操作（登录/点击/加购）不算平台写入；
+    但自由脚本夹带平台写 action 或不可逆下单/支付时仍要确认。
     """
     if not command or not str(command).strip():
         return False
     name = (skill_name or "").strip().lower()
-    if name in _BROWSER_SKILLS:
-        return False
     text = str(command)
-    if _BROWSER_CMD_RE.search(text):
-        return False
+    if name in _BROWSER_SKILLS or _BROWSER_CMD_RE.search(text):
+        return bool(_BROWSER_NEEDS_WRITE_CONFIRM_RE.search(text))
     actions = [m.group("action") for m in _ACTION_RE.finditer(text)]
     if actions:
         return any(not _READONLY_ACTION_RE.match(a) for a in actions)

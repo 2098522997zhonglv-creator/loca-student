@@ -1917,6 +1917,81 @@ class AgentLoopStreamAPIView(View):
             active_playbook = resolve_playbook(
                 _routing_message, skill_zone, _early_decision, _early_kb_policy
             )
+            # pending 未空：拒新 discovery/KB 剧本，强制续跑执行
+            _prior_facts_early = (
+                dict(getattr(_prior_task, "facts", None) or {})
+                if _prior_task is not None
+                else {}
+            )
+            try:
+                from orchestrator_integration.execute_step_ledger import (
+                    run_cases_pending_active,
+                )
+
+                _prior_pending = bool(
+                    _prior_task is not None
+                    and (
+                        getattr(_prior_task, "has_incomplete_execute_ledger", False)
+                        or run_cases_pending_active(_prior_facts_early)
+                    )
+                )
+            except Exception:
+                _prior_pending = bool(
+                    _prior_task is not None
+                    and getattr(_prior_task, "has_incomplete_execute_ledger", False)
+                )
+            if _prior_pending and not any(
+                k in (user_message or "") for k in ("新任务", "另外问", "换个问题")
+            ):
+                from orchestrator_integration.turn_context import (
+                    TURN_CONTINUE as _TURN_CONTINUE,
+                    TURN_NEW as _TURN_NEW,
+                )
+
+                _pb_id = (
+                    getattr(active_playbook, "playbook_id", None)
+                    if active_playbook
+                    else ""
+                )
+                if _pb_id in {
+                    "",
+                    "kb_qa",
+                    "knowledge_qa",
+                    "platform_read",
+                    "lookup",
+                    "ticket_kb_upsert",
+                } or (
+                    skill_zone.zone_id == "kb_qa" and not skill_zone.allow_execute
+                ):
+                    _preserve_exec = True
+                    if _turn_relation == _TURN_NEW:
+                        _turn_relation = _TURN_CONTINUE
+                    try:
+                        from orchestrator_integration.playbooks import (
+                            PLAYBOOK_TESTCASE_EXECUTE,
+                            Playbook,
+                        )
+
+                        active_playbook = Playbook(
+                            PLAYBOOK_TESTCASE_EXECUTE,
+                            "用例执行（pending 续跑）",
+                            steps=(
+                                "禁止重新 get_modules / knowledge_search discovery",
+                                "按 execute_ledger pending 队首执行",
+                            ),
+                            skip=("knowledge_search", "无关 discovery"),
+                            preferred_skills=(
+                                "ui-automation",
+                                "playwright-skill",
+                                "loca-stude",
+                            ),
+                        )
+                    except Exception:
+                        pass
+                    logger.info(
+                        "AgentLoopStreamAPI: pending 拒新 discovery playbook=%s → testcase_execute",
+                        _pb_id,
+                    )
             task_commission = commission_task(
                 message=_routing_message,
                 zone=skill_zone,
@@ -3252,10 +3327,13 @@ class AgentLoopStreamAPIView(View):
                                 )
                                 or {},
                             }
-                            _facts["env_readiness"] = {
-                                "ok": True,
-                                "missing": [],
-                            }
+                            from orchestrator_integration.task_orchestrator.env_readiness import (
+                                apply_env_readiness_unique_gate,
+                            )
+
+                            _facts = apply_env_readiness_unique_gate(
+                                _facts, _probe
+                            )
                             _facts["executor_mounted"] = bool(
                                 any(
                                     getattr(t, "name", "")
@@ -5462,7 +5540,48 @@ class AgentLoopStreamAPIView(View):
                                     pending_drive_command_hint,
                                     schedule_pending_auto_consume,
                                 )
+                                from orchestrator_integration.server_direct_execute import (
+                                    try_server_execute_pending_head,
+                                )
 
+                                # 无 LLM：平台通道先直调队首一次
+                                def _invoke_exec_tool(sk: str, cmd: str) -> str:
+                                    for _t in tools or []:
+                                        if getattr(_t, "name", "") != "execute_skill_script":
+                                            continue
+                                        try:
+                                            return _t.invoke(
+                                                {
+                                                    "skill_name": sk,
+                                                    "command": cmd,
+                                                    "user_confirmed": False,
+                                                }
+                                            )
+                                        except TypeError:
+                                            return _t.invoke(
+                                                {"skill_name": sk, "command": cmd}
+                                            )
+                                        except Exception as _inv_err:
+                                            return f"status=error message={_inv_err}"
+                                    return ""
+
+                                _direct = await sync_to_async(
+                                    try_server_execute_pending_head
+                                )(
+                                    runtime_task,
+                                    invoke_tool=_invoke_exec_tool,
+                                )
+                                if _direct.get("ok"):
+                                    logger.info(
+                                        "AgentLoopStreamAPI: server_direct_execute ok case=%s",
+                                        _direct.get("case_id"),
+                                    )
+                                    await sync_to_async(runtime_task.refresh_from_db)(
+                                        fields=["facts", "budget", "status"]
+                                    )
+                                    _facts_for_pending = dict(
+                                        getattr(runtime_task, "facts", None) or {}
+                                    )
                                 _facts_for_pending = schedule_pending_auto_consume(
                                     _facts_for_pending,
                                     reason="server_same_turn_consume",
@@ -5470,6 +5589,19 @@ class AgentLoopStreamAPIView(View):
                                 _facts_for_pending = bump_pending_auto_consume_attempt(
                                     _facts_for_pending
                                 )
+                                try:
+                                    from orchestrator_integration.production_observability import (
+                                        apply_anomaly_forced_next,
+                                    )
+
+                                    apply_anomaly_forced_next(
+                                        runtime_task, alerts=[]
+                                    )
+                                    _facts_for_pending = dict(
+                                        getattr(runtime_task, "facts", None) or {}
+                                    ) or _facts_for_pending
+                                except Exception:
+                                    pass
                                 runtime_task.facts = _facts_for_pending
                                 await sync_to_async(runtime_task.save)(
                                     update_fields=["facts", "updated_at"]

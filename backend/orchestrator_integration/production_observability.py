@@ -487,6 +487,74 @@ def detect_anomalies(
     }
 
 
+def apply_anomaly_forced_next(task, *, alerts: Optional[Sequence[Dict]] = None) -> Dict[str, Any]:
+    """把可行动异常写成 forced_next_action，驱动队首续跑。"""
+    if task is None:
+        return {"ok": False, "reason": "no_task"}
+    facts = dict(getattr(task, "facts", None) or {})
+    chosen = None
+    for a in alerts or []:
+        if not isinstance(a, dict):
+            continue
+        code = str(a.get("code") or "")
+        if code in {
+            "hanging_tasks",
+            "high_duplicate_op_rate",
+            "low_resume_success_rate",
+            "no_business_progress_threshold",
+            "module_case_coverage_incomplete",
+        }:
+            chosen = a
+            break
+    if chosen is None:
+        # 任务自身 stall / 覆盖未完成
+        ub = facts.get("unique_blocker") if isinstance(facts.get("unique_blocker"), dict) else {}
+        code = str((ub or {}).get("blocker_code") or "")
+        if code in {
+            "no_business_progress_threshold",
+            "no_evidence_progress",
+            "identical_failure_cap",
+            "module_case_coverage_incomplete",
+            "tools_per_case_cap",
+            "probe_without_case_completion",
+        }:
+            chosen = {"code": code, "message": code}
+    if chosen is None:
+        return {"ok": False, "reason": "no_actionable_alert"}
+    try:
+        from orchestrator_integration.execute_step_ledger import (
+            run_cases_pending_active,
+            schedule_pending_auto_consume,
+        )
+
+        if run_cases_pending_active(facts):
+            facts = schedule_pending_auto_consume(
+                facts, reason=f"anomaly:{chosen.get('code')}"
+            )
+        else:
+            facts["forced_next_action"] = {
+                "action": "execute_head",
+                "from_anomaly": str(chosen.get("code") or ""),
+                "message": str(chosen.get("message") or chosen.get("code") or "")[:240],
+            }
+        facts["anomaly_forced_next"] = {
+            "code": str(chosen.get("code") or ""),
+            "at": timezone.now().isoformat(),
+        }
+        task.facts = facts
+        type(task).objects.filter(pk=task.pk).update(
+            facts=facts, updated_at=timezone.now()
+        )
+        return {
+            "ok": True,
+            "forced": dict(facts.get("forced_next_action") or {}),
+            "alert": chosen,
+        }
+    except Exception as err:
+        logger.debug("apply_anomaly_forced_next skipped: %s", err)
+        return {"ok": False, "error": str(err)[:200]}
+
+
 def emit_anomaly_alerts(
     *,
     user_id: Optional[int] = None,
@@ -519,6 +587,12 @@ def emit_anomaly_alerts(
             or AgentTask.objects.filter(pk=tid).first()
         )
         if task is not None:
+            try:
+                apply_anomaly_forced_next(
+                    task, alerts=list(result.get("alerts") or [])
+                )
+            except Exception as err:
+                logger.debug("anomaly forced_next skipped: %s", err)
             try:
                 _append_audit(
                     task,
