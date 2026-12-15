@@ -252,3 +252,7 @@ class ExecuteStepLedgerTests(SimpleTestCase):
         out = apply_pending_queue_on_resume(facts)
         self.assertTrue(out["resume_plan"]["pending_queue_drive"])
         self.assertIn("101", out["resume_plan"]["hint"])
+        self.assertEqual(
+            (out.get("forced_next_action") or {}).get("action"),
+            "execute_head",
+        )

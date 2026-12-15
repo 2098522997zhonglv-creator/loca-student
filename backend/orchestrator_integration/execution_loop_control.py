@@ -141,13 +141,26 @@ _PLATFORM_WRITE_CALL_RE = re.compile(
 )
 
 
+_CASE_BIND_HINT_RE = re.compile(
+    r"(?i)(?:--(?:case|testcase)_?id\b|case_id\s*[=:：]|CASE[_-]\d+|execute_testcase|"
+    r"run_testcase|batch_run|用例\s*(?:ID|id|编号)?)"
+)
+_LOGIN_HINT_RE = re.compile(
+    r"(?i)loginWithPassword|loginAdminViaUC|helpers\.login|/login"
+)
+
+
+def _command_has_case_binding(command: str = "") -> bool:
+    return bool(_CASE_BIND_HINT_RE.search(command or ""))
+
+
 def classify_tool_call(
     *,
     skill_name: str = "",
     command: str = "",
     tool_name: str = "",
 ) -> str:
-    """区分准备 / 发现 / 业务执行，避免读说明被当成业务进展。"""
+    """区分准备 / 发现 / 探针 / 业务执行，避免读说明或裸 goto 被当成业务进展。"""
     name = (tool_name or skill_name or "").strip()
     cmd = command or ""
     low = f"{name}\n{cmd}".lower()
@@ -156,38 +169,66 @@ def classify_tool_call(
     # 平台写入（add_testcase 等）是明确业务副作用，不得记为 other
     if _PLATFORM_WRITE_CALL_RE.search(cmd):
         return "business"
+    if name in {"knowledge_search"} or "knowledge_search" in low:
+        return "discovery"
     try:
         from orchestrator_integration.execute_flow_guard import _DISCOVERY_RE, _RUN_RE
 
-        if _RUN_RE.search(cmd) or any(
+        browserish = name in {
+            "playwright-skill",
+            "playwright-cli",
+            "browser-use",
+            "execute_skill_script",
+        } or bool(re.search(r"(?i)page\.goto|page\.request|page\.screenshot", cmd))
+        # 裸 page.goto / request 且无用例绑定 → 探针
+        # （_RUN_RE 含 page.goto，须先于 business 判定）
+        if (
+            browserish
+            and not _command_has_case_binding(cmd)
+            and not _LOGIN_HINT_RE.search(cmd)
+            and "execute_testcase" not in low
+            and "run_testcase" not in low
+            and "batch_run" not in low
+            and re.search(r"(?i)page\.goto|page\.request|PRODUCT_LINKS", cmd)
+        ):
+            return "probe"
+        if any(
             k in low
             for k in (
                 "execute_testcase",
-                "page.goto",
+                "run_testcase",
+                "batch_run",
                 "run_form_test",
                 "add_to_cart",
-                "click(",
-                "fill(",
             )
         ):
             return "business"
+        if _command_has_case_binding(cmd) or _LOGIN_HINT_RE.search(cmd):
+            if browserish or _RUN_RE.search(cmd):
+                return "business"
+        if browserish and (
+            "click(" in low or "fill(" in low or "page.screenshot" in low
+        ):
+            return "probe"
         if _DISCOVERY_RE.search(cmd) or any(
             k in low
             for k in (
                 "get_modules",
                 "get_testcases",
                 "get_env",
-                "knowledge_search",
             )
         ):
             return "discovery"
+        if _RUN_RE.search(cmd) and (
+            _command_has_case_binding(cmd) or _LOGIN_HINT_RE.search(cmd)
+        ):
+            return "business"
     except Exception:
         pass
-    if name in {"knowledge_search"}:
-        return "discovery"
     if name in {"execute_skill_script", "playwright-skill", "playwright-cli", "browser-use"}:
-        # 无明确 action 时仍属执行通道，按业务侧计
-        return "business"
+        if _command_has_case_binding(cmd) or _LOGIN_HINT_RE.search(cmd):
+            return "business"
+        return "probe"
     return "other"
 
 
@@ -634,6 +675,61 @@ def _case_execution_facts(facts: Optional[Dict[str, Any]]) -> bool:
     return discovery_cases_ready(fx)
 
 
+def _executed_case_count(facts: Optional[Dict[str, Any]]) -> int:
+    fx = dict(facts or {})
+    disc = dict(fx.get("discovery_evidence") or {})
+    ids = list(disc.get("executed_case_ids") or [])
+    ledger = fx.get("execute_ledger")
+    if isinstance(ledger, dict):
+        for cid in ledger.get("completed_case_ids") or []:
+            if cid not in (None, "") and cid not in ids:
+                ids.append(cid)
+    return len({str(x) for x in ids if x not in (None, "")})
+
+
+def _case_coverage_or_login_progressed(
+    facts: Optional[Dict[str, Any]],
+    *,
+    skill_name: str = "",
+    command: str = "",
+    status: str = "",
+    summary: str = "",
+) -> bool:
+    """pending 场景下：仅用例入账 / 平台执行成功 / 登录 helper 才算业务进展。"""
+    st = (status or "").lower()
+    if st not in {"succeeded", "ok", "passed", "skipped"}:
+        return False
+    cmd = command or ""
+    low = f"{skill_name or ''}\n{cmd}\n{summary or ''}".lower()
+    if _LOGIN_HINT_RE.search(cmd) or _LOGIN_HINT_RE.search(summary or ""):
+        return True
+    if re.search(r"(?i)execute_testcase|run_testcase|batch_run", cmd):
+        return True
+    if _command_has_case_binding(cmd) and re.search(
+        r"(?i)\b(?:JUDGE_|ASSERT_|STEP_PASS|business_check|CASE_)",
+        summary or "",
+    ):
+        return True
+    # absorb 后 executed 计数已升（由调用方保证 facts 已同步）
+    try:
+        from orchestrator_integration.execute_flow_guard import extract_executed_case_ids
+
+        found = extract_executed_case_ids(cmd, summary or "")
+        if found:
+            return True
+    except Exception:
+        pass
+    # 覆盖计数相对任务 facts 里的「本轮前」无法直接比；用 completed 非空+本命令绑定
+    if _command_has_case_binding(cmd) and _executed_case_count(facts) > 0:
+        # 有绑定且已有入账：仍要求本轮 summary/command 体现执行，避免纯 goto 清零
+        if re.search(
+            r"(?i)execute_testcase|JUDGE_|ASSERT_|STEP_PASS|截图入账|case_pass",
+            low,
+        ):
+            return True
+    return False
+
+
 def evaluate_no_evidence_progress_watchdog(
     facts: Dict[str, Any],
     *,
@@ -1040,8 +1136,20 @@ def note_tool_outcome(
         facts.get("pending_timeout_reconcile")
         and _is_timeout_reconcile_read(command or "")
     )
-    # 用例已入账后的继续枚举（get_modules/get_testcases/knowledge_search）：不烧阈值
-    freeze_discovery = bool(cases_ready and category == "discovery")
+    # 用例已入账后的继续枚举（get_modules/get_testcases）：不烧阈值。
+    # run_cases+pending 时 discovery/probe 必须烧计数，禁止廉价空转。
+    _run_pending = False
+    try:
+        from orchestrator_integration.execute_step_ledger import (
+            run_cases_pending_active,
+        )
+
+        _run_pending = run_cases_pending_active(facts)
+    except Exception:
+        _run_pending = False
+    freeze_discovery = bool(
+        cases_ready and category == "discovery" and not _run_pending
+    )
 
     # 准备类（读说明/扩权）与发现/业务分计数，避免准备空转冒充业务无进展
     if category == "tool_prep" or reconcile_read:
@@ -1335,18 +1443,39 @@ def note_tool_outcome(
         category=category,
     )
     facts = dict(wd.get("facts") or facts)
-    # 执行功能用例：页面/截图等证据有进展就清零阶段空转计数。
-    # 登录、填表、点下一步都会换 URL 或新增观测，不应被「8 次未迁移」掐断。
-    if wd.get("progressed"):
-        try:
-            if _is_case_execution_task(task, facts):
+    # 执行功能用例空转计数：
+    # - 有 pending：仅用例/登录真进展可清（页态变化不够）
+    # - 无 pending：证据签名进展可清（登录/填表换 URL）
+    try:
+        if _is_case_execution_task(task, facts):
+            try:
+                from orchestrator_integration.execute_step_ledger import (
+                    run_cases_pending_active as _rcp2,
+                )
+
+                pending_active = _rcp2(facts)
+            except Exception:
+                pending_active = False
+            case_prog = _case_coverage_or_login_progressed(
+                facts,
+                skill_name=skill_name,
+                command=command,
+                status=st,
+                summary=summary or "",
+            )
+            allow_clear = False
+            if pending_active:
+                allow_clear = case_prog
+            elif wd.get("progressed") or case_prog:
+                allow_clear = True
+            if allow_clear:
                 facts["tools_since_business_progress"] = 0
                 facts["tools_since_stage_progress"] = 0
                 tools_since = 0
                 stage_tools = 0
                 progress_metric = 0
-        except Exception:
-            pass
+    except Exception:
+        pass
     _save_facts(task, facts)
     if wd.get("block"):
         return promote_block_decision(
