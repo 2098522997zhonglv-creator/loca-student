@@ -193,18 +193,31 @@ def executor_channel(facts: Optional[Dict[str, Any]]) -> str:
 
 
 def format_playwright_batch_template(facts: Optional[Dict[str, Any]]) -> str:
-    """平台执行器不可用时的批跑模板（须显式 CASE_id，含队首）。"""
+    """平台执行器不可用时的批跑模板：走固化 helper 流水线（登录/行内/断言截图）。"""
     batch = pending_batch_case_ids(facts)
     if not batch:
         return ""
+    try:
+        from orchestrator_integration.run_case_pipeline import (
+            format_run_case_helper_script,
+        )
+
+        script = format_run_case_helper_script(facts, case_id=batch[0])
+        if script:
+            return script
+    except Exception:
+        pass
     lines = [
         "// playwright 批跑模板（executor_channel=playwright）",
         f"// 须显式绑定队首 CASE_{batch[0]}；可同批：{', '.join('CASE_'+x for x in batch)}",
         "const cases = [" + ", ".join(batch) + "];",
         "for (const caseId of cases) {",
-        "  // CASE_${caseId} — 按 get_testcase_detail 步骤：goto/登录后操作并截图",
         "  console.log('CASE_' + caseId + '_START');",
-        "  // ... 业务步骤 ...",
+        "  if (/\\/login/i.test(page.url())) {",
+        "    await helpers.loginAdminViaUC(page, ADMIN_URL, user, pass);",
+        "  }",
+        "  // helpers.openGoodsRow / 详情步骤…",
+        "  await page.screenshot({ path: 'case_' + caseId + '.png', fullPage: true });",
         "  console.log('CASE_' + caseId + '_DONE');",
         "}",
     ]
@@ -216,18 +229,30 @@ def pending_drive_command_hint(facts: Optional[Dict[str, Any]]) -> str:
     if not cid:
         return ""
     batch = pending_batch_case_ids(facts)
+    pipe_hint = ""
+    try:
+        from orchestrator_integration.run_case_pipeline import (
+            ensure_run_case_pipeline,
+            format_run_case_pipeline_hint,
+        )
+
+        blob = ensure_run_case_pipeline(dict(facts or {}), reason="drive_hint")
+        pipe_hint = format_run_case_pipeline_hint(blob)
+    except Exception:
+        pipe_hint = ""
     if executor_channel(facts) == "playwright":
         ids = ",".join(batch) if batch else cid
-        return (
+        base = (
             f"playwright-skill 单脚本显式绑定 CASE_{cid}"
             + (f" 起连续批 [{ids}]" if len(batch) > 1 else "")
-            + "；禁止再调 execute_testcase。"
+            + "；禁止再调 execute_testcase；按固化 helper 流水线执行。"
             + (
                 " 模板：\n" + format_playwright_batch_template(facts)
                 if batch
                 else ""
             )
         )
+        return base + (("\n" + pipe_hint) if pipe_hint else "")
     batch_note = ""
     if len(batch) > 1:
         ids = ",".join(batch)
@@ -235,11 +260,13 @@ def pending_drive_command_hint(facts: Optional[Dict[str, Any]]) -> str:
             f"；同窗口可并行/串行跑 pending[:{len(batch)}]=[{ids}]"
             f"（须带 --testcase_id，禁止窗外跳号）"
         )
-    return (
+    base = (
         "python ui_automation_tools.py --action execute_testcase "
         f"--testcase_id {cid} --wait_result"
         + batch_note
+        + "；失败则切 playwright helper 流水线。"
     )
+    return base + (("\n" + pipe_hint) if pipe_hint else "")
 
 
 def pending_batch_case_ids(facts: Optional[Dict[str, Any]]) -> List[str]:
@@ -257,21 +284,35 @@ def pending_batch_case_ids(facts: Optional[Dict[str, Any]]) -> List[str]:
 
 
 def build_forced_execute_head(facts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """续跑/门禁用的强制下一步：跑队首（可附带批跑窗口）。"""
+    """续跑/门禁用的强制下一步：跑队首（可附带批跑窗口 + 固化流水线）。"""
     blob = dict(facts or {})
+    try:
+        from orchestrator_integration.run_case_pipeline import ensure_run_case_pipeline
+
+        blob = ensure_run_case_pipeline(blob, reason="forced_head")
+    except Exception:
+        pass
     cid = next_pending_case_id(blob)
     batch = pending_batch_case_ids(blob)
+    pipe = dict(blob.get("run_case_pipeline") or {})
     return {
         "action": FORCED_ACTION_EXECUTE_HEAD,
         "next_case_id": cid,
         "batch_case_ids": batch,
         "command_hint": pending_drive_command_hint(blob),
+        "pipeline_step": str(pipe.get("step") or ""),
+        "pipeline_channel": str(pipe.get("channel") or ""),
         "message": (
             f"强制下一步：执行队首 testcase_id={cid}；"
             "禁止无用例绑定的 page.goto/knowledge_search；"
             + (
                 f"允许同脚本显式绑定连续批 {batch}。"
                 if len(batch) > 1
+                else ""
+            )
+            + (
+                f" 流水线 step={pipe.get('step')} channel={pipe.get('channel')}。"
+                if pipe.get("step")
                 else ""
             )
         ),
@@ -322,6 +363,12 @@ def schedule_pending_auto_consume(
 
         if is_human_wait_blocker(out):
             return out
+    except Exception:
+        pass
+    try:
+        from orchestrator_integration.run_case_pipeline import ensure_run_case_pipeline
+
+        out = ensure_run_case_pipeline(out, reason=reason or "auto_consume")
     except Exception:
         pass
     prior_forced = out.get("forced_next_action")
@@ -1024,7 +1071,8 @@ def format_execute_ledger_hint(facts: Optional[Dict[str, Any]]) -> str:
     elif step == STEP_RUN_CASES:
         head = next_pending_case_id(blob)
         lines.append(
-            "- 本步 pending 队列驱动：只跑队首，禁止跳号、禁止长探测。"
+            "- 本步 pending 队列驱动：只跑队首，禁止跳号、禁止长探测；"
+            "按固化 helper 流水线（平台优先 / Playwright helper）。"
         )
         if head:
             lines.append(
@@ -1033,6 +1081,16 @@ def format_execute_ledger_hint(facts: Optional[Dict[str, Any]]) -> str:
         drive = format_pending_queue_drive(blob)
         if drive:
             lines.append("- " + drive)
+        try:
+            from orchestrator_integration.run_case_pipeline import (
+                format_run_case_pipeline_hint,
+            )
+
+            ph = format_run_case_pipeline_hint(blob)
+            if ph:
+                lines.append(ph)
+        except Exception:
+            pass
     elif step == STEP_DELIVER:
         lines.append("- 本步汇总交付/断言；禁止重新拉模块或列表。")
     return "\n".join(lines)
@@ -1054,6 +1112,21 @@ def absorb_command_into_ledger(
     cmd = command or ""
     skill = (skill_name or "").strip().lower()
     obs_blob = f"{page_url or ''}\n{summary or ''}"
+    # 单用例固化流水线微步进
+    try:
+        from orchestrator_integration.run_case_pipeline import (
+            advance_run_case_pipeline,
+        )
+
+        out = advance_run_case_pipeline(
+            out,
+            command=cmd,
+            summary=f"{summary or ''}\n{page_url or ''}",
+            tool_succeeded=bool(tool_succeeded),
+            skill_name=skill,
+        )
+    except Exception:
+        pass
 
     # 浏览器落在登录页 / SSO：会话失效，强制补登
     browserish = skill in {

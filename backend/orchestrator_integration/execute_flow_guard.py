@@ -180,6 +180,17 @@ def switch_executor_channel_to_playwright(
             out, playbook_id=str(out.get("playbook_id") or "testcase_execute")
         )
         out = sync_execute_ledger_from_discovery(out)
+        try:
+            from orchestrator_integration.run_case_pipeline import (
+                ensure_run_case_pipeline,
+            )
+
+            out["executor_channel"] = "playwright"
+            out = ensure_run_case_pipeline(
+                out, reason="switch_channel_playwright"
+            )
+        except Exception:
+            pass
         forced = build_forced_execute_head(out)
         forced["action"] = FORCED_ACTION_EXECUTE_HEAD
         forced["executor_channel"] = "playwright"

@@ -5496,6 +5496,8 @@ class AgentLoopStreamAPIView(View):
                                 content=(
                                     f"服务端检测到 {_retry_reason}。"
                                     "这是一次受控自动续跑：立刻执行队首用例，"
+                                    "按固化 helper 流水线（平台 execute_testcase 优先；"
+                                    "失败则 Playwright：detail→login→openGoodsRow/步骤→断言截图→入账）。"
                                     "禁止再 discovery / 无绑定 page.goto / knowledge_search。"
                                     f"{_hint_line}"
                                     "跳过已完成用例；入账成功后可同批窗口继续下一条。"
