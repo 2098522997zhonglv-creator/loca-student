@@ -126,6 +126,45 @@ class CaseDetailCommandClassifyTests(SimpleTestCase):
         out = append_platform_executor_nudge("fail")
         self.assertIn("改 playwright", out)
 
+    def test_reject_retry_when_executor_unavailable(self):
+        from orchestrator_integration.execute_flow_guard import (
+            reject_platform_execute_if_unavailable,
+        )
+
+        facts = {
+            "platform_executor_unavailable": {
+                "reason": "websocket_or_actuator_missing",
+                "prefer": "playwright-skill",
+            }
+        }
+        rej = reject_platform_execute_if_unavailable(
+            facts,
+            command=(
+                "python ui_automation_tools.py --action execute_testcase "
+                "--testcase_id 615 --wait_result"
+            ),
+        )
+        self.assertIsNotNone(rej)
+        self.assertIn("platform_executor_unavailable", rej)
+        self.assertIn("playwright", rej.lower())
+        # 非平台执行命令不拒
+        self.assertIsNone(
+            reject_platform_execute_if_unavailable(
+                facts,
+                command="await page.goto('https://x')",
+            )
+        )
+        # 无粘滞标记不拒（允许首次探测）
+        self.assertIsNone(
+            reject_platform_execute_if_unavailable(
+                {},
+                command=(
+                    "python ui_automation_tools.py --action execute_testcase "
+                    "--testcase_id 615"
+                ),
+            )
+        )
+
 
 class BrowserAssertionMarksLoginReadyTests(SimpleTestCase):
     def test_assertions_json_marks_login_ready(self):
