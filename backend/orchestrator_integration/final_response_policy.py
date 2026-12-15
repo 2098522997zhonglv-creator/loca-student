@@ -641,14 +641,37 @@ def task_signals_missing_evidence(task: Any = None, *, facts: Optional[Dict[str,
         return True
     ub = src.get("unique_blocker") if isinstance(src.get("unique_blocker"), dict) else {}
     code = str(ub.get("blocker_code") or src.get("blocker_code") or "")
-    if code in {"missing_evidence", "evidence_gate_failed", "verified_without_evidence"}:
+    if code in {
+        "missing_evidence",
+        "evidence_gate_failed",
+        "verified_without_evidence",
+        "module_case_coverage_incomplete",
+    }:
         return True
     halt = str(src.get("halt_agent_loop_reason") or "")
-    if halt in {"missing_evidence", "evidence_gate_failed"}:
+    if halt in {
+        "missing_evidence",
+        "evidence_gate_failed",
+        "module_case_coverage_incomplete",
+    }:
         return True
     wait = str(src.get("wait_kind") or "")
-    if wait in {"missing_evidence", "evidence_gate_failed"}:
+    if wait in {
+        "missing_evidence",
+        "evidence_gate_failed",
+        "module_case_coverage_incomplete",
+    }:
         return True
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            assess_module_case_coverage,
+        )
+
+        cov = assess_module_case_coverage(src)
+        if int(cov.get("listed") or 0) >= 2 and not cov.get("complete"):
+            return True
+    except Exception:
+        pass
     return False
 
 

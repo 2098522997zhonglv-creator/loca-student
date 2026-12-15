@@ -1355,9 +1355,36 @@ def close_task_after_stream(
                     _acc_recovery = (
                         "查看 acceptance.reasons 与工具明细；由服务端续跑恢复。"
                     )
+            _acc_codes = {
+                str((b or {}).get("blocker_code") or "")
+                for b in (acceptance.get("blockers") or [])
+                if isinstance(b, dict)
+            }
+            _primary = "acceptance_failed"
+            if "module_case_coverage_incomplete" in _acc_codes:
+                _primary = "module_case_coverage_incomplete"
+                _acc_recovery = (
+                    "同一 session 继续执行剩余模块用例并落截图/断言；"
+                    "禁止抽样交付；发送「继续」由服务端续跑。"
+                )
+            elif _acc_codes & {
+                "missing_evidence",
+                "evidence_gate_failed",
+                "verified_without_evidence",
+            }:
+                _primary = next(
+                    iter(
+                        _acc_codes
+                        & {
+                            "missing_evidence",
+                            "evidence_gate_failed",
+                            "verified_without_evidence",
+                        }
+                    )
+                )
             return _block_task(
                 task,
-                blocker_code="acceptance_failed",
+                blocker_code=_primary,
                 reasons=list(acceptance.get("reasons") or ["业务验收未通过"]),
                 recovery=_acc_recovery,
                 acceptance=acceptance,

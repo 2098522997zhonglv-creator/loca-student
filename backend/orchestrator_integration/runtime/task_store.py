@@ -271,6 +271,7 @@ class TaskStore:
                 "draft_human_handoff",
                 "identical_failure_cap",
                 "list_query_failed",
+                "module_case_coverage_incomplete",
             }
             _tools_since = int(facts.get("tools_since_business_progress") or 0)
             _stage_since = int(facts.get("tools_since_stage_progress") or 0)

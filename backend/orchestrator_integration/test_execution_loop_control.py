@@ -242,6 +242,8 @@ class ExecutionLoopControlAcceptance(TestCase):
         self.assertEqual(recovery.get("action"), "cleared_stall")
         self.assertFalse((task.facts or {}).get("unique_blocker"))
         self.assertEqual(task.status, "running")
+        self.assertFalse((task.facts or {}).get("session_login_required"))
+        self.assertFalse(recovery.get("session_login_required"))
 
     def test_v3_tool_calls_not_business_progress(self):
         """工具调用很多但业务 0 → 超阈值 blocked，不得当正常执行。"""

@@ -168,7 +168,11 @@ def should_skip_astream_halt(
         return False
     reason = str(halt_reason or "")
     code = str(blocker_code or "")
-    evidence_gap = {"missing_evidence", "evidence_gate_failed"}
+    evidence_gap = {
+        "missing_evidence",
+        "evidence_gate_failed",
+        "module_case_coverage_incomplete",
+    }
     if reason in evidence_gap or code in evidence_gap:
         return True
     draftish = {"degraded_draft", "draft_human_handoff"}
