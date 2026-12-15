@@ -1970,6 +1970,11 @@ def _finalize_skill_result(
                                         _pi = _fok.get("plan_input")
                                         if isinstance(_pi, dict):
                                             _pid_el = _pi.get("project_id")
+                                    from orchestrator_integration.execute_flow_guard import (
+                                        absorb_executed_case_ids as _abs_exec_cases,
+                                        append_module_case_coverage_nudge as _cov_nudge,
+                                    )
+
                                     _fok = absorb_playwright_executed_elements(
                                         _fok,
                                         command=command or "",
@@ -1978,10 +1983,32 @@ def _finalize_skill_result(
                                         tool_succeeded=True,
                                         persist_db=True,
                                     )
+                                    _fok = _abs_exec_cases(
+                                        _fok,
+                                        command=command or "",
+                                        output=str(result_output or ""),
+                                        tool_succeeded=True,
+                                    )
                                     _tloop.facts = _fok
                                     type(_tloop).objects.filter(pk=_tloop.pk).update(
                                         facts=_fok
                                     )
+                                    # 覆盖未完成时挂在工具回显，避免抽样交付
+                                    try:
+                                        setattr(
+                                            tr,
+                                            "_execution_note",
+                                            _cov_nudge(
+                                                str(
+                                                    getattr(tr, "_execution_note", "")
+                                                    or ""
+                                                ),
+                                                facts=_fok,
+                                                enabled=True,
+                                            ),
+                                        )
+                                    except Exception:
+                                        pass
                                 except Exception:
                                     pass
                         # UI 元素验活：吸收 note_element_ok/fail（成败皆可）
@@ -3083,12 +3110,20 @@ def get_skill_tools(
                     progress.get("has_cases"),
                     readonly_verify,
                 )
-                return append_force_run_nudge(
+                text = append_force_run_nudge(
                     text,
                     enabled=True,
                     readonly_verify=readonly_verify,
                     facts=facts,
                 )
+            # 已有执行但仍未盖住列表全量：持续提醒，禁止抽样交付
+            if not readonly_verify and facts:
+                from orchestrator_integration.execute_flow_guard import (
+                    append_module_case_coverage_nudge as _cov_nudge2,
+                )
+
+                text = _cov_nudge2(text, facts=facts, enabled=True)
+            return text
         except Exception as nudge_err:
             logger.debug("force_run_nudge skipped: %s", nudge_err)
         return text

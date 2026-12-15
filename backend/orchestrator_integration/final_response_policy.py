@@ -186,6 +186,31 @@ def detect_final_reply_ledger_conflicts(
             conflicts.append(
                 f"回复宣称用例 {claimed} 条，台账为 {actual} 条"
             )
+    # 「用例统计维持 10 条 / 通过 7 失败 3」类抽样交付 vs 列表全量
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            assess_module_case_coverage,
+        )
+
+        cov = assess_module_case_coverage(facts)
+        listed_n = int(cov.get("listed") or 0)
+        executed_n = int(cov.get("executed") or 0)
+        if listed_n >= 2 and executed_n < listed_n:
+            if re.search(
+                rf"(?:用例统计|本轮(?:共|执行)?|通过\s*\d+\s*/\s*失败)\s*.{{0,24}}"
+                rf"(?:{executed_n}|10)\s*条"
+                r"|维持\s*\d+\s*条",
+                text,
+            ) or (
+                re.search(r"(?:全部|模块).{0,12}(?:用例|执行).{0,12}(?:完成|交付)", text)
+                and not cov.get("complete")
+            ):
+                conflicts.append(
+                    f"回复按 {executed_n or '抽样'} 条统计/交付，但列表台账为 {listed_n} 条，"
+                    f"剩余 {cov.get('remaining')} 未覆盖"
+                )
+    except Exception:
+        pass
 
     m_mods = _MODULE_COUNT_CLAIM.search(text)
     if m_mods:
