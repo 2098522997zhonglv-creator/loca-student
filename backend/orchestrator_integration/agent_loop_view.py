@@ -2372,6 +2372,40 @@ class AgentLoopStreamAPIView(View):
                         "AgentLoopStreamAPI: 阶段 %s 未声明 knowledge_search，已裁掉",
                         _current_stage_id,
                     )
+            # run_cases + pending：强制卸 KB，避免检索与队首执行交叉空转
+            try:
+                from orchestrator_integration.execute_step_ledger import (
+                    run_cases_pending_active as _rcp_kb,
+                    seed_execute_ledger as _seed_kb,
+                )
+
+                _facts_kb = {}
+                if _preserve_exec and _prior_task is not None:
+                    _facts_kb = dict(getattr(_prior_task, "facts", None) or {})
+                elif "runtime_task" in locals() and runtime_task is not None:
+                    _facts_kb = dict(getattr(runtime_task, "facts", None) or {})
+                _facts_kb = _seed_kb(
+                    _facts_kb,
+                    playbook_id=str(
+                        (_facts_kb or {}).get("playbook_id")
+                        or getattr(task_commission, "playbook_id", "")
+                        or "testcase_execute"
+                    ),
+                )
+                if _rcp_kb(_facts_kb):
+                    tools = [
+                        t
+                        for t in tools
+                        if getattr(t, "name", "") != "knowledge_search"
+                    ]
+                    _keep_kb = False
+                    logger.info(
+                        "AgentLoopStreamAPI: run_cases+pending 强制移除 knowledge_search"
+                    )
+            except Exception as _kb_strip_err:
+                logger.debug(
+                    "run_cases KB strip skipped: %s", _kb_strip_err
+                )
             logger.info(
                 "AgentLoopStreamAPI: Added %s builtin tools zone=%s allow_execute=%s "
                 "allowlist=%s task=%s short_circuit=%s specialist=%s%s",

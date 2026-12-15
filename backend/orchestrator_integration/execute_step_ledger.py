@@ -62,6 +62,22 @@ _LONG_EXPLORE_RE = re.compile(
 _LOGIN_HELPER_RE = re.compile(
     r"(?i)loginWithPassword|loginAdminViaUC|helpers\.login|/login"
 )
+# 浏览器批跑：同脚本可覆盖队首起连续若干 pending
+_PENDING_BATCH_WINDOW = 5
+FORCED_ACTION_EXECUTE_HEAD = "execute_head"
+
+
+def _explicit_case_bind_re(cid: str) -> re.Pattern:
+    """显式绑定用例 id（禁止「脚本里碰巧出现数字」冒充）。"""
+    esc = re.escape(str(cid))
+    return re.compile(
+        r"(?i)(?:"
+        rf"--(?:testcase_id|case_id|ui_testcase_id)\s*(?:=|\s)\s*{esc}\b"
+        rf"|(?:testcase_id|case_id)\s*[=:：]\s*{esc}\b"
+        rf"|CASE[_-]{esc}\b"
+        rf"|用例\s*(?:ID|id|编号)?\s*[=:：]?\s*{esc}\b"
+        r")"
+    )
 
 
 def _is_pending_detail_read(command: str, pending: Sequence[Any]) -> bool:
@@ -167,10 +183,55 @@ def pending_drive_command_hint(facts: Optional[Dict[str, Any]]) -> str:
     cid = next_pending_case_id(facts)
     if not cid:
         return ""
+    batch = pending_batch_case_ids(facts)
+    batch_note = ""
+    if len(batch) > 1:
+        ids = ",".join(batch)
+        batch_note = (
+            f"；或 playwright 单脚本按 CASE_{batch[0]}… 显式绑定连续批跑 "
+            f"pending[:{len(batch)}]=[{ids}]（须含队首）"
+        )
     return (
         "python ui_automation_tools.py --action execute_testcase "
         f"--testcase_id {cid} --wait_result"
+        + batch_note
     )
+
+
+def pending_batch_case_ids(facts: Optional[Dict[str, Any]]) -> List[str]:
+    """队首起连续窗口内的 pending id（字符串）。"""
+    pending = _pending_from_facts(dict(facts or {}))
+    if not pending:
+        ledger = get_execute_ledger(facts)
+        pending = list(ledger.get("pending_case_ids") or [])
+    out: List[str] = []
+    for item in pending[:_PENDING_BATCH_WINDOW]:
+        if item is None:
+            continue
+        out.append(str(item))
+    return out
+
+
+def build_forced_execute_head(facts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """续跑/门禁用的强制下一步：跑队首（可附带批跑窗口）。"""
+    blob = dict(facts or {})
+    cid = next_pending_case_id(blob)
+    batch = pending_batch_case_ids(blob)
+    return {
+        "action": FORCED_ACTION_EXECUTE_HEAD,
+        "next_case_id": cid,
+        "batch_case_ids": batch,
+        "command_hint": pending_drive_command_hint(blob),
+        "message": (
+            f"强制下一步：执行队首 testcase_id={cid}；"
+            "禁止无用例绑定的 page.goto/knowledge_search；"
+            + (
+                f"允许同脚本显式绑定连续批 {batch}。"
+                if len(batch) > 1
+                else ""
+            )
+        ),
+    }
 
 
 def format_pending_queue_drive(facts: Optional[Dict[str, Any]]) -> str:
@@ -188,30 +249,87 @@ def format_pending_queue_drive(facts: Optional[Dict[str, Any]]) -> str:
         return ""
     hint = pending_drive_command_hint(blob)
     pending = list(ledger.get("pending_case_ids") or [])[:8]
+    batch = pending_batch_case_ids(blob)
     return (
         "【pending 队列驱动】current_step=run_cases。"
         f"下一调用优先跑队首用例 testcase_id={cid}："
         f"{hint}。"
         "允许 get_testcase_detail/--testcase_id 读取 pending 步骤后浏览器实测；"
-        "禁止 get_testcases/get_modules/无目标长探测 page.goto/page.request；"
-        f"禁止跳号。pending≈{pending}"
+        "禁止 get_testcases/get_modules/无目标长探测 page.goto/page.request/"
+        "knowledge_search；"
+        f"禁止跳号。可同脚本显式绑定连续批 {batch}。"
+        f"pending≈{pending}"
     )
 
 
 def apply_pending_queue_on_resume(facts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """续跑时把队首驱动写入 resume_plan.hint。"""
+    """续跑时把队首驱动写入 resume_plan.hint，并设 forced_next_action=execute_head。"""
     out = dict(facts or {})
     note = format_pending_queue_drive(out)
     if not note:
         return out
+    # 预览强制优先于队首执行（入口未找到时先点预览）
+    prior_forced = out.get("forced_next_action")
+    prior_action = (
+        str((prior_forced or {}).get("action") or "")
+        if isinstance(prior_forced, dict)
+        else ""
+    )
+    if prior_action not in {"click_row_preview", "assert_on_preview"}:
+        out["forced_next_action"] = build_forced_execute_head(out)
     rp = dict(out.get("resume_plan") or {})
     prior = str(rp.get("hint") or "").strip()
     if note not in prior:
         rp["hint"] = (note + (" " + prior if prior else "")).strip()
     rp["pending_queue_drive"] = True
     rp["next_case_id"] = next_pending_case_id(out)
+    if isinstance(out.get("forced_next_action"), dict):
+        rp["forced_next_action"] = dict(out["forced_next_action"])
     out["resume_plan"] = rp
     return out
+
+
+def run_cases_pending_active(facts: Optional[Dict[str, Any]]) -> bool:
+    """是否处于 run_cases 且仍有 pending（效率门禁/反空转用）。"""
+    blob = dict(facts or {})
+    ledger = get_execute_ledger(blob)
+    if not ledger.get("enabled"):
+        return False
+    if str(ledger.get("current_step") or "") != STEP_RUN_CASES:
+        return False
+    pending = list(ledger.get("pending_case_ids") or []) or _pending_from_facts(blob)
+    return bool(pending) and _login_ready(blob, ledger)
+
+
+def explicit_case_bound_in_command(command: str, case_id: str) -> bool:
+    """命令是否显式绑定指定 case_id（非裸数字子串）。"""
+    cid = str(case_id or "").strip()
+    if not cid or not cid.isdigit():
+        return False
+    return bool(_explicit_case_bind_re(cid).search(command or ""))
+
+
+def command_binds_pending_batch(
+    command: str,
+    pending: Sequence[Any],
+    *,
+    require_head: bool = True,
+) -> bool:
+    """浏览器脚本是否显式绑定队首（及可选连续批内 id）。"""
+    if not pending:
+        return False
+    head = str(pending[0])
+    window = [str(x) for x in pending[:_PENDING_BATCH_WINDOW] if x is not None]
+    if require_head and not explicit_case_bound_in_command(command, head):
+        return False
+    # 额外出现的显式 id 必须落在窗口内
+    found: List[str] = []
+    for cid in window:
+        if explicit_case_bound_in_command(command, cid):
+            found.append(cid)
+    if require_head and head not in found:
+        return False
+    return bool(found)
 
 
 _LOGIN_URL_RE = re.compile(r"/login(?:/|$|\?|#)|#/login", re.I)
@@ -455,7 +573,9 @@ def assert_execute_step_allowed(
         ledger = get_execute_ledger(blob)
 
     step = str(ledger.get("current_step") or STEP_LIST_MODULES)
-    cmd = command or ""
+    skill = (skill_name or "").strip()
+    # skill 名并入命令串，堵住 builtin knowledge_search 等无 command 的通道
+    cmd = f"{skill}\n{command or ''}".strip()
     frozen = ledger.get("frozen_module_id")
     if frozen is None:
         frozen = _frozen_module_id(blob)
@@ -463,8 +583,33 @@ def assert_execute_step_allowed(
     pending = list(ledger.get("pending_case_ids") or []) or _pending_from_facts(blob)
 
     # pending 详情读：取步骤供浏览器实测（平台 execute 缺依赖时必需）
-    if _is_pending_detail_read(cmd, pending):
+    if _is_pending_detail_read(command or "", pending):
         return None
+
+    # run_cases + pending：硬拒 knowledge_search（含仅 skill 名）
+    if (
+        step == STEP_RUN_CASES
+        and pending
+        and _login_ready(blob, ledger)
+        and (
+            skill.lower() == "knowledge_search"
+            or re.search(r"(?i)\bknowledge_search\b", command or "")
+        )
+    ):
+        head = str(pending[0])
+        return {
+            "status": "skipped",
+            "reason": "execute_step_no_kb_on_run_cases",
+            "blocker_code": "execute_step_gate",
+            "current_step": step,
+            "next_case_id": head,
+            "forced_next_action": FORCED_ACTION_EXECUTE_HEAD,
+            "message": (
+                "run_cases 步禁止 knowledge_search；"
+                f"请直接执行队首 testcase_id={head}："
+                f"{pending_drive_command_hint(blob)}"
+            ),
+        }
 
     # ---- 回退 discovery ----
     if _GET_MODULES_RE.search(cmd):
@@ -646,10 +791,13 @@ def assert_execute_step_allowed(
         and not _LOGIN_HELPER_RE.search(cmd)
     ):
         head = str(pending[0])
-        # 浏览器脚本若明确带队首 id / 行内预览，放行
-        if head and head in cmd:
+        # 仅显式绑定队首（或含队首的连续批）才放行；禁止裸数字子串冒充
+        if command_binds_pending_batch(command or "", pending, require_head=True):
             return None
-        if re.search(r"(?i)openGoodsRow|goods_row_action|button\s*[:=]\s*['\"]?预览", cmd):
+        if re.search(
+            r"(?i)openGoodsRow|goods_row_action|button\s*[:=]\s*['\"]?预览",
+            command or "",
+        ):
             return None
         return {
             "status": "skipped",
@@ -658,15 +806,55 @@ def assert_execute_step_allowed(
             "current_step": step,
             "next_case_id": head,
             "pending_case_ids": pending[:12],
+            "forced_next_action": FORCED_ACTION_EXECUTE_HEAD,
             "message": (
                 "run_cases 步禁止长探测/再 discovery（page.goto、page.request、"
-                "get_execution_records、get_testcases 等）。"
-                f"下一调用优先跑队首 testcase_id={head}："
-                f"{pending_drive_command_hint(blob)}；"
+                "get_execution_records、get_testcases、knowledge_search 等）。"
+                "浏览器脚本须显式绑定队首 "
+                f"（--testcase_id/--case_id/CASE_{head}），"
+                f"可同批连续 {pending_batch_case_ids(blob)}。"
+                f"下一调用优先：{pending_drive_command_hint(blob)}；"
                 "若需步骤可先 get_testcase_detail --testcase_id "
                 f"{head}。"
             ),
         }
+
+    # forced execute_head：非登录/非队首绑定/非详情 → 拒
+    forced = blob.get("forced_next_action")
+    if (
+        isinstance(forced, dict)
+        and str(forced.get("action") or "") == FORCED_ACTION_EXECUTE_HEAD
+        and step == STEP_RUN_CASES
+        and pending
+        and _login_ready(blob, ledger)
+        and not _LOGIN_HELPER_RE.search(cmd)
+        and not _is_pending_detail_read(command or "", pending)
+        and not _EXECUTE_CASE_RE.search(cmd)
+        and not command_binds_pending_batch(command or "", pending, require_head=True)
+        and not re.search(
+            r"(?i)openGoodsRow|goods_row_action|button\s*[:=]\s*['\"]?预览",
+            command or "",
+        )
+    ):
+        # 纯观测/探针也拒
+        if re.search(
+            r"(?i)page\.|screenshot|goto\(|knowledge_search|get_modules|get_testcases",
+            cmd,
+        ):
+            head = str(pending[0])
+            return {
+                "status": "skipped",
+                "reason": "execute_step_forced_head",
+                "blocker_code": "execute_step_gate",
+                "current_step": step,
+                "next_case_id": head,
+                "forced_next_action": FORCED_ACTION_EXECUTE_HEAD,
+                "message": str(forced.get("message") or "")
+                or (
+                    f"forced_next_action=execute_head：请先跑队首 {head}："
+                    f"{pending_drive_command_hint(blob)}"
+                ),
+            }
 
     return None
 
