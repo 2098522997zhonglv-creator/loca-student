@@ -675,6 +675,78 @@ def task_signals_missing_evidence(task: Any = None, *, facts: Optional[Dict[str,
     return False
 
 
+def should_attempt_pending_consume(
+    *,
+    facts: Optional[Dict[str, Any]] = None,
+    executor_mounted: bool,
+    user_stopped: bool,
+    interrupt_detected: bool,
+    used_tool_actions: int,
+    reserved_tool_actions: int,
+    max_tool_actions: int,
+    already_attempted: int = 0,
+) -> bool:
+    """run_cases+pending 且有预算时，同轮强制再消费队首（压缩 LLM 空档）。"""
+    fx = dict(facts or {})
+    try:
+        from orchestrator_integration.execute_step_ledger import (
+            PENDING_AUTO_CONSUME_MAX_PER_TURN,
+            run_cases_pending_active,
+        )
+
+        max_n = int(PENDING_AUTO_CONSUME_MAX_PER_TURN)
+    except Exception:
+        max_n = 3
+        run_cases_pending_active = None  # type: ignore
+    if int(already_attempted or 0) >= max_n:
+        return False
+    has_budget = (
+        max_tool_actions > 0
+        and used_tool_actions + reserved_tool_actions < max_tool_actions
+    )
+    if (
+        user_stopped
+        or interrupt_detected
+        or not executor_mounted
+        or not has_budget
+    ):
+        return False
+    if run_cases_pending_active is None or not run_cases_pending_active(fx):
+        return False
+    try:
+        from orchestrator_integration.execution_loop_control import (
+            is_human_wait_blocker,
+        )
+
+        if is_human_wait_blocker(fx):
+            return False
+    except Exception:
+        pass
+    # 已有不可恢复唯一阻塞且非覆盖未完成 → 不空转续跑
+    ub = fx.get("unique_blocker") if isinstance(fx.get("unique_blocker"), dict) else {}
+    code = str(ub.get("blocker_code") or "")
+    if code and code not in {
+        "",
+        "module_case_coverage_incomplete",
+        "no_business_progress_threshold",
+        "no_evidence_progress",
+        "identical_failure_cap",
+        "tools_per_case_cap",
+        "probe_without_case_completion",
+        "same_call_no_evidence",
+    }:
+        # 人等待 / 授权类已在 is_human_wait 覆盖；其它强阻塞不硬消费
+        if code.startswith("waiting_") or code in {
+            "missing_capability",
+            "missing_environment",
+            "platform_executor_unavailable",
+        }:
+            # platform unavailable 仍应用 playwright 批跑，允许续跑
+            if code != "platform_executor_unavailable":
+                return False
+    return True
+
+
 def should_attempt_checkpoint_continue(
     *,
     response_text: str,
