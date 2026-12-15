@@ -152,6 +152,15 @@ interface StreamState {
     business_check_status?: string;
     business_assertions?: Array<Record<string, unknown>>;
     recovery_position?: Record<string, unknown>;
+    primary_cta?: {
+      cta?: string;
+      label?: string;
+      blocker_code?: string;
+      next_case_id?: string | number;
+      command_hint?: string;
+    } | null;
+    case_coverage?: Record<string, unknown> | null;
+    business_progress?: Record<string, unknown> | null;
   };
   /** RC11：任务语言 */
   responseLocale?: string;
@@ -1005,6 +1014,24 @@ export async function sendChatMessageStream(
                   eff.recovery_position && typeof eff.recovery_position === 'object'
                     ? (eff.recovery_position as Record<string, unknown>)
                     : undefined,
+                primary_cta:
+                  eff.primary_cta && typeof eff.primary_cta === 'object'
+                    ? (eff.primary_cta as {
+                        cta?: string;
+                        label?: string;
+                        blocker_code?: string;
+                        next_case_id?: string | number;
+                        command_hint?: string;
+                      })
+                    : null,
+                case_coverage:
+                  eff.case_coverage && typeof eff.case_coverage === 'object'
+                    ? (eff.case_coverage as Record<string, unknown>)
+                    : null,
+                business_progress:
+                  eff.business_progress && typeof eff.business_progress === 'object'
+                    ? (eff.business_progress as Record<string, unknown>)
+                    : null,
               };
               if (stream.effectiveConfig.response_locale) {
                 stream.responseLocale = stream.effectiveConfig.response_locale;
@@ -1688,6 +1715,24 @@ export function applyTaskSnapshotToStream(
         eff.bound_project && typeof eff.bound_project === 'object'
           ? (eff.bound_project as Record<string, unknown>)
           : undefined,
+      primary_cta:
+        eff.primary_cta && typeof eff.primary_cta === 'object'
+          ? (eff.primary_cta as {
+              cta?: string;
+              label?: string;
+              blocker_code?: string;
+              next_case_id?: string | number;
+              command_hint?: string;
+            })
+          : null,
+      case_coverage:
+        eff.case_coverage && typeof eff.case_coverage === 'object'
+          ? (eff.case_coverage as Record<string, unknown>)
+          : null,
+      business_progress:
+        eff.business_progress && typeof eff.business_progress === 'object'
+          ? (eff.business_progress as Record<string, unknown>)
+          : null,
     };
     if (stream.effectiveConfig.response_locale) {
       stream.responseLocale = stream.effectiveConfig.response_locale;

@@ -117,6 +117,8 @@ class PriorTaskContext:
     status: str = ""
     session_id: str = ""
     waiting_captcha: bool = False
+    # 未完成 execute_ledger（pending 或未到 deliver）：防误开新单
+    has_incomplete_execute_ledger: bool = False
 
     @property
     def allow_actions(self) -> Set[str]:
@@ -173,6 +175,34 @@ class PriorTaskContext:
         )
 
 
+def _incomplete_execute_ledger(task) -> bool:
+    facts = dict(getattr(task, "facts", None) or {})
+    try:
+        from orchestrator_integration.execute_step_ledger import (
+            STEP_DELIVER,
+            run_cases_pending_active,
+            seed_execute_ledger,
+        )
+
+        fx = seed_execute_ledger(facts)
+        led = dict(fx.get("execute_ledger") or {})
+        if not led.get("enabled"):
+            return False
+        if run_cases_pending_active(fx):
+            return True
+        step = str(led.get("current_step") or "")
+        return bool(step) and step != STEP_DELIVER
+    except Exception:
+        led = dict(facts.get("execute_ledger") or {})
+        if not led.get("enabled"):
+            return False
+        pending = list(led.get("pending_case_ids") or [])
+        return bool(pending) or str(led.get("current_step") or "") not in (
+            "",
+            "deliver",
+        )
+
+
 def _task_to_prior(task, session_id: str = "") -> PriorTaskContext:
     return PriorTaskContext(
         task_pk=int(task.pk),
@@ -186,6 +216,7 @@ def _task_to_prior(task, session_id: str = "") -> PriorTaskContext:
         session_id=session_id
         or str(getattr(getattr(task, "session", None), "session_id", "") or ""),
         waiting_captcha=_task_waiting_captcha(task),
+        has_incomplete_execute_ledger=_incomplete_execute_ledger(task),
     )
 
 
@@ -543,18 +574,26 @@ def classify_turn_relation(
     if _is_bare_continue_phrase(text) or (
         any(k in text for k in _CONTINUE_CUES) and not new_execute
     ):
-        # 非可执行 prior 上的「继续」不续跑，避免绑到 fetch_conditions 等僵尸阶段
-        if not prior.is_executable_stage:
+        # 非可执行 prior 上的「继续」不续跑，避免绑到 fetch_conditions 等僵尸阶段；
+        # 但有未完成 execute_ledger 时必须续跑，禁止误开 discovery。
+        if (
+            not prior.is_executable_stage
+            and not prior.has_incomplete_execute_ledger
+        ):
             return TURN_NEW
         return TURN_CONTINUE
     if any(k in text for k in _NEW_QUESTION_MARKERS):
         return TURN_NEW
-    if not prior.is_executable_stage:
+    # 未完成 execute_ledger：即使停在非可执行 stage，也不当新 QA 开单
+    if not prior.is_executable_stage and not prior.has_incomplete_execute_ledger:
         return TURN_NEW
 
     supplement_hit = any(k in text for k in _SUPPLEMENT_CUES)
     pure_qa = bool(_PURE_QA_TAIL.search(text)) and not supplement_hit
     if pure_qa and len(text) > 12:
+        # 有未完成用例账本时，追问绑回原任务，禁止误开 discovery
+        if prior.has_incomplete_execute_ledger:
+            return TURN_CONTINUE
         return TURN_NEW
     if supplement_hit:
         return TURN_SUPPLEMENT
@@ -574,7 +613,9 @@ def should_preserve_execution(
         return False
     if relation not in {TURN_CONTINUE, TURN_SUPPLEMENT, TURN_CORRECT}:
         return False
-    return prior.is_executable_stage
+    if prior.is_executable_stage or prior.has_incomplete_execute_ledger:
+        return True
+    return False
 
 
 def extract_goal_correction(message: str) -> Dict[str, str]:

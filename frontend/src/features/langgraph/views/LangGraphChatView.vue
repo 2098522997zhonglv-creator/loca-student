@@ -70,6 +70,7 @@
         :stage-plan="activeStagePlan"
         :acceptance="activeAcceptance"
         :effective-config="activeEffectiveConfig"
+        @cta="handlePrimaryCta"
       />
 
       <!-- ⭐ HITL 工具审批卡片（输入框上方） -->
@@ -1955,6 +1956,12 @@ const clearChat = async () => {
       }
     },
   });
+};
+
+const handlePrimaryCta = async (payload: { message: string; cta: string }) => {
+  const text = String(payload?.message || '').trim();
+  if (!text) return;
+  await handleSendMessage({ message: text });
 };
 
 // 发送消息

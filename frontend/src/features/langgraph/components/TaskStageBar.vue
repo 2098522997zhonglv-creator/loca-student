@@ -51,6 +51,11 @@
     <p v-if="waitLabel && waitLabel !== statusLabel" class="task-stage-bar__wait">{{ waitLabel }}</p>
     <p v-if="executionSplit" class="task-stage-bar__checks">{{ executionSplit }}</p>
     <p v-if="primaryEvidence" class="task-stage-bar__evidence">{{ primaryEvidence }}</p>
+    <div v-if="primaryCtaLabel" class="task-stage-bar__cta">
+      <button type="button" class="cta-btn" @click="emitCta">
+        {{ primaryCtaLabel }}
+      </button>
+    </div>
 
     <div v-if="expanded && hasDetails" class="task-stage-bar__details">
       <p v-if="evidenceText && evidenceText !== primaryEvidence" class="detail-line">
@@ -138,6 +143,15 @@ export interface EffectiveConfig {
   business_check_status?: string;
   business_assertions?: Array<Record<string, unknown>>;
   recovery_position?: Record<string, unknown>;
+  primary_cta?: {
+    cta?: string;
+    label?: string;
+    blocker_code?: string;
+    next_case_id?: string | number;
+    command_hint?: string;
+  } | null;
+  case_coverage?: Record<string, unknown> | null;
+  business_progress?: Record<string, unknown> | null;
 }
 
 const STAGE_LABELS: Record<string, string> = {
@@ -160,6 +174,10 @@ const props = defineProps<{
   stagePlan?: StageItem[];
   acceptance?: Record<string, unknown> | null;
   effectiveConfig?: EffectiveConfig | null;
+}>();
+
+const emit = defineEmits<{
+  (e: 'cta', payload: { message: string; cta: string }): void;
 }>();
 
 const expanded = ref(false);
@@ -283,6 +301,40 @@ const statusLabel = computed(() => {
 const waitLabel = computed(() =>
   String(props.effectiveConfig?.wait_label || props.acceptance?.wait_label || '').trim(),
 );
+
+const primaryCta = computed(() => {
+  const raw = props.effectiveConfig?.primary_cta;
+  if (raw && typeof raw === 'object' && (raw.label || raw.cta)) {
+    return raw;
+  }
+  return null;
+});
+
+const primaryCtaLabel = computed(() =>
+  String(primaryCta.value?.label || '').trim(),
+);
+
+function emitCta() {
+  const cta = primaryCta.value;
+  if (!cta) return;
+  const id = String(cta.cta || '');
+  let message = '继续';
+  if (id === 'provide_captcha') {
+    message = '已填写验证码，请继续';
+  } else if (id === 'approve_write') {
+    message = '批准写入';
+  } else if (id === 'authorize_skill') {
+    message = '批准授权';
+  } else if (id === 'relogin') {
+    message = '重新登录后继续';
+  } else if (id === 'execute_head' || id === 'playwright_batch' || id === 'retry_list') {
+    const head = cta.next_case_id != null ? String(cta.next_case_id) : '';
+    message = head ? `继续执行队首用例 ${head}` : '继续执行队首用例';
+  } else if (id === 'human_handoff') {
+    message = '人工接管，暂停自动执行';
+  }
+  emit('cta', { message, cta: id });
+}
 
 const evidenceText = computed(() => {
   const fromCfg = props.effectiveConfig?.evidence_summary;
@@ -754,6 +806,27 @@ function isDone(stageId: string): boolean {
   margin: 0;
   color: #475569;
   line-height: 1.45;
+}
+
+.task-stage-bar__cta {
+  margin: 8px 0 0;
+}
+
+.task-stage-bar__cta .cta-btn {
+  appearance: none;
+  border: 1px solid rgba(15, 118, 110, 0.35);
+  background: rgba(15, 118, 110, 0.08);
+  color: #0f766e;
+  font-size: 12px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  padding: 6px 12px;
+  border-radius: 8px;
+}
+
+.task-stage-bar__cta .cta-btn:hover {
+  background: rgba(15, 118, 110, 0.14);
 }
 
 .task-stage-bar__details {

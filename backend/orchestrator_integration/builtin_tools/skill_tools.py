@@ -4579,6 +4579,10 @@ def get_skill_tools(
                     assert_execute_step_allowed,
                     seed_execute_ledger,
                 )
+                from orchestrator_integration.execution_loop_control import (
+                    reject_tools_over_case_cap,
+                    reject_tools_while_human_wait,
+                )
                 from orchestrator_integration.models import AgentTask as _ATGate
                 from orchestrator_integration.telemetry_context import (
                     get_telemetry_context as _gtc_gate,
@@ -4595,6 +4599,44 @@ def get_skill_tools(
                 for c in commands:
                     if not isinstance(c, dict):
                         continue
+                    _hw = reject_tools_while_human_wait(
+                        _tfacts,
+                        skill_name=str(c.get("skill_name") or ""),
+                        command=str(c.get("command") or ""),
+                    )
+                    if isinstance(_hw, dict) and _hw:
+                        _msg = json.dumps(_hw, ensure_ascii=False)
+                        logger.info(
+                            "[execute_skill_script] 人等待拒批量: %s",
+                            _hw.get("reason"),
+                        )
+                        _emit_telemetry(
+                            tool_name="execute_skill_script",
+                            skill_name=str(c.get("skill_name") or ""),
+                            success=False,
+                            error_kind="human_wait_no_tools",
+                            result_text=_msg,
+                        )
+                        return _msg
+                    _cap = reject_tools_over_case_cap(
+                        _tfacts,
+                        skill_name=str(c.get("skill_name") or ""),
+                        command=str(c.get("command") or ""),
+                    )
+                    if isinstance(_cap, dict) and _cap:
+                        _msg = json.dumps(_cap, ensure_ascii=False)
+                        logger.info(
+                            "[execute_skill_script] 单用例上限拒批量: %s",
+                            _cap.get("reason"),
+                        )
+                        _emit_telemetry(
+                            tool_name="execute_skill_script",
+                            skill_name=str(c.get("skill_name") or ""),
+                            success=False,
+                            error_kind=str(_cap.get("reason") or "case_cap"),
+                            result_text=_msg,
+                        )
+                        return _msg
                     _brej = assert_execute_step_allowed(
                         _tfacts,
                         str(c.get("command") or ""),
@@ -5363,6 +5405,29 @@ def get_skill_tools(
                         },
                         ensure_ascii=False,
                     )
+                # 人等待 / 单用例上限：先于账本门禁硬拒，避免后台烧工具
+                try:
+                    from orchestrator_integration.execution_loop_control import (
+                        reject_tools_over_case_cap,
+                        reject_tools_while_human_wait,
+                    )
+
+                    _hw = reject_tools_while_human_wait(
+                        dict(_facts_p or {}),
+                        skill_name=str(skill_name or ""),
+                        command=command or "",
+                    )
+                    if isinstance(_hw, dict) and _hw:
+                        return json.dumps(_hw, ensure_ascii=False)
+                    _cap = reject_tools_over_case_cap(
+                        dict(_facts_p or {}),
+                        skill_name=str(skill_name or ""),
+                        command=command or "",
+                    )
+                    if isinstance(_cap, dict) and _cap:
+                        return json.dumps(_cap, ensure_ascii=False)
+                except Exception:
+                    pass
                 # P0：执行账本硬门禁（回退 discovery / 无 module_id / 登录未就绪）
                 try:
                     from orchestrator_integration.execute_step_ledger import (
