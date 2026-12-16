@@ -2398,9 +2398,8 @@ def _finalize_skill_result(
                     ):
                         extra_notices.append(
                             "把读取当前值、修改、保存、刷新、复验写进同一段脚本。"
-                            "每条断言输出 JSON："
-                            '{"assertions":[{"name":"group_count","expected":5,'
-                            '"actual":5,"passed":true}]}，'
+                            "每条断言输出 JSON，字段 name/expected/actual/passed 填实测值"
+                            "（勿照抄提示示例；示例名 EXAMPLE_ONLY 不算验收），"
                             "并带上截图路径。不要只打印 STEP1_ASSERT_OK。"
                             "环境探测看到验证码时先跳过该站点，继续跑不需要验证码的用例。"
                             "只有提交登录被验证码拦住时才截图并暂停这一登录步。"

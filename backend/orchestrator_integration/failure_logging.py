@@ -73,10 +73,36 @@ def execution_is_unresolved(output: str = "") -> bool:
     return bool(_UNRESOLVED_RE.search(output or ""))
 
 
+# 运行时拼到 stdout 的提示/自愈文案（常含示例 assertions JSON），不得参与业务验收
+_RUNTIME_NOTICE_SPLIT_RE = re.compile(
+    r"\n(?:"
+    r"\[自愈\]|\[提示\]|\[注意\]|"
+    r"运行时强制|入口探测失败|工作页已打开|预览页已打开|"
+    r"把读取当前值、修改、保存"
+    r")"
+)
+_HINT_ASSERTION_NAMES = {
+    "EXAMPLE_ONLY",
+    "EXAMPLE_ASSERTION",
+    "HINT_ONLY",
+    "__hint_example__",
+}
+
+
+def script_stdout_for_audit(output: str = "") -> str:
+    """去掉拼在脚本输出后的运行时提示，避免示例 JSON 伪造成 assertions_passed。"""
+    raw = output or ""
+    match = _RUNTIME_NOTICE_SPLIT_RE.search(raw)
+    if not match:
+        return raw
+    return raw[: match.start()]
+
+
 def parse_business_assertions(output: str = "") -> List[Dict[str, Any]]:
     """只认带 expected/actual 的断言。截图落盘和笼统 ASSERT_OK 不算业务通过。"""
     rows: List[Dict[str, Any]] = []
-    for obj in _json_objects(output or ""):
+    clean = script_stdout_for_audit(output or "")
+    for obj in _json_objects(clean):
         items = obj.get("assertions")
         if not isinstance(items, list):
             continue
@@ -88,6 +114,8 @@ def parse_business_assertions(output: str = "") -> List[Dict[str, Any]]:
                 continue
             if name.upper() in {"ASSERT_OK", "ASSERT_PASS", "BUSINESS_CHECK_PASSED"}:
                 continue
+            if name in _HINT_ASSERTION_NAMES or name.upper() in _HINT_ASSERTION_NAMES:
+                continue
             rows.append(
                 {
                     "name": name,
@@ -97,7 +125,7 @@ def parse_business_assertions(output: str = "") -> List[Dict[str, Any]]:
                     "source": "script",
                 }
             )
-    blob = output or ""
+    blob = clean
     if not any(row.get("name") == "preview_product_id" for row in rows):
         preview = _PREVIEW_ID_RE.search(blob)
         if preview:
