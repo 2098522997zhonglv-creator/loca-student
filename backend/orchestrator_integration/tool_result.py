@@ -652,6 +652,19 @@ def classify_skill_output(
         return tr
 
     if code is not None and code != 0:
+        # 优先带上结构化 message（如「没有可用的执行器」），供通道切换/护栏识别
+        detail = ""
+        if isinstance(parsed, dict):
+            detail = str(
+                parsed.get("message")
+                or parsed.get("error")
+                or parsed.get("detail")
+                or ""
+            ).strip()
+        if not detail and isinstance(execution, dict):
+            detail = str(execution.get("error") or "").strip()
+        base_sum = f"命令失败 exit_code={code}"
+        summary = f"{base_sum}: {detail}" if detail else base_sum
         return _with_meta(
             ToolResult(
                 status="failed",
@@ -663,7 +676,7 @@ def classify_skill_output(
                 duration_ms=duration_ms,
                 exit_code=code,
                 execution_method=method,
-                summary=f"命令失败 exit_code={code}",
+                summary=summary[:500],
                 observed_at=observed,
             )
         )

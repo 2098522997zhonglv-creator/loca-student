@@ -1010,6 +1010,9 @@ class AgentSmartnessTests(SimpleTestCase):
             "继续更新", "接着改", "剩下的也更新", "不要问我，直接写",
             "帮我新增一个商品模块", "你直接修改吧", "请删除这条记录", "直接更新",
             "帮我修改这条", "直接改", "直接删掉",
+            "且我授权修改 264252 属性项文案并保存",
+            "我授权对 Callie-US 站点提交覆盖",
+            "授权修改并保存",
         ):
             self.assertTrue(detect_user_write_approval(text), text)
         for text in (
