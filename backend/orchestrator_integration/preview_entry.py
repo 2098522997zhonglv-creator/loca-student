@@ -175,10 +175,21 @@ def should_skip_astream_halt(
     }
     if reason in evidence_gap or code in evidence_gap:
         return True
+    fx = facts if isinstance(facts, dict) else {}
+    # sticky assertion_failed：无真实失败断言 / 已切 playwright / 无执行器 → 勿硬停
+    if reason == "assertion_failed" or code == "assertion_failed":
+        if fx.get("platform_executor_unavailable"):
+            return True
+        if str((fx.get("executor_channel") or "")).lower() == "playwright":
+            return True
+        ub = fx.get("unique_blocker") if isinstance(fx.get("unique_blocker"), dict) else {}
+        assertions = ub.get("assertions") if isinstance(ub, dict) else None
+        if not assertions:
+            # 无断言列表：多为误分类粘滞（如「没有可用的执行器」）
+            return True
     draftish = {"degraded_draft", "draft_human_handoff"}
     if reason not in draftish and code not in draftish:
         return False
-    fx = facts if isinstance(facts, dict) else {}
     pe = fx.get("preview_entry")
     forced = fx.get("forced_next_action")
     has_preview = (isinstance(pe, dict) and pe.get("url")) or (

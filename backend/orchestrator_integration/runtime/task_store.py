@@ -272,6 +272,8 @@ class TaskStore:
                 "identical_failure_cap",
                 "list_query_failed",
                 "module_case_coverage_incomplete",
+                # 无执行器误标 / 旧断言粘滞：续跑须清，否则一步 KB 后硬停
+                "assertion_failed",
             }
             _tools_since = int(facts.get("tools_since_business_progress") or 0)
             _stage_since = int(facts.get("tools_since_stage_progress") or 0)

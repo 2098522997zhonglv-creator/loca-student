@@ -4070,6 +4070,28 @@ def evidence_gate_blocker_is_stale(task) -> bool:
         return bool(struct.get("checkpoint_all_passed"))
 
 
+def _has_real_failed_assertion_evidence(facts: Optional[Dict[str, Any]] = None) -> bool:
+    """unique_blocker / execution_evidence 是否带有真实失败断言列表。"""
+    fx = facts if isinstance(facts, dict) else {}
+    ub = fx.get("unique_blocker") if isinstance(fx.get("unique_blocker"), dict) else {}
+    assertions = ub.get("assertions") if isinstance(ub, dict) else None
+    if isinstance(assertions, list) and any(
+        isinstance(row, dict) and not row.get("passed") for row in assertions
+    ):
+        return True
+    for row in fx.get("execution_evidence") or []:
+        if not isinstance(row, dict) or row.get("status") != "failed":
+            continue
+        failed = [
+            a
+            for a in (row.get("assertions") or [])
+            if isinstance(a, dict) and not a.get("passed")
+        ]
+        if failed:
+            return True
+    return False
+
+
 def attempt_blocker_recovery(
     task,
     *,
@@ -4102,6 +4124,24 @@ def attempt_blocker_recovery(
     if code in {"identical_failure_cap", "list_query_failed"}:
         return _clear_identical_failure_cap_on_resume(
             task, stage=stage, code=code or "identical_failure_cap"
+        )
+
+    # assertion_failed 粘滞：常由无执行器/误分类留下；用户续跑应清 halt 再试
+    # （真实断言失败也需「继续」换策略重试，勿一步 knowledge_search 后硬停）
+    if code == "assertion_failed" or str(
+        facts.get("halt_agent_loop_reason") or ""
+    ) == "assertion_failed":
+        # 通道已切 playwright / 无执行器：一并清 sticky business_check=passed
+        if str(facts.get("business_check_status") or "") == "passed" and (
+            facts.get("platform_executor_unavailable")
+            or str((facts.get("executor_channel") or "")).lower() == "playwright"
+            or not _has_real_failed_assertion_evidence(facts)
+        ):
+            facts = _facts(task)
+            facts["business_check_status"] = "pending"
+            _save_facts(task, facts)
+        return _clear_identical_failure_cap_on_resume(
+            task, stage=stage, code="assertion_failed"
         )
 
     # 模块覆盖未完成：续跑清粘滞，继续跑剩余用例
