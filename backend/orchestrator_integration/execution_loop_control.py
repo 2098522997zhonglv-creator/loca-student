@@ -1244,6 +1244,48 @@ def note_tool_outcome(
     st = (status or "").lower()
     code = (error_code or "").strip()
     is_fail = st in {"failed", "unknown", "error", "blocked"} or bool(code)
+    # 平台执行器缺失：切 playwright，勿记 identical/assertion 硬停机
+    if is_fail:
+        try:
+            from orchestrator_integration.execute_flow_guard import (
+                is_platform_execute_command,
+                looks_like_platform_executor_unavailable,
+                switch_executor_channel_to_playwright,
+            )
+
+            _fail_blob = f"{summary or ''}\n{code}"
+            if is_platform_execute_command(command or "") and (
+                looks_like_platform_executor_unavailable(_fail_blob)
+            ):
+                facts = switch_executor_channel_to_playwright(
+                    facts, reason="actuator_missing_runtime"
+                )
+                facts["identical_failure"] = {}
+                # 通道软切不是业务验收通过，清掉 sticky passed 避免 STREAM_END 误报
+                if str(facts.get("business_check_status") or "") == "passed":
+                    facts["business_check_status"] = "pending"
+                _ub = dict(facts.get("unique_blocker") or {})
+                if str(_ub.get("blocker_code") or "") in {
+                    "assertion_failed",
+                    "identical_failure_cap",
+                    "platform_executor_unavailable",
+                }:
+                    facts.pop("unique_blocker", None)
+                    facts["halt_agent_loop"] = False
+                    facts.pop("halt_agent_loop_reason", None)
+                _save_facts(task, facts)
+                return {
+                    "ok": True,
+                    "block": False,
+                    "soft_channel_switch": True,
+                    "prefer": "playwright-skill",
+                    "reasons": [
+                        "平台执行器不可用（无执行器/websocket），"
+                        "已切换 playwright；勿原样重试 execute_testcase。"
+                    ],
+                }
+        except Exception:
+            pass
     fp = failure_fingerprint(
         skill_name=skill_name,
         command=command,

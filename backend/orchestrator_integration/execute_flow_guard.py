@@ -228,7 +228,10 @@ def looks_like_platform_executor_unavailable(text: str = "") -> bool:
         re.search(
             r"(?i)websocket-client|pip install websocket|"
             r"执行功能需要\s*websocket|actuator.*not\s*ready|"
-            r"执行器.*(不可用|未就绪|缺失)",
+            r"执行器.*(不可用|未就绪|缺失)|"
+            # 「没有可用的执行器，请先启动执行器服务」——执行器在「可用」之后
+            r"没有可用的执行器|请先启动执行器|无可用执行器|"
+            r"no\s+available\s+actuator|actuator\s+service\s+(?:not\s+)?(?:running|started)",
             blob,
         )
     )

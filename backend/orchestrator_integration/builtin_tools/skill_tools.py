@@ -203,12 +203,15 @@ _MUTATING_FUNC_RE = re.compile(
 _NO_ASK_APPROVAL_RE = re.compile(r"(不用|无需|不需要|不要|别)(再)?(问我|确认|询问)")
 # 「确认执行用例」不算同意写入；写入须出现写入/保存/创建等语义（含口语新增/修改/删除）
 _EXPLICIT_WRITE_APPROVAL_RE = re.compile(
-    r"(确认|同意|允许|可以|直接)(写入|入库|落库|保存|创建|提交|执行写入|新增|修改|删除|更新|编辑)"
+    r"(确认|同意|允许|可以|直接|授权)(写入|入库|落库|保存|创建|提交|执行写入|新增|修改|删除|更新|编辑)"
     r"|直接(写|存|建|保存|入库|新增|修改|删除|更新|编辑|执行)"
     r"|(继续|接着|剩下的?|其余的?)(也|都)?(更新|修改|改|编辑|写入|保存|创建|添加|新增|处理|删除)"
     r"|(帮我|请|麻烦|给我)(直接)?(新增|创建|修改|更新|删除|编辑|写入|保存|添加|改|删)"
     r"|你直接(新增|修改|删除|更新|编辑|写入|执行|改|删)"
     r"|直接(改|删)(掉|了|除)?"
+    # 「且我授权修改…并保存」「授权对 Callie-US 提交覆盖」
+    r"|(?:我)?授权(?:去|进行|做)?(?:修改|更新|编辑|写入|保存|删除|提交|覆盖)"
+    r"|授权.{0,24}(?:修改|更新|编辑|写入|保存|提交|覆盖)"
 )
 
 # 内网/本地域名不走系统代理；保留 HTTP(S)_PROXY 供外网 url-reader / playwright
@@ -2073,6 +2076,13 @@ def _finalize_skill_result(
                                     )
                             except Exception:
                                 pass
+                        # summary 含 classify 明细；再拼输出片段，避免「命令失败 exit_code=1」丢执行器文案
+                        _note_summary = "\n".join(
+                            [
+                                str(tr.summary or ""),
+                                str(result_output or "")[:600],
+                            ]
+                        ).strip()
                         _outcome = note_tool_outcome(
                             _tloop,
                             skill_name=skill_name or "",
@@ -2083,7 +2093,7 @@ def _finalize_skill_result(
                                 or (tr.data or {}).get("error_code")
                                 or ""
                             ),
-                            summary=str(tr.summary or "")[:400],
+                            summary=_note_summary[:900],
                             advanced_stage=_adv,
                             operation_id=str(
                                 getattr(tr, "operation_id", "") or ""
@@ -3104,6 +3114,17 @@ def get_skill_tools(
                                 dict(_tp.facts or {}),
                                 reason="websocket_or_actuator_missing",
                             )
+                            # 勿带着 sticky assertion_failed / halt 硬停 astream
+                            _ub = dict(_fx.get("unique_blocker") or {})
+                            if str(_ub.get("blocker_code") or "") in {
+                                "assertion_failed",
+                                "identical_failure_cap",
+                                "platform_executor_unavailable",
+                            }:
+                                _fx.pop("unique_blocker", None)
+                            _fx["halt_agent_loop"] = False
+                            _fx.pop("halt_agent_loop_reason", None)
+                            _fx["identical_failure"] = {}
                             _tp.facts = _fx
                             type(_tp).objects.filter(pk=_tp.pk).update(facts=_fx)
                 except Exception:
