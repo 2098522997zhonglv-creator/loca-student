@@ -99,15 +99,14 @@ def build_forced_click_preview(product_id: str = "") -> Dict[str, Any]:
 def build_forced_assert_preview(entry: Dict[str, str]) -> Dict[str, Any]:
     pid = str((entry or {}).get("product_id") or "").strip() or "<商品ID>"
     url = str((entry or {}).get("url") or "").strip()
+    # 示例不得用可解析且 passed=true 的 assertions JSON（会污染 SCRIPT_AUDIT）
     hint = (
         "context.pages() 中 bringToFront 含 goods-preview?id="
         + pid
-        + " 的标签页，读取预览态并输出 "
-        '{"assertions":[{"name":"preview_product_id","expected":"'
-        + pid
-        + '","actual":"'
-        + pid
-        + '","passed":true}]}'
+        + " 的标签页，读取预览态并 assert："
+        "console 输出 assertions 数组（name=preview_product_id，"
+        "expected/actual 填实测商品 ID，passed 按结果）；"
+        "禁止照抄提示里的示例对象。"
     )
     return {
         "action": FORCED_ACTION_ASSERT_PREVIEW,
@@ -542,7 +541,8 @@ def remember_check_status(
         facts["business_check_status"] = "passed"
     elif judged_failed:
         facts["business_check_status"] = "failed"
-    elif facts.get("business_check_status") != "passed":
+    else:
+        # 探索/无显式断言：允许从 sticky passed 降回 pending，避免 STREAM_END 假通过
         facts["business_check_status"] = "pending"
     facts["business_assertions"] = list(assertions or [])[:12]
     # 预览断言已通过：清掉 sticky assert_on_preview，避免后续后台操作被误拒
