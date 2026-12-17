@@ -226,6 +226,17 @@ class TaskStore:
 
             plan = build_resume_plan(task)
             facts = dict(task.facts or {})
+            # 用户续跑：重置无证据墙钟，避免隔夜空档在首个工具立刻触发
+            # no_evidence_progress（即使尚无 unique_blocker 也要重置）
+            try:
+                from orchestrator_integration.execution_loop_control import (
+                    reset_evidence_progress_clock,
+                )
+
+                facts = reset_evidence_progress_clock(facts)
+            except Exception:
+                facts["tools_since_evidence_progress"] = 0
+                facts["same_call_no_evidence"] = {}
             blocker = dict(facts.get("unique_blocker") or {})
             if (
                 facts.get("captcha_wait")
@@ -265,6 +276,8 @@ class TaskStore:
                 "no_evidence_progress",
                 "same_call_no_evidence",
                 "no_progress_wall_clock",
+                "probe_without_case_completion",
+                "tools_per_case_cap",
                 "missing_evidence",
                 "evidence_gate_failed",
                 "degraded_draft",

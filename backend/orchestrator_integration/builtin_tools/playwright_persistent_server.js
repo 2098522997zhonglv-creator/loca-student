@@ -241,6 +241,9 @@ async function main() {
       || typeof helpers.clickButton !== 'function'
       || typeof helpers.loginAdminViaUC !== 'function'
       || typeof helpers.clickAdminMenuItem !== 'function'
+      || typeof helpers.screenshot !== 'function'
+      || typeof helpers.takeScreenshot !== 'function'
+      || typeof helpers.describePageForAI !== 'function'
     ) {
       const lib = requireFromSkill('./lib/helpers');
       helpers.selectOption = lib.selectOption;
@@ -248,6 +251,30 @@ async function main() {
       helpers.loginAdminViaUC = lib.loginAdminViaUC;
       if (typeof lib.clickAdminMenuItem === 'function') {
         helpers.clickAdminMenuItem = lib.clickAdminMenuItem;
+      }
+      if (typeof lib.screenshot === 'function') {
+        helpers.screenshot = lib.screenshot;
+      }
+      if (typeof lib.takeScreenshot === 'function') {
+        helpers.takeScreenshot = lib.takeScreenshot;
+      }
+      if (typeof lib.describePageForAI === 'function') {
+        helpers.describePageForAI = lib.describePageForAI;
+      }
+    }
+    // 兜底：即便 helpers 对象已有部分字段，screenshot 别名也必须可用
+    if (typeof helpers.screenshot !== 'function') {
+      if (typeof helpers.takeScreenshot === 'function') {
+        helpers.screenshot = helpers.takeScreenshot;
+      } else {
+        helpers.screenshot = async (page, name, options = {}) => {
+          const pathMod = require('path');
+          const dir = process.env.SCREENSHOT_DIR || process.env.ARTIFACT_DIR || '.';
+          const raw = String(name || 'shot');
+          const fullPath = pathMod.isAbsolute(raw) ? raw : pathMod.join(dir, raw);
+          await page.screenshot({ path: fullPath, fullPage: !!options.fullPage, ...options });
+          return fullPath;
+        };
       }
     }
     helpers.loginWithPassword = async (page, options = {}) => {

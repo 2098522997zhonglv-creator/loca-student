@@ -230,6 +230,17 @@ def reset_case_tool_counters(facts: Optional[Dict[str, Any]] = None) -> Dict[str
     return fx
 
 
+def _playbook_skips_case_probe_cap(facts: Optional[Dict[str, Any]] = None) -> bool:
+    """platform_read 等只读探索剧本：探针帽不适用（需逛页面补场景，非 pending 批跑）。"""
+    fx = dict(facts or {})
+    pb = str(fx.get("playbook_id") or "").strip()
+    if not pb:
+        pb = str((fx.get("auth_scope") or {}).get("playbook_id") or "").strip()
+    if not pb:
+        pb = str((fx.get("task_plan") or {}).get("playbook_id") or "").strip()
+    return pb in {"platform_read"}
+
+
 def reject_tools_over_case_cap(
     facts: Optional[Dict[str, Any]] = None,
     *,
@@ -238,6 +249,8 @@ def reject_tools_over_case_cap(
 ) -> Optional[Dict[str, Any]]:
     """pending 下超单用例/探针上限时硬拒业务工具。"""
     fx = dict(facts or {})
+    if _playbook_skips_case_probe_cap(fx):
+        return None
     try:
         from orchestrator_integration.execute_step_ledger import (
             run_cases_pending_active,
@@ -1695,7 +1708,8 @@ def note_tool_outcome(
     _save_facts(task, facts)
 
     # pending：单用例工具上限 / 无入账探针上限
-    if _run_pending:
+    # platform_read 只读逛页补场景：不按 pending 批跑探针帽硬杀
+    if _run_pending and not _playbook_skips_case_probe_cap(facts):
         tools_on_case = int(facts.get("tools_on_current_case") or 0)
         probes_n = int(facts.get("probe_without_case_completion") or 0)
         if tools_on_case >= TOOLS_PER_CASE_CAP:
@@ -3861,6 +3875,22 @@ def _clear_identical_failure_cap_on_resume(
     }
 
 
+def reset_evidence_progress_clock(
+    facts: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """用户「继续」时重置无证据墙钟，避免隔夜空档立刻触发 no_evidence_progress。
+
+    保留 last_evidence_signature：仍要求新证据才算进展，只是不把
+    休息时间算进 wall_seconds。
+    """
+    out = dict(facts or {})
+    out["tools_since_evidence_progress"] = 0
+    out["last_evidence_progress_at"] = timezone.now().isoformat()
+    out["same_call_no_evidence"] = {}
+    out["no_progress_wall_seconds"] = 0
+    return out
+
+
 def _clear_no_progress_stall_on_resume(
     task,
     *,
@@ -3881,7 +3911,8 @@ def _clear_no_progress_stall_on_resume(
     facts["tools_since_stage_progress"] = 0
     facts["prep_tool_calls"] = 0
     facts["identical_failure"] = {}
-    facts["same_call_no_evidence"] = {}
+    facts = reset_evidence_progress_clock(facts)
+    facts = reset_case_tool_counters(facts)
     facts["stage_at_last_progress"] = from_stage
     facts["resume_cleared_no_progress"] = {
         "from_blocker": code,
@@ -4187,17 +4218,36 @@ def attempt_blocker_recovery(
     wait_kind = str(unique.get("wait_kind") or unique.get("stop_condition") or "")
     # 无进展粘滞（非 fetch_conditions）：用户「继续」清计数 + 强制补登。
     # 浏览器持久会话常在 idle_timeout 后掉线，续跑必须先 login 再点业务控件。
+    # no_evidence_progress / 墙钟 / 同调用无证据：隔夜「继续」必须清粘滞并重置墙钟，
+    # 否则首轮 blank/login 自愈会被 8万秒墙钟立刻再次拦死。
     if (
-        code == "no_business_progress_threshold"
+        code
+        in {
+            "no_business_progress_threshold",
+            "no_evidence_progress",
+            "same_call_no_evidence",
+            "no_progress_wall_clock",
+            "probe_without_case_completion",
+            "tools_per_case_cap",
+        }
         or wait_kind
         in {
             "no_business_progress_threshold",
             "same_stage_no_progress",
             "prep_stall",
+            "no_evidence_progress",
+            "same_call_no_evidence",
+            "no_progress_wall_clock",
+            "probe_without_case_completion",
+            "tools_per_case_cap",
         }
     ) and stage not in {"fetch_conditions"} and code != "fetch_conditions_stall":
         return _clear_no_progress_stall_on_resume(
-            task, stage=stage, code=code or "no_business_progress_threshold"
+            task,
+            stage=stage,
+            code=code
+            or wait_kind
+            or "no_business_progress_threshold",
         )
 
     if stage == "fetch_conditions" or code in {

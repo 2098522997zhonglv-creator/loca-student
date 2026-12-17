@@ -218,6 +218,33 @@ async function takeScreenshot(page, name, options = {}) {
 }
 
 /**
+ * helpers.screenshot(page, nameOrPath) — LLM 常用别名。
+ * 支持 'login_after.png' 或裸名；写到 SCREENSHOT_DIR。
+ */
+async function screenshot(page, nameOrPath, options = {}) {
+  const pathMod = require('path');
+  const raw = String(nameOrPath || 'shot').trim() || 'shot';
+  const dir =
+    process.env.SCREENSHOT_DIR ||
+    process.env.ARTIFACT_DIR ||
+    process.env.SKILL_OUTPUT_DIR ||
+    '.';
+  const hasExt = /\.(png|jpe?g|webp)$/i.test(raw);
+  const looksLikePath = hasExt || raw.includes('/') || raw.includes('\\');
+  if (looksLikePath) {
+    const fullPath = pathMod.isAbsolute(raw) ? raw : pathMod.join(dir, raw);
+    await page.screenshot({
+      path: fullPath,
+      fullPage: options.fullPage === true,
+      ...options,
+    });
+    console.log(`Screenshot saved: ${fullPath}`);
+    return fullPath;
+  }
+  return takeScreenshot(page, raw, options);
+}
+
+/**
  * 处理登录认证流程
  * @param {Object} page - Playwright 页面对象
  * @param {Object} credentials - 用户名与密码
@@ -987,6 +1014,7 @@ module.exports = {
   safeType,
   extractTexts,
   takeScreenshot,
+  screenshot,
   authenticate,
   scrollPage,
   extractTableData,
