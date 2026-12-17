@@ -669,15 +669,20 @@ def apply_record_to_facts(
         ]
         struct["checkpoint_missing_evidence"] = missing
         facts["structured_results"] = struct
-        # 后续用例已断言通过：清掉早先 assertion_failed，避免任务结束仍 sticky block
+        # 后续用例已断言通过：清掉早先失败/缺证据粘滞，避免任务结束仍 sticky block
         _ub = (
             facts.get("unique_blocker")
             if isinstance(facts.get("unique_blocker"), dict)
             else {}
         )
-        if str(_ub.get("blocker_code") or "") == "assertion_failed":
+        _sticky = {
+            "assertion_failed",
+            "missing_evidence",
+            "evidence_gate_failed",
+        }
+        if str(_ub.get("blocker_code") or "") in _sticky:
             facts.pop("unique_blocker", None)
-            if str(facts.get("halt_agent_loop_reason") or "") == "assertion_failed":
+            if str(facts.get("halt_agent_loop_reason") or "") in _sticky:
                 facts["halt_agent_loop"] = False
                 facts.pop("halt_agent_loop_reason", None)
     writes = [
