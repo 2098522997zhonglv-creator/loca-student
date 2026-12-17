@@ -505,7 +505,12 @@ def normalize_pending_commands(pending: Optional[Dict[str, Any]]) -> List[Dict[s
     skill = str(pending.get("skill_name") or "").strip()
     cmd = str(pending.get("command") or "").strip()
     if skill and cmd:
-        return [{"skill_name": skill, "command": cmd}]
+        row: Dict[str, Any] = {"skill_name": skill, "command": cmd}
+        if pending.get("session_id"):
+            row["session_id"] = str(pending.get("session_id"))
+        if pending.get("step_id"):
+            row["step_id"] = str(pending.get("step_id"))
+        return [row]
     return []
 
 

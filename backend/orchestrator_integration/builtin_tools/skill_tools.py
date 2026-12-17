@@ -492,12 +492,65 @@ _BROWSER_CMD_RE = re.compile(
 
 
 # 浏览器自由脚本中的平台写 / 不可逆下单支付：仍走写确认 HITL
+# 注意：勿用裸 \bcheckout\b——会误伤 SPA 路由探测里的 '#/checkout'
 _BROWSER_NEEDS_WRITE_CONFIRM_RE = re.compile(
     r"(?i)(?:--action\s+)?(?:add_testcase|update_testcase|edit_testcase|"
     r"delete_testcase|batch_delete_testcases|upload_screenshot|"
     r"add_screenshots|upload_screenshots|add_module|update_module|delete_module)\b|"
-    r"\b(?:submit_order|placeOrder|checkout\b|/\s*pay\b|confirmPay)\b"
+    r"\b(?:submit_order|placeOrder|confirmPay)\b|"
+    r"(?<![#/\w.])checkout\s*\(|"
+    r"[:=]\s*checkout\b|"
+    r"/\s*pay\b"
 )
+
+# 裸 JS / 注释开头的 playwright 脚本：必须走持久会话，禁止落入 Windows cmd
+_PLAYWRIGHT_RAW_JS_RE = re.compile(
+    r"\s*(?:const |let |var |await |//|/\*|(?:async )?function |"
+    r"page\.|context\.|helpers\.)"
+)
+
+
+def looks_like_playwright_raw_js(command: Optional[str]) -> bool:
+    """裸 JS / // 注释脚本：不得当 Windows 批处理执行。"""
+    return bool(_PLAYWRIGHT_RAW_JS_RE.match(command or ""))
+
+
+def ensure_playwright_session_id(
+    session_id: Optional[str],
+    *,
+    skill_name: Optional[str] = None,
+    command: Optional[str] = None,
+    chat_session_id: Optional[str] = None,
+    user_id: Optional[Any] = None,
+) -> Optional[str]:
+    """playwright 裸 JS 缺 session_id 时自动补齐，避免落入 cmd.exe。"""
+    sid = str(session_id or "").strip()
+    if sid:
+        return sid
+    name = (skill_name or "").strip().lower()
+    if name != "playwright-skill":
+        return session_id
+    text = command or ""
+    if not (
+        looks_like_playwright_raw_js(text)
+        or "run.js" in text
+        or extract_runjs_args(text) is not None
+    ):
+        return session_id
+    try:
+        from orchestrator_integration.telemetry_context import get_telemetry_context
+
+        ctx = get_telemetry_context()
+        auto = (
+            f"task-{getattr(ctx, 'runtime_task_id', None) or chat_session_id or user_id or 'pw'}"
+        )
+    except Exception:
+        auto = f"task-{chat_session_id or user_id or 'pw'}"
+    logger.info(
+        "[execute_skill_script] playwright 裸 JS 缺 session_id，自动补齐 session_id=%s",
+        auto,
+    )
+    return auto
 
 
 def is_mutating_skill_command(
@@ -925,6 +978,7 @@ def _needs_write_confirmation_payload(
     command: Optional[str],
     pending_commands: Optional[list] = None,
     executed_readonly: Optional[list] = None,
+    session_id: Optional[str] = None,
 ) -> str:
     """返回需用户确认的结构化提示；可附带已放行的只读/执行结果。"""
     message = (
@@ -956,6 +1010,8 @@ def _needs_write_confirmation_payload(
         "command": command,
         "commands": pending_commands,
     }
+    if session_id:
+        pending_body["session_id"] = str(session_id)
     cmd_n = (
         len(pending_commands)
         if isinstance(pending_commands, list)
@@ -3379,6 +3435,15 @@ def get_skill_tools(
 
         from orchestrator_integration.failure_logging import redact_secrets
 
+        # playwright 裸 JS / // 注释脚本缺 session_id 时自动补齐，避免落入 cmd.exe
+        session_id = ensure_playwright_session_id(
+            session_id,
+            skill_name=skill_name,
+            command=command,
+            chat_session_id=current_chat_session_id,
+            user_id=current_user_id,
+        )
+
         logger.info(
             "[execute_skill_script] skill_name=%s, command=%s",
             skill_name,
@@ -4075,17 +4140,23 @@ def get_skill_tools(
                     skill_name=skill_name or "",
                     command=command or "",
                 )
-            if platform.system() == "Windows":
+            _pw_raw_js = skill_name == "playwright-skill" and (
+                raw_script
+                or looks_like_playwright_raw_js(command)
+                or extract_runjs_args(command) is not None
+            )
+            # 裸 JS 不得经 cmd.exe 转换（首行 // 会被当成批处理注释/命令）
+            if platform.system() == "Windows" and not _pw_raw_js:
                 converted = windows_shell_command(exec_command)
                 if converted != exec_command:
                     logger.info("[execute_skill_script] Windows 命令转换完成")
                 exec_command = converted
 
             # 持久化 Playwright 会话路径
-            # 仅当 session_id 存在 + skill_name == 'playwright-skill' + 命令是 run.js 调用时启用
+            # 仅当 session_id 存在 + skill_name == 'playwright-skill' + 命令是 run.js / 裸 JS 时启用
             if session_id and skill_name == "playwright-skill":
                 run_js_args = [command] if raw_script else extract_runjs_args(command)
-                if run_js_args is None and re.match(r"\s*(?:const |let |var |await |//|/\*|(?:async )?function |page\.|context\.|helpers\.)", command):
+                if run_js_args is None and looks_like_playwright_raw_js(command):
                     run_js_args = [command]
                 if run_js_args is not None:
                     # 调试日志
@@ -4268,6 +4339,40 @@ def get_skill_tools(
                                 "不要沿用上一轮的页面变量。"
                             )
                         return f"错误: {err_text}"
+
+            # 裸 JS 绝不能落到 shell/cmd（否则首行 // 报「不是内部或外部命令」）
+            if _pw_raw_js:
+                logger.warning(
+                    "[execute_skill_script] playwright 裸 JS 未能进入持久会话，拒绝 shell 回退"
+                )
+                return _finalize_skill_result(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "status": "failed",
+                            "error": (
+                                "playwright 裸 JS 必须走持久会话；"
+                                "请带 session_id 重试，禁止作为 Windows 命令执行。"
+                            ),
+                            "error_kind": "playwright_js_needs_session",
+                            "recoverable": True,
+                            "recovery": (
+                                "同一轮用 execute_skill_script(skill_name=playwright-skill, "
+                                "session_id=..., script|command=裸JS) 重试。"
+                            ),
+                            "command": (command or "")[:500],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    skill_dir=skill_dir,
+                    artifacts_dir=artifacts_dir,
+                    artifacts_before=artifacts_before,
+                    screenshots_dir=screenshots_dir,
+                    screenshots_before=screenshots_before,
+                    exit_code=1,
+                    skill_name=skill_name or "",
+                    command=command or "",
+                )
 
             # Windows 编码处理：cmd.exe 默认使用 GBK (cp936)，需要使用系统默认编码
             import locale
@@ -4876,6 +4981,13 @@ def get_skill_tools(
                     }
 
                 try:
+                    cmd_session_id = ensure_playwright_session_id(
+                        cmd_session_id,
+                        skill_name=cmd_skill_name,
+                        command=cmd_command,
+                        chat_session_id=current_chat_session_id,
+                        user_id=current_user_id,
+                    )
                     result = _execute_single_skill_script(
                         cmd_skill_name, cmd_command, cmd_session_id
                     )
@@ -4964,10 +5076,25 @@ def get_skill_tools(
                         success=False,
                         error_kind="needs_confirmation",
                     )
+                pending_enriched: list[dict] = []
+                for _mc in mutating_cmds:
+                    if not isinstance(_mc, dict):
+                        continue
+                    _row = dict(_mc)
+                    _sid = ensure_playwright_session_id(
+                        _row.get("session_id"),
+                        skill_name=_row.get("skill_name"),
+                        command=_row.get("command"),
+                        chat_session_id=current_chat_session_id,
+                        user_id=current_user_id,
+                    )
+                    if _sid:
+                        _row["session_id"] = _sid
+                    pending_enriched.append(_row)
                 return _needs_write_confirmation_payload(
                     skill_name=None,
                     command=None,
-                    pending_commands=mutating_cmds,
+                    pending_commands=pending_enriched or mutating_cmds,
                     executed_readonly=executed_readonly or None,
                 )
 
@@ -5758,6 +5885,15 @@ def get_skill_tools(
             )
             return msg
 
+        # 单命令路径：裸 JS 同样自动补 session_id，写入确认 pending 也要带上
+        session_id = ensure_playwright_session_id(
+            session_id,
+            skill_name=skill_name,
+            command=command,
+            chat_session_id=current_chat_session_id,
+            user_id=current_user_id,
+        )
+
         if is_mutating_skill_command(command, skill_name) and not _write_allowed(
             user_confirmed, user_write_approved
         ):
@@ -5782,6 +5918,7 @@ def get_skill_tools(
             return _needs_write_confirmation_payload(
                 skill_name=skill_name,
                 command=command,
+                session_id=session_id,
             )
 
         redirect = prefer_url_reader_instead(skill_name, command)
