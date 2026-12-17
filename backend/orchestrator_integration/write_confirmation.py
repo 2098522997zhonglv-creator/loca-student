@@ -300,6 +300,22 @@ def build_write_confirm_interrupt(
         )
     else:
         original_action = summary or ""
+    # 说明「保存」具体是什么，避免用户以为在保存任务/用例结果
+    skill_hint = ""
+    if isinstance(pending, dict):
+        skill_hint = str(pending.get("skill_name") or "")
+        if not skill_hint and cmds:
+            skill_hint = str((cmds[0] or {}).get("skill_name") or "")
+    if mode == "draft":
+        description = (
+            f"草稿态（技能 {skill_hint or '未知'}）：确认后生成待落库变更"
+            f"（仍不直接写库，除非后续正式确认）。具体命令：{summary}"
+        )
+    else:
+        description = (
+            f"将执行技能「{skill_hint or '未知'}」的平台/接口写入或调试命令"
+            f"（不是保存聊天/任务卡进度）。具体：{summary}"
+        )
     return {
         "type": "interrupt",
         "interrupt_id": interrupt_id,
@@ -314,11 +330,7 @@ def build_write_confirm_interrupt(
                     "pending": pending,
                     "original_action": original_action[:2000],
                 },
-                "description": (
-                    "将执行平台/数据库写入，请确认后继续。"
-                    if mode != "draft"
-                    else "草稿态：确认后生成待落库变更（仍不直接写库，除非后续正式确认）。"
-                ),
+                "description": description[:800],
             }
         ],
         "session_id": session_id,

@@ -382,6 +382,54 @@ def _downgrade_assert_preview_to_row_click(facts: Dict[str, Any]) -> Dict[str, A
     return out
 
 
+def preview_force_skill_refusal(
+    facts: Optional[Dict[str, Any]],
+    skill_name: Optional[str],
+    command: str = "",
+) -> str:
+    """预览强制步未完成时：禁止改用 api-automation / playwright-cli 等绕开门禁。
+
+    历史卡点：navigation_refusal 只拦 playwright-skill 持久会话；模型改走
+    playwright-cli / api-automation 后仍会弹「确认写入」并中断，偏离 goods-preview 断言。
+    """
+    facts = facts if isinstance(facts, dict) else {}
+    forced = (
+        facts.get("forced_next_action")
+        if isinstance(facts.get("forced_next_action"), dict)
+        else {}
+    )
+    entry = (
+        facts.get("preview_entry")
+        if isinstance(facts.get("preview_entry"), dict)
+        else {}
+    )
+    action = str((forced or {}).get("action") or "")
+    if action not in {
+        FORCED_ACTION_ASSERT_PREVIEW,
+        FORCED_ACTION_CLICK_ROW_PREVIEW,
+    }:
+        return ""
+    name = (skill_name or "").strip().lower()
+    if name in {"", "playwright-skill"}:
+        # 浏览器主路径：细粒度仍由 navigation_refusal 处理
+        if name == "playwright-skill":
+            return navigation_refusal(facts, command or "")
+        return ""
+    msg = str((forced or {}).get("message") or "").strip()
+    if not msg and entry:
+        msg = str(build_forced_assert_preview(entry).get("message") or "")
+    if not msg:
+        msg = (
+            "预览强制步未完成：下一调用必须用 playwright-skill "
+            "在 goods-preview 断言或点行「预览」。"
+        )
+    return (
+        f"page_not_found: {msg} "
+        f"禁止改用 skill={name}（含 playwright-cli / api-automation / 前台探测）；"
+        "请立即用 playwright-skill 执行上述强制步，勿弹写入确认。"
+    )
+
+
 def navigation_refusal(facts: Dict[str, Any], command: str) -> str:
     """强制点预览期间：拒绝非法 page.goto / page.request 与前台探索脚本。"""
     facts = facts or {}
