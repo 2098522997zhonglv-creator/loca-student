@@ -5092,6 +5092,7 @@ class AgentLoopStreamAPIView(View):
                                                 _halt_flag = bool(
                                                     _hf.get("halt_agent_loop")
                                                 )
+                                                _skip_gap_continue = False
                                                 try:
                                                     from orchestrator_integration.preview_entry import (
                                                         should_skip_astream_halt as _skip_halt,
@@ -5119,8 +5120,31 @@ class AgentLoopStreamAPIView(View):
                                                             _hcode,
                                                         )
                                                         _halt_flag = False
+                                                        _skip_gap_continue = True
                                                 except Exception:
                                                     pass
+                                                _status_blocked = (
+                                                    str(
+                                                        getattr(
+                                                            _halt_task, "status", ""
+                                                        )
+                                                        or ""
+                                                    )
+                                                    == "blocked"
+                                                )
+                                                # skip_halt 已判定同轮续采时：勿仅因
+                                                # report_task_blocked 把 status 写成 blocked
+                                                # 再掐 astream（否则日志「continue」后立刻 stop）
+                                                if _skip_gap_continue and _hcode in {
+                                                    "degraded_draft",
+                                                    "draft_human_handoff",
+                                                    "missing_evidence",
+                                                    "evidence_gate_failed",
+                                                    "module_case_coverage_incomplete",
+                                                    "assertion_failed",
+                                                    "acceptance_failed",
+                                                }:
+                                                    _status_blocked = False
                                                 if (
                                                     _halt_flag
                                                     or _hcode
@@ -5134,13 +5158,7 @@ class AgentLoopStreamAPIView(View):
                                                         "no_progress_wall_clock",
                                                         "orchestrator_advance_failed",
                                                     }
-                                                    or str(
-                                                        getattr(
-                                                            _halt_task, "status", ""
-                                                        )
-                                                        or ""
-                                                    )
-                                                    == "blocked"
+                                                    or _status_blocked
                                                 ):
                                                     logger.info(
                                                         "AgentLoopStreamAPI: stop astream "

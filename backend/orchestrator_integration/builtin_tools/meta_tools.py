@@ -889,8 +889,20 @@ def get_meta_tools() -> list:
                 _disc_blk = dict(_facts_blk.get("discovery_evidence") or {})
                 _uniq_blk = dict(_facts_blk.get("unique_blocker") or {})
                 _ident_blk = dict(_facts_blk.get("identical_failure") or {})
+                _biz_failed = (
+                    str(_facts_blk.get("business_check_status") or "").lower()
+                    == "failed"
+                    or str(
+                        _facts_blk.get("business_check_reason") or ""
+                    ).startswith("assertion_failed")
+                )
                 prefer_code = str(
                     _uniq_blk.get("blocker_code")
+                    or (
+                        "assertion_failed"
+                        if _biz_failed
+                        else ""
+                    )
                     or (
                         "list_query_failed"
                         if _disc_blk.get("list_query_failed")
@@ -910,6 +922,7 @@ def get_meta_tools() -> list:
                     "detail_read_failed",
                     "data_conflict",
                     "kb_rules_partial_or_miss",
+                    "assertion_failed",
                 }:
                     block_code = prefer_code
                     wait_kind = prefer_code
