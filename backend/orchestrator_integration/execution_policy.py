@@ -1520,6 +1520,48 @@ def evaluate_post_condition(
             if "未确认写入" in str(r) or "越权" in str(r)
         ]
 
+    # 预览空页证据：不得终验通过；优先 blank_preview_empty，勿用泛化「缺执行证据」误导续跑
+    _blank_preview = bool(
+        re.search(
+            r"(?i)(?:STD_TXT|BODY_TXT|PREVIEW_TXT|PAGE_TXT)\s+[\"']{2}"
+            r"|(?:STD_BTNS|PREVIEW_BTNS|PAGE_BTNS)\s+\[\s*\]",
+            joined,
+        )
+        and re.search(
+            r"(?i)goods-preview|pageType=std_goods|商品预览|blank_preview_empty",
+            joined,
+        )
+    )
+    if _blank_preview:
+        ok = False
+        reason = "商品预览页空白（无正文/按钮），产品缺口证据已齐，应 report_task_blocked"
+        if reason not in reasons:
+            reasons.insert(0, reason)
+        blockers = [
+            b
+            for b in blockers
+            if str((b or {}).get("blocker_code") or "")
+            not in {"missing_evidence", "verified_without_evidence"}
+        ]
+        if not any(
+            str((b or {}).get("blocker_code") or "") == "blank_preview_empty"
+            for b in blockers
+        ):
+            blockers.append(
+                {
+                    "blocker_code": "blank_preview_empty",
+                    "message": reason,
+                    "recovery": (
+                        "交付空页结论与截图；blocker=blank_preview_empty；"
+                        "禁止再 assert_task_postcondition 期望成功。"
+                    ),
+                }
+            )
+        extra["recovery"] = (
+            "预览空页证据已齐：report_task_blocked(blank_preview_empty)，"
+            "勿再扩探站点域名或期望终验通过。"
+        )
+
     return {
         "ok": ok,
         "post_condition": post_condition,

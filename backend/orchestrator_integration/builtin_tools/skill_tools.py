@@ -1387,6 +1387,48 @@ def _defect_assertion_deliver_notice(audit: dict) -> str:
     )
 
 
+_BLANK_PREVIEW_BODY_RE = re.compile(
+    r"(?i)(?:STD_TXT|BODY_TXT|PREVIEW_TXT|PAGE_TXT)\s+[\"']{2}"
+    r"|(?:STD_BTNS|PREVIEW_BTNS|PAGE_BTNS)\s+\[\s*\]"
+    r"|(?:innerText|bodyText)\s*[:=]\s*[\"']{2}"
+)
+_GOODS_PREVIEW_HINT_RE = re.compile(
+    r"(?i)goods-preview|pageType=std_goods|pageType=goods|商品预览"
+)
+
+
+def _blank_preview_deliver_notice(audit: dict, *, command: str = "") -> str:
+    """预览页已打开但正文/按钮为空：视为产品缺口证据，催交付勿再终验成功。"""
+    stdout = str((audit or {}).get("stdout_excerpt") or "")
+    cmd = command or ""
+    blob = f"{cmd}\n{stdout}"
+    if not _BLANK_PREVIEW_BODY_RE.search(stdout):
+        return ""
+    if not (
+        _GOODS_PREVIEW_HINT_RE.search(blob)
+        or "goods-preview" in stdout
+        or "std_goods" in stdout
+    ):
+        # 无预览上下文时，仅当截图像素极小也算空页旁证
+        tiny = any(
+            isinstance(row, dict)
+            and row.get("exists")
+            and isinstance(row.get("bytes"), int)
+            and 0 < int(row.get("bytes") or 0) < 8000
+            for row in (audit or {}).get("screenshots") or []
+        )
+        if not tiny:
+            return ""
+    return (
+        "商品预览页已打开但正文/按钮为空（空页证据），"
+        "这是产品/环境缺口，不是还缺脚本步骤。"
+        "请立即交付：带上截图路径与 URL，"
+        "调用 report_task_blocked 写入 blocker=blank_preview_empty；"
+        "禁止再 knowledge_search 猜站点域名，"
+        "也勿再 assert_task_postcondition 期望成功。"
+    )
+
+
 _BUILTIN_TOOL_NAMES = frozenset({
     "knowledge_search",
     "execute_skill_script",
@@ -2516,7 +2558,13 @@ def _finalize_skill_result(
                         shot_bits or "-",
                         str(audit.get("stdout_excerpt") or "")[:500],
                     )
-                    if audit.get("business_check_status") == "failed":
+                    _blank_note = _blank_preview_deliver_notice(
+                        audit, command=command or ""
+                    )
+                    if _blank_note:
+                        # 空预览页已是缺口证据：催交付，勿再终验/扩探
+                        extra_notices.append(_blank_note)
+                    elif audit.get("business_check_status") == "failed":
                         _defect_note = _defect_assertion_deliver_notice(audit)
                         if _defect_note:
                             # 已有失败断言证据：催交付结论，禁止再批处理扩探
