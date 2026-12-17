@@ -49,7 +49,8 @@ description: 浏览器自动化执行工具。用于执行 Web 页面测试、�
 
 - **表格「数据行数」**：优先用列表接口响应里的 `total`；DOM 计数用 `helpers.countTableDataRows(page, tableSelector, { apiTotal })` 或 `helpers.extractTableData`，必须排除 `.el-table__empty-block` / 空态行，勿把「暂无数据」算成 1 行。属断言口径问题，空表有 empty-block 时不算产品缺陷。
 - 商品列表默认停在「所见所得品」。查常规品必须先切到「常规品」Tab，再搜索。
-- 行内「定制设置」默认不可见。先 hover 该行，再用 force 点击；或直接 `helpers.openGoodsRow({ tab: "常规品", keyword, button: "定制设置" })` / `helpers.clickTableAction` / `browser_plan` 的 `goods_row_action`。
+- 行内「定制设置」默认不可见。先 hover 该行，再用 force 点击；或直接 `helpers.openGoodsRow(page, { tab: "常规品", keyword, button: "定制设置" })` / `helpers.clickTableAction` / `browser_plan` 的 `goods_row_action`。
+- `helpers.openGoodsRow(page, opts)` **返回 Playwright Page**（新标签或原页），可直接 `waitForLoadState` / `screenshot` / `evaluate`。元数据在 `page.openGoodsRowMeta`（`{url, opened_tab, page_count}`），不要把返回值当纯对象再用。
 - 前台预览入口是该行的「预览」。不要猜首页 URL，不要去 `#/dashboard` 扒 `dpiProxyUrl`。
 - 打开新标签后留在当前会话。后续脚本继续用 Runtime 的 `page`，不要把已打开的商品页关掉。
 - stdGoods：属性组的「新增」是标题行文字按钮，`helpers.clickButton(page, "新增")`。属性项的添加/删除是行内图标（title / aria-label），不要点隐藏 input，不要用坐标。

@@ -201,6 +201,46 @@ class ExecutionEvidenceContractTests(SimpleTestCase):
             self.assertEqual(blocker["assertions"][0]["expected"], "REGGrp_A")
             self.assertTrue(blocker["evidence"][0]["exists"])
 
+    def test_later_passed_record_clears_sticky_assertion_failed(self):
+        """后续用例 status=passed 时清掉早先 assertion_failed unique_blocker。"""
+        from orchestrator_integration.execution_evidence import apply_record_to_facts
+
+        sticky = {
+            "halt_agent_loop": True,
+            "halt_agent_loop_reason": "assertion_failed",
+            "unique_blocker": {
+                "blocker_code": "assertion_failed",
+                "wait_kind": "assertion_failed",
+                "assertions": [
+                    {
+                        "name": "preview_attr_groups_rendered",
+                        "passed": False,
+                        "expected": ">0",
+                        "actual": 0,
+                    }
+                ],
+            },
+        }
+        passed = {
+            "status": "passed",
+            "source": "browser",
+            "assertions": [
+                {
+                    "name": "preview_row_product_id",
+                    "expected": "264252",
+                    "actual": "264252",
+                    "passed": True,
+                }
+            ],
+            "evidence": [{"path": "case_607_assert.png", "exists": True}],
+        }
+        facts = apply_record_to_facts(
+            sticky, passed, stage_id="run_or_browser", step_id="s2"
+        )
+        self.assertNotIn("unique_blocker", facts)
+        self.assertFalse(facts.get("halt_agent_loop"))
+        self.assertNotIn("halt_agent_loop_reason", facts)
+
     def test_captcha_screenshot_becomes_resumable_wait(self):
         from orchestrator_integration.execution_evidence import (
             apply_record_to_facts,
