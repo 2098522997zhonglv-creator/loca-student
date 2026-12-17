@@ -217,13 +217,43 @@ def should_skip_astream_halt(
     return bool(has_preview)
 
 
+def _preview_entry_host(facts: Dict[str, Any]) -> str:
+    entry = facts.get("preview_entry") if isinstance(facts.get("preview_entry"), dict) else {}
+    url = str((entry or {}).get("url") or "").strip()
+    if not url:
+        return ""
+    try:
+        from urllib.parse import urlparse
+
+        return (urlparse(url).netloc or "").lower()
+    except Exception:
+        return ""
+
+
 def _allowed_goto(url: str, facts: Dict[str, Any]) -> bool:
     entry = facts.get("preview_entry") if isinstance(facts.get("preview_entry"), dict) else {}
     product_id = str((entry or {}).get("product_id") or "")
-    if product_id and "goods-preview" in url and f"id={product_id}" in url:
+    text = url or ""
+    if product_id and "goods-preview" in text and f"id={product_id}" in text:
         return True
-    if _ADMIN_LIST_RE.search(url or ""):
+    if _ADMIN_LIST_RE.search(text):
         return True
+    # 已知预览入口同主机：允许根路径 / public/admin / public/custom，禁止臆造异域前台
+    entry_host = _preview_entry_host(facts)
+    if entry_host and not _STOREFRONT_CONSOLE_RE.search(text):
+        try:
+            from urllib.parse import urlparse
+
+            parsed = urlparse(text)
+            host = (parsed.netloc or "").lower()
+            path = parsed.path or "/"
+        except Exception:
+            host, path = "", "/"
+        if host and host == entry_host:
+            if path in {"", "/"}:
+                return True
+            if re.search(r"/public/(?:admin|custom)/", path, re.I):
+                return True
     return False
 
 
@@ -234,7 +264,7 @@ def _extract_probe_urls(command: str) -> List[str]:
 
 
 def _is_forbidden_preview_probe(url: str, facts: Dict[str, Any]) -> bool:
-    """预览步白名单：仅商品列表 / 已知 goods-preview；封锁中禁任何其它探测 URL。"""
+    """预览步白名单：商品列表 / 已知 goods-preview / 同域安全路径；封锁中禁异域猜探。"""
     if _allowed_goto(url, facts):
         return False
     if facts.get("navigation_guess_blocked") or facts.get("forced_next_action"):
@@ -251,14 +281,21 @@ def _is_login_or_admin_script(command: str) -> bool:
     return bool(_LOGIN_OR_ADMIN_RE.search(command or ""))
 
 
-def _looks_like_storefront_explore(command: str) -> bool:
+def _looks_like_storefront_explore(
+    command: str, facts: Optional[Dict[str, Any]] = None
+) -> bool:
     """是否像在乱探前台：需有 goto/request/PRODUCT_LINKS，且不是纯后台列表操作。"""
     cmd = command or ""
     if not _STOREFRONT_EXPLORE_RE.search(cmd):
         return False
+    probes = _extract_probe_urls(cmd)
+    # 探测 URL 全部落在已知入口同域白名单 → 不是异域猜探
+    if probes and facts is not None:
+        if all(not _is_forbidden_preview_probe(u, facts) for u in probes):
+            if not _STOREFRONT_CONSOLE_RE.search(cmd):
+                return False
     # 商品列表 / admin 操作（多语言弹窗、业务 API）不算前台探索
     if _ADMIN_LIST_RE.search(cmd) and not _STOREFRONT_CONSOLE_RE.search(cmd):
-        probes = _extract_probe_urls(cmd)
         if not probes:
             return False
         # 仅当脚本还 goto/request 了非白名单前台 URL 时才算探索
@@ -388,7 +425,7 @@ def navigation_refusal(facts: Dict[str, Any], command: str) -> str:
             return "page_not_found: " + str(forced.get("message") or "")
         if _is_admin_or_list_work(cmd) and not rejected:
             return ""
-        if rejected or _looks_like_storefront_explore(cmd):
+        if rejected or _looks_like_storefront_explore(cmd, facts):
             return "page_not_found: " + str(forced.get("message") or "")
         return ""
 
@@ -401,7 +438,7 @@ def navigation_refusal(facts: Dict[str, Any], command: str) -> str:
     if rejected:
         return _refusal_message(facts)
 
-    if blocked and _looks_like_storefront_explore(cmd):
+    if blocked and _looks_like_storefront_explore(cmd, facts):
         if str((forced or {}).get("action") or "") == FORCED_ACTION_ASSERT_PREVIEW:
             return "page_not_found: " + str(forced.get("message") or "")
         return _refusal_message(facts)

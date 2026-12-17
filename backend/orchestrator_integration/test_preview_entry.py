@@ -148,12 +148,54 @@ class PreviewEntryTests(SimpleTestCase):
             "await page.goto('https://admin.example/public/admin/index.html#/goods-preview?id=264370&pageType=std_goods')",
         )
         self.assertEqual(same, "")
+        # 同域根路径 / public/admin 属于已知入口主机，不得当猜前台
+        same_root = navigation_refusal(
+            facts,
+            "await page.goto('https://admin.example/', { waitUntil: 'domcontentloaded' })",
+        )
+        self.assertEqual(same_root, "")
+        same_admin = navigation_refusal(
+            facts,
+            "await page.goto('https://admin.example/public/admin/index.html#/goods-list')",
+        )
+        self.assertEqual(same_admin, "")
         other = navigation_refusal(
             facts,
             "await page.goto('https://store.example/product/264370')",
         )
         self.assertIn("264370", other)
         self.assertIn("goods-preview", other)
+
+    def test_same_host_root_allowed_on_ps_callie_preview(self):
+        """日志复现：ps-local-test…callie.cc 已有预览入口时，同域根 goto 不得被拒。"""
+        from orchestrator_integration.preview_entry import (
+            absorb_navigation_facts,
+            navigation_refusal,
+        )
+
+        facts = absorb_navigation_facts(
+            {},
+            "await helpers.openGoodsRow(page, {tab:'常规品', keyword:'264503', button:'预览'})",
+            "https://ps-local-test-product-produce-1112.a.callie.cc/public/custom/aggre/index.html"
+            "#/goods-preview?id=264503&pageType=goods",
+            stage="run_or_browser",
+        )
+        self.assertEqual(facts["preview_entry"]["product_id"], "264503")
+        cmd = (
+            "// 只读：从已验证域名根路径核对后台入口（不臆造新域名）\n"
+            "const resp = await page.goto("
+            "'https://ps-local-test-product-produce-1112.a.callie.cc/', "
+            "{ waitUntil:'domcontentloaded', timeout:25000 });"
+        )
+        self.assertEqual(navigation_refusal(facts, cmd), "")
+        # 异域 callie-us 前台仍拒（assert_on_preview 文案）
+        foreign = navigation_refusal(
+            facts,
+            "await page.goto('https://callie-us-test-product-produce-1112-web.a.callie.cc/')",
+        )
+        self.assertTrue(foreign)
+        self.assertIn("goods-preview", foreign)
+        self.assertIn("callie-us", foreign.lower())
         console = navigation_refusal(
             facts,
             "const site = context.pages().find(p => p.url().includes('callie-us-test')); await site.bringToFront();",
