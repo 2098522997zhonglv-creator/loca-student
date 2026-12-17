@@ -314,8 +314,25 @@ def _structured_business_status(payload: Dict[str, Any]) -> Optional[str]:
             continue
         if "success" in node:
             return "succeeded" if bool(node.get("success")) else "failed"
+        # 纯观察对象（如 CASE_612_DLG {"ok":false,heads:[]}）不得抬升为整脚本业务失败；
+        # 仅当伴随 status/error/message 等业务字段时才认 ok。
         if "ok" in node and isinstance(node.get("ok"), bool):
-            return "succeeded" if node.get("ok") else "failed"
+            biz_keys = {
+                "success",
+                "status",
+                "execution_status",
+                "error",
+                "error_code",
+                "error_message",
+                "message",
+                "code",
+                "reason",
+                "root_cause",
+            }
+            node_keys = set(node.keys())
+            nested_keys = set(nested.keys()) if isinstance(nested, dict) else set()
+            if biz_keys & (node_keys | nested_keys):
+                return "succeeded" if node.get("ok") else "failed"
         status = str(node.get("status") or "").strip().lower()
         exec_status = str(node.get("execution_status") or "").strip().lower()
         err_code = str(
@@ -909,6 +926,14 @@ def classify_skill_output(
         )
         hard_reject = bool(_HARD_BUSINESS_REJECT_RE.search(raw))
         if browser_probe and not has_assertion_payload and not hard_reject and not probe_wrote:
+            reject_hit = False
+        # 固化流水线终态（CASE_*_DONE/BLOCKED）：断言 FAIL / 前置 unmet 是用例结果，
+        # 不得因观察 JSON 或「存在/不存在」文案把整脚本抬成 business_rejected。
+        if (
+            browser_probe
+            and not hard_reject
+            and re.search(r"(?i)CASE[_-]?\d+[_-](?:DONE|BLOCKED)\b", raw)
+        ):
             reject_hit = False
         if reject_hit:
             structured_data["reject_diagnostics"] = {

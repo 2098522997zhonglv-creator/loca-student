@@ -368,6 +368,136 @@ def _merge_executed_case_ids(
     return out[-200:]
 
 
+_CASE_TERMINAL_LINE_RE = re.compile(
+    r"(?im)^\s*CASE[_-]?(\d+)[_-](DONE|BLOCKED)\b(.*)$"
+)
+
+
+def extract_case_terminal_outcomes(
+    output: str = "",
+    *,
+    allow_ids: Optional[Sequence[Any]] = None,
+) -> List[Dict[str, Any]]:
+    """解析 CASE_613_DONE status=blocked / CASE_612_BLOCKED 等终态行。
+
+    前置 unmet 的 BLOCKED 也算「已处理」，应入账并推进队首，
+    避免 tools_per_case_cap 卡死后续用例。
+    """
+    allow = None
+    if allow_ids:
+        allow = {str(x) for x in allow_ids if x not in (None, "", "browser_fallback")}
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for m in _CASE_TERMINAL_LINE_RE.finditer(output or ""):
+        try:
+            cid = int(m.group(1))
+        except (TypeError, ValueError):
+            continue
+        if cid <= 0 or cid in seen:
+            continue
+        if allow is not None and str(cid) not in allow:
+            continue
+        kind = str(m.group(2) or "").upper()
+        tail = str(m.group(3) or "")
+        status = ""
+        sm = re.search(
+            r"(?i)status\s*=\s*(blocked|skipped|passed|failed|ok|succeeded)",
+            tail,
+        )
+        if sm:
+            status = sm.group(1).lower()
+        reason = ""
+        rm = re.search(r"(?i)reason\s*=\s*(.+)$", tail)
+        if rm:
+            reason = rm.group(1).strip()[:240]
+        # BLOCKED 行或 DONE+blocked/skipped → 记完成（跳过）
+        terminal = kind == "BLOCKED" or status in {
+            "blocked",
+            "skipped",
+            "passed",
+            "ok",
+            "succeeded",
+        }
+        if kind == "DONE" and not status:
+            # 裸 DONE 默认视为已处理（脚本约定终态）
+            terminal = True
+            status = "done"
+        if not terminal:
+            continue
+        seen.add(cid)
+        out.append(
+            {
+                "case_id": cid,
+                "kind": kind.lower(),
+                "status": status or ("blocked" if kind == "BLOCKED" else "done"),
+                "reason": reason,
+            }
+        )
+    return out[:40]
+
+
+def absorb_case_terminal_outcomes(
+    facts: Optional[Dict[str, Any]],
+    *,
+    output: str = "",
+    command: str = "",
+) -> Dict[str, Any]:
+    """不论工具成功与否：把 CASE_*_DONE/BLOCKED 终态入账并推进 pending。"""
+    out = dict(facts or {})
+    disc = dict(out.get("discovery_evidence") or {})
+    listed = list(disc.get("list_case_ids") or [])
+    terminals = extract_case_terminal_outcomes(
+        output or "", allow_ids=listed or None
+    )
+    if not terminals:
+        # 无列表约束时仍解析（单测/冷启动）
+        terminals = extract_case_terminal_outcomes(output or "")
+    if not terminals:
+        return out
+    try:
+        from orchestrator_integration.execute_step_ledger import (
+            mark_case_completed,
+            schedule_pending_auto_consume,
+            sync_execute_ledger_from_discovery,
+        )
+    except Exception:
+        return out
+
+    blocked_meta = list(disc.get("blocked_case_outcomes") or [])
+    prior_exec = list(disc.get("executed_case_ids") or [])
+    for row in terminals:
+        cid = row.get("case_id")
+        out = mark_case_completed(out, cid, login_ready=True)
+        if cid not in (None, ""):
+            prior_exec = _merge_executed_case_ids(prior_exec, [cid])
+        blocked_meta.append(
+            {
+                "case_id": cid,
+                "kind": row.get("kind"),
+                "status": row.get("status"),
+                "reason": row.get("reason") or "",
+                "command": (command or "")[:120],
+                "at": _utcnow_iso(),
+            }
+        )
+    disc = dict(out.get("discovery_evidence") or disc)
+    disc["executed_case_ids"] = prior_exec[-200:]
+    disc["executed_case_count"] = len(disc["executed_case_ids"])
+    disc["blocked_case_outcomes"] = blocked_meta[-40:]
+    disc["updated_at"] = _utcnow_iso()
+    out["discovery_evidence"] = disc
+    try:
+        out = sync_execute_ledger_from_discovery(out)
+        out = schedule_pending_auto_consume(out, reason="case_terminal")
+    except Exception:
+        pass
+    try:
+        out = sync_structured_results(out)
+    except Exception:
+        pass
+    return out
+
+
 def absorb_executed_case_ids(
     facts: Optional[Dict[str, Any]],
     *,
@@ -375,8 +505,13 @@ def absorb_executed_case_ids(
     output: str = "",
     tool_succeeded: bool = True,
 ) -> Dict[str, Any]:
-    """执行成功时把触达的 case_id 记入 discovery_evidence.executed_case_ids。"""
-    out = dict(facts or {})
+    """执行成功时把触达的 case_id 记入 discovery_evidence.executed_case_ids。
+
+    无论成败，都会先吸收 CASE_*_DONE/BLOCKED 终态（前置 unmet 跳过也要推进队首）。
+    """
+    out = absorb_case_terminal_outcomes(
+        facts, output=output or "", command=command or ""
+    )
     if not tool_succeeded:
         return out
     disc = dict(out.get("discovery_evidence") or {})
