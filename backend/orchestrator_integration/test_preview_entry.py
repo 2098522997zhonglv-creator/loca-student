@@ -253,6 +253,36 @@ class PreviewEntryTests(SimpleTestCase):
         self.assertFalse(cleared.get("halt_agent_loop"))
         self.assertNotIn("halt_agent_loop_reason", cleared)
 
+    def test_later_assertions_passed_clears_sticky_missing_evidence(self):
+        from orchestrator_integration.preview_entry import remember_check_status
+
+        sticky = {
+            "business_check_status": "pending",
+            "halt_agent_loop": True,
+            "halt_agent_loop_reason": "missing_evidence",
+            "unique_blocker": {
+                "blocker_code": "missing_evidence",
+                "wait_kind": "missing_evidence",
+            },
+        }
+        cleared = remember_check_status(
+            sticky,
+            tool_status="succeeded",
+            business_passed=True,
+            assertions=[
+                {
+                    "name": "lang_switch_de_applied",
+                    "expected": "德语",
+                    "actual": "德语",
+                    "passed": True,
+                }
+            ],
+            stage="run_or_browser",
+        )
+        self.assertEqual(cleared.get("business_check_status"), "passed")
+        self.assertNotIn("unique_blocker", cleared)
+        self.assertFalse(cleared.get("halt_agent_loop"))
+
     def test_page_count_preview_clears_missing_evidence_halt(self):
         from orchestrator_integration.preview_entry import absorb_navigation_facts
 

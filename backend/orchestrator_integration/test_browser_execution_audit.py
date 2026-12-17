@@ -72,6 +72,20 @@ class BrowserExecutionAuditTests(SimpleTestCase):
                 tool_call_success=True,
             )
             self.assertTrue(passed["business_check_passed"])
+            # ASSERTIONS 裸数组（agent 常写），且误标 source=observed 仍算显式脚本断言
+            array_form = build_browser_execution_audit(
+                command,
+                output
+                + 'ASSERTIONS [{"name":"lang_switch_fr_applied","expected":"语言下拉显示法语",'
+                + '"actual":"临时版本|法语","passed":true,"source":"observed"}]\n'
+                + "SHOT preview_264302_fr.png",
+                tool_call_success=True,
+            )
+            self.assertTrue(array_form["business_check_passed"])
+            self.assertEqual(array_form["business_check_reason"], "assertions_passed")
+            self.assertEqual(
+                array_form["assertions"][0]["source"], "script"
+            )
             unresolved = build_browser_execution_audit(
                 command,
                 output + "execution_deadline 结果未知",

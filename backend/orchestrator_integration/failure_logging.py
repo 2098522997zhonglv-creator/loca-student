@@ -98,33 +98,90 @@ def script_stdout_for_audit(output: str = "") -> str:
     return raw[: match.start()]
 
 
-def parse_business_assertions(output: str = "") -> List[Dict[str, Any]]:
-    """只认带 expected/actual 的断言。截图落盘和笼统 ASSERT_OK 不算业务通过。"""
-    rows: List[Dict[str, Any]] = []
-    clean = script_stdout_for_audit(output or "")
-    for obj in _json_objects(clean):
-        items = obj.get("assertions")
-        if not isinstance(items, list):
+def _assertion_row_from_item(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """脚本写出的单条断言；忽略 agent 误标的 source=observed，一律记为 script。"""
+    if not isinstance(item, dict):
+        return None
+    name = str(item.get("name") or "").strip()
+    if "expected" not in item or "actual" not in item or not name:
+        return None
+    if name.upper() in {"ASSERT_OK", "ASSERT_PASS", "BUSINESS_CHECK_PASSED"}:
+        return None
+    if name in _HINT_ASSERTION_NAMES or name.upper() in _HINT_ASSERTION_NAMES:
+        return None
+    return {
+        "name": name,
+        "expected": item.get("expected"),
+        "actual": item.get("actual"),
+        "passed": bool(item.get("passed")),
+        "source": "script",
+    }
+
+
+def _looks_like_assertion_list(items: Any) -> bool:
+    if not isinstance(items, list) or not items:
+        return False
+    sample = [x for x in items[:6] if isinstance(x, dict)]
+    if not sample:
+        return False
+    return any(
+        ("expected" in row and "actual" in row and str(row.get("name") or "").strip())
+        for row in sample
+    )
+
+
+def _json_arrays(text: str) -> List[List[Any]]:
+    """抽出 stdout 里的 JSON 数组（如 ASSERTIONS [...]）。"""
+    found: List[List[Any]] = []
+    decoder = json.JSONDecoder()
+    index = 0
+    raw = text or ""
+    while index < len(raw) and len(found) < 20:
+        start = raw.find("[", index)
+        if start < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(raw[start:])
+        except json.JSONDecodeError:
+            index = start + 1
             continue
+        if isinstance(obj, list):
+            found.append(obj)
+        index = start + max(end, 1)
+    return found
+
+
+def parse_business_assertions(output: str = "") -> List[Dict[str, Any]]:
+    """只认带 expected/actual 的断言。截图落盘和笼统 ASSERT_OK 不算业务通过。
+
+    兼容两种脚本写法：
+    - ``{"assertions":[...], CASE_ID:...}``
+    - ``ASSERTIONS [{name,expected,actual,passed},...]``（常见但曾漏解析）
+    """
+    rows: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    clean = script_stdout_for_audit(output or "")
+
+    def _absorb(items: Any) -> None:
+        if not isinstance(items, list):
+            return
         for item in items[:12]:
-            if not isinstance(item, dict):
+            row = _assertion_row_from_item(item) if isinstance(item, dict) else None
+            if not row:
                 continue
-            name = str(item.get("name") or "").strip()
-            if "expected" not in item or "actual" not in item or not name:
+            key = str(row.get("name") or "")
+            if key in seen:
                 continue
-            if name.upper() in {"ASSERT_OK", "ASSERT_PASS", "BUSINESS_CHECK_PASSED"}:
-                continue
-            if name in _HINT_ASSERTION_NAMES or name.upper() in _HINT_ASSERTION_NAMES:
-                continue
-            rows.append(
-                {
-                    "name": name,
-                    "expected": item.get("expected"),
-                    "actual": item.get("actual"),
-                    "passed": bool(item.get("passed")),
-                    "source": "script",
-                }
-            )
+            seen.add(key)
+            rows.append(row)
+
+    for obj in _json_objects(clean):
+        _absorb(obj.get("assertions"))
+    # 裸数组：ASSERTIONS [...] / console.log(JSON.stringify([{...}]))
+    for arr in _json_arrays(clean):
+        if _looks_like_assertion_list(arr):
+            _absorb(arr)
+
     blob = clean
     if not any(row.get("name") == "preview_product_id" for row in rows):
         preview = _PREVIEW_ID_RE.search(blob)
