@@ -18,8 +18,18 @@ Write-UpdateLog "Current HEAD=$before"
 git fetch $script:Remote $script:Branch
 if ($LASTEXITCODE -ne 0) { throw "git fetch failed" }
 
-git pull --ff-only $script:Remote $script:Branch
-if ($LASTEXITCODE -ne 0) { throw "git pull failed" }
+# 勿用 `git pull --ff-only origin main`：新版 Git 在「已 fetch 同 ref」后再 pull
+# 会报 fatal: Cannot fast-forward to multiple branches。
+# 部署机只需要把当前分支快进到 origin/<branch>。
+$tracking = "$($script:Remote)/$($script:Branch)"
+$curBranch = (git rev-parse --abbrev-ref HEAD).Trim()
+if ($curBranch -ne $script:Branch) {
+    Write-UpdateLog "Checkout $($script:Branch) (was $curBranch)"
+    git checkout $script:Branch
+    if ($LASTEXITCODE -ne 0) { throw "git checkout $($script:Branch) failed" }
+}
+git merge --ff-only $tracking
+if ($LASTEXITCODE -ne 0) { throw "git merge --ff-only $tracking failed" }
 
 $after = (git rev-parse HEAD).Trim()
 
