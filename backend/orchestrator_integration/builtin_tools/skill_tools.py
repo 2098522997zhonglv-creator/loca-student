@@ -193,7 +193,8 @@ _ACTION_RE = re.compile(r"(?i)--action[\s=]+['\"]?(?P<action>[\w-]+)")
 _READONLY_ACTION_RE = re.compile(
     r"(?i)^(?:get|list|search|query|find|read|view|show|count|describe|detail|check|fetch"
     r"|download|export|preview|validate|help|stat|stats|execute|run"
-    r"|sync|login|verify|inspect|probe|wait|status|health|ping|bind)(?:[_-]|$)"
+    r"|sync|login|verify|inspect|probe|wait|status|health|ping|bind"
+    r"|quick|debug|quick_debug)(?:[_-]|$)"
 )
 # 无 --action：仅匹配独立入口/调用名，避免路径或字段（update_time、/create_xxx）误伤
 _MUTATING_FUNC_RE = re.compile(
@@ -4914,6 +4915,55 @@ def get_skill_tools(
                 )
             _clear_auth_gate_streak()
 
+            # 预览强制：批量里异 skill 先于写入确认拦截，避免误弹授权
+            try:
+                from orchestrator_integration.models import AgentTask as _ATPrevB
+                from orchestrator_integration.preview_entry import (
+                    preview_force_skill_refusal,
+                )
+                from orchestrator_integration.telemetry_context import (
+                    get_telemetry_context as _gtc_prev_b,
+                )
+
+                _ctx_pb = _gtc_prev_b()
+                _task_pb = None
+                if getattr(_ctx_pb, "runtime_task_id", None):
+                    _task_pb = _ATPrevB.objects.filter(
+                        pk=_ctx_pb.runtime_task_id
+                    ).first()
+                _facts_pb = dict(getattr(_task_pb, "facts", None) or {})
+                _kept_cmds: list = []
+                _prev_msgs: list = []
+                for _c in commands:
+                    if not isinstance(_c, dict):
+                        continue
+                    _pr = preview_force_skill_refusal(
+                        _facts_pb,
+                        _c.get("skill_name"),
+                        str(_c.get("command") or ""),
+                    )
+                    if _pr:
+                        _prev_msgs.append(_pr)
+                    else:
+                        _kept_cmds.append(_c)
+                if _prev_msgs and not _kept_cmds:
+                    _emit_telemetry(
+                        tool_name="execute_skill_script",
+                        skill_name="batch",
+                        success=False,
+                        error_kind="preview_force_refusal",
+                        result_text=_prev_msgs[0],
+                    )
+                    return _prev_msgs[0]
+                if _prev_msgs:
+                    logger.info(
+                        "[execute_skill_script] 批量预览强制跳过 %s 条异 skill",
+                        len(_prev_msgs),
+                    )
+                    commands = _kept_cmds
+            except Exception as _prev_b_err:
+                logger.debug("batch preview_force gate skipped: %s", _prev_b_err)
+
             mutating_cmds = [
                 c
                 for c in commands
@@ -5941,6 +5991,42 @@ def get_skill_tools(
             chat_session_id=current_chat_session_id,
             user_id=current_user_id,
         )
+
+        # 预览强制步：先于写入确认拦截异 skill，避免误弹「确认写入」中断
+        try:
+            from orchestrator_integration.models import AgentTask as _ATPrev
+            from orchestrator_integration.preview_entry import (
+                preview_force_skill_refusal,
+            )
+            from orchestrator_integration.telemetry_context import (
+                get_telemetry_context as _gtc_prev,
+            )
+
+            _ctx_prev = _gtc_prev()
+            _task_prev = None
+            if getattr(_ctx_prev, "runtime_task_id", None):
+                _task_prev = _ATPrev.objects.filter(
+                    pk=_ctx_prev.runtime_task_id
+                ).first()
+            _prev_refusal = preview_force_skill_refusal(
+                dict(getattr(_task_prev, "facts", None) or {}),
+                skill_name,
+                command or "",
+            )
+            if _prev_refusal:
+                logger.info(
+                    "[execute_skill_script] 预览强制拦截 skill=%s", skill_name
+                )
+                _emit_telemetry(
+                    tool_name="execute_skill_script",
+                    skill_name=skill_name,
+                    success=False,
+                    error_kind="preview_force_refusal",
+                    result_text=_prev_refusal,
+                )
+                return _prev_refusal
+        except Exception as _prev_err:
+            logger.debug("preview_force gate skipped: %s", _prev_err)
 
         if is_mutating_skill_command(command, skill_name) and not _write_allowed(
             user_confirmed, user_write_approved
