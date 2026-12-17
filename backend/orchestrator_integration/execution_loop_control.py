@@ -317,10 +317,26 @@ _CASE_BIND_HINT_RE = re.compile(
 _LOGIN_HINT_RE = re.compile(
     r"(?i)loginWithPassword|loginAdminViaUC|helpers\.login|/login"
 )
+# 真实 UI 操作（点/填/选）：中段执行常不带 case_id，不得记成廉价探针
+_UI_ACTUATION_RE = re.compile(
+    r"(?i)(?:\.click\s*\(|\.fill\s*\(|\.type\s*\(|\.press\s*\(|"
+    r"\.selectOption\s*\(|\.check\s*\(|\.uncheck\s*\(|\.setInputFiles\s*\(|"
+    r"clickButton\s*\(|openGoodsRow\s*\(|selectOption\s*\()"
+)
+# 纯 dump / 只截图 / 裸 evaluate：仍算探针
+_UI_PROBE_DUMP_RE = re.compile(
+    r"(?i)(?:page\.screenshot\s*\(|\.evaluate\s*\(|\$\$eval\s*\(|"
+    r"querySelectorAll\s*\(|innerText|RESULT_JSON|GROUPS|DIALOG|"
+    r"console\.log\s*\()"
+)
 
 
 def _command_has_case_binding(command: str = "") -> bool:
     return bool(_CASE_BIND_HINT_RE.search(command or ""))
+
+
+def _command_has_ui_actuation(command: str = "") -> bool:
+    return bool(_UI_ACTUATION_RE.search(command or ""))
 
 
 def classify_tool_call(
@@ -355,6 +371,7 @@ def classify_tool_call(
             browserish
             and not _command_has_case_binding(cmd)
             and not _LOGIN_HINT_RE.search(cmd)
+            and not _command_has_ui_actuation(cmd)
             and "execute_testcase" not in low
             and "run_testcase" not in low
             and "batch_run" not in low
@@ -375,8 +392,13 @@ def classify_tool_call(
         if _command_has_case_binding(cmd) or _LOGIN_HINT_RE.search(cmd):
             if browserish or _RUN_RE.search(cmd):
                 return "business"
+        # 点/填/选 = 业务操作（即使未写 case_id）；禁止把「保存成功」误累进探针帽
+        if browserish and _command_has_ui_actuation(cmd):
+            return "business"
+        # 仅截图 / dump / evaluate 且无真实操作 → 探针
         if browserish and (
-            "click(" in low or "fill(" in low or "page.screenshot" in low
+            "page.screenshot" in low
+            or _UI_PROBE_DUMP_RE.search(cmd)
         ):
             return "probe"
         if _DISCOVERY_RE.search(cmd) or any(
@@ -395,7 +417,11 @@ def classify_tool_call(
     except Exception:
         pass
     if name in {"execute_skill_script", "playwright-skill", "playwright-cli", "browser-use"}:
-        if _command_has_case_binding(cmd) or _LOGIN_HINT_RE.search(cmd):
+        if (
+            _command_has_case_binding(cmd)
+            or _LOGIN_HINT_RE.search(cmd)
+            or _command_has_ui_actuation(cmd)
+        ):
             return "business"
         return "probe"
     return "other"
@@ -1408,6 +1434,14 @@ def note_tool_outcome(
             facts["probe_without_case_completion"] = int(
                 facts.get("probe_without_case_completion") or 0
             ) + 1
+        elif category == "business" and st in {
+            "succeeded",
+            "ok",
+            "passed",
+        }:
+            # 真实 UI/业务步成功：清零「连续探针」 streak，避免填表保存后
+            # 再 dump 控件就被 probe 帽误杀（用例入账前的中段执行）
+            facts["probe_without_case_completion"] = 0
 
     budget = dict(getattr(task, "budget", None) or {})
     biz_done = int(budget.get("completed_business_steps") or 0)
