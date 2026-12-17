@@ -485,6 +485,83 @@ def _step_rows(task) -> List[Dict[str, Any]]:
     return rows
 
 
+def _is_discovery_stage(stage_id: str = "") -> bool:
+    sid = str(stage_id or "").strip().lower()
+    if not sid:
+        return False
+    needles = (
+        "query_case",
+        "query_module",
+        "list_case",
+        "list_module",
+        "open_detail",
+        "query_cases",
+        "query_modules",
+    )
+    return any(n in sid for n in needles)
+
+
+def _discovery_claim_from_facts(
+    facts: Optional[Dict[str, Any]],
+    *,
+    stage_id: str = "",
+) -> Optional[Dict[str, Any]]:
+    """discovery_evidence 已有列表/op 时，查询类条件至少算 observed。
+
+    AgentStep 上偶发只有 executed（结构化未写入步骤），但 facts 已回显用例 ID，
+    不得再以 claim_insufficient:executed → missing_evidence 卡住浏览器已通过任务。
+    """
+    facts = facts if isinstance(facts, dict) else {}
+    disc = (
+        facts.get("discovery_evidence")
+        if isinstance(facts.get("discovery_evidence"), dict)
+        else {}
+    )
+    struct = (
+        facts.get("structured_results")
+        if isinstance(facts.get("structured_results"), dict)
+        else {}
+    )
+    sid = str(stage_id or "").lower()
+    case_ids = list(disc.get("list_case_ids") or struct.get("case_ids") or [])
+    case_count = disc.get("list_case_count_parsed")
+    if case_count is None:
+        case_count = struct.get("case_count")
+    list_op = str(
+        disc.get("list_operation_id")
+        or disc.get("cases_operation_id")
+        or struct.get("list_operation_id")
+        or ""
+    ).strip()
+    module_ids = list(disc.get("list_module_ids") or struct.get("module_list_ids") or [])
+    modules_op = str(
+        disc.get("modules_operation_id") or struct.get("modules_operation_id") or ""
+    ).strip()
+
+    wants_modules = "module" in sid and "case" not in sid
+    if wants_modules:
+        if not (module_ids or modules_op or disc.get("module_count") is not None):
+            return None
+        op = modules_op
+        summary = f"modules={len(module_ids) or disc.get('module_count') or 0}"
+    else:
+        if not (case_ids or list_op or case_count not in (None, "")):
+            return None
+        if not _is_discovery_stage(sid) and sid:
+            return None
+        op = list_op
+        summary = f"list_case_ids={len(case_ids) or int(case_count or 0)}"
+    return {
+        "claim_level": CLAIM_OBSERVED,
+        "bound": True,
+        "operation_id": op,
+        "output_ref": f"op://{op}" if op else "facts://discovery_evidence",
+        "summary": summary,
+        "tool_name": "discovery_evidence",
+        "step_status": "succeeded",
+    }
+
+
 def bind_criteria_to_evidence(
     task,
     *,
@@ -494,6 +571,7 @@ def bind_criteria_to_evidence(
     """将验收条件绑定到步骤证据。"""
     criteria = list(criteria if criteria is not None else list_acceptance_criteria(task))
     steps = list(steps if steps is not None else _step_rows(task))
+    facts = dict(getattr(task, "facts", None) or {})
     bindings: List[Dict[str, Any]] = []
 
     for c in criteria:
@@ -542,19 +620,41 @@ def bind_criteria_to_evidence(
         out_ref = (best or {}).get("output_ref") or ""
         if not out_ref and best_op:
             out_ref = f"op://{best_op}"
+        claim_ok = bool(rank_ok and has_ref and best)
+        summary = ((best or {}).get("tool_output_summary") or "")[:500]
+        tool_name = (best or {}).get("tool_name")
+        step_id = (best or {}).get("step_id")
+        step_status = (best or {}).get("status")
+        evidence_id = (best or {}).get("evidence_id")
+
+        # 步骤只有 executed、但 facts 已有用例/模块列表 → 用 discovery 升为 observed
+        if (not claim_ok) and _is_discovery_stage(str(sid)):
+            disc_claim = _discovery_claim_from_facts(facts, stage_id=str(sid))
+            if disc_claim:
+                disc_level = str(disc_claim.get("claim_level") or CLAIM_OBSERVED)
+                if CLAIM_RANK.get(disc_level, 0) >= CLAIM_RANK.get(required, 2):
+                    claim = disc_level
+                    claim_ok = True
+                    has_ref = True
+                    best_op = str(disc_claim.get("operation_id") or best_op or "")
+                    out_ref = str(disc_claim.get("output_ref") or out_ref or "")
+                    summary = str(disc_claim.get("summary") or summary)
+                    tool_name = tool_name or disc_claim.get("tool_name")
+                    step_status = step_status or disc_claim.get("step_status")
+
         bindings.append(
             {
                 **c,
-                "bound": best is not None and has_ref,
+                "bound": bool((best is not None and has_ref) or claim_ok),
                 "claim_level": claim or None,
-                "claim_ok": bool(rank_ok and has_ref and best),
-                "step_id": (best or {}).get("step_id"),
-                "step_status": (best or {}).get("status"),
-                "tool_name": (best or {}).get("tool_name"),
+                "claim_ok": claim_ok,
+                "step_id": step_id,
+                "step_status": step_status,
+                "tool_name": tool_name,
                 "output_ref": out_ref,
-                "evidence_id": (best or {}).get("evidence_id"),
+                "evidence_id": evidence_id,
                 "operation_id": best_op,
-                "summary": ((best or {}).get("tool_output_summary") or "")[:500],
+                "summary": summary,
             }
         )
     return bindings
@@ -922,15 +1022,46 @@ def gate_completion_on_evidence(
 
     # 有明确验收条件时，必须全部 claim_ok
     if bindings and delivery.get("incomplete_items"):
-        allow_complete = False
         # 覆盖未完成时不再叠 missing_evidence，避免假「缺证据停机」掩盖「继续跑用例」
         _skip_claim_block = any(
             str((b or {}).get("blocker_code") or "") == "module_case_coverage_incomplete"
             for b in blockers
             if isinstance(b, dict)
         )
-        if not _skip_claim_block:
-            for item in delivery["incomplete_items"]:
+        # 检查点台账 / 业务断言已通过：查询类 claim_insufficient:executed 不得冒充缺证据
+        _facts_gate = dict(getattr(task, "facts", None) or {})
+        _struct_gate = (
+            _facts_gate.get("structured_results")
+            if isinstance(_facts_gate.get("structured_results"), dict)
+            else {}
+        )
+        _browser_done = bool(
+            _struct_gate.get("checkpoint_all_passed")
+            or str(_facts_gate.get("business_check_status") or "") == "passed"
+            or any(
+                str(b.get("stage_id") or "")
+                in {"run_or_browser", "assert_and_deliver", "execute", "execute_testcase"}
+                and b.get("claim_ok")
+                and CLAIM_RANK.get(str(b.get("claim_level") or ""), 0)
+                >= CLAIM_RANK[CLAIM_OBSERVED]
+                for b in bindings
+            )
+        )
+        _pending_claim_items = []
+        for item in delivery["incomplete_items"]:
+            cid = str(item.get("criterion_id") or "")
+            reason = str(item.get("reason") or "")
+            stage_hint = cid.split(":")[0] if ":" in cid else cid
+            if (
+                _browser_done
+                and "claim_insufficient" in reason
+                and _is_discovery_stage(stage_hint)
+            ):
+                continue
+            _pending_claim_items.append(item)
+        if _pending_claim_items and not _skip_claim_block:
+            allow_complete = False
+            for item in _pending_claim_items:
                 reasons.append(
                     f"验收条件缺少合格证据: {item.get('criterion_id')} "
                     f"({item.get('reason')})"
@@ -947,6 +1078,17 @@ def gate_completion_on_evidence(
                         "recovery": _evidence_recovery,
                     }
                 )
+        elif not _pending_claim_items and delivery.get("incomplete_items"):
+            # 全部是已被浏览器通过吸收的查询条件：同步交付口径
+            delivery = dict(delivery)
+            delivery["incomplete_items"] = []
+            delivery["ok"] = (
+                len(delivery.get("contradictions") or []) == 0
+                and not any(
+                    f.get("status") == "failed"
+                    for f in (delivery.get("failures") or [])
+                )
+            )
 
     # 上游已 ok=False 则保持
     if acceptance.get("ok") is False:
