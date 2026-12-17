@@ -3580,40 +3580,100 @@ class AgentLoopStreamAPIView(View):
                     and getattr(runtime_task, "lease_owner", "")
                     != agent_runtime.lease_owner
                 ):
-                    lease_msg = (
-                        "任务正由其他执行者处理，已返回现有状态。"
-                        "请稍后重试，或新开会话再执行用例。"
-                    )
-                    logger.warning(
-                        "AgentLoopStreamAPI: lease_held task=%s owner=%s self=%s",
-                        getattr(runtime_task, "public_task_id", None),
-                        getattr(runtime_task, "lease_owner", ""),
-                        agent_runtime.lease_owner,
-                    )
-                    yield create_sse_data(
-                        {
-                            "type": "task_status",
-                            "error_code": "lease_held",
-                            "task_id": runtime_task.public_task_id
-                            or str(runtime_task.id),
-                            "status": runtime_task.status,
-                            "message": lease_msg,
-                            "payload": {
-                                "lease_owner": runtime_task.lease_owner,
-                                "acquired": False,
-                            },
-                        }
-                    )
-                    yield create_sse_data(
-                        {
-                            "type": "stream",
-                            "data": lease_msg,
-                            "message_kind": "final",
-                        }
-                    )
-                    yield create_sse_data({"type": "complete", "status": "lease_held"})
-                    yield "data: [DONE]\n\n"
-                    return
+                    # Stop 粘滞 cancelling：再尝试强制收口并抢租，避免误报 lease_held
+                    if str(getattr(runtime_task, "status", "") or "") == "cancelling":
+                        try:
+                            from orchestrator_integration.agent_runtime import (
+                                reopen_cancelling_task_for_resume as _reopen_cancel,
+                            )
+                            from orchestrator_integration.runtime.lease_service import (
+                                acquire_lease as _acq_lease,
+                            )
+
+                            def _reopen_and_claim():
+                                _reopen_cancel(runtime_task)
+                                runtime_task.refresh_from_db()
+                                return _acq_lease(
+                                    runtime_task, agent_runtime.lease_owner
+                                )
+
+                            _got = await sync_to_async(
+                                _reopen_and_claim, thread_sensitive=False
+                            )()
+                            if _got:
+                                await sync_to_async(
+                                    runtime_task.refresh_from_db,
+                                    thread_sensitive=False,
+                                )()
+                                logger.info(
+                                    "AgentLoopStreamAPI: reopened cancelling "
+                                    "task=%s → lease_owner=%s",
+                                    getattr(runtime_task, "public_task_id", None),
+                                    getattr(runtime_task, "lease_owner", ""),
+                                )
+                        except Exception as _reopen_lease_err:
+                            logger.warning(
+                                "AgentLoopStreamAPI: reopen cancelling before "
+                                "lease_held failed: %s",
+                                _reopen_lease_err,
+                                exc_info=True,
+                            )
+                    if (
+                        getattr(runtime_task, "lease_owner", "")
+                        == agent_runtime.lease_owner
+                    ):
+                        pass  # 已接管，继续执行
+                    else:
+                        lease_msg = (
+                            "任务正由其他执行者处理，已返回现有状态。"
+                            "请稍后重试，或新开会话再执行用例。"
+                        )
+                        _st_lease = str(getattr(runtime_task, "status", "") or "")
+                        logger.warning(
+                            "AgentLoopStreamAPI: lease_held task=%s owner=%s "
+                            "self=%s status=%s",
+                            getattr(runtime_task, "public_task_id", None),
+                            getattr(runtime_task, "lease_owner", ""),
+                            agent_runtime.lease_owner,
+                            _st_lease,
+                        )
+                        yield create_sse_data(
+                            {
+                                "type": "task_status",
+                                "error_code": (
+                                    "task_cancelling"
+                                    if _st_lease == "cancelling"
+                                    else "lease_held"
+                                ),
+                                "task_id": runtime_task.public_task_id
+                                or str(runtime_task.id),
+                                "status": runtime_task.status,
+                                "message": lease_msg,
+                                "payload": {
+                                    "lease_owner": runtime_task.lease_owner,
+                                    "acquired": False,
+                                },
+                            }
+                        )
+                        yield create_sse_data(
+                            {
+                                "type": "stream",
+                                "data": lease_msg,
+                                "message_kind": "final",
+                            }
+                        )
+                        yield create_sse_data(
+                            {
+                                "type": "complete",
+                                "status": (
+                                    "cancelling"
+                                    if _st_lease == "cancelling"
+                                    else "lease_held"
+                                ),
+                            }
+                        )
+                        yield "data: [DONE]\n\n"
+                        return
                 # 续跑仍 blocked 且未真实推进：直接吐出任务卡事实，禁止再进模型编造「预算门控」
                 if (
                     runtime_task is not None

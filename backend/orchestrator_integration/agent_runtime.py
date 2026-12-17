@@ -587,6 +587,89 @@ def request_cancel(task) -> Dict[str, Any]:
     }
 
 
+def reopen_cancelling_task_for_resume(task) -> Dict[str, Any]:
+    """用户新轮续跑时：强制收口 cancelling → 再打开为 running。
+
+    停键后在途 finalize 可拖数分钟；期间 status=cancelling 导致 acquire_lease
+    失败并被误报成 lease_held，补充指令无法接管。此处 force 取消后重开同任务。
+    """
+    from orchestrator_integration.models import AgentStep, AgentTask
+    from orchestrator_integration.stop_signal import clear_stop_signal
+
+    if task is None:
+        return {"reopened": False, "reason": "no_task"}
+    try:
+        task.refresh_from_db()
+    except Exception:
+        pass
+    st = str(getattr(task, "status", "") or "")
+    if st != "cancelling":
+        return {"reopened": False, "reason": f"status={st}", "status": st}
+
+    settled = finalize_cancel(task, force=True)
+    try:
+        task.refresh_from_db()
+    except Exception:
+        pass
+    # 清停键，否则新轮工具仍被 should_stop 掐掉
+    try:
+        sid = str(getattr(getattr(task, "session", None), "session_id", "") or "")
+        if sid:
+            clear_stop_signal(sid)
+    except Exception:
+        pass
+    # 在途步骤强制收尾，避免再次被当成 uncertain 粘住
+    # AgentStep 无 updated_at 字段，勿写入
+    try:
+        AgentStep.objects.filter(
+            task=task, status__in=("pending", "running", "unknown")
+        ).update(status="cancelled")
+    except Exception:
+        logger.warning(
+            "reopen_cancelling: step cancel failed task=%s",
+            getattr(task, "pk", None),
+            exc_info=True,
+        )
+
+    now = timezone.now()
+    AgentTask.objects.filter(pk=task.pk).update(
+        status="running",
+        completed_at=None,
+        lease_owner="",
+        lease_expires_at=None,
+        error_message="",
+        updated_at=now,
+    )
+    task.status = "running"
+    task.completed_at = None
+    task.lease_owner = ""
+    task.lease_expires_at = None
+    task.error_message = ""
+    try:
+        facts = dict(getattr(task, "facts", None) or {})
+        facts["halt_agent_loop"] = False
+        facts.pop("halt_agent_loop_reason", None)
+        facts["reopened_from_cancelling"] = {
+            "at": now.isoformat(),
+            "prior_finalize": str(settled.get("status") or ""),
+        }
+        task.facts = facts
+        AgentTask.objects.filter(pk=task.pk).update(facts=facts, updated_at=now)
+    except Exception:
+        pass
+    logger.info(
+        "reopen_cancelling_task_for_resume task=%s settled=%s → running",
+        getattr(task, "public_task_id", None) or getattr(task, "pk", None),
+        settled.get("status"),
+    )
+    return {
+        "reopened": True,
+        "status": "running",
+        "task_id": task.public_task_id or str(task.pk),
+        "finalize": settled,
+    }
+
+
 def finalize_cancel(task, *, force: bool = False) -> Dict[str, Any]:
     """确认在途结束后标记 cancelled（FR07.4 / FLOW04）。
 
