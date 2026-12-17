@@ -184,6 +184,15 @@ def should_skip_astream_halt(
     if reason in evidence_gap or code in evidence_gap:
         return True
     fx = facts if isinstance(facts, dict) else {}
+    # 上轮 acceptance_failed 粘滞：本轮已有 browser 断言通过 → 勿一步后硬停 awaiting_approval
+    if reason == "acceptance_failed" or code == "acceptance_failed":
+        if str(fx.get("business_check_status") or "").strip().lower() == "passed":
+            return True
+        if str(fx.get("tool_execution_status") or "") == "succeeded" and (
+            fx.get("business_assertions")
+            or str(fx.get("business_check_reason") or "") == "assertions_passed"
+        ):
+            return True
     # sticky assertion_failed：无真实失败断言 / 已切 playwright / 无执行器 → 勿硬停
     if reason == "assertion_failed" or code == "assertion_failed":
         if fx.get("platform_executor_unavailable"):
@@ -623,6 +632,8 @@ def remember_check_status(
             "assertion_failed",
             "missing_evidence",
             "evidence_gate_failed",
+            # 上轮终验失败粘滞：本步已 assertions_passed，不得再掐 astream
+            "acceptance_failed",
         }
         if str(_ub.get("blocker_code") or "") in _sticky:
             facts.pop("unique_blocker", None)

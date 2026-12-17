@@ -679,6 +679,7 @@ def apply_record_to_facts(
             "assertion_failed",
             "missing_evidence",
             "evidence_gate_failed",
+            "acceptance_failed",
         }
         if str(_ub.get("blocker_code") or "") in _sticky:
             facts.pop("unique_blocker", None)

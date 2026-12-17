@@ -4209,6 +4209,15 @@ def attempt_blocker_recovery(
             task, stage=stage, code="assertion_failed"
         )
 
+    # acceptance_failed 粘滞：上轮终验失败；用户「继续」须清 halt 再采/再验，
+    # 禁止一步 browser 断言通过后仍 stop astream → awaiting_approval
+    if code == "acceptance_failed" or str(
+        facts.get("halt_agent_loop_reason") or ""
+    ) == "acceptance_failed":
+        return _clear_identical_failure_cap_on_resume(
+            task, stage=stage, code="acceptance_failed"
+        )
+
     # 模块覆盖未完成：续跑清粘滞，继续跑剩余用例
     if code == "module_case_coverage_incomplete":
         return _clear_identical_failure_cap_on_resume(
