@@ -1379,6 +1379,113 @@ def close_task_after_stream(
     if acceptance is not None and not acceptance.get("ok"):
         if st in OPEN_STATUSES or st == "running":
             _acc_recovery = str(acceptance.get("recovery") or "")
+            _reasons_early = [str(x) for x in (acceptance.get("reasons") or [])]
+            _deferred_early = bool(acceptance.get("deferred_completion")) or any(
+                x in _reasons_early
+                for x in (
+                    "not_last_stage_defer_completion",
+                    "last_stage_pending_evidence",
+                )
+            )
+            # 检查点/浏览器断言已过却因未末阶段 defer：禁止假 acceptance_failed
+            if _deferred_early:
+                try:
+                    from orchestrator_integration.agent_runtime import (
+                        acceptance_evidence_ready,
+                        apply_acceptance,
+                    )
+
+                    _fx_ready = dict(getattr(task, "facts", None) or {})
+                    if acceptance_evidence_ready(_fx_ready):
+                        stages = list(getattr(task, "stage_plan", None) or [])
+                        ids = [
+                            str(s.get("stage_id") or "")
+                            for s in stages
+                            if isinstance(s, dict) and s.get("stage_id")
+                        ]
+                        cur = str(getattr(task, "current_stage", "") or "")
+                        if ids and cur and cur != ids[-1]:
+                            type(task).objects.filter(pk=task.pk).update(
+                                current_stage=ids[-1],
+                                updated_at=timezone.now(),
+                            )
+                            task.current_stage = ids[-1]
+                        # 清粘滞 missing_evidence / acceptance_failed
+                        try:
+                            fx2 = dict(getattr(task, "facts", None) or {})
+                            ub = dict(fx2.get("unique_blocker") or {})
+                            code = str(
+                                ub.get("blocker_code")
+                                or fx2.get("halt_agent_loop_reason")
+                                or ""
+                            )
+                            if code in {
+                                "missing_evidence",
+                                "evidence_gate_failed",
+                                "acceptance_failed",
+                            }:
+                                fx2.pop("unique_blocker", None)
+                                fx2["halt_agent_loop"] = False
+                                fx2.pop("halt_agent_loop_reason", None)
+                                task.facts = fx2
+                                type(task).objects.filter(pk=task.pk).update(
+                                    facts=fx2,
+                                    updated_at=timezone.now(),
+                                )
+                        except Exception:
+                            pass
+                        acc2 = dict(acceptance)
+                        acc2["ok"] = True
+                        acc2.pop("deferred_completion", None)
+                        acc2["reasons"] = [
+                            r
+                            for r in _reasons_early
+                            if r
+                            not in {
+                                "not_last_stage_defer_completion",
+                                "last_stage_pending_evidence",
+                            }
+                        ]
+                        evt = apply_acceptance(task, acc2)
+                        if str(evt.get("status") or "") == "completed" or (
+                            getattr(task, "status", "") == "completed"
+                        ):
+                            return {
+                                "action": "completed",
+                                "status": "completed",
+                                "event": evt,
+                                "acceptance": acc2,
+                            }
+                        # 门禁仍拦：保持 running，勿标 acceptance_failed
+                        if str(getattr(task, "status", "") or "") in OPEN_STATUSES | {
+                            "running",
+                            "blocked",
+                        }:
+                            try:
+                                type(task).objects.filter(pk=task.pk).update(
+                                    status="running",
+                                    updated_at=timezone.now(),
+                                )
+                                task.status = "running"
+                            except Exception:
+                                pass
+                        return {
+                            "action": "keep",
+                            "status": "running",
+                            "acceptance": {
+                                **acc2,
+                                "ok": False,
+                                "deferred_completion": False,
+                                "reasons": list(acc2.get("reasons") or [])
+                                + ["evidence_ready_keep_running"],
+                            },
+                            "recovery": (
+                                "检查点已通过但终验未完成：服务端保持 running 续跑；"
+                                "禁止要求用户代为提供执行证据。"
+                            ),
+                        }
+                except Exception:
+                    pass
             try:
                 from orchestrator_integration.final_response_policy import (
                     recovery_for_missing_evidence,

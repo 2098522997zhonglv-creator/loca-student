@@ -2174,6 +2174,41 @@ def _redact(payload: Any) -> Any:
     return payload
 
 
+def acceptance_evidence_ready(facts: Optional[Dict[str, Any]] = None) -> bool:
+    """业务检查点 / 浏览器断言已具备完成证据。
+
+    用于：多阶段未到末节点时，避免 accept(ok) → deferred → finalize 打 False
+    → 假 acceptance_failed（检查点已 1/1 通过仍停机）。
+    """
+    fx = facts if isinstance(facts, dict) else {}
+    if str(fx.get("business_check_status") or "").strip().lower() == "passed":
+        return True
+    if str(fx.get("tool_execution_status") or "") == "succeeded":
+        reason = str(fx.get("business_check_reason") or "").strip().lower()
+        if reason == "assertions_passed":
+            return True
+        asserts = fx.get("business_assertions")
+        if isinstance(asserts, list) and asserts:
+            if all(
+                isinstance(a, dict) and a.get("passed") for a in asserts
+            ) and not any(
+                isinstance(a, dict) and a.get("passed") is False for a in asserts
+            ):
+                return True
+    struct = (
+        fx.get("structured_results")
+        if isinstance(fx.get("structured_results"), dict)
+        else {}
+    )
+    if not struct.get("checkpoint_all_passed"):
+        return False
+    total = int(struct.get("checkpoint_total") or 0)
+    passed = int(struct.get("checkpoint_passed") or 0)
+    if total > 0:
+        return passed >= total
+    return True
+
+
 class AgentRuntime:
     """统一运行时门面（FR04.1）。
 
@@ -2285,29 +2320,56 @@ class AgentRuntime:
         # 多阶段：未到末阶段不得标 completed；推进只由 maybe_advance 负责（FLOW02）
         # R11：刚进入末阶段但末阶段自身验收未通过时，也不得整任务 completed
         # 单阶段 browser_interact 同样要求阶段证据，禁止无动作 completed
+        # 例外：业务检查点/浏览器断言已通过时跳到末阶段再 completed，
+        # 避免 deferred → finalize 把 ok 打 False → 假 acceptance_failed
         stages = self.task.stage_plan or []
         cur = self.task.current_stage or ""
         if acceptance.get("ok"):
             ids = [str(s.get("stage_id") or "") for s in stages if isinstance(s, dict)]
+            _facts = dict(getattr(self.task, "facts", None) or {})
+            evidence_ready = acceptance_evidence_ready(_facts)
             if len(stages) > 1 and cur and ids and cur != ids[-1]:
-                return {
-                    "type": "stage_changed",
-                    "status": "running",
-                    "payload": {
-                        "current_stage": cur,
-                        "advanced": False,
-                        "reason": "not_last_stage_defer_completion",
-                        "plan_version": self.task.plan_version,
-                    },
-                    "deferred_completion": True,
-                }
+                if evidence_ready:
+                    last = ids[-1]
+                    try:
+                        from django.utils import timezone as _tz
+
+                        type(self.task).objects.filter(pk=self.task.pk).update(
+                            current_stage=last,
+                            updated_at=_tz.now(),
+                        )
+                        self.task.current_stage = last
+                        cur = last
+                    except Exception:
+                        return {
+                            "type": "stage_changed",
+                            "status": "running",
+                            "payload": {
+                                "current_stage": cur,
+                                "advanced": False,
+                                "reason": "not_last_stage_defer_completion",
+                                "plan_version": self.task.plan_version,
+                            },
+                            "deferred_completion": True,
+                        }
+                else:
+                    return {
+                        "type": "stage_changed",
+                        "status": "running",
+                        "payload": {
+                            "current_stage": cur,
+                            "advanced": False,
+                            "reason": "not_last_stage_defer_completion",
+                            "plan_version": self.task.plan_version,
+                        },
+                        "deferred_completion": True,
+                    }
             need_stage_proof = bool(
                 cur == "browser_interact"
                 or (len(stages) > 1 and cur and ids and cur == ids[-1])
             )
-            if need_stage_proof:
+            if need_stage_proof and not evidence_ready:
                 tool_results = list((acceptance.get("tool_results") or []))
-                _facts = dict(getattr(self.task, "facts", None) or {})
                 last_verdict = stage_acceptance_heuristic(
                     cur, tool_results, facts=_facts
                 )
