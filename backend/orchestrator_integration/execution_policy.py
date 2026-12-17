@@ -21,6 +21,29 @@ _BUSINESS_RE = re.compile(
     r"余额不足|库存不足|权限不足|无权限|已存在|不存在|状态不允许|业务校验|business[_ ]?error|rejected by policy",
     re.IGNORECASE,
 )
+# 浏览器断言已通过：中途工具史里的「不存在」/404 业务拒绝文案不得否决终验
+_ASSERTIONS_PASSED_RE = re.compile(
+    r"business_check_passed\s*=\s*True|"
+    r"business_check_status\s*=\s*passed|"
+    r"business_check_reason\s*=\s*assertions_passed",
+    re.IGNORECASE,
+)
+
+
+def _browser_assertions_already_passed(
+    facts: Optional[Dict[str, Any]], joined: str
+) -> bool:
+    """后续 SCRIPT_AUDIT assertions_passed / facts.business_check_status=passed。"""
+    fx = dict(facts or {})
+    if str(fx.get("business_check_status") or "").strip().lower() == "passed":
+        return True
+    if not _ASSERTIONS_PASSED_RE.search(joined or ""):
+        return False
+    # 须同时有成功脚本审计，避免单靠文案片段误放行
+    return bool(
+        re.search(r"tool_call_success\s*=\s*True", joined or "", re.I)
+        or re.search(r"SCRIPT_AUDIT", joined or "", re.I)
+    )
 _TOOL_RE = re.compile(
     r"timeout|timed out|连接失败|ConnectionError|HTTP\s*[45]\d\d|500|502|503|traceback|Exception|Errno",
     re.IGNORECASE,
@@ -1052,8 +1075,11 @@ def evaluate_post_condition(
         ):
             ok = False
             reasons.append("用例执行超时且无执行记录，验收不通过")
+        # 中途 API 404/观察体「不存在」等不得否决：后续 SCRIPT_AUDIT 已 assertions_passed
+        _biz_ok_now = _browser_assertions_already_passed(facts, joined)
         if (
             not readonly_verify
+            and not _biz_ok_now
             and _BUSINESS_RE.search(joined)
             and not re.search(
                 r'"status"\s*:\s*"succeeded"|终态.*passed', joined, re.I
@@ -1420,12 +1446,15 @@ def evaluate_post_condition(
     _ledger_ok_now = bool(
         _struct_end.get("checkpoint_all_passed") and _discovery_list_detail_ok
     )
+    # 浏览器断言已过：中途 404/「不存在」观察体不得把终验打成 acceptance_failed
+    _browser_ok_now = _browser_assertions_already_passed(facts, joined)
     if (
         _BUSINESS_RE.search(joined)
         and not re.search(
             r'"status"\s*:\s*"succeeded"|业务成功|验收通过', joined, re.I
         )
         and not _readonly_ok_now
+        and not _browser_ok_now
     ):
         ok = False
         if "业务拒绝不得记为成功" not in reasons:

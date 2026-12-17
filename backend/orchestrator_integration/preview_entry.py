@@ -54,8 +54,17 @@ _STOREFRONT_EXPLORE_RE = re.compile(
 
 FORCED_ACTION_CLICK_ROW_PREVIEW = "click_row_preview"
 FORCED_ACTION_ASSERT_PREVIEW = "assert_on_preview"
+# 仅匹配前台控制台/宿主：callie-us-test… / callie-us.example；
+# 勿匹配站点名 Callie-Us、key=callie_us（后台站点字段探测会误拒）
 _STOREFRONT_CONSOLE_RE = re.compile(
-    r"callie-us|wangXIang|panelboard|/index/login",
+    r"callie-us-[a-z0-9]|callie-us\.|wangXIang|panelboard|/index/login",
+    re.I,
+)
+_PAGE_SESSION_LOST_RE = re.compile(
+    r"page_session_lost|pages\s*=\s*about:blank|"
+    r"PAGE_COUNT\s*[:=]\s*1\s*\n\s*about:blank|"
+    r"open_tabs\s*=\s*about:blank|"
+    r"bringToFront\s*目标页为\s*null",
     re.I,
 )
 
@@ -293,6 +302,40 @@ def _refusal_message(facts: Dict[str, Any]) -> str:
     )
 
 
+def _downgrade_assert_preview_to_row_click(facts: Dict[str, Any]) -> Dict[str, Any]:
+    """预览标签已丢：assert_on_preview → click_row_preview，须重新点行预览。"""
+    out = dict(facts or {})
+    forced = (
+        out.get("forced_next_action")
+        if isinstance(out.get("forced_next_action"), dict)
+        else {}
+    )
+    if str((forced or {}).get("action") or "") != FORCED_ACTION_ASSERT_PREVIEW:
+        return out
+    product_id = str(
+        (forced or {}).get("product_id")
+        or ((out.get("preview_entry") or {}).get("product_id") if isinstance(out.get("preview_entry"), dict) else "")
+        or ((out.get("recovery_position") or {}).get("product_id") if isinstance(out.get("recovery_position"), dict) else "")
+        or ""
+    )
+    new_forced = build_forced_click_preview(product_id)
+    out["forced_next_action"] = new_forced
+    out["navigation_guess_blocked"] = {
+        "reason": "preview_tab_lost",
+        "recovery": new_forced["message"],
+        "url_guess_forbidden": True,
+        "task_retryable": True,
+    }
+    rp = dict(out.get("recovery_position") or {})
+    rp["reason"] = "preview_tab_lost"
+    rp["forced_action"] = FORCED_ACTION_CLICK_ROW_PREVIEW
+    rp["page_url"] = ""
+    if product_id:
+        rp["product_id"] = product_id
+    out["recovery_position"] = rp
+    return out
+
+
 def navigation_refusal(facts: Dict[str, Any], command: str) -> str:
     """强制点预览期间：拒绝非法 page.goto / page.request 与前台探索脚本。"""
     facts = facts or {}
@@ -307,7 +350,18 @@ def navigation_refusal(facts: Dict[str, Any], command: str) -> str:
     probes = _extract_probe_urls(cmd)
     rejected = [url for url in probes if _is_forbidden_preview_probe(url, facts)]
 
-    # 预览已打开：禁止再把 callie-us / panelboard 当工作页
+    # 会话丢失 / 预览标签已丢：允许补登、点行预览、重开 goods-preview
+    if str((forced or {}).get("action") or "") in {
+        FORCED_ACTION_ASSERT_PREVIEW,
+        FORCED_ACTION_CLICK_ROW_PREVIEW,
+    }:
+        if is_row_preview_action(cmd) or _is_login_or_admin_script(cmd):
+            if not rejected and not _STOREFRONT_CONSOLE_RE.search(cmd):
+                return ""
+        if "goods-preview" in cmd and not rejected:
+            return ""
+
+    # 预览已打开：禁止再把 callie-us 宿主 / panelboard 当工作页
     if entry and _STOREFRONT_CONSOLE_RE.search(cmd) and "goods-preview" not in cmd:
         msg = str((forced or {}).get("message") or "").strip()
         if not msg:
@@ -355,7 +409,27 @@ def absorb_navigation_facts(
 ) -> Dict[str, Any]:
     facts = dict(facts or {})
     blob = f"{command or ''}\n{output or ''}"
-    entry = extract_preview_entry(blob)
+    # 预览标签已丢（blank / bringToFront null）：降级为再点行预览，禁止粘滞「预览页已打开」
+    tab_lost_downgraded = False
+    if _PAGE_SESSION_LOST_RE.search(output or ""):
+        # 仅认 open_tabs/行首 URL 上的存活预览标签；忽略「预览页已打开（url）」提示复述
+        live_preview = bool(
+            re.search(
+                r"(?:open_tabs|pages\s*=)[^\n]*goods-preview\?id=",
+                output or "",
+                re.I,
+            )
+            or re.search(
+                r"(?m)^(?:https?://\S*)?#?/?(?:[^\s]*?)goods-preview\?id=",
+                output or "",
+                re.I,
+            )
+        )
+        if not live_preview:
+            facts = _downgrade_assert_preview_to_row_click(facts)
+            tab_lost_downgraded = True
+    # 失败提示里常复述旧 goods-preview URL；标签已丢时不得据此重新 sticky assert
+    entry = None if tab_lost_downgraded else extract_preview_entry(blob)
     if entry:
         facts["preview_entry"] = entry
         facts.pop("navigation_guess_blocked", None)
