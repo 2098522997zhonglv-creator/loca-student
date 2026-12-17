@@ -59,13 +59,20 @@ _REDISCOVERY_CUES = re.compile(
 )
 _PURE_QA_TAIL = re.compile(
     r"(是什么|是啥|什么意思|怎么理解|如何理解|为什么|解释一下|有什么区别|"
-    r"必填吗|是否必填|怎么用|如何用|怎么配|如何配置|规则是什么|什么规则)"
+    r"必填吗|是否必填|是不是.{0,12}必填|变为必填|必填了|"
+    r"怎么用|如何用|怎么配|如何配置|规则是什么|什么规则)"
     r"[？?\s]*$"
 )
 # 任务进度/阻塞类追问：仍绑回执行任务；领域概念问答不得绑回长浏览器环
 _TASK_META_QA_RE = re.compile(
     r"(进度|卡住|阻塞|blocker|门禁|acceptance|"
     r"为什么.{0,12}(没|未).{0,8}(跑|执行)|其余用例|当前任务)"
+)
+# 粘贴整份需求正文：不得因文中「站点/环境」被当成补参绑回浏览器环
+_REQUIREMENT_PASTE_RE = re.compile(
+    r"(需求背景|需求描述|目标用户|使用场景|设计目的|"
+    r"【需求背景】|【需求描述】|字段导入逻辑|"
+    r"以下预览和导入导出|preview_langs)"
 )
 _EXEC_STAGES = frozenset(
     {
@@ -513,6 +520,21 @@ def is_bare_continue_phrase(text: str) -> bool:
     return False
 
 
+def is_requirement_paste(text: str) -> bool:
+    """粘贴的需求正文/工单描述：应开新分析任务，不得当补参续跑。"""
+    t = (text or "").strip()
+    if not t or len(t) < 80:
+        return False
+    if _REQUIREMENT_PASTE_RE.search(t):
+        return True
+    # 长文 + 常见需求章节标题
+    if len(t) >= 200 and re.search(r"(?m)^[\d]+[、.．]", t) and (
+        "属性" in t or "预览" in t or "导入" in t or "翻译" in t
+    ):
+        return True
+    return False
+
+
 def is_domain_knowledge_qa(text: str) -> bool:
     """领域概念问答：不得被 pending 账本强制绑回浏览器执行环。
 
@@ -520,6 +542,8 @@ def is_domain_knowledge_qa(text: str) -> bool:
     """
     t = (text or "").strip()
     if not t or len(t) < 4:
+        return False
+    if is_requirement_paste(t):
         return False
     if _TASK_META_QA_RE.search(t):
         return False
@@ -529,7 +553,8 @@ def is_domain_knowledge_qa(text: str) -> bool:
         return False
     if any(k in t for k in _CONTINUE_CUES):
         return False
-    if any(k in t for k in _SUPPLEMENT_CUES):
+    # 短句里的补参 cue 才排除；长问答偶含「环境」等词不挡
+    if len(t) <= 80 and any(k in t for k in _SUPPLEMENT_CUES):
         return False
     if _PURE_QA_TAIL.search(t):
         return True
@@ -630,11 +655,15 @@ def classify_turn_relation(
         return TURN_CONTINUE
     if any(k in text for k in _NEW_QUESTION_MARKERS):
         return TURN_NEW
+    # 粘贴整份需求 → 新任务（禁止文中「站点/环境」触发 SUPPLEMENT）
+    if is_requirement_paste(text):
+        return TURN_NEW
     # 未完成 execute_ledger：即使停在非可执行 stage，也不当新 QA 开单
     if not prior.is_executable_stage and not prior.has_incomplete_execute_ledger:
         return TURN_NEW
 
-    supplement_hit = any(k in text for k in _SUPPLEMENT_CUES)
+    # 补参 cue 仅短句生效；长文里出现「站点」不得整篇当补参
+    supplement_hit = len(text) <= 80 and any(k in text for k in _SUPPLEMENT_CUES)
     pure_qa = bool(_PURE_QA_TAIL.search(text)) and not supplement_hit
     # 短知识问句（如「是否翻译是什么意思」）不得因 len≤12 落到 SUPPLEMENT→长浏览器环
     if pure_qa and len(text) >= 4:
@@ -654,6 +683,9 @@ def classify_turn_relation(
                 return TURN_CONTINUE
             return TURN_NEW
         return TURN_SUPPLEMENT
+    # 长文无续跑口令 → 新问题，避免默认 SUPPLEMENT 强绑浏览器
+    if len(text) > 80:
+        return TURN_NEW
     # 默认同会话开放执行任务：优先复用，避免误开新 QA 任务
     return TURN_SUPPLEMENT
 

@@ -1940,16 +1940,19 @@ class AgentLoopStreamAPIView(View):
                     _prior_task is not None
                     and getattr(_prior_task, "has_incomplete_execute_ledger", False)
                 )
-            # 领域知识问答（如「是否翻译是什么意思」）不得被 pending 账本
-            # 强行改回 testcase_execute，否则短问答会拖成超长浏览器环。
+            # 领域知识问答 / 需求正文粘贴：不得被 pending 账本强行改回
+            # testcase_execute（否则短问答或分析需求会拖成超长浏览器环）。
             from orchestrator_integration.turn_context import (
                 is_domain_knowledge_qa as _is_domain_kb_qa,
+                is_requirement_paste as _is_req_paste,
             )
 
             _domain_kb_ask = _is_domain_kb_qa(user_message)
+            _req_paste = _is_req_paste(user_message)
             if (
                 _prior_pending
                 and not _domain_kb_ask
+                and not _req_paste
                 and not any(
                     k in (user_message or "")
                     for k in ("新任务", "另外问", "换个问题")
@@ -2004,9 +2007,11 @@ class AgentLoopStreamAPIView(View):
                         "AgentLoopStreamAPI: pending 拒新 discovery playbook=%s → testcase_execute",
                         _pb_id,
                     )
-            elif _domain_kb_ask and _prior_pending:
+            elif (_domain_kb_ask or _req_paste) and _prior_pending:
                 logger.info(
-                    "AgentLoopStreamAPI: domain kb_qa 豁免 pending 强绑 preserve_exec=%s",
+                    "AgentLoopStreamAPI: kb/req 豁免 pending 强绑 domain_kb=%s req_paste=%s preserve_exec=%s",
+                    _domain_kb_ask,
+                    _req_paste,
                     _preserve_exec,
                 )
             task_commission = commission_task(
