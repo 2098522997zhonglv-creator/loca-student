@@ -67,7 +67,8 @@ _MODULE_NAME_RE = re.compile(
 _URL_RE = re.compile(r"https?://[^\s\"'<>\]\)]+", re.I)
 _SCREENSHOT_PATH_RE = re.compile(
     r"(?i)(?:\[SCREENSHOT_DIR\]\s*(\S+)|"
-    r"((?:/|\./)?[\w./-]+\.(?:png|jpe?g|webp)))"
+    # 勿匹配 https://host/…/xxx.png（host. 前的 `.` 也要挡）
+    r"(?<![:=\w./])((?:/|\./|[a-z]:[\\/])?[\w./\\-]+\.(?:png|jpe?g|webp)))"
 )
 _PAGE_TITLE_RE = re.compile(
     r'(?i)"(?:title|page_title)"\s*:\s*"([^"]{1,120})"|'
@@ -4282,15 +4283,33 @@ def absorb_discovery_into_facts(
             changed = True
 
     # 截图路径：记录存在性，供交付引用
+    # 跳过 http(s) CDN/页面图 URL：对伪路径 stat 无意义，Windows 上偶发极慢
     shot_paths: List[str] = list(disc.get("screenshot_paths") or [])
     for m in _SCREENSHOT_PATH_RE.finditer(blob):
         p = next((g for g in m.groups() if g), None)
         if not p:
             continue
         p = p.strip().rstrip(".,;）)")
-        exists = bool(p and (os.path.isdir(p) or os.path.isfile(p)))
+        if re.match(r"(?i)^https?://", p) or "://" in p:
+            continue
+        if re.match(r"(?i)^uploads?/\d+/", p):
+            continue
+        # host/path 形（cloudfront.net/uploads/…）不是本地截图
+        _first = p.replace("\\", "/").split("/", 1)[0]
+        if re.match(
+            r"(?i)^[\w-]+\.(?:net|com|cc|org|io|cdn|cloudfront)(?:\.|$)",
+            _first,
+        ):
+            continue
+        exists = False
+        try:
+            exists = bool(p and (os.path.isdir(p) or os.path.isfile(p)))
+        except OSError:
+            exists = False
         entry = {"path": p, "exists": exists}
-        if entry not in shot_paths and p not in {x.get("path") for x in shot_paths if isinstance(x, dict)}:
+        if entry not in shot_paths and p not in {
+            x.get("path") for x in shot_paths if isinstance(x, dict)
+        }:
             shot_paths.append(entry)
     if shot_paths != list(disc.get("screenshot_paths") or []):
         disc["screenshot_paths"] = shot_paths[:30]

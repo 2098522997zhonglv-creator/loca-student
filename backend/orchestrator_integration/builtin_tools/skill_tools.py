@@ -1894,9 +1894,54 @@ def _finalize_skill_result(
                                 )
                                 note = (note + "；" if note else "") + dnote
                                 setattr(tr, "_cross_tool_error", dnote)
+                            _span("ledger_absorb")
                             if facts != dict(task.facts or {}) or note:
-                                task.facts = facts
-                                task.save(update_fields=["facts", "updated_at"])
+                                # SQLite 忙等会表现为「工具已返回却卡死」；短重试 + 超时告警
+                                _save_t0 = time.perf_counter()
+                                _saved = False
+                                _save_err = None
+                                for _save_attempt in range(4):
+                                    try:
+                                        from django.utils import timezone as _tz_facts
+                                        from orchestrator_integration.agent_runtime import (
+                                            ensure_sqlite_connection_for_write as _ens_sql,
+                                        )
+
+                                        _ens_sql()
+                                        AgentTask.objects.filter(pk=task.pk).update(
+                                            facts=facts,
+                                            updated_at=_tz_facts.now(),
+                                        )
+                                        task.facts = facts
+                                        _saved = True
+                                        break
+                                    except Exception as _se:
+                                        _save_err = _se
+                                        _msg = str(_se).lower()
+                                        _locked = (
+                                            "database is locked" in _msg
+                                            or "database is busy" in _msg
+                                            or "closed database" in _msg
+                                        )
+                                        if _locked and _save_attempt < 3:
+                                            time.sleep(0.15 * (_save_attempt + 1))
+                                            continue
+                                        break
+                                _save_ms = int((time.perf_counter() - _save_t0) * 1000)
+                                if _save_ms >= 3000:
+                                    logger.warning(
+                                        "[execute_skill_script] facts persist slow "
+                                        "ms=%s saved=%s err=%s skill=%s",
+                                        _save_ms,
+                                        _saved,
+                                        (_save_err and str(_save_err)[:180]) or "-",
+                                        skill_name,
+                                    )
+                                if not _saved and _save_err is not None:
+                                    logger.warning(
+                                        "[execute_skill_script] facts persist failed: %s",
+                                        _save_err,
+                                    )
                             _span("ledger_execution_facts")
                             if note:
                                 tr.data = dict(tr.data or {})
