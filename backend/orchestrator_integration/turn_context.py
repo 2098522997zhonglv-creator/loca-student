@@ -58,7 +58,14 @@ _REDISCOVERY_CUES = re.compile(
     r"先查(一遍)?模块|重新获取用例列表|再枚举"
 )
 _PURE_QA_TAIL = re.compile(
-    r"(是什么|是啥|什么意思|怎么理解|如何理解|为什么|解释一下|有什么区别)[？?\s]*$"
+    r"(是什么|是啥|什么意思|怎么理解|如何理解|为什么|解释一下|有什么区别|"
+    r"必填吗|是否必填|怎么用|如何用|怎么配|如何配置|规则是什么|什么规则)"
+    r"[？?\s]*$"
+)
+# 任务进度/阻塞类追问：仍绑回执行任务；领域概念问答不得绑回长浏览器环
+_TASK_META_QA_RE = re.compile(
+    r"(进度|卡住|阻塞|blocker|门禁|acceptance|"
+    r"为什么.{0,12}(没|未).{0,8}(跑|执行)|其余用例|当前任务)"
 )
 _EXEC_STAGES = frozenset(
     {
@@ -506,6 +513,32 @@ def is_bare_continue_phrase(text: str) -> bool:
     return False
 
 
+def is_domain_knowledge_qa(text: str) -> bool:
+    """领域概念问答：不得被 pending 账本强制绑回浏览器执行环。
+
+    任务进度/阻塞诊断追问返回 False，仍续跑原执行卡。
+    """
+    t = (text or "").strip()
+    if not t or len(t) < 4:
+        return False
+    if _TASK_META_QA_RE.search(t):
+        return False
+    if looks_like_execution_diagnosis_ask(t):
+        return False
+    if looks_like_new_execute_command(t):
+        return False
+    if any(k in t for k in _CONTINUE_CUES):
+        return False
+    if any(k in t for k in _SUPPLEMENT_CUES):
+        return False
+    if _PURE_QA_TAIL.search(t):
+        return True
+    # 短问句（如「翻译标识必填吗？」）
+    if re.search(r"[？?]$", t) and len(t) <= 80:
+        return True
+    return False
+
+
 # 兼容旧私有名
 _looks_like_new_execute_command = looks_like_new_execute_command
 _is_bare_continue_phrase = is_bare_continue_phrase
@@ -603,9 +636,10 @@ def classify_turn_relation(
 
     supplement_hit = any(k in text for k in _SUPPLEMENT_CUES)
     pure_qa = bool(_PURE_QA_TAIL.search(text)) and not supplement_hit
-    if pure_qa and len(text) > 12:
-        # 有未完成用例账本时，追问绑回原任务，禁止误开 discovery
-        if prior.has_incomplete_execute_ledger:
+    # 短知识问句（如「是否翻译是什么意思」）不得因 len≤12 落到 SUPPLEMENT→长浏览器环
+    if pure_qa and len(text) >= 4:
+        # 仅任务进度/阻塞类追问绑回执行；领域概念问答开短 kb_qa
+        if prior.has_incomplete_execute_ledger and _TASK_META_QA_RE.search(text):
             return TURN_CONTINUE
         return TURN_NEW
     if supplement_hit:
@@ -614,6 +648,11 @@ def classify_turn_relation(
     if len(text) <= 80 and not re.search(
         r"https?://|帮我|请你|执行用例|生成用例|保存入库", text
     ):
+        # 问句/知识口径不当补参（否则 preserve_exec 挂浏览器 → 步数爆炸）
+        if re.search(r"[？?]$", text) or _PURE_QA_TAIL.search(text):
+            if prior.has_incomplete_execute_ledger and _TASK_META_QA_RE.search(text):
+                return TURN_CONTINUE
+            return TURN_NEW
         return TURN_SUPPLEMENT
     # 默认同会话开放执行任务：优先复用，避免误开新 QA 任务
     return TURN_SUPPLEMENT

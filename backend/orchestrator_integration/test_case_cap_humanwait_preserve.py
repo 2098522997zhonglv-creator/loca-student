@@ -139,12 +139,28 @@ class PreserveIncompleteLedgerTests(SimpleTestCase):
         self.assertTrue(should_preserve_execution(prior, rel))
 
     def test_pure_qa_binds_incomplete_ledger(self):
+        """任务进度/卡住类追问仍绑回执行；领域概念问答不得绑。"""
         prior = self._prior()
         rel = classify_turn_relation(
             "当前进度卡住了到底是什么意思", prior, open_count=1
         )
         self.assertEqual(rel, TURN_CONTINUE)
         self.assertTrue(should_preserve_execution(prior, rel))
+
+    def test_domain_knowledge_qa_not_bound_to_exec(self):
+        from orchestrator_integration.turn_context import is_domain_knowledge_qa
+
+        prior = self._prior(
+            current_stage="run_or_browser",
+            stage_plan=[{"stage_id": "run_or_browser"}],
+            goal="验证商品264370是否翻译与翻译标识联动",
+        )
+        for msg in ("是否翻译是什么意思", "翻译标识必填吗？"):
+            with self.subTest(msg=msg):
+                self.assertTrue(is_domain_knowledge_qa(msg), msg)
+                rel = classify_turn_relation(msg, prior, open_count=1)
+                self.assertEqual(rel, TURN_NEW, msg)
+                self.assertFalse(should_preserve_execution(prior, rel), msg)
 
     def test_explicit_new_execute_still_new(self):
         prior = self._prior(
