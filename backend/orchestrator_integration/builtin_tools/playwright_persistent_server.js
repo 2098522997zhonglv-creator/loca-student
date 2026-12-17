@@ -382,6 +382,7 @@ async function main() {
     };
     const attach = (page) => {
       instrumentPageClose(page);
+      capScreenshotPath(page);
       page.on('close', () => logCount('close', page));
     };
     try {
@@ -588,6 +589,28 @@ async function main() {
   const EXEC_DEADLINE_MS = 45000;
   const PAGE_WAIT_MS = 15000;
 
+  /** 相对路径截图改写到 SCREENSHOT_DIR，避免落盘到只读 skill 目录导致 audit exists=False。 */
+  function capScreenshotPath(target) {
+    if (!target || typeof target.screenshot !== 'function' || target.__shotPathCapped) {
+      return;
+    }
+    const orig = target.screenshot.bind(target);
+    target.screenshot = async (options = {}) => {
+      const opts = options && typeof options === 'object' ? { ...options } : {};
+      if (opts.path && typeof opts.path === 'string') {
+        const pathMod = require('path');
+        const dir = process.env.SCREENSHOT_DIR || process.env.ARTIFACT_DIR || '';
+        if (dir && !pathMod.isAbsolute(opts.path)) {
+          const base = pathMod.basename(String(opts.path).replace(/\\/g, '/'));
+          opts.path = pathMod.join(dir, base || 'shot.png');
+          serverLog('[screenshot_path]', 'rewrote relative →', opts.path);
+        }
+      }
+      return orig(opts);
+    };
+    target.__shotPathCapped = true;
+  }
+
   function capWaitTarget(target) {
     if (!target || target.__waitCapped) return;
     if (typeof target.goto === 'function') {
@@ -612,6 +635,7 @@ async function main() {
       });
     }
     target.__waitCapped = true;
+    capScreenshotPath(target);
   }
 
   async function runUserCode(code) {
@@ -619,6 +643,15 @@ async function main() {
     const finishObservation = await startObservation(state.context, state.page);
     capWaitTarget(state.page);
     capWaitTarget(state.context);
+    try {
+      const pages = state.context && typeof state.context.pages === 'function'
+        ? (state.context.pages() || [])
+        : [];
+      for (const pg of pages) {
+        capScreenshotPath(pg);
+        capWaitTarget(pg);
+      }
+    } catch (_) {}
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
     const safeProcess = Object.assign({}, process, {
