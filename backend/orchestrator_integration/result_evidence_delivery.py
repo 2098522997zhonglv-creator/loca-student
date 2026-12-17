@@ -1052,10 +1052,18 @@ def gate_completion_on_evidence(
             cid = str(item.get("criterion_id") or "")
             reason = str(item.get("reason") or "")
             stage_hint = cid.split(":")[0] if ":" in cid else cid
+            # 检查点/业务断言已通过：脚手架条件缺绑定不得再冒充缺证据
+            # （含 claim_insufficient / missing_evidence；否则 deferred 跳末后仍假 blocked）
+            if _browser_done and (
+                "claim_insufficient" in reason
+                or reason in {"missing_evidence", "unbound", "no_evidence"}
+                or reason.startswith("missing_evidence")
+            ):
+                continue
             if (
                 _browser_done
-                and "claim_insufficient" in reason
                 and _is_discovery_stage(stage_hint)
+                and ("claim" in reason or "missing" in reason)
             ):
                 continue
             _pending_claim_items.append(item)

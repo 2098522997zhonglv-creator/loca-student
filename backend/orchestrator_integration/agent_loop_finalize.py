@@ -270,6 +270,19 @@ def finalize_task_acceptance(
         if persisted.get("deferred_completion"):
             # 多阶段未到末节点：流结束由 close_task_after_stream 收口，
             # 此处只推送阶段信息，不再假装可长期停在 running。
+            # 若业务检查点已过，勿把 ok 打 False（否则 close 易假 acceptance_failed）
+            _facts_fin = dict(
+                getattr(session.runtime.task, "facts", None) or {}
+            )
+            _ready = False
+            try:
+                from orchestrator_integration.agent_runtime import (
+                    acceptance_evidence_ready,
+                )
+
+                _ready = acceptance_evidence_ready(_facts_fin)
+            except Exception:
+                _ready = False
             evt_payload = {
                 "type": "stage_changed",
                 "task_id": session.task_id,
@@ -278,14 +291,24 @@ def finalize_task_acceptance(
                 "deferred_completion": True,
             }
             acceptance = dict(acceptance)
-            acceptance["ok"] = False
             acceptance["deferred_completion"] = True
-            acceptance["reasons"] = list(acceptance.get("reasons") or []) + [
-                str(
-                    (persisted.get("payload") or {}).get("reason")
-                    or "not_last_stage_defer_completion"
-                )
-            ]
+            if _ready:
+                # 保留 ok=True，交 close_task 跳末阶段 completed / keep running
+                acceptance["ok"] = True
+                acceptance["reasons"] = list(acceptance.get("reasons") or []) + [
+                    str(
+                        (persisted.get("payload") or {}).get("reason")
+                        or "not_last_stage_defer_completion"
+                    )
+                ]
+            else:
+                acceptance["ok"] = False
+                acceptance["reasons"] = list(acceptance.get("reasons") or []) + [
+                    str(
+                        (persisted.get("payload") or {}).get("reason")
+                        or "not_last_stage_defer_completion"
+                    )
+                ]
         else:
             evt_payload.update(
                 {
