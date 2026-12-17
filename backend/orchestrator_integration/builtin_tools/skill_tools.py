@@ -1291,10 +1291,44 @@ def _playwright_needs_batch_hint(command: str) -> bool:
     text = command or ""
     if "ASSERT_OK" in text or "验收通过" in text:
         return False
+    # 已带显式 ASSERTIONS：业务可判定，勿再催「合并小步/继续探因」
+    if re.search(
+        r"\bASSERTIONS\b|console\.log\(\s*['\"]ASSERTIONS|"
+        r"['\"]assertions['\"]\s*:|assertions\s*=",
+        text,
+        re.I,
+    ):
+        return False
     if "waitForTimeout" in text or "pages().find" in text or "pages().filter" in text:
         return True
     ops = len(re.findall(r"\.(?:click|fill|goto|reload)\(", text))
     return ops < 3
+
+
+def _defect_assertion_deliver_notice(audit: dict) -> str:
+    """显式失败断言已构成产品/环境缺口证据时，催交付而非继续扩探。"""
+    failed = [
+        row
+        for row in (audit or {}).get("assertions") or []
+        if isinstance(row, dict) and row.get("passed") is False
+        and (row.get("expected") not in (None, "") or row.get("actual") not in (None, ""))
+    ]
+    if not failed:
+        return ""
+    names = [
+        str(row.get("name") or "").strip()
+        for row in failed[:6]
+        if str(row.get("name") or "").strip()
+    ]
+    name_bit = "、".join(names) if names else "（未命名断言）"
+    return (
+        f"业务断言已失败（{name_bit}）且含实测 expected/actual，"
+        "这是产品/环境缺口证据，不是脚本没跑完。"
+        "请立即交付结论：列出失败项与截图/接口证据，"
+        "调用 report_task_blocked 写入 blocker=assertion_failed 与恢复建议；"
+        "禁止继续扩探无关接口，禁止把「缺译复现」写成 passed=true 的反向断言，"
+        "也勿再 assert_task_postcondition 期望成功。"
+    )
 
 
 _BUILTIN_TOOL_NAMES = frozenset({
@@ -2426,29 +2460,31 @@ def _finalize_skill_result(
                         shot_bits or "-",
                         str(audit.get("stdout_excerpt") or "")[:500],
                     )
-                    if (
-                        audit.get("business_check_status") == "failed"
-                        and _playwright_needs_batch_hint(command or "")
-                    ):
-                        extra_notices.append(
-                            "把读取当前值、修改、保存、刷新、复验写进同一段脚本。"
-                            "每条断言输出 JSON，字段 name/expected/actual/passed 填实测值"
-                            "（推荐 {assertions:[...], CASE_ID, STEP_PASS}；也可 ASSERTIONS [...]；"
-                            "勿照抄提示示例；示例名 EXAMPLE_ONLY 不算验收），"
-                            "并带上截图路径。不要只打印 STEP1_ASSERT_OK。"
-                            "环境探测看到验证码时先跳过该站点，继续跑不需要验证码的用例。"
-                            "只有提交登录被验证码拦住时才截图并暂停这一登录步。"
-                            "商品列表查常规品要先点「常规品」Tab，默认「所见所得品」搜不到常规商品。"
-                            "商品行用 browser_plan action=goods_row_action：tab=常规品，keyword=商品ID，button=定制设置或预览。"
-                            "也可 helpers.openGoodsRow(page, {tab, keyword, button})，它会切 Tab、搜索、hover 再点，并返回预览 Page"
-                            "（可 waitForLoadState/screenshot；元数据在 page.openGoodsRowMeta）。"
-                            "登录用 helpers.loginWithPassword(page, {loginUrl, username, password})；同一 session_id 会复用 Cookie。"
-                            "商品预览从该行「预览」进入；入口失败后 url_guess_forbidden=yes，"
-                            "下一调用必须 openGoodsRow/goods_row_action button=预览，禁止再猜前台 URL。"
-                            "外部图片地址未命中不能单独判定预览失败，审计不会下载网页图片。"
-                            "创建前先读列表：已有同名对象就更新或复用，不要再新增。"
-                            "找不到页面时输出 page_not_found。"
-                        )
+                    if audit.get("business_check_status") == "failed":
+                        _defect_note = _defect_assertion_deliver_notice(audit)
+                        if _defect_note:
+                            # 已有失败断言证据：催交付结论，禁止再批处理扩探
+                            extra_notices.append(_defect_note)
+                        elif _playwright_needs_batch_hint(command or ""):
+                            extra_notices.append(
+                                "把读取当前值、修改、保存、刷新、复验写进同一段脚本。"
+                                "每条断言输出 JSON，字段 name/expected/actual/passed 填实测值"
+                                "（推荐 {assertions:[...], CASE_ID, STEP_PASS}；也可 ASSERTIONS [...]；"
+                                "勿照抄提示示例；示例名 EXAMPLE_ONLY 不算验收），"
+                                "并带上截图路径。不要只打印 STEP1_ASSERT_OK。"
+                                "环境探测看到验证码时先跳过该站点，继续跑不需要验证码的用例。"
+                                "只有提交登录被验证码拦住时才截图并暂停这一登录步。"
+                                "商品列表查常规品要先点「常规品」Tab，默认「所见所得品」搜不到常规商品。"
+                                "商品行用 browser_plan action=goods_row_action：tab=常规品，keyword=商品ID，button=定制设置或预览。"
+                                "也可 helpers.openGoodsRow(page, {tab, keyword, button})，它会切 Tab、搜索、hover 再点，并返回预览 Page"
+                                "（可 waitForLoadState/screenshot；元数据在 page.openGoodsRowMeta）。"
+                                "登录用 helpers.loginWithPassword(page, {loginUrl, username, password})；同一 session_id 会复用 Cookie。"
+                                "商品预览从该行「预览」进入；入口失败后 url_guess_forbidden=yes，"
+                                "下一调用必须 openGoodsRow/goods_row_action button=预览，禁止再猜前台 URL。"
+                                "外部图片地址未命中不能单独判定预览失败，审计不会下载网页图片。"
+                                "创建前先读列表：已有同名对象就更新或复用，不要再新增。"
+                                "找不到页面时输出 page_not_found。"
+                            )
                 except Exception:
                     pass
             merged_notices: list[str] = []
