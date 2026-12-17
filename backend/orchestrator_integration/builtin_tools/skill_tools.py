@@ -1985,6 +1985,16 @@ def _finalize_skill_result(
                                         append_module_case_coverage_nudge as _cov_nudge,
                                     )
 
+                                    _before_abs = (
+                                        _fok.get("exec_ui_element_absorb")
+                                        if isinstance(_fok, dict)
+                                        else None
+                                    )
+                                    _before_at = (
+                                        (_before_abs or {}).get("at")
+                                        if isinstance(_before_abs, dict)
+                                        else None
+                                    )
                                     _fok = absorb_playwright_executed_elements(
                                         _fok,
                                         command=command or "",
@@ -1998,7 +2008,13 @@ def _finalize_skill_result(
                                         if isinstance(_fok, dict)
                                         else None
                                     )
-                                    if isinstance(_abs_meta, dict):
+                                    # 仅本轮真正入库时打点；勿复读上轮 goods-list 粘滞 meta
+                                    if (
+                                        isinstance(_abs_meta, dict)
+                                        and int(_abs_meta.get("remembered") or 0) > 0
+                                        and _abs_meta.get("at")
+                                        and _abs_meta.get("at") != _before_at
+                                    ):
                                         logger.info(
                                             "[execute_skill_script] 元素入库 "
                                             "remembered=%s persisted=%s page_id=%s "
