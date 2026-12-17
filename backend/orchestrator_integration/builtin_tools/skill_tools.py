@@ -2052,6 +2052,24 @@ def _finalize_skill_result(
                                 tr.status,
                                 skill_name,
                             )
+                            # 工具失败仍吸收 CASE_*_DONE/BLOCKED，推进队首并清 tools_per_case
+                            try:
+                                from orchestrator_integration.execute_flow_guard import (
+                                    absorb_executed_case_ids as _abs_term_cases,
+                                )
+
+                                _fx_term = _abs_term_cases(
+                                    dict(getattr(_tloop, "facts", None) or {}),
+                                    command=command or "",
+                                    output=str(result_output or ""),
+                                    tool_succeeded=False,
+                                )
+                                _tloop.facts = _fx_term
+                                type(_tloop).objects.filter(pk=_tloop.pk).update(
+                                    facts=_fx_term
+                                )
+                            except Exception:
+                                pass
                         # UI 元素验活：吸收 note_element_ok/fail（成败皆可）
                         if (skill_name or "").strip() in {
                             "ui-automation",

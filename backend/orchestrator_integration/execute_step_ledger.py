@@ -712,6 +712,16 @@ def mark_case_completed(
     if login_ready is not None:
         ledger["login_ready"] = bool(login_ready)
     out["execute_ledger"] = ledger
+    # 队首切换：清零单用例/探针计数，避免上一案 tools_per_case_cap 卡死后续
+    try:
+        from orchestrator_integration.execution_loop_control import (
+            reset_case_tool_counters,
+        )
+
+        out = reset_case_tool_counters(out)
+    except Exception:
+        out["tools_on_current_case"] = 0
+        out["probe_without_case_completion"] = 0
     out = sync_execute_ledger_from_discovery(out)
     # 入账后立刻调度下一队首，减少「等模型再想一步」的空档
     return schedule_pending_auto_consume(out, reason="case_completed")
