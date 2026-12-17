@@ -207,6 +207,52 @@ class PreviewEntryTests(SimpleTestCase):
         )
         self.assertNotIn("forced_next_action", cleared)
 
+    def test_later_assertions_passed_clears_sticky_assertion_failed(self):
+        """同轮后续 SCRIPT_AUDIT assertions_passed 须清掉早先 assertion_failed 粘滞。"""
+        from orchestrator_integration.preview_entry import remember_check_status
+
+        sticky = {
+            "business_check_status": "failed",
+            "halt_agent_loop": True,
+            "halt_agent_loop_reason": "assertion_failed",
+            "unique_blocker": {
+                "blocker_code": "assertion_failed",
+                "wait_kind": "assertion_failed",
+                "assertions": [
+                    {
+                        "name": "preview_attr_groups_rendered",
+                        "expected": ">0",
+                        "actual": 0,
+                        "passed": False,
+                    }
+                ],
+            },
+        }
+        cleared = remember_check_status(
+            sticky,
+            tool_status="succeeded",
+            business_passed=True,
+            assertions=[
+                {
+                    "name": "preview_row_product_id",
+                    "expected": "264252",
+                    "actual": "264252",
+                    "passed": True,
+                },
+                {
+                    "name": "attr_group_labels_rendered",
+                    "expected": ">0",
+                    "actual": 2,
+                    "passed": True,
+                },
+            ],
+            stage="run_or_browser",
+        )
+        self.assertEqual(cleared.get("business_check_status"), "passed")
+        self.assertNotIn("unique_blocker", cleared)
+        self.assertFalse(cleared.get("halt_agent_loop"))
+        self.assertNotIn("halt_agent_loop_reason", cleared)
+
     def test_page_count_preview_clears_missing_evidence_halt(self):
         from orchestrator_integration.preview_entry import absorb_navigation_facts
 

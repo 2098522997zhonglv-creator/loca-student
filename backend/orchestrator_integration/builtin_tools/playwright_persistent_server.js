@@ -230,11 +230,37 @@ async function main() {
       const popup = await popupPromise;
       const active = popup || page;
       try { await active.waitForLoadState('domcontentloaded', { timeout: 8000 }); } catch (_) {}
-      return {
+      // 必须返回 Playwright Page（可 waitForLoadState / screenshot / evaluate）。
+      // 旧版返回纯对象 {url,opened_tab,page_count}，agent 当 Page 用会 TypeError。
+      const meta = {
         url: typeof active.url === 'function' ? active.url() : '',
         opened_tab: !!popup,
         page_count: (page.context().pages() || []).length,
       };
+      try {
+        Object.defineProperty(active, 'openGoodsRowMeta', {
+          value: meta,
+          writable: false,
+          enumerable: false,
+          configurable: true,
+        });
+        // 兼容只读 opened_tab / page_count；勿覆盖 Page.url() 方法
+        if (active.opened_tab === undefined) {
+          Object.defineProperty(active, 'opened_tab', {
+            value: meta.opened_tab,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+        if (active.page_count === undefined) {
+          Object.defineProperty(active, 'page_count', {
+            value: meta.page_count,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+      } catch (_) {}
+      return active;
     };
     if (
       typeof helpers.selectOption !== 'function'

@@ -539,6 +539,17 @@ def remember_check_status(
     facts["tool_execution_status"] = tool_label
     if business_passed:
         facts["business_check_status"] = "passed"
+        # 同轮后续断言已通过：清掉早先 assertion_failed 粘滞，避免 STREAM_END 仍 forced block
+        _ub = (
+            facts.get("unique_blocker")
+            if isinstance(facts.get("unique_blocker"), dict)
+            else {}
+        )
+        if str(_ub.get("blocker_code") or "") == "assertion_failed":
+            facts.pop("unique_blocker", None)
+            if str(facts.get("halt_agent_loop_reason") or "") == "assertion_failed":
+                facts["halt_agent_loop"] = False
+                facts.pop("halt_agent_loop_reason", None)
     elif judged_failed:
         facts["business_check_status"] = "failed"
     else:
