@@ -1435,6 +1435,14 @@ def advance_orchestrator_on_task(
     from orchestrator_integration.models import AgentTask
     from orchestrator_integration.agent_runtime import append_event
 
+    # 取消中禁止推进：避免 Stop 后在途 finalize 锁库数分钟
+    if str(getattr(task, "status", "") or "") == "cancelling" and not force:
+        return {
+            "advanced": False,
+            "current_stage": getattr(task, "current_stage", "") or "",
+            "reason": "task_cancelling",
+        }
+
     facts = dict(task.facts or {})
     if not facts.get("goal"):
         facts["goal"] = str(getattr(task, "goal", "") or "")

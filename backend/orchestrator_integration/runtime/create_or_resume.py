@@ -61,6 +61,26 @@ def create_or_resume_task(
 
     if decision.action == ResumeAction.RESUME:
         task = existing
+        # Stop 后 cancelling 粘滞：强制收口并重开，否则 acquire_lease 失败→误报 lease_held
+        if str(getattr(task, "status", "") or "") == "cancelling":
+            try:
+                from orchestrator_integration.agent_runtime import (
+                    reopen_cancelling_task_for_resume,
+                )
+
+                reopen_cancelling_task_for_resume(task)
+                try:
+                    task.refresh_from_db()
+                except Exception:
+                    pass
+            except Exception as reopen_err:
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "create_or_resume: reopen_cancelling failed: %s",
+                    reopen_err,
+                    exc_info=True,
+                )
         if not acquire_lease(task, owner):
             return task
         return store.apply_resume_scope(

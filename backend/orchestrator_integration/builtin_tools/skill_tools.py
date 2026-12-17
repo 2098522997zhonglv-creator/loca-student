@@ -1951,6 +1951,7 @@ def _finalize_skill_result(
                                 setattr(tr, "_execution_note", note)
                             # 编排：工具返回后尝试推进节点并同轮扩权下一节点 Skill
                             # （先推进已核验子结果，再登记冲突阻塞，避免整批吞掉进度）
+                            # 取消中 / 停键：禁止再 advance（曾出现 span_ms≈663s 锁库假死）
                             try:
                                 from orchestrator_integration.task_orchestrator.flag import (
                                     STRATEGY_VERSION as _SV,
@@ -1961,36 +1962,80 @@ def _finalize_skill_result(
                                 )
 
                                 task.refresh_from_db()
-                                _facts = dict(task.facts or {})
-                                if (
-                                    _facts.get("strategy_version") == _SV
-                                    and isinstance(_facts.get("task_plan"), dict)
-                                ):
-                                    _results = list(
-                                        getattr(commission, "last_tool_results", None)
-                                        or []
-                                    ) or [absorb_blob]
-                                    from django.db import transaction as _tx
-
-                                    from orchestrator_integration.agent_runtime import (
-                                        ensure_sqlite_connection_for_write,
+                                _st_now = str(getattr(task, "status", "") or "")
+                                _stop_now = False
+                                try:
+                                    _sid_stop = str(
+                                        getattr(
+                                            getattr(task, "session", None),
+                                            "session_id",
+                                            "",
+                                        )
+                                        or ""
                                     )
+                                    _stop_now = bool(_should_stop_execution(_sid_stop))
+                                except Exception:
+                                    _stop_now = _st_now == "cancelling"
+                                if _st_now == "cancelling" or _stop_now:
+                                    logger.info(
+                                        "[execute_skill_script] skip orch advance "
+                                        "status=%s stop=%s skill=%s",
+                                        _st_now,
+                                        _stop_now,
+                                        skill_name,
+                                    )
+                                else:
+                                    _facts = dict(task.facts or {})
+                                    if (
+                                        _facts.get("strategy_version") == _SV
+                                        and isinstance(_facts.get("task_plan"), dict)
+                                    ):
+                                        _results = list(
+                                            getattr(
+                                                commission, "last_tool_results", None
+                                            )
+                                            or []
+                                        ) or [absorb_blob]
+                                        # 限幅：多路 KB 全文入 advance 会拖垮 SQLite 事务
+                                        _results = [
+                                            (
+                                                r
+                                                if not isinstance(r, str) or len(r) <= 8000
+                                                else r[:8000] + "…[truncated]"
+                                            )
+                                            for r in _results[:12]
+                                        ]
+                                        from orchestrator_integration.agent_runtime import (
+                                            ensure_sqlite_connection_for_write,
+                                        )
 
-                                    ensure_sqlite_connection_for_write()
-                                    with _tx.atomic():
+                                        _adv_t0 = time.perf_counter()
+                                        ensure_sqlite_connection_for_write()
+                                        # 不再包长 atomic：advance 内部自行短写；
+                                        # 外层 atomic 曾把库锁住数分钟
                                         orch = advance_orchestrator_on_task(
                                             task, tool_results=_results
                                         )
-                                    if orch.get("remount_skills"):
-                                        apply_remount_to_context(
-                                            orch.get("remount_skills") or []
+                                        _adv_ms = int(
+                                            (time.perf_counter() - _adv_t0) * 1000
                                         )
-                                    if orch.get("advanced"):
-                                        setattr(tr, "_stage_advanced", orch)
-                                        ctx.current_stage = (
-                                            orch.get("current_stage")
-                                            or ctx.current_stage
-                                        )
+                                        if _adv_ms >= 3000:
+                                            logger.warning(
+                                                "[execute_skill_script] orch advance "
+                                                "slow ms=%s skill=%s",
+                                                _adv_ms,
+                                                skill_name,
+                                            )
+                                        if orch.get("remount_skills"):
+                                            apply_remount_to_context(
+                                                orch.get("remount_skills") or []
+                                            )
+                                        if orch.get("advanced"):
+                                            setattr(tr, "_stage_advanced", orch)
+                                            ctx.current_stage = (
+                                                orch.get("current_stage")
+                                                or ctx.current_stage
+                                            )
                             except Exception as orch_adv_err:
                                 # 不得静默跳过：阶段写入失败要暴露，禁止假装续跑
                                 logger.warning(
