@@ -88,6 +88,15 @@ def acquire_lease(task, owner: str, ttl_minutes: int = 15) -> bool:
     return bool(result.get("acquired"))
 
 
+def stream_owns_task_lease(task, owner: str) -> bool:
+    """本轮 worker 是否持有任务租约。他人持有时禁止改状态/收口。"""
+    current = str(getattr(task, "lease_owner", "") or "")
+    mine = str(owner or "")
+    if current and mine and current != mine:
+        return False
+    return True
+
+
 def heartbeat_lease(task, owner: str, ttl_minutes: int = 15) -> bool:
     """续租心跳；非持有者失败。"""
     from orchestrator_integration.models import AgentTask

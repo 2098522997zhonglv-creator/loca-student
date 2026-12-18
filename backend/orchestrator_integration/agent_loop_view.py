@@ -3497,8 +3497,29 @@ class AgentLoopStreamAPIView(View):
                     )
                     yield "data: [DONE]\n\n"
                     return
+                # 未获租约：禁止改 facts/stage，也禁止后续 finally 误收口为 waiting_approval
+                if runtime_task is not None:
+                    try:
+                        await sync_to_async(
+                            runtime_task.refresh_from_db, thread_sensitive=False
+                        )()
+                    except Exception:
+                        pass
+                _owns_lease = True
+                if runtime_task is not None and agent_runtime is not None:
+                    from orchestrator_integration.runtime.lease_service import (
+                        stream_owns_task_lease as _owns_lease_fn,
+                    )
+
+                    _owns_lease = _owns_lease_fn(
+                        runtime_task, agent_runtime.lease_owner
+                    )
                 # 持久化编排计划与策略版本（在途任务回退依据）
-                if runtime_task is not None and _orch_plan is not None:
+                if (
+                    runtime_task is not None
+                    and _orch_plan is not None
+                    and _owns_lease
+                ):
                     try:
 
                         def _persist_orch_plan():
@@ -7214,9 +7235,38 @@ class AgentLoopStreamAPIView(View):
                         close_task_after_stream as _close_hanging,
                     )
 
+                    _self_owner_hang = ""
+                    if "agent_runtime" in locals() and agent_runtime is not None:
+                        _self_owner_hang = str(
+                            getattr(agent_runtime, "lease_owner", "") or ""
+                        )
+
                     def _close_if_still_open():
                         _hang_task.refresh_from_db()
                         status_now = str(getattr(_hang_task, "status", "") or "")
+                        # lease_held 早退：本轮未持租约，禁止把他人在途任务停成 waiting_approval
+                        try:
+                            from orchestrator_integration.runtime.lease_service import (
+                                stream_owns_task_lease as _owns_hang,
+                            )
+
+                            if _self_owner_hang and not _owns_hang(
+                                _hang_task, _self_owner_hang
+                            ):
+                                logger.info(
+                                    "STREAM_END skip hang-close: lease held by "
+                                    "other task=%s owner=%s self=%s status=%s",
+                                    getattr(_hang_task, "public_task_id", ""),
+                                    getattr(_hang_task, "lease_owner", ""),
+                                    _self_owner_hang,
+                                    status_now,
+                                )
+                                return {
+                                    "action": "already_closed",
+                                    "status": status_now,
+                                }
+                        except Exception:
+                            pass
                         if status_now not in {"running", "queued", "pending"}:
                             logger.info(
                                 "STREAM_END public_task_id=%s status=%s stage=%s "

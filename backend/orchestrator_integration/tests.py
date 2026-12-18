@@ -1013,6 +1013,7 @@ class AgentSmartnessTests(SimpleTestCase):
             "且我授权修改 264252 属性项文案并保存",
             "我授权对 Callie-US 站点提交覆盖",
             "授权修改并保存",
+            "继续流程，授权订单相关操作，若登录需输入验证码即截图给我",
         ):
             self.assertTrue(detect_user_write_approval(text), text)
         for text in (
