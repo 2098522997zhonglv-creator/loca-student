@@ -761,6 +761,66 @@ def evaluate_delivery_evidence(
     }
 
 
+_EXECUTE_ACCEPT_PLAYBOOKS = frozenset(
+    {"testcase_execute", "task_orchestrator", "browser_act"}
+)
+_LAST_BROWSER_FAIL_RE = re.compile(
+    r"tool_call_success\s*=\s*False|"
+    r"CLICK_ERR=|"
+    r"locator\.\w+:\s*Timeout|"
+    r"Timeout\s+\d+ms\s+exceeded",
+    re.IGNORECASE,
+)
+
+
+def _last_browser_tool_blob(tool_results: Optional[Sequence[Any]]) -> str:
+    for item in reversed(list(tool_results or [])):
+        text = str(item or "")
+        if (
+            "SCRIPT_AUDIT" in text
+            or "CLICK_ERR=" in text
+            or "browser_observation" in text
+            or "playwright" in text.lower()
+        ):
+            return text
+    if tool_results:
+        return str(tool_results[-1] or "")
+    return ""
+
+
+def execute_browser_acceptance_unresolved(
+    facts: Optional[Dict[str, Any]] = None,
+    tool_results: Optional[Sequence[Any]] = None,
+) -> str:
+    """浏览器执行尚未收口时返回原因；可以终验则返回空串。
+
+    末次工具 unknown/failed，或业务检查仍 pending 且末次脚本失败/超时，
+    不得被历史页面观察或检查点台账抬成 completed。
+    """
+    fx = facts if isinstance(facts, dict) else {}
+    if fx.get("readonly_verify"):
+        return ""
+    biz = str(fx.get("business_check_status") or "").strip().lower()
+    tool = str(fx.get("tool_execution_status") or "").strip().lower()
+    if biz == "passed":
+        return ""
+    last = _last_browser_tool_blob(tool_results)
+    last_failed = bool(_LAST_BROWSER_FAIL_RE.search(last))
+    if tool in {"unknown", "failed"}:
+        return (
+            "末次浏览器执行状态为 "
+            f"{tool}，业务检查未通过（business_check_status={biz or 'empty'}），"
+            "不得标完成"
+        )
+    if biz == "pending" and last_failed:
+        return "业务检查仍为 pending，且末次浏览器脚本失败或超时，不得标完成"
+    if biz == "failed":
+        return "业务检查失败，不得标完成"
+    if last_failed and biz != "passed":
+        return "末次浏览器脚本失败或超时，业务检查未通过，不得标完成"
+    return ""
+
+
 def evaluate_post_condition(
     *,
     post_condition: str,
@@ -1561,6 +1621,23 @@ def evaluate_post_condition(
             "预览空页证据已齐：report_task_blocked(blank_preview_empty)，"
             "勿再扩探站点域名或期望终验通过。"
         )
+
+    # 查前站已核验完成时，仍允许 lookup 口径收口；其余执行剧本不得在
+    # 末次 unknown/failed 或 pending+脚本失败时被历史成功证据抬成通过。
+    _lookup_done = bool(
+        isinstance(extra.get("lookup_artifacts"), dict)
+        and extra["lookup_artifacts"].get("complete")
+    )
+    if (
+        playbook_id in _EXECUTE_ACCEPT_PLAYBOOKS
+        and not _lookup_done
+        and not (facts or {}).get("readonly_verify")
+    ):
+        _unresolved = execute_browser_acceptance_unresolved(facts, tool_results)
+        if _unresolved:
+            ok = False
+            if _unresolved not in reasons:
+                reasons.append(_unresolved)
 
     return {
         "ok": ok,

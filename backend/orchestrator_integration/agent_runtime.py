@@ -2264,6 +2264,15 @@ def acceptance_evidence_ready(facts: Optional[Dict[str, Any]] = None) -> bool:
     → 假 acceptance_failed（检查点已 1/1 通过仍停机）。
     """
     fx = facts if isinstance(facts, dict) else {}
+    try:
+        from orchestrator_integration.execution_policy import (
+            execute_browser_acceptance_unresolved,
+        )
+
+        if execute_browser_acceptance_unresolved(fx):
+            return False
+    except Exception:
+        pass
     if str(fx.get("business_check_status") or "").strip().lower() == "passed":
         return True
     if str(fx.get("tool_execution_status") or "") == "succeeded":

@@ -1118,6 +1118,55 @@ def discovery_cases_ready(facts: Optional[Dict[str, Any]] = None) -> bool:
     return bool(ok and ids)
 
 
+def allow_browser_evidence_after_progress_threshold(
+    task,
+    *,
+    skill_name: str = "",
+    command: str = "",
+) -> bool:
+    """知识库发现烧满无进展阈值后，仍允许一次浏览器取证。
+
+    阈值用于拦住继续 knowledge_search / 空转；第一次 page.goto 或浏览器脚本
+    正是恢复文案要求的检查点证据，不得在脚本执行前被同一阈值掐死。
+    已有页面观察、业务步已推进、或本宽限已用过，则不再放行。
+    """
+    if task is None:
+        return False
+    facts = _facts(task)
+    if facts.get("progress_threshold_browser_grace_used"):
+        return False
+    budget = dict(getattr(task, "budget", None) or {})
+    if int(budget.get("completed_business_steps") or 0) > 0:
+        return False
+    disc = (
+        facts.get("discovery_evidence")
+        if isinstance(facts.get("discovery_evidence"), dict)
+        else {}
+    )
+    if disc.get("page_observations") or disc.get("last_page_url") or facts.get("page_ok"):
+        return False
+    if classify_tool_call(skill_name=skill_name, command=command) == "tool_prep":
+        return False
+    name = (skill_name or "").strip().lower()
+    cmd = command or ""
+    if name in {"playwright-skill", "playwright-cli", "browser-use"}:
+        return True
+    return bool(
+        re.search(
+            r"(?i)page\.goto|page\.click|page\.screenshot|browser_plan",
+            cmd,
+        )
+    )
+
+
+def mark_browser_evidence_grace_used(task) -> None:
+    if task is None:
+        return
+    facts = _facts(task)
+    facts["progress_threshold_browser_grace_used"] = True
+    _save_facts(task, facts)
+
+
 def effective_tools_without_business_progress(task) -> int:
     """无业务进展时的非准备类工具消耗。
 
