@@ -26,6 +26,8 @@ __all__ = [
     "park_for_approval",
     "release_lease",
     "try_claim_execution",
+    "foreign_lease_held",
+    "should_skip_hang_close",
 ]
 
 
@@ -43,6 +45,8 @@ def __getattr__(name: str) -> Any:
         "park_for_approval",
         "release_lease",
         "try_claim_execution",
+        "foreign_lease_held",
+        "should_skip_hang_close",
     }:
         from orchestrator_integration.runtime import lease_service as _ls
 
