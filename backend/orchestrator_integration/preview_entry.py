@@ -12,6 +12,23 @@ _PREVIEW_HASH_RE = re.compile(
     r"((?:https?://[^\s\"'\\]*)?#/goods-preview\?id=(\d+)[^\s\"'\\]*)",
     re.I,
 )
+_CALLIE_PREVIEW_RE = re.compile(
+    r"(https?://[^\s\"'\\]*/product/index/tkid/[^\s\"'\\]*)",
+    re.I,
+)
+_PREVIEW_TITLE_RE = re.compile(
+    r"(?:^|\n)\s*TITLE\s*:\s*((?:商品)?预览)\s*$|"
+    r"\"(?:title|page_title)\"\s*:\s*\"((?:商品)?预览)\"",
+    re.I | re.M,
+)
+_PRODUCT_LIST_RE = re.compile(
+    r"goods-list|admin/index\.html|product/manage",
+    re.I,
+)
+_LOGIN_PAGE_URL_RE = re.compile(
+    r"/login(?:/|$|\?|#)|#/login|/index/login",
+    re.I,
+)
 _GOTO_RE = re.compile(r"page\.goto\(\s*['\"]([^'\"]+)['\"]", re.I)
 _REQUEST_URL_RE = re.compile(
     r"page\.request\.(?:get|post|fetch|head)\(\s*['\"]([^'\"]+)['\"]",
@@ -22,7 +39,7 @@ _FAILED_ENTRY_RE = re.compile(
     r"404|403|502|not found|forbidden|bad gateway|retryable=no|url_guess_forbidden",
     re.I,
 )
-_ADMIN_LIST_RE = re.compile(r"goods-list|admin/index\.html", re.I)
+_ADMIN_LIST_RE = re.compile(r"goods-list|admin/index\.html|product/manage", re.I)
 _WORK_URL_RE = re.compile(
     r"(?:FINAL_URL|ACT_URL|page_url)\s*[:\"']+\s*(https?://[^\s\"'\\]+)",
     re.I,
@@ -72,13 +89,91 @@ _PAGE_SESSION_LOST_RE = re.compile(
 def extract_preview_entry(text: str) -> Dict[str, str]:
     blob = text or ""
     match = _PREVIEW_ABS_RE.search(blob) or _PREVIEW_HASH_RE.search(blob)
-    if not match:
+    if match:
+        return {
+            "product_id": str(match.group(2)),
+            "url": str(match.group(1)),
+            "source": "row_preview",
+        }
+    callie = _CALLIE_PREVIEW_RE.search(blob)
+    if not callie:
         return {}
+    product = (
+        re.search(r"(?:order_sn|product_id|[?&]id)\s*[=:：]?\s*(\d+)", blob, re.I)
+        or re.search(r"来源\s*id\s*(\d+)", blob, re.I)
+    )
     return {
-        "product_id": str(match.group(2)),
-        "url": str(match.group(1)),
+        "product_id": product.group(1) if product else "",
+        "url": str(callie.group(1)),
         "source": "row_preview",
     }
+
+
+def looks_like_preview_page(
+    text: str = "", *, url: str = "", title: str = ""
+) -> bool:
+    blob = "\n".join([text or "", url or "", title or ""])
+    if extract_preview_entry(blob):
+        return True
+    if _CALLIE_PREVIEW_RE.search(blob) or "goods-preview?id=" in blob.lower():
+        return True
+    title_text = (title or "").strip()
+    if title_text in {"预览", "商品预览"}:
+        return True
+    return bool(_PREVIEW_TITLE_RE.search(blob))
+
+
+def current_page_url(facts: Optional[Dict[str, Any]]) -> str:
+    fx = facts if isinstance(facts, dict) else {}
+    active = fx.get("active_page") if isinstance(fx.get("active_page"), dict) else {}
+    recovery = (
+        fx.get("recovery_position")
+        if isinstance(fx.get("recovery_position"), dict)
+        else {}
+    )
+    disc = (
+        fx.get("discovery_evidence")
+        if isinstance(fx.get("discovery_evidence"), dict)
+        else {}
+    )
+    for value in (
+        (active or {}).get("url"),
+        (recovery or {}).get("page_url"),
+        disc.get("last_page_url"),
+        fx.get("last_page_url"),
+        fx.get("working_page_url"),
+        ((fx.get("preview_entry") or {}) if isinstance(fx.get("preview_entry"), dict) else {}).get("url"),
+    ):
+        text = str(value or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def preview_force_not_yet_on_list(facts: Optional[Dict[str, Any]]) -> bool:
+    """登录页或尚未进入商品列表时，预览强制步还不适用。"""
+    fx = facts if isinstance(facts, dict) else {}
+    url = current_page_url(fx)
+    if url:
+        if _LOGIN_PAGE_URL_RE.search(url):
+            return True
+        if looks_like_preview_page(url=url):
+            return False
+        if _PRODUCT_LIST_RE.search(url):
+            return False
+        return True
+    entry = fx.get("preview_entry") if isinstance(fx.get("preview_entry"), dict) else {}
+    if (entry or {}).get("url"):
+        return False
+    disc = (
+        fx.get("discovery_evidence")
+        if isinstance(fx.get("discovery_evidence"), dict)
+        else {}
+    )
+    last = str((disc or {}).get("last_page_url") or "")
+    if last and _PRODUCT_LIST_RE.search(last):
+        return False
+    return True
 
 
 def is_row_preview_action(command: str) -> bool:
@@ -418,6 +513,8 @@ def preview_force_skill_refusal(
         FORCED_ACTION_CLICK_ROW_PREVIEW,
     }:
         return ""
+    if preview_force_not_yet_on_list(facts):
+        return ""
     name = (skill_name or "").strip().lower()
     if name in {"", "playwright-skill"}:
         # 浏览器主路径：细粒度仍由 navigation_refusal 处理
@@ -544,18 +641,31 @@ def absorb_navigation_facts(
     except Exception:
         pass
     blob = f"{command or ''}\n{output or ''}"
+    iframe_row = re.search(
+        r"iframe[^\n]{0,80}product/manage[^\n]{0,200}预览|"
+        r"product/manage[^\n]{0,120}iframe[^\n]{0,200}预览|"
+        r"iframe[^\n]{0,200}预览",
+        blob,
+        re.I,
+    )
+    if iframe_row:
+        facts["observed_iframe_rows"] = {
+            "frame": "product/manage",
+            "has_preview": True,
+            "snippet": iframe_row.group(0)[:240],
+        }
     # 预览标签已丢（blank / bringToFront null）：降级为再点行预览，禁止粘滞「预览页已打开」
     tab_lost_downgraded = False
     if _PAGE_SESSION_LOST_RE.search(output or ""):
         # 仅认 open_tabs/行首 URL 上的存活预览标签；忽略「预览页已打开（url）」提示复述
         live_preview = bool(
             re.search(
-                r"(?:open_tabs|pages\s*=)[^\n]*goods-preview\?id=",
+                r"(?:open_tabs|pages\s*=)[^\n]*(?:goods-preview\?id=|/product/index/tkid/)",
                 output or "",
                 re.I,
             )
             or re.search(
-                r"(?m)^(?:https?://\S*)?#?/?(?:[^\s]*?)goods-preview\?id=",
+                r"(?m)^(?:https?://\S*)?#?/?(?:[^\s]*?)(?:goods-preview\?id=|/product/index/tkid/)",
                 output or "",
                 re.I,
             )
@@ -581,16 +691,21 @@ def absorb_navigation_facts(
             "reason": "",
             "forced_action": FORCED_ACTION_ASSERT_PREVIEW,
         }
-        # 同会话里前台已进控制台 / 无验证码表单 → 清 captcha 与 missing_evidence 误停
+        # 已离开登录页并进入后台/预览时，才清 captcha 与 missing_evidence 误停
         if re.search(
-            r"panelboard|hasForm\"?\s*:\s*false|控制台 hot|PAGE_COUNT",
+            r"panelboard|product/manage|/product/index/tkid/|"
+            r"hasForm\"?\s*:\s*false|控制台 hot",
             blob,
             re.I,
-        ):
+        ) and not _LOGIN_PAGE_URL_RE.search(blob):
             facts = _clear_stale_entry_halts(facts)
         return facts
     work = _WORK_URL_RE.search(blob)
-    if work and re.search(r"stdGoods|goods-preview|/custom/", work.group(1), re.I):
+    if work and re.search(
+        r"stdGoods|goods-preview|/custom/|/product/index/tkid/",
+        work.group(1),
+        re.I,
+    ):
         url = work.group(1)
         product = re.search(r"[?&]id=(\d+)", url)
         facts["active_page"] = {
@@ -663,7 +778,7 @@ def active_page_notice(output: str) -> str:
 def navigation_notice(output: str, facts: Optional[Dict[str, Any]] = None) -> str:
     if not _FAILED_ENTRY_RE.search(output or ""):
         return ""
-    if "goods-preview?id=" in (output or ""):
+    if "goods-preview?id=" in (output or "") or "/product/index/tkid/" in (output or ""):
         return ""
     product_id = ""
     if isinstance(facts, dict):

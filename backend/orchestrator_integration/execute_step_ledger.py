@@ -1227,20 +1227,33 @@ def absorb_command_into_ledger(
             out = mark_case_completed(out, cid, login_ready=True)
         else:
             out = mark_login_ready(out, ready=True)
-    if tool_succeeded and re.search(
-        r"(?i)loginAdminViaUC|helpers\.login|填.*验证码|submit.*login|"
-        r"page\.fill\(.*password|getByLabel\(.*密码",
-        cmd,
-    ):
-        # 登录 helper 成功且当前页已离开 /login → ready
-        if not (out.get("captcha_wait") or {}) and not page_looks_like_login(
-            page_url, summary
-        ):
-            # 若仍停在 login URL，不算成功
+    login_script = bool(
+        re.search(
+            r"(?i)loginAdminViaUC|loginWithPassword|helpers\.login|填.*验证码|"
+            r"submit.*login|page\.fill\(.*password|getByLabel\(.*密码|"
+            r"page\.fill\(|\.fill\(",
+            cmd,
+        )
+    )
+    left_login = bool(page_url) and not page_looks_like_login(page_url, "")
+    entered_backend = bool(
+        re.search(
+            r"(?i)panelboard|product/manage|goods-list|wangXIang|"
+            r"/product/index/tkid/",
+            f"{page_url or ''}\n{summary or ''}",
+        )
+    )
+    if tool_succeeded and (login_script or entered_backend):
+        # 脚本登录离开 /login 并进入后台 → ready，不限助手函数名
+        if not (out.get("captcha_wait") or {}) and (
+            left_login or entered_backend
+        ) and not page_looks_like_login(page_url, summary):
             if page_url and page_looks_like_login(page_url, ""):
-                out = require_session_relogin(out, reason="login_helper_still_on_login")
+                out = require_session_relogin(out, reason="login_still_on_login")
             else:
                 out = mark_login_ready(out, ready=True)
+        elif page_url and page_looks_like_login(page_url, "") and login_script:
+            out = require_session_relogin(out, reason="login_helper_still_on_login")
     # Playwright 业务页（非 login）且有断言/探测信号 → 视为已登录可跑
     if (
         tool_succeeded

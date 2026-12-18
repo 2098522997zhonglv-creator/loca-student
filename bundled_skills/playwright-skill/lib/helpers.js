@@ -879,7 +879,7 @@ async function loginAdminViaUC(page, adminUrl, username, password) {
     }
   }
   const afterCaptcha = await detectVisibleCaptchaFields(page);
-  const challengeInBody = /请输入验证码|请填写验证码|验证码错误|captcha\s*required|invalid\s*captcha/i.test(body);
+  const challengeInBody = /请输入验证码|请填写验证码|验证码错误|captcha错误|captcha\s*required|invalid\s*captcha/i.test(body);
   const captchaRequired = Boolean(
     beforeCaptcha.captcha_required
     || afterCaptcha.captcha_required
