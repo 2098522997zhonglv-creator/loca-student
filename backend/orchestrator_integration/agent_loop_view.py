@@ -4364,15 +4364,18 @@ class AgentLoopStreamAPIView(View):
 
             # 12. 创建 Agent（LangChain v1 统一路径）
             # 新执行用例：独立 checkpoint，避免同会话 500+ 历史把 astream 拖死
+            # 续跑/补充/纠正必须回到同一执行检查点，否则模型只看到本轮一句。
             _invoke_thread_id = thread_id
-            if (
-                getattr(kb_policy, "reason", "") == "testcase_execute"
+            _keep_exec_thread = bool(
+                locals().get("_preserve_exec")
+                or getattr(kb_policy, "reason", "") == "testcase_execute"
                 or (
                     (_turn_relation if "_turn_relation" in locals() else "")
                     in ("", "none", "new_question")
                     and getattr(skill_zone, "zone_id", "") == "execute"
                 )
-            ):
+            )
+            if _keep_exec_thread:
                 _tid_suffix = (
                     getattr(runtime_task, "public_task_id", None)
                     or getattr(task_commission, "task_id", None)
