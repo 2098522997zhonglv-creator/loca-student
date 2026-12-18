@@ -457,6 +457,11 @@ _URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.I)
 _FILE_RE = re.compile(
     r"(?:[/\\][\w.\-]+)+\.(?:png|jpe?g|gif|webp|pdf|svg)", re.I
 )
+# 执行中途用户指出地址可达、结论不对：属于对当前任务的补充，不是新问题
+_FOLLOWUP_REACH_RE = re.compile(
+    r"(可以进入|进不去|打不开|无法进入|订单管理|后台地址|前台地址|"
+    r"不是可以|不是能进)"
+)
 
 
 def executable_open_tasks(
@@ -533,6 +538,36 @@ def is_requirement_paste(text: str) -> bool:
     ):
         return True
     return False
+
+
+def looks_like_open_execute_followup(text: str) -> bool:
+    """未完成执行任务上的纠正、补地址、可达性更正。
+
+    这类话必须绑回原任务。超过 80 字或夹带网址时，不能因为没有「继续」
+    就记成新问题，否则执行检查点上的对话会整段丢掉。
+    """
+    t = (text or "").strip()
+    if not t:
+        return False
+    if any(k in t for k in _NEW_QUESTION_MARKERS):
+        return False
+    if is_requirement_paste(t) or looks_like_new_execute_command(t):
+        return False
+    if is_domain_knowledge_qa(t):
+        return False
+    try:
+        from orchestrator_integration.behavior_memory import (
+            looks_like_user_correction,
+        )
+
+        if looks_like_user_correction(t):
+            return True
+    except Exception:
+        if any(k in t for k in ("不对", "不是", "错了", "应该是", "纠正", "更正")):
+            return True
+    if _URL_RE.search(t):
+        return True
+    return bool(_FOLLOWUP_REACH_RE.search(t))
 
 
 def is_domain_knowledge_qa(text: str) -> bool:
@@ -683,6 +718,20 @@ def classify_turn_relation(
                 return TURN_CONTINUE
             return TURN_NEW
         return TURN_SUPPLEMENT
+    # 未完成执行任务：纠正、补后台地址、指出页面可进入，绑回原任务。
+    # 长句和带网址的纠正不能落到下面的「超过 80 字即新问题」。
+    if (
+        prior
+        and (
+            prior.is_executable_stage
+            or prior.has_incomplete_execute_ledger
+            or prior.waiting_captcha
+            or prior.status
+            in {"paused", "blocked", "running", "awaiting_approval"}
+        )
+        and looks_like_open_execute_followup(text)
+    ):
+        return TURN_SUPPLEMENT
     # 长文无续跑口令 → 新问题，避免默认 SUPPLEMENT 强绑浏览器
     if len(text) > 80:
         return TURN_NEW
@@ -724,7 +773,7 @@ def routing_text_for_classify(
 ) -> str:
     """分类/立项用文本：补充/继续时带上原目标，但不无条件污染每条消息。"""
     text = (message or "").strip()
-    if not prior or relation not in {TURN_CONTINUE, TURN_SUPPLEMENT}:
+    if not prior or relation not in {TURN_CONTINUE, TURN_SUPPLEMENT, TURN_CORRECT}:
         return text
     # 不可执行阶段（如 fetch_conditions）的 goal 不能污染新执行指令
     if not prior.is_executable_stage:
