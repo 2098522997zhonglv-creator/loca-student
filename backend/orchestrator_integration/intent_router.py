@@ -760,6 +760,7 @@ def filter_tools_by_intent(
     kb_active: bool = True,
     kb_policy: Optional[KbAccessPolicy] = None,
     skill_zone: Any = None,
+    keep_execute_for_open_task: bool = False,
 ) -> List[Any]:
     """按意图裁剪工具列表；未知工具默认保留（安全偏保守）。
 
@@ -769,12 +770,16 @@ def filter_tools_by_intent(
     if not tools:
         return []
 
-    keep_execute = decision.needs_skills_execute or not kb_active
+    keep_execute = (
+        decision.needs_skills_execute
+        or not kb_active
+        or bool(keep_execute_for_open_task)
+    )
     if skill_zone is not None:
         if getattr(skill_zone, "allow_execute", False):
             # 分区明确允许执行（沉淀/跑用例/平台等）→ 即使 primary=qa 也保留
             keep_execute = True
-        elif kb_active and not decision.needs_skills_execute:
+        elif kb_active and not decision.needs_skills_execute and not keep_execute_for_open_task:
             # 挂了知识库且分区禁止执行、意图也非副作用 → 裁掉 execute
             keep_execute = False
     keep_playwright = decision.needs_playwright
@@ -947,6 +952,7 @@ def apply_intent_routing(
     kb_active: bool = True,
     prefetch_query: str = "",
     skill_zone: Any = None,
+    keep_execute_for_open_task: bool = False,
 ) -> tuple[IntentDecision, List[Any], str, KbAccessPolicy]:
     """一站式：分类 → 知识库策略 → Skill 分区 → 裁工具 → 提示词。
 
@@ -965,6 +971,7 @@ def apply_intent_routing(
         kb_active=kb_active,
         kb_policy=kb_policy,
         skill_zone=zone,
+        keep_execute_for_open_task=keep_execute_for_open_task,
     )
     hint = build_intent_hint(decision, kb_active=kb_active, kb_policy=kb_policy)
     zh = zone_hint(zone)

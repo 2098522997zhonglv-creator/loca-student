@@ -194,6 +194,9 @@ def is_plausible_sales_web_host(host: str = "", branch: str = "") -> bool:
     hl = normalize_bomiv_host(host)
     if not hl or is_non_storefront_host(hl):
         return False
+    # nf-custom / ks-web 是接口主机，不能因为名字像 *-web 就当成订单前台
+    if "nf-custom-" in hl or hl.split(".")[0].endswith("-ks-web") or "-ks-web" in hl.split(".")[0]:
+        return False
     name = hl.split(".")[0]
     if name.endswith("-web"):
         name = name[: -len("-web")]

@@ -1,0 +1,390 @@
+"""模块用例执行中的地址、失败用例和队列事实。"""
+from __future__ import annotations
+
+import re
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
+
+_URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.I)
+_ORDER_PATH_RE = re.compile(
+    r"(?i)(/my-order|/user/order|/order(?:/|$|\?)|/cart|/checkout|order/manage)"
+)
+_ORDER_NEED_RE = re.compile(r"订单|购物车|加购|结账|报文|待支付|order", re.I)
+_CASE_ID_RE = re.compile(
+    r"(?i)(?:--case_id|--testcase_id|CASE[_-]?|case_id[\"'\s:=]+)(\d+)"
+)
+_API_HOST_RE = re.compile(r"(?i)(?:^|\.)nf-custom-|[-.]ks-web\.")
+_ADMIN_ORDER_RE = re.compile(r"(?i)wangXIang[^/\s]*/order/manage|/order/manage")
+
+
+def _host(url: str) -> str:
+    try:
+        return (urlparse(url).netloc or "").lower()
+    except Exception:
+        return ""
+
+
+def is_api_storefront_host(host_or_url: str) -> bool:
+    text = host_or_url or ""
+    host = _host(text) if "://" in text else text.lower()
+    return bool(_API_HOST_RE.search(host))
+
+
+def is_order_evidence_url(url: str) -> bool:
+    text = url or ""
+    if not text:
+        return False
+    if _ADMIN_ORDER_RE.search(text):
+        return True
+    return bool(_ORDER_PATH_RE.search(text))
+
+
+def extract_urls(text: str) -> List[str]:
+    return [m.group(0).rstrip(").,，」'\"") for m in _URL_RE.finditer(text or "")]
+
+
+def case_id_from_text(text: str) -> str:
+    match = _CASE_ID_RE.search(text or "")
+    return match.group(1) if match else ""
+
+
+def remember_user_addresses(facts: Optional[Dict[str, Any]], text: str) -> Dict[str, Any]:
+    out = dict(facts or {})
+    for url in extract_urls(text or ""):
+        if _ADMIN_ORDER_RE.search(url) or "wangXIang" in url:
+            out["user_admin_order_url"] = url
+        elif is_order_evidence_url(url) and not is_api_storefront_host(url):
+            out["verified_frontend_url"] = url
+            out["verified_frontend_source"] = "user"
+    return out
+
+
+def remember_case_detail(
+    facts: Optional[Dict[str, Any]], command: str, output: str
+) -> Dict[str, Any]:
+    out = dict(facts or {})
+    blob = f"{command or ''}\n{output or ''}"
+    if not re.search(r"(?i)get_testcase_detail|get_case_detail", command or ""):
+        return out
+    cid = case_id_from_text(blob)
+    if cid:
+        out["current_case_id"] = cid
+    out["current_case_detail"] = (output or "")[:4000]
+    out["case_needs_order_evidence"] = bool(_ORDER_NEED_RE.search(blob))
+    return out
+
+
+def ensure_verified_addresses(facts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """前台只接受环境/发现里已验证、且不是接口主机的地址。"""
+    out = dict(facts or {})
+    if str(out.get("verified_frontend_url") or "").strip():
+        if is_api_storefront_host(str(out.get("verified_frontend_url"))):
+            out.pop("verified_frontend_url", None)
+        else:
+            return out
+    try:
+        from orchestrator_integration.goal_artifacts import pick_frontend_url
+
+        picked = str(pick_frontend_url({}, out) or "").strip()
+    except Exception:
+        picked = ""
+    if picked and not is_api_storefront_host(picked):
+        out["verified_frontend_url"] = picked.split("?")[0]
+        out.setdefault("verified_frontend_source", "env_or_discovery")
+    return out
+
+
+def remember_navigation_outcome(
+    facts: Optional[Dict[str, Any]], command: str, output: str
+) -> Dict[str, Any]:
+    out = ensure_verified_addresses(remember_case_detail(facts, command, output))
+    blob = f"{command or ''}\n{output or ''}"
+    urls = extract_urls(blob)
+    failed = "404" in (output or "") or "Not Found" in (output or "")
+    hosts = [
+        str(x)
+        for x in (out.get("failed_order_hosts") or [])
+        if str(x).strip()
+    ]
+    if failed:
+        for url in urls:
+            if is_order_evidence_url(url) or is_api_storefront_host(url):
+                host = _host(url)
+                if host and host not in hosts:
+                    hosts.append(host)
+                out["last_failed_order_url"] = url
+        if hosts:
+            out["failed_order_hosts"] = hosts[-12:]
+    # 预览跳转后的非接口地址，可作为已验证前台
+    for url in urls:
+        host = _host(url)
+        if (
+            host
+            and not is_api_storefront_host(host)
+            and "goods-preview" not in url
+            and "/public/" not in url
+            and re.search(r"(?i)callie\.cc|storefront|/my-order", url)
+            and "404" not in (output or "")
+        ):
+            out.setdefault("verified_frontend_url", url.split("?")[0])
+            out.setdefault("verified_frontend_source", "preview_or_page")
+    return out
+
+
+def allowed_order_urls(facts: Optional[Dict[str, Any]]) -> List[str]:
+    blob = dict(facts or {})
+    urls: List[str] = []
+    for key in ("verified_frontend_url", "user_admin_order_url"):
+        value = str(blob.get(key) or "").strip()
+        if value and value not in urls:
+            urls.append(value)
+    return urls
+
+
+def case_needs_order_evidence(facts: Optional[Dict[str, Any]]) -> bool:
+    blob = dict(facts or {})
+    if blob.get("case_needs_order_evidence"):
+        return True
+    detail = str(blob.get("current_case_detail") or "")
+    return bool(_ORDER_NEED_RE.search(detail))
+
+
+def order_navigation_refusal(facts: Optional[Dict[str, Any]], command: str) -> str:
+    """订单核对导航：拒绝未验证接口主机和已 404 的订单入口。"""
+    blob = dict(facts or {})
+    urls = extract_urls(command or "")
+    if not urls:
+        return ""
+    failed = {str(x).lower() for x in (blob.get("failed_order_hosts") or [])}
+    allowed = allowed_order_urls(blob)
+    allowed_hosts = {_host(u) for u in allowed if _host(u)}
+    for url in urls:
+        host = _host(url)
+        if not host:
+            continue
+        orderish = is_order_evidence_url(url) or bool(
+            re.search(r"(?i)page\.goto|page\.request", command or "")
+        )
+        if not orderish and not is_api_storefront_host(host):
+            continue
+        if host in failed and (is_order_evidence_url(url) or is_api_storefront_host(host)):
+            hint = "、".join(allowed) if allowed else "已验证前台或用户给出的后台订单地址"
+            return (
+                "order_host_failed: 该主机的订单入口已经 404，不能再作为订单入口。"
+                f"请改用：{hint}。"
+            )
+        gotoish = bool(re.search(r"(?i)page\.(?:goto|request)", command or ""))
+        if is_api_storefront_host(host) and gotoish and "/dpi/" not in url:
+            if host not in allowed_hosts:
+                hint = "、".join(allowed) if allowed else "环境配置、预览跳转后的前台，或用户给出的地址"
+                return (
+                    "unverified_order_host: nf-custom 接口主机不是订单前台，导航前已拒绝。"
+                    f"请改用已验证前台：{hint}。"
+                )
+    return ""
+
+
+def command_opens_allowed_order_page(
+    facts: Optional[Dict[str, Any]], command: str
+) -> bool:
+    blob = ensure_verified_addresses(facts)
+    urls = extract_urls(command or "")
+    if not urls:
+        return False
+    if not any(is_order_evidence_url(url) for url in urls):
+        return False
+    allowed_hosts = {_host(u) for u in allowed_order_urls(blob)}
+    user_admin = str(blob.get("user_admin_order_url") or "")
+    for url in urls:
+        if not is_order_evidence_url(url):
+            continue
+        host = _host(url)
+        if host in {str(x).lower() for x in (blob.get("failed_order_hosts") or [])}:
+            return False
+        if is_api_storefront_host(host):
+            return False
+        if user_admin and (_host(user_admin) == host or url.startswith(user_admin.split("?")[0])):
+            return True
+        if host in allowed_hosts:
+            return True
+        # 用例需要订单证据时，允许该分支 callie-us 订单页；具体主机仍不能是接口主机
+        if case_needs_order_evidence(blob) and re.search(r"(?i)callie-us-", host):
+            return True
+    return False
+
+
+def module_has_remaining_cases(facts: Optional[Dict[str, Any]]) -> bool:
+    blob = dict(facts or {})
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            assess_module_case_coverage,
+        )
+
+        cov = assess_module_case_coverage(blob)
+        if int(cov.get("listed") or 0) >= 2 and int(cov.get("remaining") or 0) > 0:
+            return True
+    except Exception:
+        pass
+    ledger = blob.get("execute_ledger") if isinstance(blob.get("execute_ledger"), dict) else {}
+    pending = list((ledger or {}).get("pending_case_ids") or [])
+    return len(pending) > 1
+
+
+def record_case_assertion_failure(
+    facts: Optional[Dict[str, Any]],
+    *,
+    command: str = "",
+    assertions: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    out = dict(facts or {})
+    cid = case_id_from_text(command) or str(out.get("current_case_id") or "")
+    failed = [
+        row
+        for row in (assertions or [])
+        if isinstance(row, dict) and not row.get("passed")
+    ]
+    results = [
+        row for row in (out.get("case_results") or []) if isinstance(row, dict)
+    ]
+    if cid:
+        results = [row for row in results if str(row.get("case_id")) != str(cid)]
+        results.append(
+            {
+                "case_id": str(cid),
+                "status": "failed",
+                "assertions": failed[:6],
+            }
+        )
+        out["case_results"] = results[-40:]
+        try:
+            from orchestrator_integration.execute_step_ledger import mark_case_completed
+
+            out = mark_case_completed(out, cid)
+        except Exception:
+            pass
+    if module_has_remaining_cases(out):
+        blocker = out.get("unique_blocker") if isinstance(out.get("unique_blocker"), dict) else {}
+        if str((blocker or {}).get("blocker_code") or "") == "assertion_failed":
+            out.pop("unique_blocker", None)
+        if str(out.get("halt_agent_loop_reason") or "") == "assertion_failed":
+            out["halt_agent_loop"] = False
+            out.pop("halt_agent_loop_reason", None)
+        out["business_check_status"] = "failed"
+        out["continue_after_case_failure"] = True
+    return out
+
+
+def module_should_continue_after_case_failure(facts: Optional[Dict[str, Any]]) -> bool:
+    """模块还有未跑用例，或列表用例尚未全部有结论时，单条失败不能停整张任务。"""
+    blob = dict(facts or {})
+    if module_has_remaining_cases(blob):
+        return True
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            assess_module_case_coverage,
+        )
+
+        cov = assess_module_case_coverage(blob)
+        if int(cov.get("listed") or 0) >= 2 and not cov.get("complete"):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def format_case_checkpoint_brief(facts: Optional[Dict[str, Any]]) -> str:
+    """续跑时给模型的当前用例检查点，不含整段会话历史。"""
+    blob = ensure_verified_addresses(facts)
+    hint = format_case_queue_hint(blob)
+    lines = ["【执行检查点】"]
+    goal = str(blob.get("goal") or "").strip()
+    if goal:
+        lines.append(f"- 目标={goal[:240]}")
+    if hint:
+        lines.append(hint)
+    evidence = blob.get("last_case_evidence") or blob.get("last_refusal") or ""
+    if evidence:
+        lines.append("- 最近证据=" + str(evidence)[:240])
+    lines.append("- 只根据本检查点继续当前用例，不要重新猜测前台主机")
+    return "\n".join(lines)
+
+
+def format_case_queue_hint(facts: Optional[Dict[str, Any]]) -> str:
+    blob = ensure_verified_addresses(facts)
+    ledger = blob.get("execute_ledger") if isinstance(blob.get("execute_ledger"), dict) else {}
+    pending = list((ledger or {}).get("pending_case_ids") or [])
+    current = str(blob.get("current_case_id") or (pending[0] if pending else "") or "")
+    if not current and not pending:
+        return ""
+    lines = ["【当前用例队列】"]
+    if current:
+        lines.append(f"- 当前用例={current}")
+    if pending:
+        lines.append("- 待跑=" + ",".join(str(x) for x in pending[:8]))
+    frontend = str(blob.get("verified_frontend_url") or "").strip()
+    admin = str(blob.get("user_admin_order_url") or "").strip()
+    if frontend:
+        lines.append(f"- 已验证前台={frontend}")
+    else:
+        lines.append("- 已验证前台=尚未入账；禁止改用 nf-custom 接口主机当订单前台")
+    if admin:
+        lines.append(f"- 允许的后台订单地址={admin}")
+    failed = [str(x) for x in (blob.get("failed_order_hosts") or []) if str(x).strip()]
+    if failed:
+        lines.append("- 已 404 的订单主机=" + ",".join(failed[-6:]) + "；不要再打开")
+    if case_needs_order_evidence(blob):
+        lines.append("- 本用例需要订单或购物车证据，可打开已验证前台订单页或用户给出的后台订单地址")
+    results = [row for row in (blob.get("case_results") or []) if isinstance(row, dict)]
+    if results:
+        bits = [
+            f"{row.get('case_id')}={row.get('status')}"
+            for row in results[-8:]
+        ]
+        lines.append("- 已有结论=" + "，".join(bits))
+    lines.append("- 只提交当前用例的操作和断言，不要重新猜测前台主机")
+    return "\n".join(lines)
+
+
+def format_module_case_reply(facts: Optional[Dict[str, Any]]) -> str:
+    blob = dict(facts or {})
+    cid = str(blob.get("current_case_id") or "").strip()
+    url = str(
+        blob.get("last_failed_order_url")
+        or blob.get("last_refused_url")
+        or blob.get("verified_frontend_url")
+        or ""
+    ).strip()
+    refused = str(blob.get("last_refusal") or "").strip()
+    results = [row for row in (blob.get("case_results") or []) if isinstance(row, dict)]
+    assertions = []
+    if results:
+        last = results[-1]
+        cid = cid or str(last.get("case_id") or "")
+        for row in last.get("assertions") or []:
+            if isinstance(row, dict) and row.get("name"):
+                assertions.append(str(row.get("name")))
+    if not assertions:
+        for row in blob.get("business_assertions") or []:
+            if isinstance(row, dict) and row.get("passed") is False and row.get("name"):
+                assertions.append(str(row.get("name")))
+    ledger = blob.get("execute_ledger") if isinstance(blob.get("execute_ledger"), dict) else {}
+    pending = list((ledger or {}).get("pending_case_ids") or [])
+    parts = []
+    if cid:
+        parts.append(f"用例 {cid}")
+    if url:
+        outcome = "返回 404" if blob.get("last_failed_order_url") else "已记录"
+        parts.append(f"实际访问 {url}，{outcome}")
+    if refused:
+        parts.append(f"门禁拒绝：{refused[:180]}")
+    if assertions:
+        parts.append("失败断言：" + "、".join(assertions[:6]))
+    if pending:
+        parts.append("下一条用例还会继续：" + "、".join(str(x) for x in pending[:6]))
+    elif results:
+        summary = "，".join(
+            f"{row.get('case_id')}{'通过' if row.get('status') == 'passed' else '失败'}"
+            for row in results
+        )
+        parts.append("用例结论：" + summary)
+    return "。".join(parts) + ("。" if parts else "")

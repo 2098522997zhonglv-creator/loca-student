@@ -12,7 +12,7 @@ class ModelToolProtocolError(RuntimeError):
     code = "model_tool_protocol_invalid"
 
 
-def validate_model_tool_calls(response, tools):
+def _mounted_tool_names(tools) -> set:
     names = set()
     for tool in tools or []:
         if isinstance(tool, dict):
@@ -21,6 +21,56 @@ def validate_model_tool_calls(response, tools):
             name = getattr(tool, "name", "")
         if name:
             names.add(name)
+    return names
+
+
+def rewrite_unmounted_tool_calls(response, tools):
+    """未挂载工具名改成一次明确说明，避免协议错误直接结束任务。
+
+    空名称、重复 ID、非法参数仍交给 validate 拒绝。
+    """
+    names = _mounted_tool_names(tools)
+    available = "、".join(sorted(names)) if names else "（无）"
+    changed = False
+    new_result = []
+    for message in getattr(response, "result", None) or []:
+        if not isinstance(message, AIMessage) or not (message.tool_calls or []):
+            new_result.append(message)
+            continue
+        kept = []
+        unknown = []
+        for call in message.tool_calls:
+            name = call.get("name")
+            if isinstance(name, str) and name.strip() and name not in names:
+                unknown.append(name)
+            else:
+                kept.append(call)
+        if not unknown:
+            new_result.append(message)
+            continue
+        changed = True
+        notice = (
+            "本轮不能调用未挂载的工具："
+            + "、".join(unknown)
+            + "。当前可用工具："
+            + available
+            + "。请改用可用工具，或直接根据已有资料回答。"
+        )
+        if kept:
+            new_result.append(message.model_copy(update={"tool_calls": kept, "content": notice}))
+        else:
+            new_result.append(AIMessage(content=notice))
+    if not changed:
+        return response
+    try:
+        return response.__class__(result=new_result)
+    except Exception:
+        response.result = new_result
+        return response
+
+
+def validate_model_tool_calls(response, tools):
+    names = _mounted_tool_names(tools)
     ids = set()
     for message in response.result:
         if not isinstance(message, AIMessage):
@@ -64,6 +114,7 @@ class ModelToolProtocolMiddleware(AgentMiddleware):
     def wrap_model_call(self, request, handler):
         for attempt in range(2):
             response = handler(request)
+            response = rewrite_unmounted_tool_calls(response, request.tools)
             try:
                 validate_model_tool_calls(response, request.tools)
                 return response
@@ -76,6 +127,7 @@ class ModelToolProtocolMiddleware(AgentMiddleware):
     async def awrap_model_call(self, request, handler):
         for attempt in range(2):
             response = await handler(request)
+            response = rewrite_unmounted_tool_calls(response, request.tools)
             try:
                 validate_model_tool_calls(response, request.tools)
                 return response

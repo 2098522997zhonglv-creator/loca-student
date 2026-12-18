@@ -951,6 +951,7 @@ def factual_blocked_reply_from_task(task) -> str:
         ),
         unique_blocker=unique,
         evidence_summary_text=evidence_text,
+        facts=facts,
     )
 
 
@@ -964,9 +965,17 @@ def factual_blocked_reply(
     max_tool_actions: int = 0,
     unique_blocker: Optional[Dict[str, Any]] = None,
     evidence_summary_text: str = "",
+    facts: Optional[Dict[str, Any]] = None,
 ) -> str:
     """仅用任务卡事实生成阻塞说明，禁止编造预算门控或未发生的调用。"""
     acc = acceptance or {}
+    case_lead = ""
+    try:
+        from orchestrator_integration.case_run_facts import format_module_case_reply
+
+        case_lead = format_module_case_reply(facts or {})
+    except Exception:
+        case_lead = ""
     unique = dict(unique_blocker or {})
     blockers = [
         b for b in (acc.get("blockers") or []) if isinstance(b, dict)
@@ -1030,11 +1039,19 @@ def factual_blocked_reply(
         return "".join(lines)
 
     reason_line = "；".join(reasons[:3]) if reasons else "见任务卡阻塞码"
-    lines = [
-        f"当前事实是：任务卡为 {code}，阶段仍在 {stage}，"
-        f"进度 {biz}，工具 {tools}。",
-        f"原因：{reason_line}。",
-    ]
+    lines = []
+    if case_lead:
+        lines.append(case_lead)
+        lines.append(
+            f"排查用阻塞码 {code}，阶段仍在 {stage}，"
+            f"进度 {biz}，工具 {tools}。"
+        )
+    else:
+        lines.append(
+            f"当前事实是：任务卡为 {code}，阶段仍在 {stage}，"
+            f"进度 {biz}，工具 {tools}。"
+        )
+    lines.append(f"原因：{reason_line}。")
     if evidence_summary_text:
         lines.append(
             f"已入账发现（不等于检查点通过）：{evidence_summary_text}。"
