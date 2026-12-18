@@ -21,13 +21,14 @@ _ARG_ALIAS = {
 }
 _FUNC_CASE_RE = re.compile(r"(?i)--case_id\s+(\d+)")
 _UI_CASE_RE = re.compile(r"(?i)--testcase_id\s+(\d+)")
-_CAPTCHA_WORD_RE = re.compile(r"验证码|captcha", re.I)
 # 明确挑战：可见控件结构化信号，或登录响应/页面真实提示文案
 _CAPTCHA_CHALLENGE_RE = re.compile(
     r"请输入验证码|请填写验证码|验证码错误|验证码不正确|验证码已过期|"
+    r"captcha错误|captcha\s*error|"
     r"captcha\s*required|invalid\s*captcha|enter\s+(?:the\s+)?captcha|"
     r'"captcha_required"\s*:\s*true|'
-    r'"captcha_fields"\s*:\s*\[\s*\{',
+    r'"captcha_fields"\s*:\s*\[\s*\{|'
+    r'"captcha_images"\s*:\s*[1-9]',
     re.I,
 )
 _CAPTCHA_ABSENT_RE = re.compile(
@@ -35,22 +36,71 @@ _CAPTCHA_ABSENT_RE = re.compile(
     r'"captcha_fields"\s*:\s*\[\s*\]',
     re.I,
 )
-_LOGIN_ATTEMPT_RE = re.compile(
-    r"loginAdminViaUC|loginWithPassword|账号登录|提交登录",
+_CAPTCHA_IMAGE_RE = re.compile(
+    r"/captcha|captcha_now_region|captcha_crop|login_captcha|login_try_captcha|"
+    r"captcha[_-]?image|验证码图",
     re.I,
 )
-_LOGIN_CLICK_RE = re.compile(
-    r"\.click\(|clickButton\(|press\(\s*['\"]Enter['\"]",
+_LOGIN_PAGE_RE = re.compile(
+    r"/login(?:/|$|\?|#)|#/login|/index/login|still_on_login|"
+    r"index\.php\?s=/captcha",
+    re.I,
+)
+_LOGIN_OK_RE = re.compile(
+    r"登录成功|login_ok|\"authenticated\"\s*:\s*true",
+    re.I,
+)
+_CAPTCHA_FILL_RE = re.compile(
+    r"(?:captcha|验证码).{0,40}\.fill\(|\.fill\([^)]*(?:captcha|验证码)",
     re.I,
 )
 
 
-def _login_attempted(command: str, text: str) -> bool:
-    script = "\n".join([command or "", text or ""])
-    return bool(_LOGIN_ATTEMPT_RE.search(script)) and (
-        bool(_LOGIN_CLICK_RE.search(script))
-        or bool(re.search(r"loginAdminViaUC|loginWithPassword", script, re.I))
-    )
+def _evidence_blob(evidence: Sequence[Dict[str, Any]]) -> str:
+    bits = []
+    for row in evidence or []:
+        if isinstance(row, dict):
+            bits.append(str(row.get("path") or ""))
+            if row.get("exists"):
+                bits.append("screenshot_exists")
+        else:
+            bits.append(str(row or ""))
+    return " ".join(bits)
+
+
+def _captcha_screenshot_present(
+    text: str, evidence: Sequence[Dict[str, Any]]
+) -> bool:
+    if _CAPTCHA_IMAGE_RE.search(text or ""):
+        return True
+    for row in evidence or []:
+        if not isinstance(row, dict):
+            name = os.path.basename(str(row or "")).lower()
+            exists = True
+        else:
+            name = os.path.basename(str(row.get("path") or "")).lower()
+            exists = bool(row.get("exists"))
+        if exists and ("captcha" in name or "验证码" in name):
+            return True
+    return False
+
+
+def _on_login_page(text: str) -> bool:
+    return bool(_LOGIN_PAGE_RE.search(text or ""))
+
+
+def _login_succeeded_without_captcha(text: str) -> bool:
+    if not _LOGIN_OK_RE.search(text or ""):
+        return False
+    if _CAPTCHA_CHALLENGE_RE.search(text or ""):
+        return False
+    if re.search(r"still_on_login\"?\s*:\s*true", text or "", re.I):
+        return False
+    if _on_login_page(text) and not re.search(
+        r"panelboard|product/manage|goods-list", text or "", re.I
+    ):
+        return False
+    return True
 
 
 def captcha_disposition(
@@ -61,44 +111,79 @@ def captcha_disposition(
     *,
     explicit_status: str = "",
 ) -> str:
-    """登录提交被验证码拦住才暂停；必须有挑战证据，禁止凭「验证码」一词误报。
+    """登录页已出现验证码控件或验证码图时暂停，把截图交给用户。
 
     暂停条件（任一）：
     - 显式 status=waiting_captcha
-    - 结构化 captcha_required=true / 非空 captcha_fields
-    - 页面或登录响应出现「请输入验证码」等挑战文案，且确有登录提交
+    - 结构化 captcha_required=true / 非空 captcha_fields / 验证码图
+    - 登录页验证码截图已落盘
+    - 页面或登录响应出现「请输入验证码」「captcha错误」等挑战文案
+    - 自写脚本填写验证码后仍停在登录页
 
-    仅有截图文件名 / 旁白含 captcha、或登录失败但 captcha_required=false → 不暂停。
+    页面明确无验证码控件，或仅旁白含「验证码」且未见控件/图 → 不暂停。
     """
-    if assertions:
-        return ""
     status = str(explicit_status or "")
     if status in {"waiting_captcha", "waiting_user_captcha"}:
         return "pause"
-    text = "\n".join([command or "", blob or ""])
+    text = "\n".join([command or "", blob or "", _evidence_blob(evidence)])
     # 登录助手已探测：页面无验证码控件 → 一律不因旁白误暂停
     if _CAPTCHA_ABSENT_RE.search(text):
         return ""
-    has_challenge = bool(_CAPTCHA_CHALLENGE_RE.search(text))
-    if not has_challenge:
-        # 裸词「验证码」/captcha.png 不够成挑战证据
-        if _CAPTCHA_WORD_RE.search(text) and not _login_attempted(command, text):
-            return "defer"
+    if _login_succeeded_without_captcha(text):
         return ""
-    attempted = _login_attempted(command, text)
-    if attempted:
-        if re.search(
-            r"登录成功|login_ok|\"authenticated\"\s*:\s*true",
-            text,
-            re.I,
-        ) and not re.search(
-            r"验证码错误|请输入验证码|captcha required|invalid captcha",
-            text,
-            re.I,
-        ):
-            return ""
+    has_challenge = bool(_CAPTCHA_CHALLENGE_RE.search(text))
+    visible = has_challenge or _captcha_screenshot_present(text, evidence)
+    filled = bool(_CAPTCHA_FILL_RE.search(command or ""))
+    on_login = _on_login_page(text)
+    if visible and (on_login or has_challenge or filled or not assertions):
         return "pause"
-    return "defer"
+    if filled and on_login:
+        return "pause"
+    if assertions:
+        return ""
+    return ""
+
+
+def preview_screenshot_progress(entry: Optional[Dict[str, Any]]) -> bool:
+    """当前用例已打开预览页并留下落盘截图时，计入执行进度。"""
+    row = entry if isinstance(entry, dict) else {}
+    evidence = row.get("evidence") or []
+    has_shot = False
+    if isinstance(evidence, list):
+        has_shot = any(
+            isinstance(item, dict) and item.get("exists") for item in evidence
+        )
+    elif isinstance(evidence, dict):
+        has_shot = bool(
+            evidence.get("exists")
+            or evidence.get("file_path")
+            or evidence.get("screenshot_confirmed")
+        )
+    if not has_shot:
+        return False
+    blob = "\n".join(
+        [
+            str(row.get("page_url") or ""),
+            str(row.get("page_title") or ""),
+            str(row.get("operation") or ""),
+        ]
+    )
+    try:
+        from orchestrator_integration.preview_entry import looks_like_preview_page
+
+        return looks_like_preview_page(
+            blob,
+            url=str(row.get("page_url") or ""),
+            title=str(row.get("page_title") or ""),
+        )
+    except Exception:
+        return bool(
+            re.search(
+                r"goods-preview\?id=|/product/index/tkid/|(?:商品)?预览",
+                blob,
+                re.I,
+            )
+        )
 
 
 def screenshot_data_url(path: str, *, max_bytes: int = 1_200_000) -> str:
@@ -390,6 +475,18 @@ def record_from_blob(blob: Dict[str, Any], *, raw: str = "", command: str = "") 
         or observation.get("page_url")
         or ""
     )[:400]
+    if not page_url:
+        url_match = re.search(
+            r"https?://[^\s\"'\\]+",
+            "\n".join(
+                [
+                    str(audit.get("stdout_excerpt") or ""),
+                    str(nested.get("raw_text") or blob.get("raw_text") or raw or ""),
+                ]
+            ),
+        )
+        if url_match:
+            page_url = url_match.group(0).rstrip(").,，」'\"")[:400]
     case_match = _FUNC_CASE_RE.search(command or raw)
     ui_match = _UI_CASE_RE.search(command or raw)
     case_id = explicit.get("case_id")
@@ -416,10 +513,41 @@ def record_from_blob(blob: Dict[str, Any], *, raw: str = "", command: str = "") 
         and "captcha_required" in observation
     ):
         captcha_obs = '{"captcha_required": false, "captcha_fields": []}'
+    elif int(observation.get("captcha_images") or 0) > 0:
+        captcha_obs = json.dumps(
+            {
+                "captcha_required": True,
+                "captcha_images": int(observation.get("captcha_images") or 0),
+            },
+            ensure_ascii=False,
+        )
+    page_title = str(
+        explicit.get("page_title")
+        or observation.get("title")
+        or observation.get("page_title")
+        or ""
+    )[:120]
+    if not page_title:
+        title_match = re.search(
+            r"(?:^|\n)\s*TITLE\s*:\s*(.+?)(?:\s*$|\n)|"
+            r"\"(?:title|page_title)\"\s*:\s*\"([^\"]{1,120})\"",
+            "\n".join(
+                [
+                    str(audit.get("stdout_excerpt") or ""),
+                    str(nested.get("raw_text") or blob.get("raw_text") or ""),
+                ]
+            ),
+        )
+        if title_match:
+            page_title = next(
+                (g for g in title_match.groups() if g),
+                "",
+            ).strip()[:120]
     captcha_blob = "\n".join(
         [
             command or "",
             page_url,
+            page_title,
             str(audit.get("stdout_excerpt") or ""),
             str(nested.get("raw_text") or blob.get("raw_text") or "")[:1200],
             captcha_obs,
@@ -476,6 +604,7 @@ def record_from_blob(blob: Dict[str, Any], *, raw: str = "", command: str = "") 
         "evidence": evidence[:8],
         "side_effects": effects[:12],
         "page_url": page_url,
+        "page_title": page_title,
         "captcha_mode": captcha_mode,
     }
 
@@ -536,6 +665,8 @@ def _merge_tool_records(found: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                 effects.append(item)
         if row.get("page_url") and not base.get("page_url"):
             base["page_url"] = row.get("page_url")
+        if row.get("page_title") and not base.get("page_title"):
+            base["page_title"] = row.get("page_title")
         if row.get("case_id") not in (None, "") and base.get("case_id") in (None, ""):
             base["case_id"] = row.get("case_id")
         if row.get("ui_testcase_id") not in (None, "") and base.get("ui_testcase_id") in (None, ""):
@@ -653,9 +784,19 @@ def apply_record_to_facts(
         "evidence": record.get("evidence") or [],
         "side_effects": record.get("side_effects") or [],
         "page_url": record.get("page_url") or "",
+        "page_title": record.get("page_title") or "",
     }
+    preview_progress = preview_screenshot_progress(checkpoints[stage])
+    if preview_progress and record.get("status") in {"observed", "passed"}:
+        checkpoints[stage]["status"] = "passed"
+        checkpoints[stage]["progress"] = "preview_screenshot"
+        facts["preview_page_progress"] = {
+            "page_url": record.get("page_url") or "",
+            "page_title": record.get("page_title") or "",
+            "case_id": record.get("case_id"),
+        }
     facts["checkpoint_evidence"] = checkpoints
-    if record.get("status") == "passed":
+    if record.get("status") == "passed" or preview_progress:
         struct = dict(facts.get("structured_results") or {})
         passed_ids = [
             str(x) for x in (struct.get("checkpoint_passed_ids") or []) if str(x) != stage
@@ -755,8 +896,8 @@ def apply_record_to_facts(
         )
         facts["captcha_deferred"] = deferred[-8:]
         facts["captcha_deferred_notice"] = (
-            "这个站点出现验证码，先跳过它，继续执行不需要验证码的用例。"
-            "只有当前用例提交登录被验证码拦住时才暂停。"
+            "登录页出现验证码。请把已落盘截图发给用户，等待验证码后再继续。"
+            "禁止自行填写验证码并提交。"
         )
         return facts
     if record.get("status") == "waiting_captcha":

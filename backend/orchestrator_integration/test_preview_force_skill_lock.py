@@ -64,7 +64,29 @@ class PreviewForceSkillLockTests(SimpleTestCase):
             "await page.goto('https://callie-us-test-product-produce-1112-web.a.callie.cc/')",
         )
         self.assertTrue(bad)
-        self.assertIn("goods-preview", bad)
+        self.assertIn("预览", bad)
+
+    def test_login_page_allows_case_read_skills(self):
+        from orchestrator_integration.preview_entry import (
+            preview_force_skill_refusal,
+        )
+
+        facts = self._forced_facts()
+        facts["preview_entry"] = {}
+        facts["active_page"] = {
+            "url": "https://callie-us.example/index/login",
+        }
+        facts["discovery_evidence"] = {
+            "last_page_url": "https://callie-us.example/index/login",
+        }
+        self.assertEqual(
+            preview_force_skill_refusal(
+                facts,
+                "loca-stude",
+                "python loca_stude_tools.py --action get_testcases",
+            ),
+            "",
+        )
 
     def test_quick_debug_is_not_mutating_write(self):
         from orchestrator_integration.builtin_tools.skill_tools import (

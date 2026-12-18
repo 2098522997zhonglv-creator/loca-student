@@ -2277,10 +2277,26 @@ def sync_structured_results(
                 if k and is_business_checkpoint_stage(str(k))
             ]
     # 通过数只计期望业务检查点，禁止因 kb_rules 等内部项虚增
+    def _checkpoint_passed(sid: str, entry: Any) -> bool:
+        if not isinstance(entry, dict):
+            return False
+        if entry.get("status") == "passed":
+            return True
+        if sid == "run_or_browser":
+            try:
+                from orchestrator_integration.execution_evidence import (
+                    preview_screenshot_progress,
+                )
+
+                return preview_screenshot_progress(entry)
+            except Exception:
+                return False
+        return False
+
     passed_n = sum(
         1
         for sid in expected_ids
-        if isinstance(ckpt.get(sid), dict) and ckpt[sid].get("status") == "passed"
+        if _checkpoint_passed(sid, ckpt.get(sid))
     )
     blocked_n = sum(
         1
@@ -2295,10 +2311,18 @@ def sync_structured_results(
     missing_ev = []
     for sid in expected_ids:
         entry = ckpt.get(sid) if isinstance(ckpt.get(sid), dict) else None
-        if not entry or entry.get("status") != "passed":
+        if not entry or not _checkpoint_passed(sid, entry):
             missing_ev.append(sid)
             continue
-        ev = entry.get("evidence") if isinstance(entry.get("evidence"), dict) else {}
+        raw_ev = entry.get("evidence")
+        ev = raw_ev if isinstance(raw_ev, dict) else {}
+        shot_ok = isinstance(raw_ev, list) and any(
+            isinstance(item, dict) and item.get("exists") for item in raw_ev
+        )
+        if sid == "run_or_browser" and (
+            shot_ok or entry.get("progress") == "preview_screenshot"
+        ):
+            continue
         if not (
             ev.get("operation_id")
             or ev.get("object_id")
@@ -2307,6 +2331,7 @@ def sync_structured_results(
             or ev.get("detail_operation_ids")
             or (ev.get("summary") and (ev.get("operation_id") or ev.get("ids")))
             or ev.get("ids")
+            or shot_ok
         ):
             missing_ev.append(sid)
     # 分步硬要求：模块须 op；列表须成功+op；详情须 reads+ops+字段
@@ -2504,7 +2529,6 @@ NON_BUSINESS_CHECKPOINT_STAGES = frozenset(
         "verify_deliver",
         "deliver",
         "check_executable",
-        "run_or_browser",
         "execute",
     }
 )

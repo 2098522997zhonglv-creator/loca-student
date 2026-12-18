@@ -255,17 +255,23 @@ class ExecutionEvidenceContractTests(SimpleTestCase):
             text = _browser_result(
                 assertions=[],
                 shot=handle.name,
-                stdout="CAPTCHA image saved",
-                command="await page.screenshot({path: 'captcha.png'})",
+                stdout=(
+                    "URL: https://callie-us.example/index/login\n"
+                    "验证码图已截图 captcha_now_region.png\n"
+                    '{"captcha_required": true, "captcha_fields": [{"name": "captcha"}]}'
+                ),
+                command="await page.screenshot({path: 'captcha_now_region.png'})",
             )
-            # 文件名不含 captcha 时，用 stdout 和命令里的 captcha。
-            text = text.replace("CAPTCHA image saved", "验证码已截图 captcha.png")
-            record = collect_execution_records([text])[-1]
-            self.assertEqual(record["captcha_mode"], "defer")
-            self.assertNotEqual(record["status"], "waiting_captcha")
+            record = collect_execution_records(
+                [text],
+                command="await page.screenshot({path: 'captcha_now_region.png'})",
+            )[-1]
+            self.assertEqual(record["captcha_mode"], "pause")
+            self.assertEqual(record["status"], "waiting_captcha")
             facts = apply_record_to_facts({}, record, stage_id="run_or_browser", step_id="probe")
-            self.assertFalse(facts.get("halt_agent_loop"))
-            self.assertTrue(facts.get("captcha_deferred"))
+            self.assertTrue(facts.get("halt_agent_loop"))
+            self.assertEqual(facts.get("halt_agent_loop_reason"), "waiting_user_captcha")
+            self.assertTrue(facts.get("captcha_wait"))
 
     def test_login_submit_captcha_pauses_with_screenshot(self):
         from orchestrator_integration.execution_evidence import (

@@ -317,6 +317,23 @@ _CASE_BIND_HINT_RE = re.compile(
 _LOGIN_HINT_RE = re.compile(
     r"(?i)loginWithPassword|loginAdminViaUC|helpers\.login|/login"
 )
+_LOGIN_PAGE_RE = re.compile(r"/login(?:/|$|\?|#)|#/login|/index/login", re.I)
+_BACKEND_AFTER_LOGIN_RE = re.compile(
+    r"panelboard|product/manage|goods-list|wangXIang|/product/index/tkid/",
+    re.I,
+)
+_ROW_ACTION_RE = re.compile(
+    r"(?i)openGoodsRow\s*\(|goods_row_action|clickTableAction"
+)
+_ROW_STALL_PAGE_RE = re.compile(
+    r"panelboard|product/manage",
+    re.I,
+)
+_PREVIEW_PROGRESS_RE = re.compile(
+    r"goods-preview\?id=\d+|TITLE:\s*(?:商品)?预览|/product/index/tkid/|"
+    r"\"(?:title|page_title)\"\s*:\s*\"(?:商品)?预览\"",
+    re.I,
+)
 # 真实 UI 操作（点/填/选）：中段执行常不带 case_id，不得记成廉价探针
 _UI_ACTUATION_RE = re.compile(
     r"(?i)(?:\.click\s*\(|\.fill\s*\(|\.type\s*\(|\.press\s*\(|"
@@ -882,6 +899,29 @@ def _executed_case_count(facts: Optional[Dict[str, Any]]) -> int:
     return len({str(x) for x in ids if x not in (None, "")})
 
 
+def _login_left_login_page(blob: str) -> bool:
+    text = blob or ""
+    if not _BACKEND_AFTER_LOGIN_RE.search(text):
+        return False
+    urls = re.findall(r"https?://[^\s\"']+", text)
+    if urls and all(_LOGIN_PAGE_RE.search(u) for u in urls):
+        return False
+    if _LOGIN_PAGE_RE.search(text) and not _BACKEND_AFTER_LOGIN_RE.search(text):
+        return False
+    return True
+
+
+def _row_action_stalled(command: str, summary: str) -> bool:
+    if not _ROW_ACTION_RE.search(command or ""):
+        return False
+    blob = f"{command or ''}\n{summary or ''}"
+    if _PREVIEW_PROGRESS_RE.search(blob):
+        return False
+    if re.search(r"iframe", blob, re.I) and re.search(r"预览", blob):
+        return False
+    return bool(_ROW_STALL_PAGE_RE.search(blob))
+
+
 def _case_coverage_or_login_progressed(
     facts: Optional[Dict[str, Any]],
     *,
@@ -896,7 +936,19 @@ def _case_coverage_or_login_progressed(
         return False
     cmd = command or ""
     low = f"{skill_name or ''}\n{cmd}\n{summary or ''}".lower()
-    if _LOGIN_HINT_RE.search(cmd) or _LOGIN_HINT_RE.search(summary or ""):
+    blob = f"{cmd}\n{summary or ''}"
+    if _row_action_stalled(cmd, summary or ""):
+        return False
+    if _login_left_login_page(blob):
+        return True
+    if (
+        (_LOGIN_HINT_RE.search(cmd) or _LOGIN_HINT_RE.search(summary or ""))
+        and not _LOGIN_PAGE_RE.search(summary or "")
+    ):
+        return True
+    if _PREVIEW_PROGRESS_RE.search(summary or "") or _PREVIEW_PROGRESS_RE.search(
+        blob
+    ):
         return True
     if re.search(r"(?i)execute_testcase|run_testcase|batch_run", cmd):
         return True
@@ -1740,9 +1792,10 @@ def note_tool_outcome(
             r"(?i)\b(?:JUDGE_|ASSERT_|ENTRY_VISIBILITY|RES D0|RES C0|"
             r"business_check_passed[\"']?\s*[:=]\s*True)|"
             r"\"assertions\"\s*:\s*\[[^\]]*(?:\"passed\"\s*:\s*true)|"
-            r"goods-preview\?id=\d+|TITLE:\s*商品预览",
+            r"goods-preview\?id=\d+|TITLE:\s*(?:商品)?预览|/product/index/tkid/|"
+            r"\"(?:title|page_title)\"\s*:\s*\"(?:商品)?预览\"",
             summary or "",
-        ):
+        ) and not _row_action_stalled(command or "", summary or ""):
             facts["tools_since_business_progress"] = 0
             facts["tools_since_stage_progress"] = 0
             facts["browser_assertion_progress_at"] = timezone.now().isoformat()
