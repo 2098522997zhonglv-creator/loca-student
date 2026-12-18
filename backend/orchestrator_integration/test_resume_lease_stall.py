@@ -97,12 +97,12 @@ class ResumeLeaseStallTests(TestCase):
         self.assertEqual(self.task.status, "running")
         self.assertEqual(self.task.lease_owner, "resume-a2efb833")
 
-    def test_continue_authorize_order_ops_is_not_write_approval(self):
+    def test_continue_authorize_order_ops_is_write_approval(self):
         from orchestrator_integration.builtin_tools.skill_tools import (
             detect_user_write_approval,
         )
 
-        # 本轮卡死不是写入门：原话无写入/保存/提交动词，检测器按设计返回 False。
-        # 09:17:39 的 write_confirm approve 才是该任务的写入授权。
-        self.assertFalse(detect_user_write_approval(CONTINUE_MSG))
+        # 「授权订单相关操作」是明确写入/业务写动作授权，不能因无「保存/提交」动词漏判。
+        self.assertTrue(detect_user_write_approval(CONTINUE_MSG))
         self.assertTrue(detect_user_write_approval("授权订单相关操作并提交"))
+        self.assertFalse(detect_user_write_approval("继续"))
