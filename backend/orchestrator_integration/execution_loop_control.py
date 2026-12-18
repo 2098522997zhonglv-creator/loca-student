@@ -1167,20 +1167,53 @@ def mark_browser_evidence_grace_used(task) -> None:
     _save_facts(task, facts)
 
 
+def _nonprep_tool_actions(task, facts: Optional[Dict[str, Any]] = None) -> int:
+    """总工具次数减去已登记准备类次数。"""
+    fx = facts if isinstance(facts, dict) else _facts(task)
+    budget = dict(getattr(task, "budget", None) or {})
+    used = int(budget.get("used_tool_actions") or 0)
+    prep = int(fx.get("prep_tool_calls") or 0)
+    return max(0, used - prep)
+
+
+def snapshot_progress_window(
+    task,
+    facts: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """把当前非准备类累计记为新窗口基线。
+
+    续跑清粘滞、阶段推进、断言进展都会把 tools_since 归零，但
+    used_tool_actions 是任务总预算，不能回退。若不记基线，兜底度量
+    仍等于历史累计，下一工具会立刻再次触发 no_business_progress_threshold。
+    """
+    out = dict(facts) if isinstance(facts, dict) else _facts(task)
+    out["progress_nonprep_baseline"] = _nonprep_tool_actions(task, out)
+    return out
+
+
+def used_non_prep_in_progress_window(
+    task,
+    facts: Optional[Dict[str, Any]] = None,
+) -> int:
+    """自上次进展窗口重置以来的非准备类工具次数。"""
+    fx = facts if isinstance(facts, dict) else _facts(task)
+    baseline = int(fx.get("progress_nonprep_baseline") or 0)
+    return max(0, _nonprep_tool_actions(task, fx) - baseline)
+
+
 def effective_tools_without_business_progress(task) -> int:
     """无业务进展时的非准备类工具消耗。
 
     优先用 tools_since_business_progress（已排除 tool_prep）；
-    兜底用 used_tool_actions 减去已登记 prep，避免把读说明/扩权算进无进展。
+    兜底用本窗口内 used_tool_actions 减去 prep 与窗口基线，
+    避免续跑清零后又被历史累计立刻顶回阈值。
     用例列表已入账后：只用自入账起的 tools_since，避免历史 discovery 枚举烧尽阈值。
     """
     facts = _facts(task)
     tools_since = int(facts.get("tools_since_business_progress") or 0)
     budget = dict(getattr(task, "budget", None) or {})
     biz_done = int(budget.get("completed_business_steps") or 0)
-    used = int(budget.get("used_tool_actions") or 0)
-    prep = int(facts.get("prep_tool_calls") or 0)
-    used_non_prep = max(0, used - prep)
+    used_non_prep = used_non_prep_in_progress_window(task, facts)
     if discovery_cases_ready(facts):
         return tools_since
     if biz_done <= 0:
@@ -1407,6 +1440,7 @@ def note_tool_outcome(
         facts["same_call_no_evidence"] = {}
         facts = reset_case_tool_counters(facts)
         facts.pop("pending_timeout_reconcile", None)
+        facts = snapshot_progress_window(task, facts)
         _save_facts(task, facts)
         return {"ok": True, "cleared": True, "category": category}
 
@@ -1417,6 +1451,7 @@ def note_tool_outcome(
         facts["tools_since_stage_progress"] = 0
         facts["discovery_cases_progress_cleared"] = True
         facts["discovery_cases_ready_at"] = timezone.now().isoformat()
+        facts = snapshot_progress_window(task, facts)
 
     # 超时后只读核对：按准备类计，不烧业务无进展阈值
     reconcile_read = bool(
@@ -1494,9 +1529,8 @@ def note_tool_outcome(
 
     budget = dict(getattr(task, "budget", None) or {})
     biz_done = int(budget.get("completed_business_steps") or 0)
-    used_budget = int(budget.get("used_tool_actions") or 0)
-    # 无进展度量：只用非准备类计数；总 used 扣掉已登记的准备次数后作兜底
-    used_non_prep = max(0, used_budget - int(facts.get("prep_tool_calls") or 0))
+    # 无进展度量：只用非准备类计数；本窗口 used 扣 prep 后作兜底
+    used_non_prep = used_non_prep_in_progress_window(task, facts)
     if cases_ready:
         progress_metric = tools_since
     else:
@@ -1696,6 +1730,7 @@ def note_tool_outcome(
                 pass
             facts["tools_since_business_progress"] = 0
             facts["tools_since_stage_progress"] = 0
+            facts = snapshot_progress_window(task, facts)
             tools_since = 0
             stage_tools = 0
             progress_metric = 0
@@ -1711,6 +1746,7 @@ def note_tool_outcome(
             facts["tools_since_business_progress"] = 0
             facts["tools_since_stage_progress"] = 0
             facts["browser_assertion_progress_at"] = timezone.now().isoformat()
+            facts = snapshot_progress_window(task, facts)
             tools_since = 0
             stage_tools = 0
             progress_metric = 0
@@ -1783,6 +1819,7 @@ def note_tool_outcome(
                 facts["tools_since_business_progress"] = 0
                 facts["tools_since_stage_progress"] = 0
                 facts = reset_case_tool_counters(facts)
+                facts = snapshot_progress_window(task, facts)
                 tools_since = 0
                 stage_tools = 0
                 progress_metric = 0
@@ -2208,6 +2245,7 @@ def mark_business_progress(task) -> None:
     facts["progress_phase"] = "business_exec"
     facts.pop("unique_blocker", None)
     facts.pop("halt_agent_loop", None)
+    facts = snapshot_progress_window(task, facts)
     _save_facts(task, facts)
 
 
@@ -3916,6 +3954,7 @@ def _clear_identical_failure_cap_on_resume(
     facts["identical_failure"] = {}
     facts["same_call_no_evidence"] = {}
     facts["stage_at_last_progress"] = from_stage
+    facts = snapshot_progress_window(task, facts)
     facts["resume_cleared_identical_failure_cap"] = {
         "from_blocker": code,
         "from_stage": from_stage,
@@ -3997,6 +4036,9 @@ def _clear_no_progress_stall_on_resume(
     facts = reset_evidence_progress_clock(facts)
     facts = reset_case_tool_counters(facts)
     facts["stage_at_last_progress"] = from_stage
+    # prep 已归零后再记基线，下一窗从 0 起算；历史 used 仍留在总预算里
+    facts = snapshot_progress_window(task, facts)
+    facts.pop("progress_threshold_browser_grace_used", None)
     facts["resume_cleared_no_progress"] = {
         "from_blocker": code,
         "from_stage": from_stage,
@@ -4057,6 +4099,7 @@ def _clear_no_progress_stall_on_resume(
                 facts["tools_since_business_progress"] = 0
                 facts["tools_since_stage_progress"] = 0
                 facts["stage_at_last_progress"] = new_stage
+                facts = snapshot_progress_window(task, facts)
                 # 推进后仍需补登
                 try:
                     from orchestrator_integration.execute_step_ledger import (
@@ -4381,6 +4424,7 @@ def attempt_blocker_recovery(
                     or getattr(task, "current_stage", "")
                     or ""
                 )
+                facts = snapshot_progress_window(task, facts)
                 _save_facts(task, facts)
                 try:
                     type(task).objects.filter(pk=task.pk).update(status="running")
