@@ -1304,6 +1304,41 @@ def close_task_after_stream(
     if acceptance and acceptance.get("ok"):
         # deferred_completion 可能仍把库留在 running
         if st in OPEN_STATUSES or st == "running":
+            try:
+                from orchestrator_integration.execution_policy import (
+                    execute_browser_acceptance_unresolved,
+                )
+
+                _unresolved = execute_browser_acceptance_unresolved(
+                    dict(getattr(task, "facts", None) or {}),
+                    list((acceptance or {}).get("tool_results") or []),
+                )
+            except Exception:
+                _unresolved = ""
+            if _unresolved:
+                return _block_task(
+                    task,
+                    blocker_code="tool_unknown"
+                    if str(
+                        (getattr(task, "facts", None) or {}).get(
+                            "tool_execution_status"
+                        )
+                        or ""
+                    )
+                    == "unknown"
+                    else "business_check_pending",
+                    reasons=[_unresolved],
+                    recovery=(
+                        "末次浏览器结果未知或业务检查未通过；"
+                        "发送「继续」核对页面后再断言，禁止把 pending/unknown 标成已完成。"
+                    ),
+                    acceptance={
+                        **dict(acceptance or {}),
+                        "ok": False,
+                        "reasons": list((acceptance or {}).get("reasons") or [])
+                        + [_unresolved],
+                    },
+                )
             # 再验检查点：无完成证据不得 completed
             chk = incomplete_checkpoints(task)
             if chk["incomplete"]:

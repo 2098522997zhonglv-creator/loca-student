@@ -4022,7 +4022,31 @@ def get_skill_tools(
                                 isinstance(_pending_to, dict) and _pending_to
                             )
                         ):
-                            _np_decision = {
+                            _allow_browser_grace = False
+                            try:
+                                from orchestrator_integration.execution_loop_control import (
+                                    allow_browser_evidence_after_progress_threshold,
+                                    mark_browser_evidence_grace_used,
+                                )
+
+                                _allow_browser_grace = (
+                                    allow_browser_evidence_after_progress_threshold(
+                                        _task,
+                                        skill_name=skill_name or "",
+                                        command=command or "",
+                                    )
+                                )
+                                if _allow_browser_grace:
+                                    mark_browser_evidence_grace_used(_task)
+                                    logger.info(
+                                        "[execute_skill_script] 无进展阈值后放行首次浏览器取证 "
+                                        "skill=%s np=%s",
+                                        skill_name,
+                                        _np,
+                                    )
+                            except Exception:
+                                _allow_browser_grace = False
+                            _np_decision = None if _allow_browser_grace else {
                                 "block": True,
                                 "blocker_code": "no_business_progress_threshold",
                                 "reasons": [

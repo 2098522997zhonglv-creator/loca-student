@@ -1102,6 +1102,29 @@ def gate_completion_on_evidence(
     if acceptance.get("ok") is False:
         allow_complete = False
 
+    # 末次浏览器 unknown/failed 或业务检查 pending：检查点台账不得单独放行 completed
+    try:
+        from orchestrator_integration.execution_policy import (
+            execute_browser_acceptance_unresolved,
+        )
+
+        _unresolved_gate = execute_browser_acceptance_unresolved(
+            dict(getattr(task, "facts", None) or {}),
+            list((acceptance or {}).get("tool_results") or []),
+        )
+        if _unresolved_gate:
+            allow_complete = False
+            reasons.append(_unresolved_gate)
+            blockers.append(
+                {
+                    "blocker_code": "business_check_pending",
+                    "step": "evidence_gate",
+                    "message": _unresolved_gate,
+                }
+            )
+    except Exception:
+        pass
+
     # 上游声称 ok，但门禁失败 → 翻转为 blocked
     if acceptance.get("ok") and not allow_complete:
         acceptance = dict(acceptance)
