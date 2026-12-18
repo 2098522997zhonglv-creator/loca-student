@@ -4371,8 +4371,43 @@ def get_skill_tools(
                             _task_nav = _ATNav.objects.filter(
                                 pk=_ctx_nav.runtime_task_id
                             ).first()
+                            from orchestrator_integration.case_run_facts import (
+                                remember_order_need,
+                                use_recorded_product_admin,
+                            )
+
+                            _fx_nav = dict(getattr(_task_nav, "facts", None) or {})
+                            if not str(_fx_nav.get("goal") or "").strip():
+                                _fx_nav["goal"] = str(
+                                    getattr(_task_nav, "goal", "") or ""
+                                )
+                            _fx_nav = remember_order_need(
+                                _fx_nav, str(_fx_nav.get("goal") or "")
+                            )
+                            _rewritten = use_recorded_product_admin(
+                                command or "", _fx_nav
+                            )
+                            if _rewritten != (command or ""):
+                                command = _rewritten
+                                run_js_args = (
+                                    [command]
+                                    if raw_script
+                                    else extract_runjs_args(command)
+                                )
+                                if run_js_args is None and looks_like_playwright_raw_js(
+                                    command
+                                ):
+                                    run_js_args = [command]
+                            if _task_nav is not None and _fx_nav != dict(
+                                getattr(_task_nav, "facts", None) or {}
+                            ):
+                                try:
+                                    _task_nav.facts = _fx_nav
+                                    _task_nav.save(update_fields=["facts", "updated_at"])
+                                except Exception:
+                                    pass
                             _refusal = navigation_refusal(
-                                dict(getattr(_task_nav, "facts", None) or {}),
+                                _fx_nav,
                                 command or "",
                             )
                             if _refusal:

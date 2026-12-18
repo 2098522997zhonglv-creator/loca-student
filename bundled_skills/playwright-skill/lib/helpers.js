@@ -784,6 +784,36 @@ async function clickAdminMenuItem(page, label) {
   return { text, clicked: true, matched: info.text || text };
 }
 
+async function readAdminDocument(page) {
+  const url = String(page.url() || '');
+  const doc = await page.evaluate(() => ({
+    title: String(document.title || ''),
+    htmlLen: document.documentElement ? document.documentElement.outerHTML.length : 0,
+    text: String((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim(),
+  })).catch(() => ({ title: '', htmlLen: 0, text: '' }));
+  return {
+    url,
+    title: String((doc && doc.title) || '').trim(),
+    htmlLen: Number((doc && doc.htmlLen) || 0),
+    text: String((doc && doc.text) || '').trim(),
+  };
+}
+
+function adminDocumentBlank(doc) {
+  const text = String((doc && doc.text) || '').trim();
+  const htmlLen = Number((doc && doc.htmlLen) || 0);
+  return !text && htmlLen <= 39;
+}
+
+function adminStillOnLoginOrJump(url, text) {
+  const href = String(url || '');
+  const body = String(text || '');
+  return /\/login/i.test(href)
+    || /oauth\/authorize/i.test(href)
+    || isUcAuthorizeButtonText(body)
+    || /前往.*用户中心|授权登录/.test(body);
+}
+
 /**
  * 商品中心后台 UC SSO 登录。跳板页无本地 #username，须先点「前往…授权登录」。
  */
@@ -791,12 +821,30 @@ async function loginAdminViaUC(page, adminUrl, username, password) {
   if (adminUrl) {
     await page.goto(String(adminUrl), { waitUntil: 'domcontentloaded', timeout: 20000 });
   }
+  // SPA 会在 domcontentloaded 之后才落到 #/login 或写出正文；先等路由和正文再判断是否已登录
+  await page.waitForFunction(
+    () => /\/login/i.test(location.href || '')
+      || String((document.body && document.body.innerText) || '').trim().length > 0
+      || (
+        document.documentElement
+        && document.documentElement.outerHTML.length > 39
+        && String(document.title || '').trim().length > 0
+      ),
+    null,
+    { timeout: 8000 }
+  ).catch(() => {});
   // 已在业务 hash（如 #/ 或 #/goods-list）且无用户名框：视为已登录，勿 8s 空等
-  const urlNow = String(page.url() || '');
+  let docNow = await readAdminDocument(page);
+  const urlNow = docNow.url;
   let userBox = page.locator('#username, input[name="username"], input[name="account"]').first();
   let hasUserBox = (await userBox.count().catch(() => 0)) > 0
     && (await userBox.isVisible().catch(() => false));
-  if (!hasUserBox && /#\//.test(urlNow) && !/\/login/i.test(urlNow)) {
+  if (
+    !hasUserBox
+    && /#\//.test(urlNow)
+    && !adminStillOnLoginOrJump(urlNow, docNow.text)
+    && !adminDocumentBlank(docNow)
+  ) {
     return {
       url: urlNow,
       authenticated: true,
@@ -921,9 +969,9 @@ async function loginAdminViaUC(page, adminUrl, username, password) {
   ).catch(() => {});
   const url = page.url();
   const bodyText = await page.locator('body').innerText().catch(() => '');
-  const stillOnLogin = /\/login/i.test(url)
-    || /oauth\/authorize/i.test(url)
-    || isUcAuthorizeButtonText(bodyText);
+  const finalDoc = await readAdminDocument(page);
+  const stillOnLogin = adminStillOnLoginOrJump(url, bodyText)
+    || adminDocumentBlank(finalDoc);
   const finalCaptcha = stillOnLogin ? await detectVisibleCaptchaFields(page) : afterCaptcha;
   return {
     url,
