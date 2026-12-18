@@ -1771,6 +1771,17 @@ class AgentLoopStreamAPIView(View):
                         )
             except Exception as _bind_err:
                 logger.debug("continue target bind skipped: %s", _bind_err)
+            if not resume_task_id:
+                try:
+                    from orchestrator_integration.turn_context import (
+                        prefer_case_execute_prior,
+                    )
+
+                    _prior_task = prefer_case_execute_prior(
+                        _prior_task, _open_tasks
+                    )
+                except Exception:
+                    pass
             if (
                 not resume_task_id
                 and _prior_task is not None
@@ -2446,6 +2457,24 @@ class AgentLoopStreamAPIView(View):
                     _browser_needs_kb,
                 )
 
+            try:
+                from orchestrator_integration.turn_context import (
+                    is_case_execute_prior,
+                    is_domain_knowledge_qa,
+                    looks_like_open_execute_followup,
+                )
+
+                if (
+                    is_case_execute_prior(_prior_task)
+                    and not is_domain_knowledge_qa(user_message or "")
+                    and (
+                        _preserve_exec
+                        or looks_like_open_execute_followup(user_message or "")
+                    )
+                ):
+                    mount_execute = True
+            except Exception:
+                pass
             builtin_tools = get_builtin_tools(
                 user_id=request.user.id,
                 project_id=int(project_id),
@@ -2526,15 +2555,36 @@ class AgentLoopStreamAPIView(View):
                     or not task_commission.short_circuit
                 )
             )
+            _keep_execute_open = bool(_preserve_exec)
+            try:
+                from orchestrator_integration.turn_context import (
+                    is_case_execute_prior,
+                    is_domain_knowledge_qa,
+                    looks_like_open_execute_followup,
+                )
+
+                if (
+                    is_case_execute_prior(_prior_task)
+                    and not is_domain_knowledge_qa(user_message or "")
+                    and (
+                        _preserve_exec
+                        or looks_like_open_execute_followup(user_message or "")
+                    )
+                ):
+                    _keep_execute_open = True
+                    mount_execute = True
+            except Exception:
+                pass
             intent_decision, tools, intent_hint, kb_policy = apply_intent_routing(
                 _routing_message,
                 tools,
                 kb_active=_intent_kb_active,
                 prefetch_query=_prefetch_for_policy,
                 skill_zone=skill_zone,
+                keep_execute_for_open_task=_keep_execute_open,
             )
             # 跨轮执行保留：强制确保 execute + 元工具纠正通道存在
-            if _preserve_exec and mount_execute:
+            if (_preserve_exec or _keep_execute_open) and mount_execute:
                 have = {getattr(t, "name", "") for t in tools}
                 for mt in builtin_tools:
                     name = getattr(mt, "name", "")
@@ -3046,6 +3096,25 @@ class AgentLoopStreamAPIView(View):
                     config_overrides=config_overrides,
                     resume_task_id=resume_task_id,
                 )
+                if runtime_task is not None and (
+                    _preserve_exec if "_preserve_exec" in locals() else False
+                ):
+                    try:
+                        from orchestrator_integration.case_run_facts import (
+                            remember_user_addresses,
+                        )
+
+                        _fx_addr = remember_user_addresses(
+                            dict(runtime_task.facts or {}),
+                            user_message or "",
+                        )
+                        if _fx_addr != dict(runtime_task.facts or {}):
+                            runtime_task.facts = _fx_addr
+                            await sync_to_async(runtime_task.save)(
+                                update_fields=["facts", "updated_at"]
+                            )
+                    except Exception:
+                        pass
                 logger.info(
                     "AgentLoopStreamAPI: runtime.start done "
                     "public_task_id=%s task_pk=%s session_id=%s "
@@ -4328,6 +4397,24 @@ class AgentLoopStreamAPIView(View):
             user_message_for_llm = user_message
             if llm_attachment_context:
                 user_message_for_llm = user_message + "\n\n以下是用户附加文件内容，请作为本轮对话上下文使用:" + llm_attachment_context
+            if (
+                runtime_task is not None
+                and locals().get("_preserve_exec")
+            ):
+                try:
+                    from orchestrator_integration.case_run_facts import (
+                        format_case_checkpoint_brief,
+                    )
+
+                    _ckpt = format_case_checkpoint_brief(
+                        dict(getattr(runtime_task, "facts", None) or {})
+                    )
+                    if _ckpt:
+                        user_message_for_llm = (
+                            _ckpt + "\n\n用户本轮补充：\n" + (user_message_for_llm or "")
+                        )
+                except Exception:
+                    pass
             (
                 human_message_content,
                 human_message_kwargs,

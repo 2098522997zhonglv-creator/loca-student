@@ -1154,6 +1154,14 @@ def format_execute_ledger_hint(facts: Optional[Dict[str, Any]]) -> str:
         if drive:
             lines.append("- " + drive)
         try:
+            from orchestrator_integration.case_run_facts import format_case_queue_hint
+
+            queue_hint = format_case_queue_hint(blob)
+            if queue_hint:
+                lines.append(queue_hint)
+        except Exception:
+            pass
+        try:
             from orchestrator_integration.run_case_pipeline import (
                 format_run_case_pipeline_hint,
             )

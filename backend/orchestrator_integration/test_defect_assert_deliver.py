@@ -38,7 +38,8 @@ class DefectAssertionDeliverTests(SimpleTestCase):
         self.assertEqual(audit.get("business_check_status"), "failed")
         note = _defect_assertion_deliver_notice(audit)
         self.assertIn("api_product_std_葡萄牙语", note)
-        self.assertIn("report_task_blocked", note)
+        self.assertIn("下一条用例", note)
+        self.assertIn("不要 report_task_blocked", note)
         self.assertIn("禁止继续扩探", note)
 
     def test_no_failed_assertions_no_deliver_notice(self):

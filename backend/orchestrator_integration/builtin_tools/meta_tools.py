@@ -603,6 +603,30 @@ def get_meta_tools() -> list:
             # 查前站已有可信前台 URL：禁止 degraded_draft，强制交付
             if _tro is not None:
                 try:
+                    from orchestrator_integration.case_run_facts import (
+                        module_should_continue_after_case_failure,
+                    )
+
+                    _fx_cont = dict(getattr(_tro, "facts", None) or {})
+                    _hard = re.search(
+                        r"验证码|无法登录|登不进|环境不可达|浏览器不可用",
+                        f"{summary or ''} {missing_capability or ''}",
+                    )
+                    if module_should_continue_after_case_failure(_fx_cont) and not _hard:
+                        return json.dumps(
+                            {
+                                "status": "running",
+                                "blocker_code": "",
+                                "message": (
+                                    "本条用例断言失败已记录。模块还有未跑用例，"
+                                    "请继续执行下一条，不要把整张任务停成 blocked。"
+                                ),
+                            },
+                            ensure_ascii=False,
+                        )
+                except Exception:
+                    pass
+                try:
                     from orchestrator_integration.goal_artifacts import (
                         evaluate_lookup_artifacts,
                         force_complete_lookup_delivery,

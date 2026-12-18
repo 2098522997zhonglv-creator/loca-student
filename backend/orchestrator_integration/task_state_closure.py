@@ -1097,6 +1097,38 @@ def close_task_after_stream(
 
     # 已 blocked：保持根因，禁止流结束用 evidence_gate/missing_evidence 覆盖
     if st == "blocked":
+        try:
+            from orchestrator_integration.case_run_facts import (
+                module_should_continue_after_case_failure,
+            )
+
+            _fx_case = dict(getattr(task, "facts", None) or {})
+            _ub_case = dict(_fx_case.get("unique_blocker") or {})
+            _case_code = str(
+                _ub_case.get("blocker_code")
+                or (getattr(task, "acceptance", None) or {}).get("unique_blocker_code")
+                or ""
+            )
+            if (
+                module_should_continue_after_case_failure(_fx_case)
+                and _case_code in {"assertion_failed", "degraded_draft"}
+            ):
+                _fx_case.pop("unique_blocker", None)
+                _fx_case["halt_agent_loop"] = False
+                _fx_case.pop("halt_agent_loop_reason", None)
+                _fx_case["continue_after_case_failure"] = True
+                task.facts = _fx_case
+                task.status = "running"
+                task.error_message = ""
+                task.save(update_fields=["facts", "status", "error_message", "updated_at"])
+                return {
+                    "action": "continue_remaining_cases",
+                    "status": "running",
+                    "blocker_code": "module_case_coverage_incomplete",
+                    "acceptance": getattr(task, "acceptance", None) or acceptance,
+                }
+        except Exception:
+            pass
         # kb_qa + 知识命中 + 非必需 Skill 授权阻塞：撤销后继续正常收口/交答
         try:
             from orchestrator_integration.execution_loop_control import (

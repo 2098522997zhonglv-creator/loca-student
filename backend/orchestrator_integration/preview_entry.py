@@ -57,7 +57,7 @@ FORCED_ACTION_ASSERT_PREVIEW = "assert_on_preview"
 # 仅匹配前台控制台/宿主：callie-us-test… / callie-us.example；
 # 勿匹配站点名 Callie-Us、key=callie_us（后台站点字段探测会误拒）
 _STOREFRONT_CONSOLE_RE = re.compile(
-    r"callie-us-[a-z0-9]|callie-us\.|wangXIang|panelboard|/index/login",
+    r"callie-us-[a-z0-9]|callie-us\.|panelboard|/index/login",
     re.I,
 )
 _PAGE_SESSION_LOST_RE = re.compile(
@@ -127,8 +127,8 @@ def build_forced_assert_preview(entry: Dict[str, str]) -> Dict[str, Any]:
         "message": (
             "预览页已打开"
             + (f"（{url}）" if url else f"（id={pid}）")
-            + "。下一脚本必须在该 goods-preview 标签断言并截图；"
-            "禁止再操作 callie-us / panelboard / 前台登录页；"
+            + "。当前若只做预览断言，下一脚本留在该 goods-preview 标签；"
+            "用例需要订单、购物车或后台订单证据时，可以打开已入账前台或用户给出的后台订单地址；"
             "禁止把 missing_evidence 当成停机理由（task_retryable=yes）。"
             f"请执行：{hint}。"
         ),
@@ -195,6 +195,15 @@ def should_skip_astream_halt(
             return True
     # sticky assertion_failed：无真实失败断言 / 已切 playwright / 无执行器 → 勿硬停
     if reason == "assertion_failed" or code == "assertion_failed":
+        try:
+            from orchestrator_integration.case_run_facts import (
+                module_has_remaining_cases,
+            )
+
+            if module_has_remaining_cases(fx):
+                return True
+        except Exception:
+            pass
         if fx.get("platform_executor_unavailable"):
             return True
         if str((fx.get("executor_channel") or "")).lower() == "playwright":
@@ -434,6 +443,21 @@ def navigation_refusal(facts: Dict[str, Any], command: str) -> str:
     """强制点预览期间：拒绝非法 page.goto / page.request 与前台探索脚本。"""
     facts = facts or {}
     cmd = command or ""
+    try:
+        from orchestrator_integration.case_run_facts import (
+            command_opens_allowed_order_page,
+            ensure_verified_addresses,
+            order_navigation_refusal,
+        )
+
+        facts = ensure_verified_addresses(facts)
+        order_refusal = order_navigation_refusal(facts, cmd)
+        if order_refusal:
+            return order_refusal
+        if command_opens_allowed_order_page(facts, cmd):
+            return ""
+    except Exception:
+        pass
     forced = (
         facts.get("forced_next_action")
         if isinstance(facts.get("forced_next_action"), dict)
@@ -455,12 +479,23 @@ def navigation_refusal(facts: Dict[str, Any], command: str) -> str:
         if "goods-preview" in cmd and not rejected:
             return ""
 
-    # 预览已打开：禁止再把 callie-us 宿主 / panelboard 当工作页
+    # 预览已打开：纯预览断言不得改去无关前台；订单核对地址已在上方放行
     if entry and _STOREFRONT_CONSOLE_RE.search(cmd) and "goods-preview" not in cmd:
-        msg = str((forced or {}).get("message") or "").strip()
-        if not msg:
-            msg = build_forced_assert_preview(entry)["message"]
-        return "page_not_found: " + msg
+        allowed = []
+        try:
+            from orchestrator_integration.case_run_facts import allowed_order_urls
+
+            allowed = allowed_order_urls(facts)
+        except Exception:
+            allowed = []
+        allow_bit = ("可改用：" + "、".join(allowed) + "。") if allowed else (
+            "若本用例要核对订单，先入账已验证前台或用户给出的后台订单地址。"
+        )
+        return (
+            "page_not_found: 当前缺的是预览页证据，这条地址不是本步的预览页。"
+            + allow_bit
+            + "不要打开无关前台。"
+        )
 
     if is_row_preview_action(cmd):
         return _refusal_message(facts) if rejected else ""
@@ -502,6 +537,12 @@ def absorb_navigation_facts(
     stage: str = "",
 ) -> Dict[str, Any]:
     facts = dict(facts or {})
+    try:
+        from orchestrator_integration.case_run_facts import remember_navigation_outcome
+
+        facts = remember_navigation_outcome(facts, command or "", output or "")
+    except Exception:
+        pass
     blob = f"{command or ''}\n{output or ''}"
     # 预览标签已丢（blank / bringToFront null）：降级为再点行预览，禁止粘滞「预览页已打开」
     tab_lost_downgraded = False

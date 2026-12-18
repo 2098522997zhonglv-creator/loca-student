@@ -1383,8 +1383,8 @@ def _defect_assertion_deliver_notice(audit: dict) -> str:
     return (
         f"业务断言已失败（{name_bit}）且含实测 expected/actual，"
         "这是产品/环境缺口证据，不是脚本没跑完。"
-        "请立即交付结论：列出失败项与截图/接口证据，"
-        "调用 report_task_blocked 写入 blocker=assertion_failed 与恢复建议；"
+        "记录本条失败和截图/接口证据，然后执行下一条用例；"
+        "模块还有未跑用例时不要 report_task_blocked，也不要把整张任务停成 assertion_failed。"
         "禁止继续扩探无关接口，禁止把「缺译复现」写成 passed=true 的反向断言，"
         "也勿再 assert_task_postcondition 期望成功。"
     )
@@ -2250,6 +2250,24 @@ def _finalize_skill_result(
                                             str(_abs_meta.get("page_url") or "")[:120],
                                             skill_name,
                                         )
+                                    try:
+                                        from orchestrator_integration.case_run_facts import (
+                                            remember_case_detail,
+                                            remember_navigation_outcome,
+                                        )
+
+                                        _fok = remember_navigation_outcome(
+                                            _fok,
+                                            command or "",
+                                            str(result_output or ""),
+                                        )
+                                        _fok = remember_case_detail(
+                                            _fok,
+                                            command or "",
+                                            str(result_output or ""),
+                                        )
+                                    except Exception:
+                                        pass
                                     _fok = _abs_exec_cases(
                                         _fok,
                                         command=command or "",
@@ -2618,6 +2636,16 @@ def _finalize_skill_result(
                                     assertions=list(audit.get("assertions") or []),
                                     stage=str(_task_audit.current_stage or ""),
                                 )
+                                if audit.get("business_check_status") == "failed":
+                                    from orchestrator_integration.case_run_facts import (
+                                        record_case_assertion_failure,
+                                    )
+
+                                    _facts_audit = record_case_assertion_failure(
+                                        _facts_audit,
+                                        command=command or "",
+                                        assertions=list(audit.get("assertions") or []),
+                                    )
                                 _facts_audit["business_check_reason"] = audit.get(
                                     "business_check_reason"
                                 )
@@ -4348,6 +4376,16 @@ def get_skill_tools(
                                 command or "",
                             )
                             if _refusal:
+                                try:
+                                    _fx_ref = dict(getattr(_task_nav, "facts", None) or {})
+                                    _fx_ref["last_refusal"] = str(_refusal)[:300]
+                                    _urls = re.findall(r"https?://[^\s\"']+", command or "")
+                                    if _urls:
+                                        _fx_ref["last_refused_url"] = _urls[0].rstrip(").,")
+                                    _task_nav.facts = _fx_ref
+                                    _task_nav.save(update_fields=["facts", "updated_at"])
+                                except Exception:
+                                    pass
                                 return _finalize_skill_result(
                                     _refusal,
                                     skill_dir=skill_dir,

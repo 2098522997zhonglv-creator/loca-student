@@ -428,17 +428,21 @@ def load_open_task_context(
     qs = AgentTask.objects.filter(session=chat, status__in=_OPEN_STATUSES)
     if project_id is not None:
         qs = qs.filter(Q(project_id=project_id) | Q(project_id__isnull=True))
-    task = qs.order_by("-updated_at").first()
+    rows = list(qs.order_by("-updated_at")[:10])
+    task = rows[0] if rows else None
     if task is None:
         # 同用户同项目兜底：无 session 关联时仍可挂最近开放任务
         qs2 = AgentTask.objects.filter(user_id=user_id, status__in=_OPEN_STATUSES)
         if project_id is not None:
             qs2 = qs2.filter(project_id=project_id)
-        task = qs2.order_by("-updated_at").first()
+        rows = list(qs2.order_by("-updated_at")[:10])
+        task = rows[0] if rows else None
         if task is None:
             return None
 
-    return _task_to_prior(task, session_id)
+    latest = _task_to_prior(task, session_id)
+    priors = [_task_to_prior(row, session_id) for row in rows]
+    return prefer_case_execute_prior(latest, priors)
 
 
 _CORRECT_CUES = (
@@ -460,8 +464,37 @@ _FILE_RE = re.compile(
 # 执行中途用户指出地址可达、结论不对：属于对当前任务的补充，不是新问题
 _FOLLOWUP_REACH_RE = re.compile(
     r"(可以进入|进不去|打不开|无法进入|订单管理|后台地址|前台地址|"
-    r"不是可以|不是能进)"
+    r"不是可以|不是能进|登不进去|登不进|拼不出来地址|拼不出地址|"
+    r"地址为何|地址不对|为什么登)"
 )
+
+
+def is_case_execute_prior(prior: Optional[PriorTaskContext]) -> bool:
+    """未完成的用例执行任务：有执行账本，或目标是执行模块/用例且停在执行阶段。"""
+    if prior is None:
+        return False
+    if prior.has_incomplete_execute_ledger:
+        return True
+    goal = prior.goal or ""
+    if not re.search(r"执行.{0,80}(模块|用例)", goal):
+        return False
+    return bool(
+        prior.is_executable_stage
+        or prior.status in {"blocked", "paused", "running", "awaiting_approval"}
+    )
+
+
+def prefer_case_execute_prior(
+    latest: Optional[PriorTaskContext],
+    open_tasks: Optional[List[PriorTaskContext]],
+) -> Optional[PriorTaskContext]:
+    """同会话有未完成用例任务时，优先于最近的问答壳或旁路浏览器任务。"""
+    cases = [t for t in (open_tasks or []) if is_case_execute_prior(t)]
+    if not cases:
+        return latest
+    if latest is not None and is_case_execute_prior(latest):
+        return latest
+    return cases[0]
 
 
 def executable_open_tasks(
@@ -695,6 +728,7 @@ def classify_turn_relation(
         return TURN_NEW
     # 未完成 execute_ledger：即使停在非可执行 stage，也不当新 QA 开单
     if not prior.is_executable_stage and not prior.has_incomplete_execute_ledger:
+        # 调用方应先把 prior 换成同会话仍可执行的用例任务；这里只在确实没有时开新问题
         return TURN_NEW
 
     # 补参 cue 仅短句生效；长文里出现「站点」不得整篇当补参

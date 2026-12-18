@@ -708,6 +708,22 @@ def apply_record_to_facts(
     if record.get("status") == "failed":
         failed = [row for row in (record.get("assertions") or []) if not row.get("passed")]
         if failed:
+            try:
+                from orchestrator_integration.case_run_facts import (
+                    module_has_remaining_cases,
+                    record_case_assertion_failure,
+                )
+
+                facts = record_case_assertion_failure(
+                    facts,
+                    command="case_id=" + str(record.get("case_id") or step_id or ""),
+                    assertions=failed,
+                )
+                if module_has_remaining_cases(facts):
+                    failed = []
+            except Exception:
+                pass
+        if failed:
             facts["unique_blocker"] = {
                 "blocker_code": "assertion_failed",
                 "wait_kind": "assertion_failed",
