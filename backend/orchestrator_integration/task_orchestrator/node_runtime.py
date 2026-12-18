@@ -224,6 +224,69 @@ def _looks_like_tool_failure(joined: str, ids: Dict[str, Any]) -> bool:
     return False
 
 
+_GATEWAY_ERROR_RE = re.compile(
+    r"(?i)(?:\bstatus\s*=\s*(?:502|503|504)\b|\b(?:502|503|504)\s+Bad Gateway\b|"
+    r"Bad Gateway|Service Unavailable|Gateway Timeout)"
+)
+_REACHABILITY_PROBE_RE = re.compile(r"(?i)\bPROBE_(?:OK|FAIL)\b")
+_HEALTHY_HTTP_RE = re.compile(
+    r"(?i)(?:\bstatus\s*=\s*2\d\d\b|\bHTTP\s*[:=]?\s*2\d\d\b)"
+)
+
+
+def _specific_product_url(url: Any) -> bool:
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        from urllib.parse import urlparse
+
+        from orchestrator_integration.goal_artifacts import is_admin_url
+
+        if is_admin_url(raw):
+            return False
+        path = (urlparse(raw).path or "").strip("/")
+    except Exception:
+        return False
+    if not path:
+        return False
+    low = path.lower()
+    if low in {"index.html", "index.htm", "home"}:
+        return False
+    if "goods-list" in low or "/admin/" in f"/{low}/":
+        return False
+    return True
+
+
+def _blob_has_specific_product(blob: str) -> bool:
+    for raw in re.findall(r"https?://[^\s'\"\\)]+", blob or ""):
+        if _specific_product_url(raw.rstrip(".,;）)'\"")):
+            return True
+    return False
+
+
+def _check_executable_probe_incomplete(blob: str, ids: Dict[str, Any]) -> str:
+    """可达性探测、网关错误、站点首页都还不能证明目标商品可操作。"""
+    text = blob or ""
+    # 只认本轮输出里的商品页。facts 里的历史 product_url 不能让一次探测过关。
+    has_product = _blob_has_specific_product(text)
+    gateway = bool(_GATEWAY_ERROR_RE.search(text))
+    healthy = bool(_HEALTHY_HTTP_RE.search(text))
+    if gateway and not (has_product and healthy):
+        return "check_executable_entry_unavailable"
+    if _REACHABILITY_PROBE_RE.search(text) and not has_product:
+        return "check_executable_probe_only"
+    product = ids.get("product_url")
+    if (
+        product
+        and not _specific_product_url(product)
+        and not has_product
+        and not _truthy_flag(ids.get("page_ok"))
+    ):
+        return "check_executable_product_unlocated"
+    return ""
+
+
 def _truthy_flag(val: Any) -> bool:
     if isinstance(val, bool):
         return val
@@ -1240,9 +1303,20 @@ def orch_node_acceptance(
                     }
             except Exception:
                 pass
+            probe_gap = _check_executable_probe_incomplete(all_blob, ids)
+            if probe_gap:
+                return {
+                    "ok": False,
+                    "reason": probe_gap,
+                    "stage_id": sid,
+                    "ids": ids,
+                }
+            product_url = ids.get("product_url")
+            if product_url and not _specific_product_url(product_url):
+                product_url = ""
             if (
                 _truthy_flag(ids.get("page_ok"))
-                or ids.get("product_url")
+                or product_url
                 or "page_ok" in all_blob
                 or "page_ok" in all_blob.lower()
             ):
@@ -1252,6 +1326,12 @@ def orch_node_acceptance(
                     "stage_id": sid,
                     "ids": ids,
                 }
+            return {
+                "ok": False,
+                "reason": "check_executable_incomplete",
+                "stage_id": sid,
+                "ids": ids,
+            }
         if sid in {"deliver"} and all_blob.strip():
             try:
                 from orchestrator_integration.execution_evidence import (

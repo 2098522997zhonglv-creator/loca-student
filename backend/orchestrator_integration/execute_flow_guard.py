@@ -101,6 +101,32 @@ _QUERY_ATTEMPTED_RE = re.compile(
     r"get_testcase_detail|--action\s+get_testcases)"
 )
 
+
+def _is_specific_product_url(url: str) -> bool:
+    """站点首页、后台列表不能当作已定位的商品前台地址。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        from urllib.parse import urlparse
+
+        from orchestrator_integration.goal_artifacts import is_admin_url
+
+        if is_admin_url(raw):
+            return False
+        parsed = urlparse(raw)
+    except Exception:
+        return False
+    path = (parsed.path or "").strip("/")
+    if not path:
+        return False
+    low = path.lower()
+    if low in {"index.html", "index.htm", "home", "public"}:
+        return False
+    if "goods-list" in low or low.endswith("/admin") or "/admin/" in f"/{low}/":
+        return False
+    return True
+
 # 真正「读详情」命令；execute_testcase --testcase_id 不得命中
 _DETAIL_READ_ACTION_RE = re.compile(
     r"(?i)get_testcase_detail|get_case_detail|"
@@ -4206,9 +4232,14 @@ def absorb_discovery_into_facts(
     if public_urls and not out.get("product_url") and any(
         k in (command or "").lower() for k in ("product", "goods", "sku")
     ):
-        # 仅非后台 URL 可作为 product_url；后台列表搜索不算前台地址
-        out["product_url"] = public_urls[0]
-        changed = True
+        # 仅非后台、且带商品路径的 URL 可作为 product_url。
+        # goods-list 探测里的站点首页不能冒充已定位商品。
+        product_like = [
+            u for u in public_urls if _is_specific_product_url(u)
+        ]
+        if product_like:
+            out["product_url"] = product_like[0]
+            changed = True
 
     # 查询动作与空用例结果入账（供 query_cases 浏览器回退验收）
     cmd_blob = f"{command or ''}\n{blob}"
