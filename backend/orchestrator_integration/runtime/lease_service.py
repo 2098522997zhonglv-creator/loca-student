@@ -88,13 +88,25 @@ def acquire_lease(task, owner: str, ttl_minutes: int = 15) -> bool:
     return bool(result.get("acquired"))
 
 
-def stream_owns_task_lease(task, owner: str) -> bool:
-    """本轮 worker 是否持有任务租约。他人持有时禁止改状态/收口。"""
-    current = str(getattr(task, "lease_owner", "") or "")
-    mine = str(owner or "")
-    if current and mine and current != mine:
+def foreign_lease_held(task, owner: str) -> bool:
+    """他人仍持有未过期租约。STREAM_END / 续跑不得改写该任务状态。"""
+    held = str(getattr(task, "lease_owner", "") or "")
+    self_owner = str(owner or "")
+    if not held or held == self_owner:
+        return False
+    expires = getattr(task, "lease_expires_at", None)
+    if expires is not None and expires <= timezone.now():
         return False
     return True
+
+
+def should_skip_hang_close(task, owner: str) -> bool:
+    """挂起收口前刷新租约；他人持租时跳过，避免把仍在跑的 resume 收成 waiting_approval。"""
+    try:
+        task.refresh_from_db()
+    except Exception:
+        pass
+    return foreign_lease_held(task, owner)
 
 
 def heartbeat_lease(task, owner: str, ttl_minutes: int = 15) -> bool:
@@ -156,3 +168,5 @@ class LeaseService:
     heartbeat = staticmethod(heartbeat_lease)
     release = staticmethod(release_lease)
     park = staticmethod(park_for_approval)
+    foreign_held = staticmethod(foreign_lease_held)
+    skip_hang_close = staticmethod(should_skip_hang_close)

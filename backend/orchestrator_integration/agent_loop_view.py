@@ -1434,6 +1434,7 @@ class AgentLoopStreamAPIView(View):
             similarity_threshold, top_k
         )
         chat_activity_task = None
+        _lease_held_exit = False
 
         # 尽早推送 start，避免知识库预检索/Rerank 阻塞导致前端长时间无任何 SSE
         yield create_sse_data(
@@ -3061,6 +3062,114 @@ class AgentLoopStreamAPIView(View):
                         )
                     ),
                 )
+                # 他人持租：立刻返回，禁止改写仍在跑的 resume 任务，也禁止 STREAM_END 误收口
+                if (
+                    runtime_task is not None
+                    and agent_runtime is not None
+                    and not (
+                        getattr(runtime_task, "task_scope", None) or {}
+                    ).get("ambiguous_resume")
+                ):
+                    try:
+                        await sync_to_async(
+                            runtime_task.refresh_from_db, thread_sensitive=False
+                        )()
+                    except Exception:
+                        pass
+                    if str(getattr(runtime_task, "status", "") or "") == "cancelling":
+                        try:
+                            from orchestrator_integration.agent_runtime import (
+                                reopen_cancelling_task_for_resume as _reopen_early,
+                            )
+                            from orchestrator_integration.runtime.lease_service import (
+                                acquire_lease as _acq_early,
+                            )
+
+                            def _reopen_and_claim_early():
+                                _reopen_early(runtime_task)
+                                runtime_task.refresh_from_db()
+                                return _acq_early(
+                                    runtime_task, agent_runtime.lease_owner
+                                )
+
+                            if await sync_to_async(
+                                _reopen_and_claim_early, thread_sensitive=False
+                            )():
+                                await sync_to_async(
+                                    runtime_task.refresh_from_db,
+                                    thread_sensitive=False,
+                                )()
+                        except Exception as _reopen_early_err:
+                            logger.warning(
+                                "AgentLoopStreamAPI: early reopen cancelling "
+                                "failed: %s",
+                                _reopen_early_err,
+                                exc_info=True,
+                            )
+                    from orchestrator_integration.runtime.lease_service import (
+                        foreign_lease_held as _foreign_lease_held,
+                    )
+
+                    if _foreign_lease_held(
+                        runtime_task, agent_runtime.lease_owner
+                    ) or (
+                        getattr(runtime_task, "lease_owner", "")
+                        != agent_runtime.lease_owner
+                    ):
+                        lease_msg = (
+                            "任务正由其他执行者处理，已返回现有状态。"
+                            "请稍后重试，或新开会话再执行用例。"
+                        )
+                        _st_lease = str(
+                            getattr(runtime_task, "status", "") or ""
+                        )
+                        logger.warning(
+                            "AgentLoopStreamAPI: lease_held task=%s owner=%s "
+                            "self=%s status=%s",
+                            getattr(runtime_task, "public_task_id", None),
+                            getattr(runtime_task, "lease_owner", ""),
+                            agent_runtime.lease_owner,
+                            _st_lease,
+                        )
+                        _lease_held_exit = True
+                        yield create_sse_data(
+                            {
+                                "type": "task_status",
+                                "error_code": (
+                                    "task_cancelling"
+                                    if _st_lease == "cancelling"
+                                    else "lease_held"
+                                ),
+                                "task_id": runtime_task.public_task_id
+                                or str(runtime_task.id),
+                                "status": runtime_task.status,
+                                "message": lease_msg,
+                                "payload": {
+                                    "lease_owner": runtime_task.lease_owner,
+                                    "acquired": False,
+                                },
+                            }
+                        )
+                        yield create_sse_data(
+                            {
+                                "type": "stream",
+                                "data": lease_msg,
+                                "message_kind": "final",
+                            }
+                        )
+                        yield create_sse_data(
+                            {
+                                "type": "complete",
+                                "status": (
+                                    "cancelling"
+                                    if _st_lease == "cancelling"
+                                    else "lease_held"
+                                ),
+                                "task_status": _st_lease,
+                            }
+                        )
+                        yield "data: [DONE]\n\n"
+                        return
                 # 启动时固化各阶段所需 Skill，供拒权/阶段推进诊断
                 if runtime_task is not None:
                     try:
@@ -3658,6 +3767,7 @@ class AgentLoopStreamAPIView(View):
                             agent_runtime.lease_owner,
                             _st_lease,
                         )
+                        _lease_held_exit = True
                         yield create_sse_data(
                             {
                                 "type": "task_status",
@@ -7243,6 +7353,33 @@ class AgentLoopStreamAPIView(View):
 
                     def _close_if_still_open():
                         _hang_task.refresh_from_db()
+                        _self_owner = ""
+                        if agent_runtime is not None:
+                            _self_owner = str(
+                                getattr(agent_runtime, "lease_owner", "") or ""
+                            )
+                        from orchestrator_integration.runtime.lease_service import (
+                            should_skip_hang_close as _skip_hang_close,
+                        )
+
+                        # 他人 resume 仍持租：本流 lease_held 早退，不得把 running 收成 waiting_approval
+                        if _lease_held_exit or _skip_hang_close(
+                            _hang_task, _self_owner
+                        ):
+                            logger.info(
+                                "STREAM_END public_task_id=%s action=lease_held "
+                                "status=%s owner=%s self=%s",
+                                getattr(_hang_task, "public_task_id", ""),
+                                getattr(_hang_task, "status", ""),
+                                getattr(_hang_task, "lease_owner", ""),
+                                _self_owner,
+                            )
+                            return {
+                                "action": "lease_held",
+                                "status": str(
+                                    getattr(_hang_task, "status", "") or ""
+                                ),
+                            }
                         status_now = str(getattr(_hang_task, "status", "") or "")
                         # lease_held 早退：本轮未持租约，禁止把他人在途任务停成 waiting_approval
                         try:
@@ -7289,7 +7426,10 @@ class AgentLoopStreamAPIView(View):
                     _hang_closure = await sync_to_async(
                         _close_if_still_open, thread_sensitive=False
                     )()
-                    if (_hang_closure or {}).get("action") != "already_closed":
+                    if (_hang_closure or {}).get("action") not in {
+                        "already_closed",
+                        "lease_held",
+                    }:
                         logger.info(
                             "STREAM_END public_task_id=%s action=%s status=%s "
                             "recovery=%s",
