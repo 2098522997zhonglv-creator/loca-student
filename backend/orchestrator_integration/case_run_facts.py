@@ -15,6 +15,12 @@ _CASE_ID_RE = re.compile(
 )
 _API_HOST_RE = re.compile(r"(?i)(?:^|\.)nf-custom-|[-.]ks-web\.")
 _ADMIN_ORDER_RE = re.compile(r"(?i)wangXIang[^/\s]*/order/manage|/order/manage")
+_PRODUCT_ADMIN_RE = re.compile(
+    r"(?i)https?://ps-local-test-[^/\s\"']+/public/admin(?:/index\.html)?"
+)
+_WEB_PRODUCT_ADMIN_RE = re.compile(
+    r"(?i)https?://callie-us-[^/\s\"']*-web\.[^/\s\"'#]+/public/admin(?:/index\.html)?(?:#[^\s\"']*)?"
+)
 
 
 def _host(url: str) -> str:
@@ -48,6 +54,60 @@ def case_id_from_text(text: str) -> str:
     return match.group(1) if match else ""
 
 
+def remember_product_admin_url(
+    facts: Optional[Dict[str, Any]], text: str
+) -> Dict[str, Any]:
+    """用例或任务里的商品中心地址若是 ps-local-test …/public/admin，记下来给后台入口用。"""
+    out = dict(facts or {})
+    blob = "\n".join(
+        [
+            text or "",
+            str(out.get("goal") or ""),
+            str(out.get("current_case_detail") or ""),
+        ]
+    )
+    for url in extract_urls(blob):
+        if _PRODUCT_ADMIN_RE.search(url):
+            out["admin_url"] = url.split("#")[0]
+            break
+    return out
+
+
+def remember_order_need(facts: Optional[Dict[str, Any]], text: str = "") -> Dict[str, Any]:
+    """用户任务或用例写明订单相关时，记下订单需求。"""
+    out = dict(facts or {})
+    blob = "\n".join(
+        [
+            text or "",
+            str(out.get("goal") or ""),
+            str(out.get("current_case_detail") or ""),
+        ]
+    )
+    if out.get("case_needs_order_evidence") or _ORDER_NEED_RE.search(blob):
+        out["case_needs_order_evidence"] = True
+    return remember_product_admin_url(out, blob)
+
+
+def use_recorded_product_admin(
+    command: str, facts: Optional[Dict[str, Any]]
+) -> str:
+    """脚本若打开 -web 主机的 /public/admin，改用已记下的商品中心地址。"""
+    blob = remember_product_admin_url(facts, "")
+    admin = str(blob.get("admin_url") or "").strip()
+    if not admin or not _PRODUCT_ADMIN_RE.search(admin):
+        return command or ""
+    base = admin.split("#")[0]
+
+    def _replace(match) -> str:
+        original = match.group(0)
+        hash_part = original[original.index("#"):] if "#" in original else ""
+        if not hash_part and "#" in admin:
+            hash_part = admin[admin.index("#"):]
+        return base + hash_part
+
+    return _WEB_PRODUCT_ADMIN_RE.sub(_replace, command or "")
+
+
 def remember_user_addresses(facts: Optional[Dict[str, Any]], text: str) -> Dict[str, Any]:
     out = dict(facts or {})
     for url in extract_urls(text or ""):
@@ -56,7 +116,7 @@ def remember_user_addresses(facts: Optional[Dict[str, Any]], text: str) -> Dict[
         elif is_order_evidence_url(url) and not is_api_storefront_host(url):
             out["verified_frontend_url"] = url
             out["verified_frontend_source"] = "user"
-    return out
+    return remember_order_need(out, text)
 
 
 def remember_case_detail(
@@ -70,8 +130,7 @@ def remember_case_detail(
     if cid:
         out["current_case_id"] = cid
     out["current_case_detail"] = (output or "")[:4000]
-    out["case_needs_order_evidence"] = bool(_ORDER_NEED_RE.search(blob))
-    return out
+    return remember_order_need(out, blob)
 
 
 def ensure_verified_addresses(facts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -146,7 +205,8 @@ def case_needs_order_evidence(facts: Optional[Dict[str, Any]]) -> bool:
     if blob.get("case_needs_order_evidence"):
         return True
     detail = str(blob.get("current_case_detail") or "")
-    return bool(_ORDER_NEED_RE.search(detail))
+    goal = str(blob.get("goal") or "")
+    return bool(_ORDER_NEED_RE.search(detail) or _ORDER_NEED_RE.search(goal))
 
 
 def order_navigation_refusal(facts: Optional[Dict[str, Any]], command: str) -> str:
