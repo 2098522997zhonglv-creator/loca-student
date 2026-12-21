@@ -561,20 +561,27 @@ class TaskStore:
             )
         except Exception:
             pass
-        task.save(
-            update_fields=[
-                "task_scope",
-                "auth_scope",
-                "budget",
-                "facts",
-                "max_steps",
-                "updated_at",
-                "lease_owner",
-                "lease_expires_at",
-                "status",
-                "error_message",
-            ]
+        from orchestrator_integration.runtime.execution_ownership import cas_update_task
+
+        owner = str(getattr(task, "lease_owner", "") or "")
+        saved = cas_update_task(
+            task,
+            holder=owner,
+            require_holder=bool(owner),
+            task_scope=task.task_scope,
+            auth_scope=task.auth_scope,
+            budget=task.budget,
+            facts=task.facts,
+            max_steps=task.max_steps,
+            lease_expires_at=task.lease_expires_at,
+            status=task.status,
+            error_message=task.error_message,
         )
+        if not saved:
+            try:
+                task.refresh_from_db()
+            except Exception:
+                pass
         return task
 
     def create_running_task(

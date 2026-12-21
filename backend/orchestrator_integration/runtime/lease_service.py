@@ -135,20 +135,53 @@ def release_lease(task, owner: str = "") -> None:
 
 
 def park_for_approval(task, *, interrupt_id: str = "") -> None:
-    """写入确认发出时释放租约并进入 awaiting_approval，供 resume 接管（FLOW01）。"""
-    from orchestrator_integration.models import AgentTask
+    """写入确认发出时释放租约并进入 awaiting_approval，供 resume 接管（FLOW01）。
 
-    AgentTask.objects.filter(pk=task.pk).exclude(
-        status__in=("completed", "failed", "cancelled", "cancelling")
-    ).update(
+    没有可处理审批、也没有明确人机交互 interrupt 时不得进入等待。
+    """
+    from orchestrator_integration.models import ApprovalRequest
+    from orchestrator_integration.runtime.execution_ownership import (
+        cas_update_task,
+        has_processable_approval,
+    )
+
+    try:
+        task.refresh_from_db()
+    except Exception:
+        pass
+    iid = str(interrupt_id or "").strip()
+    pending_row = None
+    if iid:
+        pending_row = ApprovalRequest.objects.filter(interrupt_id=iid).first()
+    explicit_hitl = bool(iid)
+    if not explicit_hitl and not has_processable_approval(task) and pending_row is None:
+        return
+    facts = dict(getattr(task, "facts", None) or {})
+    if iid:
+        facts["pending_human_interrupt"] = {
+            "interrupt_id": iid,
+            "kind": "approval" if pending_row is not None else "hitl",
+        }
+    owner = str(getattr(task, "lease_owner", "") or "")
+    version = int(getattr(task, "version", 0) or 0)
+    ok = cas_update_task(
+        task,
+        holder=owner,
+        expected_version=version,
+        require_holder=bool(owner),
         status="awaiting_approval",
         lease_owner="",
         lease_expires_at=None,
-        updated_at=timezone.now(),
+        facts=facts,
     )
-    task.status = "awaiting_approval"
-    task.lease_owner = ""
-    task.lease_expires_at = None
+    if not ok:
+        try:
+            task.refresh_from_db()
+        except Exception:
+            pass
+        if str(getattr(task, "status", "") or "") == "awaiting_approval":
+            return
+        return
     # 延迟导入，避免与 agent_runtime 循环依赖
     from orchestrator_integration.agent_runtime import append_event
 
@@ -156,7 +189,7 @@ def park_for_approval(task, *, interrupt_id: str = "") -> None:
         task,
         "approval_required",
         status="awaiting_approval",
-        payload={"interrupt_id": interrupt_id or ""},
+        payload={"interrupt_id": iid},
     )
 
 

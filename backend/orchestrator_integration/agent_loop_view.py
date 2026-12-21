@@ -803,6 +803,8 @@ def _tool_result_sse_events(
     session_id: str,
     thread_id: str,
     tool_call_id: str = "",
+    task=None,
+    step=None,
 ) -> Tuple[List[Dict[str, Any]], bool]:
     """
     生成 tool_result SSE，若输出为 needs_confirmation 则追加写库确认 interrupt。
@@ -890,6 +892,8 @@ def _tool_result_sse_events(
             thread_id=thread_id,
             tool_name=tool_name or "execute_skill_script",
             confirmation=confirmation,
+            task=task,
+            step=step,
         )
     )
     return events, True
@@ -1399,6 +1403,84 @@ class AgentLoopStreamAPIView(View):
             return user
         except Exception as e:
             raise AuthenticationFailed(f"Invalid token: {str(e)}")
+
+    async def _subscribe_running_task(self, runtime_task, *, reason: str = "lease_held"):
+        """未取得执行权的连接只订阅事件，不写计划、不收尾、不改审批。"""
+        from orchestrator_integration.runtime.execution_ownership import (
+            OPEN_SUBSCRIBE_STATUSES,
+            events_after,
+        )
+
+        lease_msg = (
+            "任务正由其他执行者处理。本连接只订阅进度，不接管执行。"
+        )
+        _st_lease = str(getattr(runtime_task, "status", "") or "")
+        yield create_sse_data(
+            {
+                "type": "task_status",
+                "error_code": (
+                    "task_cancelling" if _st_lease == "cancelling" else reason
+                ),
+                "task_id": runtime_task.public_task_id or str(runtime_task.id),
+                "status": runtime_task.status,
+                "message": lease_msg,
+                "payload": {
+                    "lease_owner": runtime_task.lease_owner,
+                    "acquired": False,
+                    "subscribe_only": True,
+                },
+            }
+        )
+        last_seq = 0
+        idle_rounds = 0
+        while True:
+            def _poll():
+                runtime_task.refresh_from_db()
+                evs = list(events_after(runtime_task, last_seq))
+                return evs, str(runtime_task.status or ""), runtime_task.lease_owner
+
+            try:
+                evs, status_now, owner_now = await sync_to_async(
+                    _poll, thread_sensitive=False
+                )()
+            except Exception:
+                break
+            for ev in evs:
+                last_seq = int(ev.get("sequence") or last_seq)
+                yield create_sse_data(
+                    {
+                        "type": "task_event",
+                        "task_id": runtime_task.public_task_id
+                        or str(runtime_task.id),
+                        "event": ev,
+                        "status": status_now,
+                    }
+                )
+            if status_now not in OPEN_SUBSCRIBE_STATUSES:
+                yield create_sse_data(
+                    {
+                        "type": "complete",
+                        "status": status_now,
+                        "task_status": status_now,
+                        "subscribe_only": True,
+                    }
+                )
+                yield "data: [DONE]\n\n"
+                return
+            idle_rounds += 1
+            if idle_rounds > 450:
+                yield create_sse_data(
+                    {
+                        "type": "complete",
+                        "status": "lease_held",
+                        "task_status": status_now,
+                        "subscribe_only": True,
+                        "lease_owner": owner_now,
+                    }
+                )
+                yield "data: [DONE]\n\n"
+                return
+            await asyncio.sleep(0.8)
 
     async def _create_stream_generator(
         self,
@@ -3201,43 +3283,10 @@ class AgentLoopStreamAPIView(View):
                             _st_lease,
                         )
                         _lease_held_exit = True
-                        yield create_sse_data(
-                            {
-                                "type": "task_status",
-                                "error_code": (
-                                    "task_cancelling"
-                                    if _st_lease == "cancelling"
-                                    else "lease_held"
-                                ),
-                                "task_id": runtime_task.public_task_id
-                                or str(runtime_task.id),
-                                "status": runtime_task.status,
-                                "message": lease_msg,
-                                "payload": {
-                                    "lease_owner": runtime_task.lease_owner,
-                                    "acquired": False,
-                                },
-                            }
-                        )
-                        yield create_sse_data(
-                            {
-                                "type": "stream",
-                                "data": lease_msg,
-                                "message_kind": "final",
-                            }
-                        )
-                        yield create_sse_data(
-                            {
-                                "type": "complete",
-                                "status": (
-                                    "cancelling"
-                                    if _st_lease == "cancelling"
-                                    else "lease_held"
-                                ),
-                                "task_status": _st_lease,
-                            }
-                        )
-                        yield "data: [DONE]\n\n"
+                        async for _sub_evt in self._subscribe_running_task(
+                            runtime_task, reason="lease_held"
+                        ):
+                            yield _sub_evt
                         return
                 # 启动时固化各阶段所需 Skill，供拒权/阶段推进诊断
                 if runtime_task is not None:
@@ -3680,6 +3729,19 @@ class AgentLoopStreamAPIView(View):
                     try:
 
                         def _persist_orch_plan():
+                            from orchestrator_integration.runtime.execution_ownership import (
+                                cas_update_task,
+                                holds_execution,
+                            )
+
+                            try:
+                                runtime_task.refresh_from_db()
+                            except Exception:
+                                pass
+                            if not holds_execution(
+                                runtime_task, agent_runtime.lease_owner
+                            ):
+                                return
                             facts = merge_strategy_into_facts(
                                 dict(runtime_task.facts or {}),
                                 enabled=True,
@@ -3743,8 +3805,12 @@ class AgentLoopStreamAPIView(View):
                                     plan_node,
                                     getattr(runtime_task, "public_task_id", ""),
                                 )
-                            runtime_task.save(
-                                update_fields=["facts", "current_stage", "updated_at"]
+                            cas_update_task(
+                                runtime_task,
+                                holder=agent_runtime.lease_owner,
+                                require_holder=True,
+                                facts=facts,
+                                current_stage=runtime_task.current_stage,
                             )
 
                         await sync_to_async(_persist_orch_plan)()
@@ -3816,42 +3882,10 @@ class AgentLoopStreamAPIView(View):
                             _st_lease,
                         )
                         _lease_held_exit = True
-                        yield create_sse_data(
-                            {
-                                "type": "task_status",
-                                "error_code": (
-                                    "task_cancelling"
-                                    if _st_lease == "cancelling"
-                                    else "lease_held"
-                                ),
-                                "task_id": runtime_task.public_task_id
-                                or str(runtime_task.id),
-                                "status": runtime_task.status,
-                                "message": lease_msg,
-                                "payload": {
-                                    "lease_owner": runtime_task.lease_owner,
-                                    "acquired": False,
-                                },
-                            }
-                        )
-                        yield create_sse_data(
-                            {
-                                "type": "stream",
-                                "data": lease_msg,
-                                "message_kind": "final",
-                            }
-                        )
-                        yield create_sse_data(
-                            {
-                                "type": "complete",
-                                "status": (
-                                    "cancelling"
-                                    if _st_lease == "cancelling"
-                                    else "lease_held"
-                                ),
-                            }
-                        )
-                        yield "data: [DONE]\n\n"
+                        async for _sub_evt in self._subscribe_running_task(
+                            runtime_task, reason="lease_held"
+                        ):
+                            yield _sub_evt
                         return
                 # 续跑仍 blocked 且未真实推进：直接吐出任务卡事实，禁止再进模型编造「预算门控」
                 if (
@@ -5109,6 +5143,11 @@ class AgentLoopStreamAPIView(View):
                                                         session_id=session_id,
                                                         thread_id=thread_id,
                                                         tool_call_id=str(getattr(tool_msg, "tool_call_id", "") or ""),
+                                                        task=(
+                                                            agent_runtime.task
+                                                            if agent_runtime
+                                                            else runtime_task
+                                                        ),
                                                     )
                                                 )
                                                 if write_confirm:
@@ -5154,6 +5193,11 @@ class AgentLoopStreamAPIView(View):
                                                             pending=pending
                                                             if isinstance(pending, dict)
                                                             else {},
+                                                            task=(
+                                                                agent_runtime.task
+                                                                if agent_runtime
+                                                                else runtime_task
+                                                            ),
                                                             summary=str(
                                                                 (
                                                                     interrupt_evt.get(
@@ -6486,6 +6530,11 @@ class AgentLoopStreamAPIView(View):
                             acceptance=_acc_for_close or acceptance,
                             auto_continue_attempted=_auto_attempted,
                             auto_continue_succeeded=_auto_ok,
+                            lease_owner=(
+                                str(getattr(agent_runtime, "lease_owner", "") or "")
+                                if agent_runtime is not None
+                                else ""
+                            ),
                         )
                         if closure_result.get("acceptance"):
                             acceptance = closure_result["acceptance"]
@@ -6625,6 +6674,11 @@ class AgentLoopStreamAPIView(View):
                                             },
                                             auto_continue_attempted=_auto_attempted,
                                             auto_continue_succeeded=True,
+                                            lease_owner=(
+                                                str(getattr(agent_runtime, "lease_owner", "") or "")
+                                                if agent_runtime is not None
+                                                else ""
+                                            ),
                                         )
                                         _c_status = str(
                                             (closure_result or {}).get("status")
@@ -6790,6 +6844,12 @@ class AgentLoopStreamAPIView(View):
                                 closure_result = await sync_to_async(_close_retry)(
                                     _closure_task,
                                     tool_error=True,
+                                    executor_crashed=True,
+                                    lease_owner=(
+                                        str(getattr(agent_runtime, "lease_owner", "") or "")
+                                        if agent_runtime is not None
+                                        else ""
+                                    ),
                                     acceptance={
                                         "ok": False,
                                         "reasons": [
@@ -7358,6 +7418,12 @@ class AgentLoopStreamAPIView(View):
                     _err_closure = await sync_to_async(close_task_after_stream)(
                         _err_task,
                         tool_error=True,
+                        executor_crashed=True,
+                        lease_owner=(
+                            str(getattr(agent_runtime, "lease_owner", "") or "")
+                            if "agent_runtime" in locals() and agent_runtime is not None
+                            else ""
+                        ),
                         acceptance={
                             "ok": False,
                             "reasons": [f"流式执行异常: {type(e).__name__}: {e}"],
@@ -7461,7 +7527,29 @@ class AgentLoopStreamAPIView(View):
                                 )[:240],
                             )
                             return {"action": "already_closed", "status": status_now}
-                        return _close_hanging(_hang_task, interrupt_detected=True)
+                        from orchestrator_integration.runtime.execution_ownership import (
+                            may_enter_waiting as _may_wait,
+                        )
+
+                        _stopped = bool(user_stopped) if "user_stopped" in locals() else False
+                        if _stopped:
+                            return _close_hanging(
+                                _hang_task,
+                                user_stopped=True,
+                                lease_owner=_self_owner,
+                            )
+                        if _may_wait(_hang_task):
+                            return _close_hanging(
+                                _hang_task,
+                                interrupt_detected=True,
+                                lease_owner=_self_owner,
+                            )
+                        return _close_hanging(
+                            _hang_task,
+                            interrupt_detected=False,
+                            stream_disconnected=True,
+                            lease_owner=_self_owner,
+                        )
 
                     _hang_closure = await sync_to_async(
                         _close_if_still_open, thread_sensitive=False
@@ -8444,13 +8532,33 @@ class AgentLoopResumeAPIView(View):
             chat = await sync_to_async(
                 ChatSession.objects.filter(session_id=session_id).first
             )()
-            if chat:
-                runtime_task = await sync_to_async(
-                    lambda: AgentTask.objects.filter(session=chat)
-                    .exclude(status__in=("completed", "failed", "cancelled"))
-                    .order_by("-updated_at")
-                    .first()
-                )()
+            from orchestrator_integration.runtime.execution_ownership import (
+                resolve_open_task_for_session,
+                task_for_approval,
+            )
+
+            bound_task = await sync_to_async(task_for_approval)(interrupt_id)
+            if bound_task is not None:
+                runtime_task = bound_task
+            elif chat:
+                runtime_task = await sync_to_async(resolve_open_task_for_session)(
+                    chat
+                )
+                if runtime_task is None:
+                    open_n = await sync_to_async(
+                        lambda: AgentTask.objects.filter(session=chat)
+                        .exclude(status__in=("completed", "failed", "cancelled"))
+                        .count()
+                    )()
+                    if open_n > 1:
+                        yield create_sse_data(
+                            {
+                                "type": "error",
+                                "error_code": "ambiguous_tasks",
+                                "message": "当前会话有多个未完成任务，审批必须绑定原任务，不能按最近一条恢复。",
+                            }
+                        )
+                        return
             if runtime_task is not None:
                 agent_runtime = AgentRuntime(
                     lease_owner=f"resume-{uuid.uuid4().hex[:8]}"
@@ -8577,14 +8685,30 @@ class AgentLoopResumeAPIView(View):
             # FR05.4：先消费持久化审批
             consumed: Dict[str, Any] = {"ok": True, "mode": "memory_only"}
             try:
+                from orchestrator_integration.models import ApprovalRequest
                 from orchestrator_integration.write_confirmation import consume_approval
 
+                approval_row = await sync_to_async(
+                    lambda: ApprovalRequest.objects.filter(
+                        interrupt_id=interrupt_id
+                    ).first()
+                )()
                 consumed = await sync_to_async(consume_approval)(
                     interrupt_id,
                     user_id=user.id,
                     decision=decision_type,
                     project_id=int(project_id) if project_id else None,
                     session_id=session_id or "",
+                    expected_task_id=(
+                        getattr(runtime_task, "pk", None)
+                        if runtime_task is not None
+                        else None
+                    ),
+                    expected_step_id=(
+                        getattr(approval_row, "step_id", None)
+                        if approval_row is not None
+                        else None
+                    ),
                 )
                 consumed_recovery = False
                 if (
@@ -9394,6 +9518,11 @@ class AgentLoopResumeAPIView(View):
                                                         session_id=session_id,
                                                         thread_id=thread_id,
                                                         tool_call_id=str(getattr(tool_msg, "tool_call_id", "") or ""),
+                                                        task=(
+                                                            agent_runtime.task
+                                                            if agent_runtime
+                                                            else runtime_task
+                                                        ),
                                                     )
                                                 )
                                                 for event in events:
@@ -9411,21 +9540,73 @@ class AgentLoopResumeAPIView(View):
                                                         from orchestrator_integration.agent_runtime import (
                                                             park_for_approval,
                                                         )
+                                                        from orchestrator_integration.write_confirmation import (
+                                                            _persist_approval_request,
+                                                        )
 
+                                                        interrupt_evt = next(
+                                                            (
+                                                                e
+                                                                for e in events
+                                                                if e.get("type")
+                                                                == "interrupt"
+                                                            ),
+                                                            {},
+                                                        )
+                                                        pending = (
+                                                            (interrupt_evt.get("action_requests") or [{}])[0]
+                                                            .get("args", {})
+                                                            .get("pending")
+                                                            or {}
+                                                        )
+                                                        await sync_to_async(
+                                                            _persist_approval_request
+                                                        )(
+                                                            interrupt_id=str(
+                                                                interrupt_evt.get(
+                                                                    "interrupt_id"
+                                                                )
+                                                                or ""
+                                                            ),
+                                                            session_id=session_id,
+                                                            tool_name=tool_name
+                                                            or "execute_skill_script",
+                                                            pending=pending
+                                                            if isinstance(pending, dict)
+                                                            else {},
+                                                            task=(
+                                                                agent_runtime.task
+                                                                if agent_runtime
+                                                                else runtime_task
+                                                            ),
+                                                            summary=str(
+                                                                (
+                                                                    interrupt_evt.get(
+                                                                        "action_requests"
+                                                                    )
+                                                                    or [{}]
+                                                                )[0]
+                                                                .get("args", {})
+                                                                .get("summary")
+                                                                or ""
+                                                            ),
+                                                            mode=str(
+                                                                (
+                                                                    interrupt_evt.get(
+                                                                        "action_requests"
+                                                                    )
+                                                                    or [{}]
+                                                                )[0]
+                                                                .get("args", {})
+                                                                .get("mode")
+                                                                or "confirm"
+                                                            ),
+                                                        )
                                                         if (
                                                             agent_runtime
                                                             and agent_runtime.task
                                                             is not None
                                                         ):
-                                                            interrupt_evt = next(
-                                                                (
-                                                                    e
-                                                                    for e in events
-                                                                    if e.get("type")
-                                                                    == "interrupt"
-                                                                ),
-                                                                {},
-                                                            )
                                                             await sync_to_async(
                                                                 park_for_approval
                                                             )(
@@ -9720,7 +9901,13 @@ class AgentLoopResumeAPIView(View):
                 failed_task = getattr(agent_runtime, "task", None) or runtime_task
                 if failed_task is not None:
                     failed_closure = await sync_to_async(close_task_after_stream)(
-                        failed_task, tool_error=True, acceptance={
+                        failed_task, tool_error=True, executor_crashed=True,
+                        lease_owner=(
+                            str(getattr(agent_runtime, "lease_owner", "") or "")
+                            if agent_runtime is not None
+                            else ""
+                        ),
+                        acceptance={
                             "ok": False,
                             "root_cause": getattr(e, "code", "stream_exception"),
                             "reasons": [f"续跑执行异常: {type(e).__name__}: {e}"],

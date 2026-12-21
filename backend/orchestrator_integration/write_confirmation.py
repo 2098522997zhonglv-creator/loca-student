@@ -244,6 +244,8 @@ def build_write_confirm_interrupt(
     thread_id: str,
     tool_name: str,
     confirmation: Dict[str, Any],
+    task=None,
+    step=None,
 ) -> Dict[str, Any]:
     """缓存 pending 并构造 interrupt SSE 载荷。"""
     interrupt_id = f"{WRITE_CONFIRM_PREFIX}{uuid.uuid4().hex}"
@@ -277,6 +279,8 @@ def build_write_confirm_interrupt(
                 pending=pending,
                 summary=summary,
                 mode=mode,
+                task=task,
+                step=step,
             )
     except Exception as exc:
         logger.warning("WriteConfirm: persist ApprovalRequest failed: %s", exc)
@@ -346,29 +350,34 @@ def _persist_approval_request(
     pending: Dict[str, Any],
     summary: str,
     mode: str,
+    task=None,
+    step=None,
 ) -> None:
     from datetime import timedelta
 
-    from django.contrib.auth import get_user_model
     from django.utils import timezone
 
     from orchestrator_integration.agent_runtime import fingerprint_payload
-    from orchestrator_integration.models import AgentTask, ApprovalRequest
+    from orchestrator_integration.models import ApprovalRequest
     from langgraph_integration.models import ChatSession
+    from orchestrator_integration.runtime.execution_ownership import (
+        bind_approval_step,
+        resolve_open_task_for_session,
+    )
 
     session = ChatSession.objects.filter(session_id=session_id).select_related("user", "project").first()
     if session is None or session.user_id is None:
         return
-    task = (
-        AgentTask.objects.filter(session=session)
-        .exclude(status__in=("completed", "failed", "cancelled"))
-        .order_by("-updated_at")
-        .first()
-    )
+    bound_task = task
+    if bound_task is None:
+        # 同会话多项未完成时禁止按最近一条猜测
+        bound_task = resolve_open_task_for_session(session)
+    bound_step = step or bind_approval_step(bound_task, pending)
     ApprovalRequest.objects.update_or_create(
         interrupt_id=interrupt_id,
         defaults={
-            "task": task,
+            "task": bound_task,
+            "step": bound_step,
             "user_id": session.user_id,
             "project_id": session.project_id,
             "session_id": session_id,
@@ -391,6 +400,8 @@ def consume_approval(
     expected_fingerprint: str = "",
     project_id: Optional[int] = None,
     session_id: str = "",
+    expected_task_id: Optional[int] = None,
+    expected_step_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """精确消费审批（FR05.4）：条件更新，防重复/过期/参数漂移/跨项目。"""
     from django.db import transaction
@@ -422,6 +433,18 @@ def consume_approval(
                 return {"ok": False, "error_code": "project_mismatch"}
         if session_id and row.session_id and row.session_id != session_id:
             return {"ok": False, "error_code": "session_mismatch"}
+        if (
+            expected_task_id is not None
+            and row.task_id is not None
+            and int(row.task_id) != int(expected_task_id)
+        ):
+            return {"ok": False, "error_code": "task_mismatch"}
+        if (
+            expected_step_id is not None
+            and row.step_id is not None
+            and int(row.step_id) != int(expected_step_id)
+        ):
+            return {"ok": False, "error_code": "step_mismatch"}
         if row.status in ("consumed", "rejected", "expired", "cancelled"):
             return {
                 "ok": False,

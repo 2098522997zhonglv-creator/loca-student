@@ -78,16 +78,20 @@ class ResumeLeaseStallTests(TestCase):
         self.assertEqual(self.task.lease_owner, "resume-a2efb833")
         self.assertEqual(self.task.status, "running")
 
-    def test_hang_close_without_skip_parks_live_resume(self):
-        """复现 f985c42：lease_held 早退后 STREAM_END 用 interrupt 收口。"""
-        result = close_task_after_stream(self.task, interrupt_detected=True)
+    def test_hang_close_without_approval_does_not_park(self):
+        """断流或误把 interrupt 当真时，没有可处理审批不得写成 waiting_approval。"""
+        result = close_task_after_stream(
+            self.task,
+            interrupt_detected=True,
+            lease_owner="resume-a2efb833",
+        )
         self.task.refresh_from_db()
-        self.assertEqual(result["action"], "waiting_approval")
-        self.assertEqual(result["status"], "waiting_approval")
-        self.assertEqual(self.task.status, "awaiting_approval")
-        self.assertEqual(
-            result.get("recovery"),
-            "批准或拒绝后 resume；勿重新下发整单。",
+        self.assertNotEqual(result.get("action"), "waiting_approval")
+        self.assertNotEqual(self.task.status, "awaiting_approval")
+        from orchestrator_integration.models import ApprovalRequest
+
+        self.assertFalse(
+            ApprovalRequest.objects.filter(task=self.task, status="pending").exists()
         )
 
     def test_stream_end_skips_hang_close_while_resume_holds_lease(self):
