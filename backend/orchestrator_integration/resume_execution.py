@@ -58,6 +58,12 @@ _READ_INSPECT_MARKERS = (
 )
 
 
+VERIFICATION_RECOVERY = (
+    "未决写入须先按远端单号或幂等键核对。"
+    "核对入口：查询原业务操作记录；无法确认前保持阻塞，禁止更换调用 ID 重做写入。"
+)
+
+
 def _step_idempotency_key(step: Dict[str, Any]) -> str:
     evidence = step.get("evidence") if isinstance(step.get("evidence"), dict) else {}
     structured = (
@@ -71,6 +77,198 @@ def _step_idempotency_key(step: Dict[str, Any]) -> str:
         or ""
     )
     return str(key or "")
+
+
+def _normalize_command(command: str = "") -> str:
+    return " ".join(str(command or "").split())
+
+
+def skill_from_step(step: Dict[str, Any]) -> str:
+    tool_input = step.get("tool_input") if isinstance(step.get("tool_input"), dict) else {}
+    return str(
+        (tool_input or {}).get("skill_name")
+        or step.get("tool_name")
+        or ""
+    )
+
+
+def command_from_step(step: Dict[str, Any]) -> str:
+    return _command_from_input(step.get("tool_input"))
+
+
+def is_write_step(step: Dict[str, Any]) -> bool:
+    return is_side_effect_command(skill_from_step(step), command_from_step(step)) or (
+        is_side_effect_command(str(step.get("tool_name") or ""), command_from_step(step))
+    )
+
+
+def business_idempotency_key(
+    task,
+    *,
+    skill_name: str = "",
+    command: str = "",
+    operation_id: str = "",
+) -> str:
+    """业务动作幂等键：不含模型调用 ID，同一动作的多次尝试共用。"""
+    return build_idempotency_key(
+        task_id=str(
+            getattr(task, "public_task_id", None) or getattr(task, "pk", "") or ""
+        ),
+        skill_name=skill_name or "",
+        command=command or "",
+        resource_key=operation_id or "",
+    )
+
+
+def same_business_action(
+    step: Dict[str, Any], skill_name: str = "", command: str = ""
+) -> bool:
+    step_cmd = _normalize_command(command_from_step(step))
+    cand_cmd = _normalize_command(command)
+    if step_cmd and cand_cmd and step_cmd == cand_cmd:
+        return True
+    return fingerprint_match(step, skill_name, command)
+
+
+def find_prior_action_step(
+    task,
+    *,
+    skill_name: str = "",
+    command: str = "",
+    statuses: Optional[Sequence[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    wanted = set(statuses or [])
+    for step in reversed(load_task_steps(task)):
+        if wanted and str(step.get("status") or "") not in wanted:
+            continue
+        if same_business_action(step, skill_name, command):
+            return step
+    return None
+
+
+def allocate_business_operation_id(
+    task,
+    *,
+    skill_name: str = "",
+    command: str = "",
+) -> str:
+    """批准/业务动作 ID：重试沿用原 ID，不用模型调用 ID。"""
+    prior = find_prior_action_step(
+        task,
+        skill_name=skill_name,
+        command=command,
+        statuses=("succeeded", "failed", "unknown", "running", "pending"),
+    )
+    if prior and str(prior.get("operation_id") or "").strip():
+        return str(prior.get("operation_id")).strip()
+    try:
+        from orchestrator_integration.tool_result import new_operation_id
+
+        return new_operation_id()
+    except Exception:
+        import uuid
+
+        return uuid.uuid4().hex[:16]
+
+
+def unresolved_write_steps(task) -> List[Dict[str, Any]]:
+    rows = []
+    for step in load_task_steps(task):
+        st = str(step.get("status") or "")
+        if st not in {"pending", "running", "unknown"}:
+            continue
+        if is_write_step(step):
+            rows.append(step)
+    return rows
+
+
+def unresolved_write_blocks_dispatch(
+    task,
+    *,
+    skill_name: str = "",
+    command: str = "",
+) -> Optional[Dict[str, Any]]:
+    """未决写入未核对前，禁止再派发写入。只读核对仍允许。"""
+    if not (
+        is_side_effect_command(skill_name, command)
+        or is_side_effect_command("", command)
+    ):
+        return None
+    prior_ok = find_prior_action_step(
+        task,
+        skill_name=skill_name,
+        command=command,
+        statuses=("succeeded",),
+    )
+    if prior_ok:
+        return {
+            "status": "skipped",
+            "execution_status": "skipped",
+            "reason": "idempotent_replay_blocked",
+            "skip": True,
+            "operation_id": prior_ok.get("operation_id") or "",
+            "idempotency_key": _step_idempotency_key(prior_ok),
+            "summary": "成功动作不重做，复用原业务操作凭证。",
+        }
+    unresolved = unresolved_write_steps(task)
+    if not unresolved:
+        return None
+    hit = unresolved[0]
+    key = _step_idempotency_key(hit) or business_idempotency_key(
+        task,
+        skill_name=skill_from_step(hit),
+        command=command_from_step(hit),
+        operation_id=str(hit.get("operation_id") or ""),
+    )
+    plan = build_reconcile_plan(
+        skill_name=skill_from_step(hit) or skill_name,
+        text=str(hit.get("tool_output_summary") or ""),
+        status="unknown",
+        structured=hit.get("structured_result")
+        if isinstance(hit.get("structured_result"), dict)
+        else None,
+    )
+    return {
+        "status": "unknown",
+        "execution_status": "unknown",
+        "reason": "uncertain_must_reconcile",
+        "must_reconcile": True,
+        "skip": True,
+        "operation_id": hit.get("operation_id") or "",
+        "idempotency_key": key,
+        "step_id": hit.get("step_id") or "",
+        "reconcile": plan,
+        "summary": VERIFICATION_RECOVERY,
+        "verification_entry": verification_entry_for_step(task, hit),
+    }
+
+
+def verification_entry_for_step(task, step: Dict[str, Any]) -> Dict[str, Any]:
+    key = _step_idempotency_key(step) or business_idempotency_key(
+        task,
+        skill_name=skill_from_step(step),
+        command=command_from_step(step),
+        operation_id=str(step.get("operation_id") or ""),
+    )
+    structured = (
+        step.get("structured_result")
+        if isinstance(step.get("structured_result"), dict)
+        else {}
+    )
+    evidence = step.get("evidence") if isinstance(step.get("evidence"), dict) else {}
+    remote_id = str(
+        structured.get("remote_object_id")
+        or evidence.get("remote_object_id")
+        or ""
+    )
+    return {
+        "cta": "reconcile_write",
+        "label": "核对远端写入结果",
+        "operation_id": str(step.get("operation_id") or ""),
+        "idempotency_key": key,
+        "remote_object_id": remote_id,
+        "hint": VERIFICATION_RECOVERY,
+    }
 
 
 def load_task_steps(task) -> List[Dict[str, Any]]:
@@ -149,16 +347,22 @@ def build_resume_plan(task) -> Dict[str, Any]:
             failed.append(item)
         elif st == "unknown" or is_uncertain_result(
             str(s.get("tool_output_summary") or ""), st
+        ) or (
+            st in {"pending", "running"} and is_write_step(s)
         ):
             plan = build_reconcile_plan(
                 skill_name=str(s.get("tool_name") or ""),
                 text=str(s.get("tool_output_summary") or ""),
-                status=st or "unknown",
+                status="unknown" if st in {"pending", "running"} else (st or "unknown"),
                 structured=s.get("structured_result")
                 if isinstance(s.get("structured_result"), dict)
                 else None,
             )
+            item["status"] = "unknown" if st in {"pending", "running"} else st
+            item["skill_name"] = skill_from_step(s)
+            item["command"] = command_from_step(s)
             item["reconcile"] = plan
+            item["verification_entry"] = verification_entry_for_step(task, s)
             uncertain.append(item)
         elif st in {"pending", "running", "awaiting_approval"}:
             open_steps.append(item)
@@ -560,7 +764,9 @@ def find_succeeded_side_effect(
     for s in load_task_steps(task):
         if str(s.get("status") or "") != "succeeded":
             continue
-        if _step_idempotency_key(s) == key:
+        if _step_idempotency_key(s) == key or same_business_action(
+            s, skill_name, command
+        ):
             return {
                 "skip": True,
                 "reason": "idempotent_replay_blocked",
@@ -600,13 +806,22 @@ def guard_side_effect_replay(
     )
     for s in load_task_steps(task):
         st = str(s.get("status") or "")
-        if st != "unknown" and not is_uncertain_result(
-            str(s.get("tool_output_summary") or ""), st
+        if (
+            st not in {"unknown", "running", "pending"}
+            and not is_uncertain_result(
+                str(s.get("tool_output_summary") or ""), st
+            )
         ):
             continue
-        if _step_idempotency_key(s) == key or (
-            not _step_idempotency_key(s)
-            and fingerprint_match(s, skill_name, command)
+        if st in {"running", "pending"} and not is_write_step(s):
+            continue
+        if (
+            _step_idempotency_key(s) == key
+            or same_business_action(s, skill_name, command)
+            or (
+                not _step_idempotency_key(s)
+                and fingerprint_match(s, skill_name, command)
+            )
         ):
             plan = build_reconcile_plan(
                 skill_name=skill_name or str(s.get("tool_name") or ""),
@@ -676,13 +891,297 @@ def enrich_structured_with_side_effect_state(
     return data
 
 
+def mark_interrupted_steps(task) -> Dict[str, Any]:
+    """过期/中断时同步处理未结束步骤：可能已发出的写入置 unknown，沿用原业务操作 ID。"""
+    from orchestrator_integration.models import AgentStep
+
+    marked_writes: List[Dict[str, Any]] = []
+    marked_reads: List[Dict[str, Any]] = []
+    for step in AgentStep.objects.filter(
+        task=task, status__in=("pending", "running")
+    ).order_by("step_number"):
+        row = {
+            "step_id": step.step_id,
+            "operation_id": step.operation_id,
+            "tool_name": step.tool_name,
+            "tool_input": step.tool_input,
+            "status": step.status,
+            "structured_result": step.structured_result,
+            "evidence": step.evidence,
+            "tool_output_summary": step.tool_output_summary,
+        }
+        skill = skill_from_step(row)
+        command = command_from_step(row)
+        evidence = dict(step.evidence or {}) if isinstance(step.evidence, dict) else {}
+        structured = (
+            dict(step.structured_result or {})
+            if isinstance(step.structured_result, dict)
+            else {}
+        )
+        op_id = str(step.operation_id or "").strip()
+        key = str(
+            evidence.get("idempotency_key")
+            or structured.get("idempotency_key")
+            or ""
+        )
+        if not key and is_write_step(row):
+            key = business_idempotency_key(
+                task,
+                skill_name=skill,
+                command=command,
+                operation_id=op_id,
+            )
+        evidence.update(
+            {
+                "tool_call_id": evidence.get("tool_call_id") or step.step_id,
+                "process_instance_id": getattr(task, "public_task_id", "") or "",
+                "operation_id": op_id,
+                "idempotency_key": key,
+                "target": step.stage_id or getattr(task, "current_stage", "") or "",
+            }
+        )
+        structured["operation_id"] = op_id
+        if key:
+            structured["idempotency_key"] = key
+        if is_write_step(row):
+            step.status = "unknown"
+            step.tool_output_summary = (
+                step.tool_output_summary
+                or "执行中断：写入请求可能已发出，结果未写回"
+            )[:2000]
+            structured["status"] = "unknown"
+            evidence["interrupted_write"] = True
+            marked_writes.append(
+                {
+                    "step_id": step.step_id,
+                    "operation_id": op_id,
+                    "idempotency_key": key,
+                }
+            )
+        else:
+            step.status = "failed"
+            step.tool_output_summary = (
+                step.tool_output_summary or "只读步骤在中断时未完成，可按策略重试"
+            )[:2000]
+            structured["status"] = "failed"
+            marked_reads.append({"step_id": step.step_id, "operation_id": op_id})
+        step.evidence = evidence
+        step.structured_result = structured
+        step.save(
+            update_fields=[
+                "status",
+                "tool_output_summary",
+                "evidence",
+                "structured_result",
+            ]
+        )
+    return {
+        "unknown_writes": marked_writes,
+        "interrupted_reads": marked_reads,
+    }
+
+
+def recover_unresolved_writes(
+    task,
+    *,
+    lease_owner: str = "",
+    mark_interrupted: bool = True,
+) -> Dict[str, Any]:
+    """恢复时先按远端单号或幂等键查证未决写入；无法核对则保持阻塞并给出核对入口。"""
+    from orchestrator_integration.action_receipt import (
+        apply_action_receipts,
+        item_from_structured,
+    )
+    from orchestrator_integration.models import AgentStep
+
+    if mark_interrupted:
+        mark_interrupted_steps(task)
+        try:
+            task.refresh_from_db()
+        except Exception:
+            pass
+
+    items: List[Dict[str, Any]] = []
+    entries: List[Dict[str, Any]] = []
+    for step in AgentStep.objects.filter(task=task, status="unknown").order_by(
+        "step_number"
+    ):
+        row = {
+            "step_id": step.step_id,
+            "operation_id": step.operation_id,
+            "tool_name": step.tool_name,
+            "tool_input": step.tool_input,
+            "status": step.status,
+            "structured_result": step.structured_result,
+            "evidence": step.evidence,
+            "tool_output_summary": step.tool_output_summary,
+        }
+        skill = skill_from_step(row)
+        command = command_from_step(row)
+        key = _step_idempotency_key(row) or business_idempotency_key(
+            task,
+            skill_name=skill,
+            command=command,
+            operation_id=str(step.operation_id or ""),
+        )
+        structured = (
+            dict(step.structured_result)
+            if isinstance(step.structured_result, dict)
+            else {}
+        )
+        evidence = dict(step.evidence) if isinstance(step.evidence, dict) else {}
+        item = item_from_structured(
+            {
+                "status": "unknown",
+                "operation_id": step.operation_id or "",
+                "remote_object_id": structured.get("remote_object_id")
+                or evidence.get("remote_object_id")
+                or "",
+                "idempotency_key": key,
+                "skill_name": skill,
+                "summary": step.tool_output_summary or "uncertain_must_reconcile",
+                "step_id": step.step_id,
+            },
+            skill_name=skill,
+            command=command,
+            summary=step.tool_output_summary or "",
+            idempotency_key=key,
+        )
+        item["step_id"] = step.step_id
+        items.append(item)
+        entries.append(verification_entry_for_step(task, row))
+
+    if not items:
+        return {
+            "still_unknown": False,
+            "checked": False,
+            "items": [],
+            "verification_entries": [],
+            "hint": "",
+        }
+
+    transition = apply_action_receipts(
+        task,
+        items,
+        source="auto_resume",
+        finalize=False,
+        persist_steps=True,
+        lease_owner=lease_owner or "",
+        release_lease_on_exit=False,
+    )
+    try:
+        task.refresh_from_db()
+    except Exception:
+        pass
+
+    remaining = []
+    remaining_entries = []
+    for step in AgentStep.objects.filter(task=task, status="unknown").order_by(
+        "step_number"
+    ):
+        row = {
+            "step_id": step.step_id,
+            "operation_id": step.operation_id,
+            "tool_name": step.tool_name,
+            "tool_input": step.tool_input,
+            "status": step.status,
+            "structured_result": step.structured_result,
+            "evidence": step.evidence,
+            "tool_output_summary": step.tool_output_summary,
+        }
+        remaining.append(row)
+        remaining_entries.append(verification_entry_for_step(task, row))
+
+    still_unknown = bool(remaining)
+    hint = ""
+    if still_unknown:
+        hint = VERIFICATION_RECOVERY
+        try:
+            from orchestrator_integration.task_state_closure import _block_task
+
+            keys = [
+                str(e.get("idempotency_key") or e.get("operation_id") or "")
+                for e in remaining_entries
+                if e
+            ]
+            _block_task(
+                task,
+                blocker_code="uncertain_side_effect",
+                reasons=["存在结果未写回的写入，须先核对远端结果"],
+                recovery=hint
+                + ((" 核对键：" + "，".join(k for k in keys if k)) if keys else ""),
+            )
+            facts = dict(getattr(task, "facts", None) or {})
+            facts["write_verification_entry"] = remaining_entries[0]
+            facts["write_verification_entries"] = remaining_entries
+            task.facts = facts
+            type(task).objects.filter(pk=task.pk).update(facts=facts)
+        except Exception:
+            pass
+    else:
+        facts = dict(getattr(task, "facts", None) or {})
+        facts.pop("write_verification_entry", None)
+        facts.pop("write_verification_entries", None)
+        unique = dict(facts.get("unique_blocker") or {})
+        update_fields = {"facts": facts}
+        if str(unique.get("blocker_code") or "") in {
+            "uncertain_side_effect",
+            "process_interrupted",
+        }:
+            facts.pop("unique_blocker", None)
+            facts["halt_agent_loop"] = False
+            facts.pop("halt_agent_loop_reason", None)
+            if str(getattr(task, "status", "") or "") == "blocked":
+                update_fields["status"] = "running"
+                update_fields["error_message"] = ""
+                task.status = "running"
+        task.facts = facts
+        type(task).objects.filter(pk=task.pk).update(**update_fields)
+
+    return {
+        "still_unknown": still_unknown,
+        "checked": True,
+        "items": (transition or {}).get("items") or items,
+        "transition": transition,
+        "verification_entries": remaining_entries or entries,
+        "hint": hint,
+        "verification_entry": (remaining_entries or entries or [None])[0],
+    }
+
+
 def resume_preflight_v2(task) -> Dict[str, Any]:
     """扩展 resume_preflight：附带完整续跑计划。"""
+    # 续跑入口才收口未结束步骤；首次执行不走这里。
+    try:
+        mark_interrupted_steps(task)
+        task.refresh_from_db()
+    except Exception:
+        pass
     plan = build_resume_plan(task)
     uncertain = collect_uncertain_steps(load_task_steps(task))
+    extra_writes = [
+        s
+        for s in (plan.get("uncertain_steps") or [])
+        if str(s.get("status") or "") == "unknown"
+    ]
+    merged = list(plan.get("uncertain_steps") or []) or list(uncertain)
+    if extra_writes and not merged:
+        merged = extra_writes
+    must = bool(plan.get("must_reconcile") or merged or uncertain)
+    hint = plan.get("hint") or ""
+    if must and VERIFICATION_RECOVERY not in hint:
+        hint = (hint + "\n" if hint else "") + VERIFICATION_RECOVERY
     return {
-        "must_reconcile": bool(plan.get("must_reconcile") or uncertain),
-        "uncertain_steps": plan.get("uncertain_steps") or uncertain,
+        "must_reconcile": must,
+        "uncertain_steps": merged or uncertain,
         "resume_plan": plan,
-        "hint": plan.get("hint") or "",
+        "hint": hint,
+        "verification_entry": (
+            (merged[0].get("verification_entry") if merged else None)
+            or (
+                verification_entry_for_step(task, load_task_steps(task)[-1])
+                if must and load_task_steps(task)
+                else None
+            )
+        ),
     }

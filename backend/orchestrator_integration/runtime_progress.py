@@ -78,6 +78,30 @@ def _start_call_once(task_id, call_id, name, args):
     previous = AgentStep.objects.filter(task=task, step_id=call_id).first()
     if previous:
         return {"replay": previous.structured_result or {"status": previous.status}, "precharged": False}
+    skill = str((args or {}).get("skill_name") or name or "")
+    command = str((args or {}).get("command") or (args or {}).get("script") or "") or _command(args)
+    try:
+        from orchestrator_integration.resume_execution import (
+            is_side_effect_command,
+            unresolved_write_blocks_dispatch,
+        )
+
+        write_call = is_side_effect_command(skill, command) or is_side_effect_command(
+            name or "", command
+        )
+        if write_call:
+            blocked = unresolved_write_blocks_dispatch(
+                task, skill_name=skill, command=command
+            )
+            if blocked:
+                return {
+                    "replay": blocked,
+                    "precharged": False,
+                    "reject": "",
+                    "stage": task.current_stage,
+                }
+    except Exception:
+        write_call = False
     # 闭环工具：任意终态/取消中仍允许落 blocked 报告，避免「任务已结束却写不进阻塞」
     _CLOSURE_TOOLS = {
         "report_task_blocked",
@@ -194,13 +218,77 @@ def _start_call_once(task_id, call_id, name, args):
         ok, reason = consume_budget(task, tool_steps=1)
         if not ok:
             rejected = reason
-    AgentStep.objects.create(task=task, step_number=number, step_id=call_id, operation_id=call_id,
-                             status="running", tool_name=name, tool_input=args, stage_id=task.current_stage or "")
+    try:
+        from orchestrator_integration.agent_runtime import fingerprint_payload
+        from orchestrator_integration.resume_execution import (
+            allocate_business_operation_id,
+            business_idempotency_key,
+        )
+        from orchestrator_integration.tool_result import new_operation_id
+
+        if write_call:
+            operation_id = allocate_business_operation_id(
+                task, skill_name=skill, command=command
+            )
+            idem_key = business_idempotency_key(
+                task,
+                skill_name=skill,
+                command=command,
+                operation_id=operation_id,
+            )
+        else:
+            operation_id = new_operation_id()
+            idem_key = ""
+        param_fingerprint = fingerprint_payload(
+            {"skill_name": skill, "command": command}
+        )
+    except Exception:
+        from orchestrator_integration.tool_result import new_operation_id
+
+        operation_id = new_operation_id()
+        idem_key = ""
+        param_fingerprint = ""
+    evidence = {
+        "tool_call_id": call_id,
+        "attempt_id": call_id,
+        "process_instance_id": task.public_task_id or str(task.pk),
+        "operation_id": operation_id,
+        "idempotency_key": idem_key,
+        "target": task.current_stage or "",
+        "approved_action": write_call,
+    }
+    AgentStep.objects.create(
+        task=task,
+        step_number=number,
+        step_id=call_id,
+        operation_id=operation_id,
+        status="running",
+        tool_name=name,
+        tool_input=args,
+        stage_id=task.current_stage or "",
+        param_fingerprint=param_fingerprint,
+        evidence=evidence,
+        structured_result={
+            "operation_id": operation_id,
+            "idempotency_key": idem_key,
+            "tool_call_id": call_id,
+        },
+    )
     task.current_step = max(int(task.current_step or 0), number)
     if state:
         facts = dict(task.facts or {}); facts["browser_test"] = state; task.facts = facts
     task.save(update_fields=["current_step", "facts", "updated_at"])
-    append_event(task, "step_started", step_id=call_id, status="running", payload={"tool_name": name})
+    append_event(
+        task,
+        "step_started",
+        step_id=call_id,
+        status="running",
+        payload={
+            "tool_name": name,
+            "operation_id": operation_id,
+            "tool_call_id": call_id,
+        },
+    )
     return {"reject": rejected, "precharged": precharged, "stage": task.current_stage}
 
 
@@ -353,17 +441,41 @@ def _persist_finished_step(
     step.status = {"needs_confirmation": "awaiting_approval"}.get(
         result.get("status"), result.get("status") or "unknown"
     )
-    op_id = str(result.get("operation_id") or call_id or "").strip()
+    op_id = str(
+        result.get("operation_id") or step.operation_id or ""
+    ).strip()
+    if not op_id or op_id == str(call_id or ""):
+        op_id = str(step.operation_id or "").strip() or op_id
+    if not op_id:
+        try:
+            from orchestrator_integration.tool_result import new_operation_id
+
+            op_id = new_operation_id()
+        except Exception:
+            op_id = str(step.operation_id or "")
     step.operation_id = op_id
     if op_id and not result.get("operation_id"):
         result["operation_id"] = op_id
     step.structured_result = result
     step.tool_output_summary = str(result.get("summary") or "")[:2000]
     step.duration_ms = duration_ms
+    prior_ev = step.evidence if isinstance(step.evidence, dict) else {}
     evidence = {
+        **prior_ev,
         **(result.get("evidence") or {}),
         "tool_call_id": call_id,
+        "attempt_id": call_id,
+        "process_instance_id": prior_ev.get("process_instance_id")
+        or getattr(task, "public_task_id", "")
+        or "",
         "operation_id": op_id,
+        "idempotency_key": (
+            (result.get("evidence") or {}).get("idempotency_key")
+            or result.get("idempotency_key")
+            or prior_ev.get("idempotency_key")
+            or ""
+        ),
+        "target": prior_ev.get("target") or step.stage_id or "",
         "output_ref": result.get("output_ref") or "",
     }
     try:
@@ -469,7 +581,10 @@ def _persist_finished_step(
             structured.get("idempotency_key")
             or (structured.get("evidence") or {}).get("idempotency_key")
             or build_item_idempotency_key(
-                task, skill_name=skill, command=cmd, step_id=call_id or ""
+                task,
+                skill_name=skill,
+                command=cmd,
+                step_id=str(step.operation_id or ""),
             )
         )
         facts_now = dict(getattr(task, "facts", None) or {})
@@ -511,7 +626,7 @@ def _finish_call_record(task_id, call_id, name, args, result, duration_ms, outsi
 
     task = AgentTask.objects.select_for_update().get(pk=task_id)
     step = AgentStep.objects.filter(task=task, step_id=call_id).first()
-    if not step or step.status != "running":
+    if not step or step.status not in {"running", "unknown"}:
         return result
     result = dict(result)
     result["duration_ms"] = duration_ms
@@ -649,7 +764,7 @@ def _finish_call_record(task_id, call_id, name, args, result, duration_ms, outsi
                 stage_id=str(getattr(task, "current_stage", "") or ""),
                 tool_succeeded=str(result.get("status") or "").lower()
                 in {"succeeded", "success", "ok"},
-                operation_id=str(result.get("operation_id") or call_id or ""),
+                operation_id=str(result.get("operation_id") or step.operation_id or ""),
             )
         try:
             from orchestrator_integration.execution_evidence import (
@@ -991,8 +1106,8 @@ class RuntimeProgressMiddleware(AgentMiddleware):
 
     @staticmethod
     def _unknown(call, error):
-        tr = ToolResult(status="unknown", operation_id=call["id"], error_code="tool_exception",
-                        data={"side_effect_possible": call["name"] == "execute_skill_script"}, summary=str(error)[:500])
+        tr = ToolResult(status="unknown", operation_id="", error_code="tool_exception",
+                        data={"side_effect_possible": call["name"] == "execute_skill_script", "tool_call_id": call["id"]}, summary=str(error)[:500])
         return ToolMessage(content=tr.to_tool_text(), tool_call_id=call["id"], name=call["name"])
 
     @staticmethod
@@ -1005,7 +1120,7 @@ class RuntimeProgressMiddleware(AgentMiddleware):
         )
         tr = ToolResult(
             status="skipped",
-            operation_id=call["id"],
+            operation_id="",
             error_code=code,
             data={"next_action": reason, "reject_code": code},
             summary=reason,
