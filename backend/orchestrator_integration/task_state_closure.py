@@ -1927,12 +1927,50 @@ def reconcile_stale_running_tasks(
         lease_exp = getattr(task, "lease_expires_at", None)
         if lease_exp and lease_exp > timezone.now():
             continue
-        result = _block_task(
-            task,
-            blocker_code="process_interrupted",
-            reasons=["执行进程中断或租约过期，任务未正常收口"],
-            recovery="发送「继续」从已保存进度恢复；有副作用步骤先核对再执行。",
-        )
+        marked = {"unknown_writes": []}
+        try:
+            from orchestrator_integration.resume_execution import (
+                VERIFICATION_RECOVERY,
+                mark_interrupted_steps,
+            )
+
+            marked = mark_interrupted_steps(task)
+            task.refresh_from_db()
+        except Exception:
+            marked = {"unknown_writes": []}
+        unknown_writes = list(marked.get("unknown_writes") or [])
+        if unknown_writes:
+            keys = [
+                str(item.get("idempotency_key") or item.get("operation_id") or "")
+                for item in unknown_writes
+            ]
+            result = _block_task(
+                task,
+                blocker_code="uncertain_side_effect",
+                reasons=["执行中断时仍有未写回结果的写入，须先核对远端"],
+                recovery=VERIFICATION_RECOVERY
+                + ((" 核对键：" + "，".join(k for k in keys if k)) if keys else ""),
+            )
+            try:
+                facts = dict(task.facts or {})
+                facts["write_verification_entries"] = unknown_writes
+                if unknown_writes:
+                    facts["write_verification_entry"] = {
+                        "cta": "reconcile_write",
+                        "label": "核对远端写入结果",
+                        **unknown_writes[0],
+                    }
+                task.facts = facts
+                type(task).objects.filter(pk=task.pk).update(facts=facts)
+            except Exception:
+                pass
+        else:
+            result = _block_task(
+                task,
+                blocker_code="process_interrupted",
+                reasons=["执行进程中断或租约过期，任务未正常收口"],
+                recovery="发送「继续」从已保存进度恢复；有副作用步骤先核对再执行。",
+            )
         closed.append(
             {
                 "task_id": task.public_task_id or str(task.pk),

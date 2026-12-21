@@ -81,6 +81,14 @@ _CTA_BY_BLOCKER: Dict[str, Dict[str, str]] = {
         "cta": "provide_captcha",
         "label": "完成人机等待后继续",
     },
+    "uncertain_side_effect": {
+        "cta": "reconcile_write",
+        "label": "核对远端写入结果",
+    },
+    "process_interrupted": {
+        "cta": "reconcile_write",
+        "label": "核对中断前的写入",
+    },
 }
 
 

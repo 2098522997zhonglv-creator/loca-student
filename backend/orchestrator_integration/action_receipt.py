@@ -390,12 +390,14 @@ def lookup_remote_record(
     skill_name: str = "",
     command: str = "",
     operation_id: str = "",
+    remote_object_id: str = "",
 ) -> Dict[str, Any]:
-    """按幂等键查远端（可注入）或本地已确认凭证。"""
+    """按远端单号或幂等键查远端（可注入）或本地已确认凭证。"""
     local = find_success_credential(
         task,
         idempotency_key=idempotency_key,
         operation_id=operation_id,
+        remote_object_id=remote_object_id,
         skill_name=skill_name,
         command=command,
     )
@@ -416,6 +418,7 @@ def lookup_remote_record(
             skill_name=skill_name,
             command=command,
             operation_id=operation_id,
+            remote_object_id=remote_object_id,
         )
     except Exception as exc:
         logger.warning("remote lookup failed: %s", exc)
@@ -448,6 +451,7 @@ def reconcile_unknown_item(task, item: Dict[str, Any]) -> Dict[str, Any]:
         skill_name=str(out.get("skill_name") or ""),
         command=str(out.get("command") or ""),
         operation_id=str(out.get("operation_id") or ""),
+        remote_object_id=str(out.get("remote_object_id") or ""),
     )
     recon = dict(out.get("reconcile") or {})
     recon["checked"] = True
@@ -664,23 +668,31 @@ def apply_action_receipts(
             for item in normalized:
                 key = str(item.get("idempotency_key") or "")
                 existing = None
-                if key:
-                    for step in AgentStep.objects.filter(task=row).order_by(
-                        "step_number"
-                    ):
-                        ev = step.evidence if isinstance(step.evidence, dict) else {}
-                        st = (
-                            step.structured_result
-                            if isinstance(step.structured_result, dict)
-                            else {}
-                        )
-                        if str(
-                            ev.get("idempotency_key")
-                            or st.get("idempotency_key")
-                            or ""
-                        ) == key:
-                            existing = step
-                            break
+                op_id = str(item.get("operation_id") or "")
+                step_hint = str(item.get("step_id") or "")
+                for step in AgentStep.objects.filter(task=row).order_by(
+                    "step_number"
+                ):
+                    ev = step.evidence if isinstance(step.evidence, dict) else {}
+                    st = (
+                        step.structured_result
+                        if isinstance(step.structured_result, dict)
+                        else {}
+                    )
+                    step_key = str(
+                        ev.get("idempotency_key")
+                        or st.get("idempotency_key")
+                        or ""
+                    )
+                    if key and step_key == key:
+                        existing = step
+                        break
+                    if op_id and str(step.operation_id or "") == op_id:
+                        existing = step
+                        break
+                    if step_hint and str(step.step_id or "") == step_hint:
+                        existing = step
+                        break
                 step_status = _step_status_for(
                     "success"
                     if item.get("status") == "success"
@@ -724,13 +736,29 @@ def apply_action_receipts(
                     else:
                         existing.status = step_status
                         existing.operation_id = (
-                            item.get("operation_id") or existing.operation_id
+                            existing.operation_id
+                            or item.get("operation_id")
+                            or ""
                         )
                         existing.tool_output_summary = str(
                             item.get("summary") or item.get("receipt") or ""
                         )[:2000]
+                        structured["operation_id"] = existing.operation_id
+                        if item.get("remote_object_id"):
+                            structured["remote_object_id"] = item.get(
+                                "remote_object_id"
+                            )
                         existing.structured_result = structured
-                        existing.evidence = evidence
+                        prior_ev = (
+                            existing.evidence
+                            if isinstance(existing.evidence, dict)
+                            else {}
+                        )
+                        evidence["operation_id"] = existing.operation_id
+                        evidence["tool_call_id"] = (
+                            prior_ev.get("tool_call_id") or existing.step_id
+                        )
+                        existing.evidence = {**prior_ev, **evidence}
                         existing.attempt_count = int(existing.attempt_count or 0) + 1
                         existing.save(
                             update_fields=[

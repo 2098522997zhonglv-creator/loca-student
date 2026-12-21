@@ -8595,79 +8595,70 @@ class AgentLoopResumeAPIView(View):
                 preflight = await sync_to_async(agent_runtime.preflight)()
                 if preflight.get("must_reconcile") and not write_confirm_resume:
                     logger.warning(
-                        "AgentLoopResumeAPI: blocked by must_reconcile task=%s",
+                        "AgentLoopResumeAPI: reconcile unresolved writes task=%s",
                         getattr(runtime_task, "public_task_id", None)
                         or runtime_task.pk,
                     )
                     from orchestrator_integration.action_receipt import (
-                        apply_action_receipts,
-                        item_from_structured,
                         sse_events_for_transition,
                     )
+                    from orchestrator_integration.resume_execution import (
+                        recover_unresolved_writes,
+                    )
+                    from orchestrator_integration.runtime.lease_service import (
+                        release_lease,
+                    )
 
-                    unknown_items = []
-                    for raw_step in preflight.get("uncertain_steps") or []:
-                        if not isinstance(raw_step, dict):
-                            continue
-                        unknown_items.append(
-                            item_from_structured(
-                                {
-                                    "status": "unknown",
-                                    "operation_id": raw_step.get("operation_id")
-                                    or raw_step.get("step_id")
-                                    or "",
-                                    "idempotency_key": raw_step.get("idempotency_key")
-                                    or "",
-                                    "summary": raw_step.get("reason")
-                                    or "uncertain_must_reconcile",
-                                },
-                                summary=str(raw_step.get("reason") or ""),
-                                idempotency_key=str(
-                                    raw_step.get("idempotency_key") or ""
-                                ),
-                            )
-                        )
-                    transition = await sync_to_async(apply_action_receipts)(
+                    recovery = await sync_to_async(recover_unresolved_writes)(
                         runtime_task,
-                        unknown_items
-                        or [
-                            item_from_structured(
-                                {"status": "unknown", "summary": "must_reconcile"}
-                            )
-                        ],
-                        source="auto_resume",
-                        finalize=True,
-                        persist_steps=False,
                         lease_owner=getattr(agent_runtime, "lease_owner", "") or "",
-                        release_lease_on_exit=True,
                     )
-                    yield create_sse_data(
-                        {
-                            "type": "task_blocked",
-                            "task_id": runtime_task.public_task_id
-                            or str(runtime_task.id),
-                            "status": transition.get("task_status") or "blocked",
-                            "payload": {
-                                "blocker_code": "uncertain_side_effect",
-                                "uncertain_steps": preflight.get("uncertain_steps"),
-                                "hint": preflight.get("hint"),
-                                "delivery_version": transition.get("delivery_version"),
-                            },
-                            "message": preflight.get("hint")
-                            or "存在未核对副作用，禁止盲目重放",
-                        }
-                    )
-                    for evt in sse_events_for_transition(transition):
-                        yield create_sse_data(evt)
-                    yield create_sse_data(
-                        {
-                            "type": "complete",
-                            "status": "blocked",
-                            "error_code": "must_reconcile",
-                            "task_status": transition.get("task_status") or "blocked",
-                        }
-                    )
-                    return
+                    if recovery.get("still_unknown"):
+                        try:
+                            await sync_to_async(release_lease)(
+                                runtime_task,
+                                getattr(agent_runtime, "lease_owner", "") or "",
+                            )
+                        except Exception:
+                            pass
+                        transition = recovery.get("transition") or {}
+                        entry = recovery.get("verification_entry") or preflight.get(
+                            "verification_entry"
+                        )
+                        yield create_sse_data(
+                            {
+                                "type": "task_blocked",
+                                "task_id": runtime_task.public_task_id
+                                or str(runtime_task.id),
+                                "status": "blocked",
+                                "payload": {
+                                    "blocker_code": "uncertain_side_effect",
+                                    "uncertain_steps": preflight.get("uncertain_steps"),
+                                    "hint": recovery.get("hint")
+                                    or preflight.get("hint"),
+                                    "verification_entry": entry,
+                                    "delivery_version": transition.get(
+                                        "delivery_version"
+                                    ),
+                                },
+                                "message": recovery.get("hint")
+                                or preflight.get("hint")
+                                or "存在未核对副作用，禁止盲目重放",
+                            }
+                        )
+                        for evt in sse_events_for_transition(transition):
+                            yield create_sse_data(evt)
+                        yield create_sse_data(
+                            {
+                                "type": "complete",
+                                "status": "blocked",
+                                "error_code": "must_reconcile",
+                                "task_status": "blocked",
+                            }
+                        )
+                        return
+                    runtime_task.refresh_from_db()
+                    preflight = await sync_to_async(agent_runtime.preflight)()
                 if preflight.get("must_reconcile") and write_confirm_resume:
                     logger.info(
                         "AgentLoopResumeAPI: skip must_reconcile for write_confirm "

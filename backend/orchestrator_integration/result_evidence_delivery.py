@@ -539,11 +539,27 @@ def _discovery_claim_from_facts(
     ).strip()
 
     wants_modules = "module" in sid and "case" not in sid
+    wants_detail = "detail" in sid
     if wants_modules:
         if not (module_ids or modules_op or disc.get("module_count") is not None):
             return None
         op = modules_op
         summary = f"modules={len(module_ids) or disc.get('module_count') or 0}"
+    elif wants_detail:
+        detail_ops = [
+            str(x)
+            for x in (
+                disc.get("detail_operation_ids")
+                or struct.get("detail_operation_ids")
+                or []
+            )
+            if x
+        ]
+        detail_reads = list(disc.get("detail_reads") or struct.get("detail_reads") or [])
+        if not (detail_ops or detail_reads):
+            return None
+        op = detail_ops[-1] if detail_ops else ""
+        summary = f"detail_reads={len(detail_reads) or len(detail_ops)}"
     else:
         if not (case_ids or list_op or case_count not in (None, "")):
             return None
@@ -579,8 +595,11 @@ def bind_criteria_to_evidence(
         stage_steps = [
             s for s in steps if (not sid) or str(s.get("stage_id") or "") == sid
         ]
-        # 优先同阶段；否则全局
-        candidates = stage_steps or list(steps)
+        # 优先同阶段；详情不得回落到列表步骤去重
+        if "detail" in str(sid).lower():
+            candidates = stage_steps
+        else:
+            candidates = stage_steps or list(steps)
         best = None
         for s in reversed(candidates):  # 最近步骤优先
             st = str(s.get("status") or "")
