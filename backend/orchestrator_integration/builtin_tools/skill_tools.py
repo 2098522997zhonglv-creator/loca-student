@@ -4373,6 +4373,7 @@ def get_skill_tools(
                             ).first()
                             from orchestrator_integration.case_run_facts import (
                                 remember_order_need,
+                                remember_product_center_ids,
                                 use_recorded_product_admin,
                             )
 
@@ -4383,6 +4384,9 @@ def get_skill_tools(
                                 )
                             _fx_nav = remember_order_need(
                                 _fx_nav, str(_fx_nav.get("goal") or "")
+                            )
+                            _fx_nav = remember_product_center_ids(
+                                _fx_nav, command or ""
                             )
                             _rewritten = use_recorded_product_admin(
                                 command or "", _fx_nav
