@@ -452,6 +452,56 @@ def _persist_finished_step(
         )
     if task.status == "cancelling":
         finalize_cancel(task)
+    try:
+        from orchestrator_integration.action_receipt import (
+            apply_action_receipts,
+            build_item_idempotency_key,
+            item_from_structured,
+        )
+
+        cmd = ""
+        skill = name or ""
+        if isinstance(args, dict):
+            cmd = str(args.get("command") or args.get("script") or "")
+            skill = str(args.get("skill_name") or skill)
+        structured = result if isinstance(result, dict) else {}
+        key = str(
+            structured.get("idempotency_key")
+            or (structured.get("evidence") or {}).get("idempotency_key")
+            or build_item_idempotency_key(
+                task, skill_name=skill, command=cmd, step_id=call_id or ""
+            )
+        )
+        facts_now = dict(getattr(task, "facts", None) or {})
+        source = (
+            "auto_resume"
+            if facts_now.get("resume_plan") or facts_now.get("action_receipts")
+            else "first_execute"
+        )
+        apply_action_receipts(
+            task,
+            [
+                item_from_structured(
+                    {
+                        **structured,
+                        "status": step.status,
+                        "operation_id": step.operation_id or "",
+                        "idempotency_key": key,
+                    },
+                    skill_name=skill,
+                    command=cmd,
+                    summary=str(structured.get("summary") or ""),
+                    idempotency_key=key,
+                )
+            ],
+            source=source,
+            finalize=False,
+            persist_steps=False,
+            emit_events=False,
+        )
+        task.refresh_from_db()
+    except Exception:
+        pass
     return result
 
 

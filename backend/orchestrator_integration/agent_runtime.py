@@ -1118,6 +1118,61 @@ def record_step_result(
                 "retry_of": facts.get("retry_of") or "",
             },
         )
+    try:
+        from orchestrator_integration.action_receipt import (
+            apply_action_receipts,
+            build_item_idempotency_key,
+            item_from_structured,
+        )
+
+        cmd = ""
+        skill = tool_name or ""
+        if isinstance(tool_input, dict):
+            cmd = str(
+                tool_input.get("command")
+                or tool_input.get("script")
+                or tool_input.get("raw")
+                or ""
+            )
+            skill = str(tool_input.get("skill_name") or skill)
+        key = str(
+            (structured or {}).get("idempotency_key")
+            or (evidence or {}).get("idempotency_key")
+            or build_item_idempotency_key(task, skill_name=skill, command=cmd)
+        )
+        facts_now = dict(getattr(task, "facts", None) or {})
+        source = (
+            "auto_resume"
+            if facts_now.get("resume_plan") or facts_now.get("action_receipts")
+            else "first_execute"
+        )
+        apply_action_receipts(
+            task,
+            [
+                item_from_structured(
+                    {
+                        **(structured or {}),
+                        "status": step.status,
+                        "operation_id": step.operation_id
+                        or (structured or {}).get("operation_id")
+                        or "",
+                        "resource_id": (structured or {}).get("resource_id") or "",
+                        "idempotency_key": key,
+                    },
+                    skill_name=skill,
+                    command=cmd,
+                    summary=summary or (structured or {}).get("summary") or "",
+                    idempotency_key=key,
+                )
+            ],
+            source=source,
+            finalize=False,
+            persist_steps=False,
+            emit_events=False,
+        )
+        task.refresh_from_db()
+    except Exception as receipt_err:
+        logger.debug("receipt transition skipped: %s", receipt_err)
     return step
 
 
@@ -1436,6 +1491,8 @@ def task_snapshot(
         "next_cursor": next_cursor,
         "progress_view": progress_view,
         "final_report": last_report,
+        "delivery_version": int(facts.get("delivery_version") or 0),
+        "action_receipts": facts.get("action_receipts") or {},
         "bound_project": bound_project,
         "events": [
             {

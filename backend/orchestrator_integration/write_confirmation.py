@@ -453,6 +453,12 @@ def consume_approval(
         if fp and row.param_fingerprint and fp != row.param_fingerprint:
             return {"ok": False, "error_code": "param_fingerprint_mismatch"}
         row.decision = decision
+        args = dict(row.action_args or {})
+        pending = args.get("pending") if isinstance(args.get("pending"), dict) else {}
+        agreed = normalize_pending_commands(pending)
+        args["agreed_actions"] = agreed
+        args["approval_records_consent_only"] = True
+        row.action_args = args
         if decision == "approve":
             row.status = "consumed"
             row.consumed_at = timezone.now()
@@ -460,7 +466,13 @@ def consume_approval(
             row.status = "rejected"
             row.consumed_at = timezone.now()
         row.save(
-            update_fields=["decision", "status", "consumed_at", "updated_at"]
+            update_fields=[
+                "decision",
+                "status",
+                "consumed_at",
+                "action_args",
+                "updated_at",
+            ]
         )
         # 阶段5：审批决策审计
         try:
@@ -526,27 +538,24 @@ def normalize_pending_commands(pending: Optional[Dict[str, Any]]) -> List[Dict[s
     return []
 
 
-def execute_approved_pending(
-    pending: Optional[Dict[str, Any]],
+def _default_execute_one(
+    cmd: Dict[str, Any],
     *,
     user_id: int,
     project_id: int = 0,
     chat_session_id: str = "",
-) -> Dict[str, Any]:
-    """FR05.4 / RC07：服务端精确执行已批准的原动作一次，不依赖模型自批。
-
-    使用 user_write_approved=True 的闭包仅跑 pending 内命令；不开放整轮任意写入。
-    """
-    cmds = normalize_pending_commands(pending)
-    if not cmds:
-        return {
-            "ok": False,
-            "error_code": "empty_pending",
-            "message": "审批记录中缺少可执行的 pending 命令",
-            "results": [],
-        }
-
+) -> str:
+    from orchestrator_integration.action_receipt import _REMOTE_EXECUTE
     from orchestrator_integration.builtin_tools import get_builtin_tools
+
+    if _REMOTE_EXECUTE is not None:
+        raw = _REMOTE_EXECUTE(
+            cmd,
+            user_id=user_id,
+            project_id=project_id,
+            chat_session_id=chat_session_id,
+        )
+        return raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
 
     tools = get_builtin_tools(
         user_id=int(user_id),
@@ -561,46 +570,194 @@ def execute_approved_pending(
         None,
     )
     if execute_tool is None:
-        return {
-            "ok": False,
-            "error_code": "execute_tool_missing",
-            "message": "未能挂载 execute_skill_script，无法执行已批准写入",
-            "results": [],
-        }
-
-    results: List[Dict[str, Any]] = []
-    all_ok = True
+        raise RuntimeError("execute_tool_missing")
     invoke = getattr(execute_tool, "invoke", None) or getattr(execute_tool, "run", None)
     if invoke is None:
-        return {
-            "ok": False,
-            "error_code": "execute_tool_not_callable",
-            "message": "execute_skill_script 不可调用",
-            "results": [],
-        }
-
-    # 批量一次调用，保留依赖顺序
+        raise RuntimeError("execute_tool_not_callable")
     payload = {
-        "commands": cmds,
-        "parallel": False,
+        "skill_name": cmd.get("skill_name") or "",
+        "command": cmd.get("command") or "",
         "user_confirmed": True,
     }
-    try:
-        raw = invoke(payload)
-        text = raw if isinstance(raw, str) else str(raw)
-        # 若仍返回 needs_confirmation，视为失败（不应发生）
-        if parse_needs_confirmation(text) is not None:
-            all_ok = False
-        results.append(
-            {
-                "commands": cmds,
-                "output": text,
-            }
+    if cmd.get("session_id"):
+        payload["session_id"] = cmd.get("session_id")
+    raw = invoke(payload)
+    return raw if isinstance(raw, str) else str(raw)
+
+
+def execute_approved_pending(
+    pending: Optional[Dict[str, Any]],
+    *,
+    user_id: int,
+    project_id: int = 0,
+    chat_session_id: str = "",
+    task=None,
+    executor=None,
+) -> Dict[str, Any]:
+    """FR05.4 / RC07：服务端按回执执行已批准动作，不依赖模型自批。
+
+    远端调用发生在本地事务之外。已成功项保留；未知项先按幂等键查远端；
+    失败项才重试；跳过项须有匹配的历史成功凭证。
+    """
+    from orchestrator_integration.action_receipt import (
+        apply_skip_credential_rule,
+        build_item_idempotency_key,
+        classify_item_receipt,
+        decide_batch_outcome,
+        find_success_credential,
+        receipts_from_prior_ledger,
+        reconcile_unknown_item,
+    )
+
+    cmds = normalize_pending_commands(pending)
+    if not cmds:
+        return {
+            "ok": False,
+            "error_code": "empty_pending",
+            "message": "审批记录中缺少可执行的 pending 命令",
+            "results": [],
+            "items": [],
+        }
+
+    prior = receipts_from_prior_ledger(task) if task is not None else {}
+    items: List[Dict[str, Any]] = []
+    results: List[Dict[str, Any]] = []
+    run_one = executor or (
+        lambda cmd: _default_execute_one(
+            cmd,
+            user_id=int(user_id),
+            project_id=int(project_id or 0),
+            chat_session_id=chat_session_id or "",
         )
-    except Exception as exc:
-        logger.exception("execute_approved_pending failed: %s", exc)
-        all_ok = False
-        results.append({"commands": cmds, "error": str(exc)})
+    )
+
+    for cmd in cmds:
+        skill = str(cmd.get("skill_name") or "")
+        command = str(cmd.get("command") or "")
+        step_id = str(cmd.get("step_id") or "")
+        key = build_item_idempotency_key(
+            task, skill_name=skill, command=command, step_id=step_id
+        )
+        prev = prior.get(key) if isinstance(prior.get(key), dict) else None
+
+        cred = find_success_credential(
+            task, idempotency_key=key, skill_name=skill, command=command
+        )
+        if cred:
+            item = {
+                "status": "success",
+                "operation_id": str(cred.get("operation_id") or ""),
+                "remote_object_id": str(cred.get("remote_object_id") or ""),
+                "receipt": str(cred.get("receipt") or ""),
+                "summary": "已成功动作保留，未重复写入",
+                "skill_name": skill,
+                "command": command,
+                "idempotency_key": key,
+                "reconcile": {
+                    "checked": True,
+                    "matched": True,
+                    "source": "kept_success",
+                    "idempotency_key": key,
+                },
+                "credential_ok": True,
+                "kept": True,
+            }
+            items.append(item)
+            results.append({"commands": [cmd], "output": item["receipt"], "item": item})
+            continue
+
+        if prev and str(prev.get("status") or "") == "unknown":
+            looked = reconcile_unknown_item(
+                task,
+                {
+                    **prev,
+                    "skill_name": skill,
+                    "command": command,
+                    "idempotency_key": key,
+                },
+            )
+            if looked.get("status") == "success":
+                items.append(looked)
+                results.append(
+                    {
+                        "commands": [cmd],
+                        "output": looked.get("receipt") or "",
+                        "item": looked,
+                    }
+                )
+                continue
+            # 仍未知：禁止再次写入，远端新增记录保持最多一条
+            looked["status"] = "unknown"
+            items.append(looked)
+            results.append(
+                {
+                    "commands": [cmd],
+                    "output": looked.get("receipt") or "",
+                    "item": looked,
+                }
+            )
+            continue
+
+        if prev and str(prev.get("status") or "") == "skipped":
+            skipped = apply_skip_credential_rule(
+                task,
+                {
+                    **prev,
+                    "skill_name": skill,
+                    "command": command,
+                    "idempotency_key": key,
+                },
+            )
+            if skipped.get("status") == "success":
+                items.append(skipped)
+                results.append(
+                    {
+                        "commands": [cmd],
+                        "output": skipped.get("receipt") or "",
+                        "item": skipped,
+                    }
+                )
+                continue
+
+        # 失败项或首次执行：远端动作在事务外
+        error = ""
+        text = ""
+        try:
+            text = run_one(cmd)
+        except Exception as exc:
+            logger.exception("execute_approved_pending item failed: %s", exc)
+            error = str(exc)
+        if parse_needs_confirmation(text) is not None:
+            item = classify_item_receipt(
+                text,
+                skill_name=skill,
+                command=command,
+                idempotency_key=key,
+            )
+            item["status"] = "unknown"
+            item["summary"] = "批准后仍返回待确认，结果未知"
+        else:
+            item = classify_item_receipt(
+                text,
+                error=error,
+                skill_name=skill,
+                command=command,
+                idempotency_key=key,
+            )
+        item["skill_name"] = skill
+        item["command"] = command
+        item["idempotency_key"] = key
+        if item.get("status") == "unknown":
+            item = reconcile_unknown_item(task, item)
+        elif item.get("status") == "skipped":
+            item = apply_skip_credential_rule(task, item)
+        items.append(item)
+        row = {"commands": [cmd], "item": item}
+        if error:
+            row["error"] = error
+        else:
+            row["output"] = text
+        results.append(row)
 
     try:
         from orchestrator_integration.agent_runtime import fingerprint_payload
@@ -609,13 +766,65 @@ def execute_approved_pending(
     except Exception:
         fp = ""
 
+    outcome = decide_batch_outcome(items)
+    all_ok = bool(outcome.get("can_complete"))
     return {
         "ok": all_ok,
-        "error_code": "" if all_ok else "approved_execute_failed",
-        "message": "已批准动作已由服务端执行" if all_ok else "已批准动作执行失败",
+        "error_code": "" if all_ok else "approved_execute_incomplete",
+        "message": (
+            "已批准动作均有成功回执"
+            if all_ok
+            else "已批准动作未全部得到成功回执"
+        ),
         "results": results,
+        "items": items,
+        "counts": outcome.get("counts") or {},
         "pending_fingerprint": fp,
+        "claim_complete": all_ok,
     }
+
+
+def run_approval_write_flow(
+    pending: Optional[Dict[str, Any]],
+    *,
+    task,
+    user_id: int,
+    project_id: int = 0,
+    chat_session_id: str = "",
+    interrupt_id: str = "",
+    lease_owner: str = "",
+    source: str = "approval_resume",
+    executor=None,
+) -> Dict[str, Any]:
+    """审批恢复：事务外执行远端动作，再统一落库。首次执行/自动续跑也走同一转换。"""
+    from orchestrator_integration.action_receipt import apply_action_receipts
+
+    executed = execute_approved_pending(
+        pending,
+        user_id=user_id,
+        project_id=project_id,
+        chat_session_id=chat_session_id,
+        task=task,
+        executor=executor,
+    )
+    items = list(executed.get("items") or [])
+    if task is None:
+        executed["transition"] = None
+        return executed
+    transition = apply_action_receipts(
+        task,
+        items,
+        source=source,
+        finalize=True,
+        persist_steps=True,
+        lease_owner=lease_owner,
+        interrupt_id=interrupt_id,
+        release_lease_on_exit=True,
+    )
+    executed["transition"] = transition
+    executed["ok"] = bool(transition.get("can_complete"))
+    executed["claim_complete"] = bool(transition.get("can_complete"))
+    return executed
 
 
 def build_resume_user_message(
