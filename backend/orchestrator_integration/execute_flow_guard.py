@@ -1750,10 +1750,21 @@ def update_checkpoint_evidence(
         out["checkpoint_evidence"] = ledger
         return out
     # 已通过的不被普通失败/pending 静默覆盖（批量部分失败场景）
+    # 详情按对象重算：任一目标缺字段时，允许从通过回到 pending
+    detail_object_recompute = (
+        str(sid) in {"query_case_detail", "query_cases"}
+        and reason in {
+            "detail_fields_incomplete",
+            "detail_objects_incomplete",
+            "detail_missing_operation_id",
+            "detail_read_ok",
+        }
+    )
     if (
         prev.get("status") == "passed"
         and status in {"failed", "pending"}
         and not hard_override
+        and not detail_object_recompute
     ):
         entry = dict(prev)
         entry["last_failed_attempt"] = {
@@ -2074,22 +2085,60 @@ def detail_read_cap(
     *,
     auth_scope: Optional[Dict[str, Any]] = None,
 ) -> int:
-    """只读验收固定 3 条；执行任务可读完已成功列表内的用例详情。"""
+    """详情上限从同一计划目标读取。3 是默认批大小，不是任务硬顶。"""
     f = facts if isinstance(facts, dict) else {}
     auth = auth_scope if isinstance(auth_scope, dict) else {}
-    if (
+    targets = plan_query_targets(f)
+    required = int(targets.get("required_detail_count") or 1)
+    readonly = bool(
         f.get("readonly_verify")
         or auth.get("readonly_verify")
         or auth.get("forbid_case_execution")
-    ):
-        return MAX_CASE_DETAIL_READS
+    )
+    if readonly:
+        return max(MAX_CASE_DETAIL_READS, min(required, MAX_EXEC_CASE_DETAIL_READS))
     disc = f.get("discovery_evidence") if isinstance(f.get("discovery_evidence"), dict) else {}
     listed = {str(x) for x in (disc.get("list_case_ids") or [])}
     if not (disc.get("list_query_ok") and listed):
-        return MAX_CASE_DETAIL_READS
+        return max(MAX_CASE_DETAIL_READS, min(required, MAX_EXEC_CASE_DETAIL_READS))
     if case_id is not None and str(case_id) not in listed:
         return MAX_CASE_DETAIL_READS
-    return max(MAX_CASE_DETAIL_READS, min(len(listed), MAX_EXEC_CASE_DETAIL_READS))
+    return max(
+        MAX_CASE_DETAIL_READS,
+        min(max(len(listed), required), MAX_EXEC_CASE_DETAIL_READS),
+    )
+
+
+def next_detail_batch(
+    facts: Optional[Dict[str, Any]] = None,
+    *,
+    batch_size: Optional[int] = None,
+) -> Dict[str, Any]:
+    """超过默认批次时按游标给出下一批待读详情。"""
+    f = facts if isinstance(facts, dict) else {}
+    disc = f.get("discovery_evidence") if isinstance(f.get("discovery_evidence"), dict) else {}
+    targets = plan_query_targets(f)
+    size = int(batch_size or targets.get("batch_size") or DEFAULT_DETAIL_BATCH_SIZE)
+    required_n = int(targets.get("required_detail_count") or 1)
+    listed = [x for x in (disc.get("list_case_ids") or []) if str(x) != "browser_fallback"]
+    target_ids = listed[:required_n] if listed else []
+    done = {str(x) for x in (disc.get("detail_reads") or [])}
+    records = disc.get("detail_records") if isinstance(disc.get("detail_records"), dict) else {}
+    unread = []
+    for cid in target_ids:
+        rec = records.get(str(cid)) if isinstance(records.get(str(cid)), dict) else {}
+        if str(cid) not in done or rec.get("complete") is False:
+            unread.append(cid)
+    cursor = int(disc.get("detail_cursor") or 0)
+    batch = unread[:size]
+    return {
+        "batch_size": size,
+        "cursor": cursor,
+        "next_ids": batch,
+        "unread_ids": unread,
+        "required_detail_count": required_n,
+        "has_more": len(unread) > len(batch),
+    }
 
 
 def _blob_looks_like_business_failure(blob: str) -> bool:
@@ -2211,27 +2260,46 @@ def sync_structured_results(
     kb = dict(target.get("kb_rules_assessment") or d.get("kb_rules_assessment") or {})
     ckpt = dict(target.get("checkpoint_evidence") or {})
     # 闸门：成功列表 + operation_id；展示：有成功列表正文即可（缺 op 仍显示已解析）
+    list_empty_confirmed = bool(
+        d.get("list_empty_confirmed")
+        and d.get("list_operation_id")
+        and d.get("list_query_ok")
+        and not d.get("list_query_failed")
+    )
     list_observed = bool(
         d.get("list_query_ok")
-        and d.get("list_case_ids")
+        and (d.get("list_case_ids") or list_empty_confirmed)
         and not d.get("list_query_failed")
     )
     list_ok = bool(list_observed and d.get("list_operation_id"))
     list_case_count = 0
     if list_observed:
         # 未复核的平台 total 不得作为卡片/终报主口径
-        list_case_count = int(
-            d.get("list_case_count_parsed")
-            or len(
-                [c for c in case_ids_now if str(c) != "browser_fallback"]
+        if list_empty_confirmed and not d.get("list_case_ids"):
+            list_case_count = 0
+        else:
+            list_case_count = int(
+                d.get("list_case_count_parsed")
+                or len(
+                    [c for c in case_ids_now if str(c) != "browser_fallback"]
+                )
+                or 0
             )
-            or 0
-        )
+    detail_agg = aggregate_detail_object_results(target)
     detail_fields_now = dict(d.get("detail_fields") or {})
+    if d.get("detail_records") or d.get("detail_reads"):
+        detail_fields_now = {
+            **detail_fields_now,
+            "complete": bool(detail_agg.get("complete")),
+            "has_steps": bool(detail_agg.get("has_steps")),
+            "has_expected": bool(detail_agg.get("has_expected")),
+            "missing": list(detail_agg.get("missing") or []),
+            "objects": list(detail_agg.get("objects") or []),
+            "incomplete_ids": list(detail_agg.get("incomplete_ids") or []),
+            "missing_ids": list(detail_agg.get("missing_ids") or []),
+        }
     detail_ops_now = list(d.get("detail_operation_ids") or [])
-    required_details = required_detail_count_from_goal(
-        _goal_text_from_facts(target)
-    )
+    required_details = required_detail_count_from_facts(target)
     detail_ok = (
         bool(detail_reads_now)
         and bool(detail_ops_now)
@@ -2239,6 +2307,7 @@ def sync_structured_results(
         and len(detail_ops_now) >= min(required_details, len(detail_reads_now))
         and not (target.get("detail_read_failed") and not detail_reads_now)
         and detail_fields_now.get("complete", True) is not False
+        and not target.get("no_matching_objects")
     )
     modules_op = str(d.get("modules_operation_id") or "").strip()
     if not modules_op:
@@ -2414,17 +2483,23 @@ def sync_structured_results(
             else 0
         ),
         "module_list_ids": module_list_ids[:50] if modules_op else [],
-        "detail_reads": detail_reads_now[:20],
+        "detail_reads": detail_reads_now[:50],
         "detail_read_count": len(detail_reads_now) if detail_ops_now else 0,
         "required_detail_count": int(required_details),
         "detail_fields": detail_fields_now,
         "detail_fields_ok": bool(detail_fields_now.get("complete", True)),
+        "detail_objects": list(detail_agg.get("objects") or [])[:50],
+        "detail_batch_size": int(d.get("detail_batch_size") or DEFAULT_DETAIL_BATCH_SIZE),
+        "detail_cursor": int(d.get("detail_cursor") or 0),
+        "detail_next_ids": list(d.get("detail_next_ids") or [])[:10],
+        "list_empty_confirmed": bool(list_empty_confirmed),
+        "no_matching_objects": bool(target.get("no_matching_objects")),
         "detail_failed": bool(target.get("detail_read_failed") or detail_fails),
         "detail_read_failures": detail_fails[-5:],
         "list_query_ok": list_ok,
         "list_query_failed": bool(d.get("list_query_failed")),
         "list_operation_id": d.get("list_operation_id") or "",
-        "detail_operation_ids": detail_ops_now[:10],
+        "detail_operation_ids": detail_ops_now[:50],
         "modules_operation_id": modules_op,
         "kb_grade": kb.get("grade") or "",
         "kb_satisfies_checkpoint": bool(kb.get("satisfies_checkpoint")),
@@ -2507,6 +2582,121 @@ def assess_detail_required_fields(text: str) -> Dict[str, Any]:
             if not ok
         ],
     }
+
+
+def _detail_records_map(disc: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    raw = (disc or {}).get("detail_records")
+    if isinstance(raw, dict):
+        return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+    out: Dict[str, Dict[str, Any]] = {}
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict) and item.get("case_id") is not None:
+                out[str(item.get("case_id"))] = dict(item)
+    return out
+
+
+def aggregate_detail_object_results(
+    facts: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """按对象汇总详情：每条保留归属、字段、校验结果和操作 ID。"""
+    facts = dict(facts or {})
+    disc = facts.get("discovery_evidence") if isinstance(facts.get("discovery_evidence"), dict) else {}
+    records = _detail_records_map(disc)
+    # 兼容旧账：仅有末条 detail_fields 时补进对象表
+    legacy = disc.get("detail_fields") if isinstance(disc.get("detail_fields"), dict) else {}
+    reads_now = list(disc.get("detail_reads") or [])
+    ops_now = list(disc.get("detail_operation_ids") or [])
+    if legacy.get("case_id") is not None and str(legacy.get("case_id")) not in records:
+        records[str(legacy.get("case_id"))] = {
+            "case_id": legacy.get("case_id"),
+            "operation_id": legacy.get("operation_id") or "",
+            "has_steps": legacy.get("has_steps"),
+            "has_expected": legacy.get("has_expected"),
+            "complete": legacy.get("complete"),
+            "missing": list(legacy.get("missing") or []),
+            "affiliation": dict(disc.get("detail_affiliation") or {}),
+        }
+    elif not records and reads_now and legacy:
+        # 旧夹具只有末条字段、没有对象表：按已读 case 回填，避免误伤已通过台账
+        for idx, cid in enumerate(reads_now):
+            records[str(cid)] = {
+                "case_id": cid,
+                "operation_id": (
+                    ops_now[idx] if idx < len(ops_now) else (ops_now[-1] if ops_now else "")
+                ),
+                "has_steps": legacy.get("has_steps"),
+                "has_expected": legacy.get("has_expected"),
+                "complete": legacy.get("complete"),
+                "missing": list(legacy.get("missing") or []),
+                "affiliation": dict(disc.get("detail_affiliation") or {}),
+            }
+    targets = plan_query_targets(facts)
+    required_n = int(targets.get("required_detail_count") or 1)
+    listed = [
+        x
+        for x in (disc.get("list_case_ids") or [])
+        if str(x) != "browser_fallback"
+    ]
+    required_ids = [str(x) for x in (listed[:required_n] if listed else list(records.keys())[:required_n])]
+    if not required_ids:
+        required_ids = [str(x) for x in (disc.get("detail_reads") or [])][:required_n]
+    objects = []
+    missing_ids = []
+    incomplete_ids = []
+    for cid in required_ids:
+        rec = dict(records.get(str(cid)) or {})
+        if not rec:
+            missing_ids.append(cid)
+            objects.append(
+                {
+                    "case_id": cid,
+                    "complete": False,
+                    "missing": ["record"],
+                    "operation_id": "",
+                }
+            )
+            continue
+        objects.append(rec)
+        if rec.get("complete") is not True:
+            incomplete_ids.append(cid)
+    complete_n = sum(1 for rec in objects if rec.get("complete") is True)
+    all_complete = bool(required_ids) and not missing_ids and not incomplete_ids
+    last = objects[-1] if objects else dict(legacy)
+    return {
+        "required_ids": required_ids,
+        "objects": objects,
+        "complete_count": complete_n,
+        "required_detail_count": required_n,
+        "complete": all_complete,
+        "missing_ids": missing_ids,
+        "incomplete_ids": incomplete_ids,
+        "has_steps": all(bool(rec.get("has_steps")) for rec in objects) if objects else bool(legacy.get("has_steps")),
+        "has_expected": all(bool(rec.get("has_expected")) for rec in objects) if objects else bool(legacy.get("has_expected")),
+        "missing": list(
+            dict.fromkeys(
+                x
+                for rec in objects
+                for x in (rec.get("missing") or [])
+            )
+        )
+        or list(legacy.get("missing") or []),
+        "case_id": last.get("case_id") if isinstance(last, dict) else legacy.get("case_id"),
+        "operation_id": last.get("operation_id") if isinstance(last, dict) else legacy.get("operation_id"),
+        "records": records,
+    }
+
+
+def refresh_detail_cursor(facts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    out = dict(facts or {})
+    disc = dict(out.get("discovery_evidence") or {})
+    batch = next_detail_batch({**out, "discovery_evidence": disc})
+    disc["detail_batch_size"] = batch.get("batch_size")
+    disc["detail_cursor"] = len(disc.get("detail_reads") or [])
+    disc["detail_next_ids"] = list(batch.get("next_ids") or [])
+    disc["detail_unread_ids"] = list(batch.get("unread_ids") or [])
+    out["discovery_evidence"] = disc
+    return out
 
 
 # 只读业务验收检查点（知识库/读说明不算业务项）
@@ -2627,33 +2817,94 @@ _CN_NUM = {
 }
 
 
+DEFAULT_DETAIL_BATCH_SIZE = 3
+
+
+def plan_query_targets(facts: Optional[Dict[str, Any]] = None, goal: str = "") -> Dict[str, Any]:
+    """详情上限与数量解析共用同一份计划目标。"""
+    facts = dict(facts or {})
+    plan = facts.get("task_plan") if isinstance(facts.get("task_plan"), dict) else {}
+    stored = plan.get("task_goal") if isinstance(plan.get("task_goal"), dict) else {}
+    if not stored and isinstance(facts.get("task_goal"), dict):
+        stored = dict(facts.get("task_goal") or {})
+    text = (goal or _goal_text_from_facts(facts) or "").strip()
+    list_count = stored.get("list_count")
+    detail_count = stored.get("detail_count")
+    scope = str(stored.get("readonly_scope") or "")
+    module_id = stored.get("module_id")
+    parsed = None
+    if text:
+        try:
+            from orchestrator_integration.task_goal import parse_task_goal
+
+            parsed = parse_task_goal(text)
+        except Exception:
+            parsed = None
+    if parsed is not None:
+        if detail_count is None:
+            detail_count = parsed.detail_count
+        if list_count is None:
+            list_count = parsed.list_count
+        if not scope or scope == "none":
+            scope = parsed.readonly_scope or scope
+        if module_id is None:
+            module_id = parsed.module_id
+    required_details = 1
+    if detail_count is not None:
+        try:
+            required_details = max(1, min(20, int(detail_count)))
+        except (TypeError, ValueError):
+            required_details = 1
+    elif list_count is not None:
+        required_details = 1
+    elif text:
+        m = re.search(r"前\s*([一二两三四五六七八九十]|\d+)\s*条", text)
+        if m:
+            tok = m.group(1)
+            required_details = (
+                max(1, min(20, int(tok)))
+                if tok.isdigit()
+                else max(1, min(20, int(_CN_NUM.get(tok, 1))))
+            )
+        elif any(k in text for k in ("核对前", "核验前", "前三条", "前三详")):
+            required_details = 3
+    if scope == "detail" or (
+        detail_count is not None and "详情" in text and scope not in {"list", "modules"}
+    ):
+        purpose = "detail"
+    elif scope in {"list", "modules"} or (
+        (list_count is not None or "多少" in text or "数量" in text)
+        and detail_count is None
+        and "详情" not in text
+    ):
+        purpose = "quantity"
+    elif scope in {"list_detail", "three_step"}:
+        purpose = "detail" if "详情" in text else "quantity"
+    else:
+        purpose = "query"
+    return {
+        "goal": text,
+        "list_count": list_count,
+        "detail_count": required_details,
+        "required_detail_count": required_details,
+        "batch_size": DEFAULT_DETAIL_BATCH_SIZE,
+        "readonly_scope": scope or "none",
+        "module_id": module_id,
+        "purpose": purpose,
+    }
+
+
 def required_detail_count_from_goal(goal: str = "") -> int:
     """从目标解析需核验的详情条数；默认 1（首条），「前三条」→ 3。
 
     列表数量与详情数量分开记录：「列前 20 条，读前 3 条详情」只要 3 条详情。
+    数量与详情上限都走 plan_query_targets。
     """
-    t = (goal or "").strip()
-    if not t:
-        return 1
-    try:
-        from orchestrator_integration.task_goal import parse_task_goal
+    return int(plan_query_targets(goal=goal).get("required_detail_count") or 1)
 
-        parsed = parse_task_goal(t)
-        if parsed.detail_count is not None:
-            return max(1, min(20, int(parsed.detail_count)))
-        if parsed.list_count is not None:
-            return 1
-    except Exception:
-        pass
-    m = re.search(r"前\s*([一二两三四五六七八九十]|\d+)\s*条", t)
-    if m:
-        tok = m.group(1)
-        if tok.isdigit():
-            return max(1, min(20, int(tok)))
-        return max(1, min(20, int(_CN_NUM.get(tok, 1))))
-    if any(k in t for k in ("核对前", "核验前", "前三条", "前三详")):
-        return 3
-    return 1
+
+def required_detail_count_from_facts(facts: Optional[Dict[str, Any]] = None) -> int:
+    return int(plan_query_targets(facts).get("required_detail_count") or 1)
 
 
 def business_checkpoint_ids_from_facts(facts: Optional[Dict[str, Any]]) -> List[str]:
@@ -2890,8 +3141,9 @@ def align_single_step_readonly_ledger(
             reason="single_step_list_aligned",
         )
     elif target == "query_case_detail" and disc.get("detail_operation_ids") and (
-        disc.get("detail_fields") or {}
-    ).get("complete"):
+        aggregate_detail_object_results(out).get("complete")
+        or (disc.get("detail_fields") or {}).get("complete")
+    ):
         dop = list(disc.get("detail_operation_ids") or [])
         out = update_checkpoint_evidence(
             out,
@@ -3337,6 +3589,18 @@ def absorb_discovery_into_facts(
                 and str(prior_fields.get("case_id") or "") == str(cid)
             )
             fields = assess_detail_required_fields(blob)
+            records_now = _detail_records_map(disc)
+            prior_rec = dict(records_now.get(str(cid)) or {})
+            prior_complete = bool(
+                already
+                and (
+                    prior_rec.get("complete")
+                    or (
+                        prior_fields.get("complete")
+                        and str(prior_fields.get("case_id") or "") == str(cid)
+                    )
+                )
+            )
             # 同 case 首次空键名/缺正文后，允许后续完整详情覆盖入账
             allow_upgrade = already and (not prior_complete) and bool(
                 fields.get("complete")
@@ -3407,15 +3671,44 @@ def absorb_discovery_into_facts(
                             dop.append(op_id)
                     elif op_id not in dop:
                         dop.append(op_id)
-                    disc["detail_operation_ids"] = dop[-10:]
+                    disc["detail_operation_ids"] = dop[-50:]
+                aff = extract_case_affiliation(blob, cid)
+                records_now[str(cid)] = {
+                    "case_id": cid,
+                    "operation_id": op_id,
+                    "has_steps": bool(fields.get("has_steps")),
+                    "has_expected": bool(fields.get("has_expected")),
+                    "complete": bool(fields.get("complete") and op_id),
+                    "missing": list(fields.get("missing") or [])
+                    + ([] if op_id else ["operation_id"]),
+                    "affiliation": {
+                        "case_id": aff.get("case_id") or cid,
+                        "module_id": aff.get("module_id"),
+                        "project_id": aff.get("project_id"),
+                    },
+                    "required_fields": ["steps", "expected_result"],
+                }
+                disc["detail_records"] = records_now
+                out["discovery_evidence"] = disc
+                agg = aggregate_detail_object_results(out)
                 disc["detail_fields"] = {
                     **fields,
                     "case_id": cid,
                     "operation_id": op_id,
+                    "complete": bool(agg.get("complete")),
+                    "has_steps": bool(agg.get("has_steps")),
+                    "has_expected": bool(agg.get("has_expected")),
+                    "missing": list(agg.get("missing") or []),
+                    "objects": list(agg.get("objects") or []),
+                    "incomplete_ids": list(agg.get("incomplete_ids") or []),
+                    "missing_ids": list(agg.get("missing_ids") or []),
                 }
+                required_n = required_detail_count_from_facts(out)
                 detail_status = (
                     "passed"
-                    if fields.get("complete") and op_id
+                    if agg.get("complete")
+                    and op_id
+                    and len(detail_ids) >= required_n
                     else "pending"
                 )
                 detail_ev = {
@@ -3425,21 +3718,22 @@ def absorb_discovery_into_facts(
                     "detail_operation_ids": list(
                         disc.get("detail_operation_ids")
                         or ([op_id] if op_id else [])
-                    )[:10],
+                    )[:50],
                     "list_operation_id": disc.get("list_operation_id") or "",
                     "summary": (
-                        f"已核详情 case_id={cid}（op={op_id}）"
-                        if fields.get("complete") and op_id
+                        f"已核详情 {agg.get('complete_count')}/{required_n}（op={op_id}）"
+                        if detail_status == "passed"
                         else (
-                            f"详情已返回但缺字段: "
-                            f"{','.join(fields.get('missing') or [])}"
-                            if not fields.get("complete")
+                            f"详情对象未齐: 缺字段 {','.join(agg.get('missing') or fields.get('missing') or [])}"
+                            f"；未完成 {','.join(str(x) for x in (agg.get('incomplete_ids') or agg.get('missing_ids') or [cid]))}"
+                            if not agg.get("complete")
                             else f"详情缺 operation_id，不得标通过 case_id={cid}"
                         )
                     ),
-                    "detail_reads": detail_ids[:10],
-                    "detail_fields": fields,
-                    "detail_affiliation": disc.get("detail_affiliation") or {},
+                    "detail_reads": detail_ids[:50],
+                    "detail_fields": disc["detail_fields"],
+                    "detail_objects": list(agg.get("objects") or []),
+                    "detail_affiliation": disc.get("detail_affiliation") or aff,
                     "upgraded_from_incomplete": bool(allow_upgrade),
                 }
                 out = update_checkpoint_evidence(
@@ -3449,10 +3743,10 @@ def absorb_discovery_into_facts(
                     evidence=detail_ev,
                     reason=(
                         "detail_read_ok"
-                        if fields.get("complete") and op_id
+                        if detail_status == "passed"
                         else (
-                            "detail_fields_incomplete"
-                            if not fields.get("complete")
+                            "detail_objects_incomplete"
+                            if not agg.get("complete")
                             else "detail_missing_operation_id"
                         )
                     ),
@@ -3475,6 +3769,9 @@ def absorb_discovery_into_facts(
                         },
                         reason="batch_list_and_detail",
                     )
+                out["discovery_evidence"] = disc
+                out = refresh_detail_cursor(out)
+                disc = dict(out.get("discovery_evidence") or disc)
                 changed = True
 
     # 列表/模块查询：冻结查询上下文（project/module）
@@ -4040,7 +4337,112 @@ def absorb_discovery_into_facts(
                         evidence={**list_ev, "summary": "列表已入账，详情待核验"},
                         reason="readonly_detail_required",
                     )
+                out["discovery_evidence"] = disc
+                out = refresh_detail_cursor(out)
+                disc = dict(out.get("discovery_evidence") or disc)
                 changed = True
+        elif is_list_cases and not biz_failed and not list_cases:
+            empty_payload = bool(
+                re.search(
+                    r'(?i)"(?:cases|testcases|items)"\s*:\s*\[\s*\]|'
+                    r'"(?:total|count|total_count|case_count)"\s*:\s*0\b',
+                    blob or "",
+                )
+            )
+            if empty_payload:
+                targets = plan_query_targets(out)
+                scope_ok = bool(
+                    cmd_ctx.get("module_id") is not None
+                    or ctx.get("module_id") is not None
+                    or ctx.get("project_id") is not None
+                    or cmd_ctx.get("project_id") is not None
+                )
+                if op_id and scope_ok:
+                    disc["list_query_ok"] = True
+                    disc["list_query_failed"] = False
+                    disc["list_case_ids"] = []
+                    disc["case_ids"] = []
+                    disc["list_case_count_parsed"] = 0
+                    disc["list_case_count_source"] = "parsed_ids"
+                    disc["list_empty_confirmed"] = True
+                    disc["list_operation_id"] = op_id
+                    if cmd_ctx.get("module_id") is not None:
+                        disc["list_module_id"] = cmd_ctx.get("module_id")
+                    elif ctx.get("module_id") is not None:
+                        disc["list_module_id"] = ctx.get("module_id")
+                    empty_kind = {
+                        "kind": "confirmed_zero",
+                        "label": "数量查询已确认 0 条",
+                        "target_module_id": disc.get("list_module_id"),
+                        "operation_id": op_id,
+                        "query_scope": {
+                            "module_id": disc.get("list_module_id"),
+                            "project_id": ctx.get("project_id")
+                            or cmd_ctx.get("project_id"),
+                        },
+                    }
+                    if targets.get("purpose") == "detail" or targets.get(
+                        "readonly_scope"
+                    ) == "detail":
+                        empty_kind = {
+                            **empty_kind,
+                            "kind": "no_matching_objects",
+                            "label": "详情目标无匹配对象",
+                        }
+                        out["no_matching_objects"] = {
+                            "reason": "no_matching_objects",
+                            "operation_id": op_id,
+                            "scope": empty_kind.get("query_scope"),
+                            "label": "详情目标无匹配对象",
+                        }
+                    empty_ops = dict(disc.get("empty_queries") or {})
+                    empty_ops["list_cases"] = empty_kind
+                    disc["empty_queries"] = empty_ops
+                    list_status = (
+                        "passed"
+                        if targets.get("purpose") != "detail"
+                        else "pending"
+                    )
+                    if targets.get("purpose") == "detail":
+                        # 列表本身仍可确认 0 条；详情检查点保持未完成
+                        list_status = "passed"
+                    out = update_checkpoint_evidence(
+                        out,
+                        stage_id=stage_id or "query_case_list",
+                        status=list_status,
+                        evidence={
+                            "op_kind": "list_cases",
+                            "operation_id": op_id,
+                            "list_operation_id": op_id,
+                            "ids": [],
+                            "case_count": 0,
+                            "case_count_parsed": 0,
+                            "module_id": disc.get("list_module_id"),
+                            "project_id": ctx.get("project_id")
+                            or cmd_ctx.get("project_id"),
+                            "summary": empty_kind.get("label"),
+                        },
+                        reason=(
+                            "list_empty_confirmed"
+                            if list_status == "passed"
+                            else "no_matching_objects"
+                        ),
+                    )
+                    if targets.get("purpose") == "detail" or out.get(
+                        "no_matching_objects"
+                    ):
+                        out = update_checkpoint_evidence(
+                            out,
+                            stage_id="query_case_detail",
+                            status="pending",
+                            evidence={
+                                "op_kind": "detail_case",
+                                "operation_id": op_id,
+                                "summary": "详情目标无匹配对象",
+                            },
+                            reason="no_matching_objects",
+                        )
+                    changed = True
         out["query_context"] = ctx
 
     # 非列表：允许补充 case_ids，但不得在无成功列表时冒充 list_case_ids
@@ -4066,7 +4468,7 @@ def absorb_discovery_into_facts(
         dop = list(disc.get("detail_operation_ids") or [])
         if op_id not in dop:
             dop.append(op_id)
-        disc["detail_operation_ids"] = dop[-10:]
+        disc["detail_operation_ids"] = dop[-50:]
         changed = True
 
     # 模块 id：仅 get_modules 路径写入 module_list；其它路径不覆盖列表计数
@@ -4216,6 +4618,16 @@ def absorb_discovery_into_facts(
 
     # 空查询分类：按操作种类分桶，避免 UI 空结果覆盖用例列表证据
     empty_kind = classify_empty_query_result(blob, command=command, facts=out)
+    prior_empty = (
+        (disc.get("empty_queries") or {}).get(op_kind or "other")
+        if isinstance(disc.get("empty_queries"), dict)
+        else None
+    )
+    if isinstance(prior_empty, dict) and prior_empty.get("kind") in {
+        "confirmed_zero",
+        "no_matching_objects",
+    }:
+        empty_kind = prior_empty
     if empty_kind.get("kind") in {"query_no_records", "unrelated_scope"}:
         empty_ops = dict(disc.get("empty_queries") or {})
         empty_ops[op_kind or "other"] = empty_kind

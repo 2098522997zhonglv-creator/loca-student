@@ -437,6 +437,7 @@ def _step_rows(task) -> List[Dict[str, Any]]:
             "status",
             "tool_name",
             "tool_output_summary",
+            "tool_input",
             "operation_id",
             "structured_result",
             "evidence",
@@ -561,7 +562,13 @@ def _discovery_claim_from_facts(
         op = detail_ops[-1] if detail_ops else ""
         summary = f"detail_reads={len(detail_reads) or len(detail_ops)}"
     else:
-        if not (case_ids or list_op or case_count not in (None, "")):
+        if not (
+            case_ids
+            or list_op
+            or case_count not in (None, "")
+            or disc.get("list_empty_confirmed")
+            or struct.get("list_empty_confirmed")
+        ):
             return None
         if not _is_discovery_stage(sid) and sid:
             return None
@@ -578,6 +585,135 @@ def _discovery_claim_from_facts(
     }
 
 
+_EXPLAIN_TOOLS = frozenset(
+    {
+        "read_skill_content",
+        "knowledge_search",
+        "read_skill",
+    }
+)
+
+
+def _step_command(step: Optional[Dict[str, Any]]) -> str:
+    step = step or {}
+    raw = step.get("tool_input")
+    inp = raw if isinstance(raw, dict) else {}
+    bits = [
+        str(inp.get("command") or ""),
+        str(inp.get("script") or ""),
+        str(step.get("tool_output_summary") or ""),
+    ]
+    return "\n".join(x for x in bits if x)
+
+
+def _step_operation_kind(step: Optional[Dict[str, Any]]) -> str:
+    step = step or {}
+    tool = str(step.get("tool_name") or "").strip().lower()
+    if tool in _EXPLAIN_TOOLS or "knowledge_search" in tool or "skill_content" in tool:
+        return "explain"
+    cmd = _step_command(step)
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            classify_readonly_operation,
+            is_case_detail_read_command,
+        )
+
+        if is_case_detail_read_command(cmd):
+            return "detail_case"
+        kind = classify_readonly_operation(cmd, step.get("tool_name") or "")
+        if kind and kind not in {"other", "readonly_other"}:
+            return str(kind)
+    except Exception:
+        pass
+    sid = str(step.get("stage_id") or "").lower()
+    if "detail" in sid:
+        return "detail_case"
+    if "list" in sid or sid == "query_cases":
+        return "list_cases"
+    if "module" in sid:
+        return "list_modules"
+    return ""
+
+
+def _criterion_operation_kind(criterion: Optional[Dict[str, Any]]) -> str:
+    sid = str((criterion or {}).get("stage_id") or "").lower()
+    desc = str((criterion or {}).get("description") or "").lower()
+    blob = f"{sid} {desc}"
+    if "detail" in blob or "详情" in blob:
+        return "detail_case"
+    if "module" in sid and "case" not in sid:
+        return "list_modules"
+    if "list" in sid or sid in {"query_cases", "query_case_list"} or "列表" in desc:
+        return "list_cases"
+    return ""
+
+
+def _facts_operation_ids(facts: Dict[str, Any], kind: str) -> List[str]:
+    disc = facts.get("discovery_evidence") if isinstance(facts.get("discovery_evidence"), dict) else {}
+    struct = facts.get("structured_results") if isinstance(facts.get("structured_results"), dict) else {}
+    if kind == "list_modules":
+        op = str(disc.get("modules_operation_id") or struct.get("modules_operation_id") or "")
+        return [op] if op else []
+    if kind == "detail_case":
+        return [
+            str(x)
+            for x in (
+                disc.get("detail_operation_ids")
+                or struct.get("detail_operation_ids")
+                or []
+            )
+            if x
+        ]
+    op = str(disc.get("list_operation_id") or struct.get("list_operation_id") or "")
+    return [op] if op else []
+
+
+def _step_matches_criterion(
+    step: Dict[str, Any],
+    criterion: Dict[str, Any],
+    facts: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """交付绑定只接受匹配步骤、操作、目标及类型的凭证。"""
+    facts = facts or {}
+    kind = _step_operation_kind(step)
+    want = _criterion_operation_kind(criterion)
+    sid = str(criterion.get("stage_id") or "")
+    if kind == "explain":
+        # 模块/列表/详情检查点不接受 Skill 说明；其它阶段保持原绑定
+        return sid not in {
+            "query_modules",
+            "query_case_list",
+            "query_case_detail",
+        }
+    if want and kind and kind != want:
+        # query_cases 合并节点允许列表凭证，详情仍须详情类型
+        if not (want == "list_cases" and str(criterion.get("stage_id") or "") == "query_cases"):
+            return False
+        if kind == "detail_case":
+            return False
+    step_stage = str(step.get("stage_id") or "")
+    if want and not kind:
+        # 类型未知时不得把断言/浏览步骤绑到查询检查点
+        if not step_stage or (sid and step_stage != sid):
+            return False
+    if sid and step_stage and step_stage != sid and want and kind and kind != want:
+        return False
+    cmd = _step_command(step)
+    qctx = facts.get("query_context") if isinstance(facts.get("query_context"), dict) else {}
+    target_mid = qctx.get("frozen_module_id") or qctx.get("module_id")
+    if target_mid not in (None, "") and cmd:
+        m = None
+        try:
+            from orchestrator_integration.execute_flow_guard import _extract_cmd_context
+
+            m = _extract_cmd_context(cmd).get("module_id")
+        except Exception:
+            m = None
+        if m is not None and int(m) != int(target_mid) and want == "list_cases":
+            return False
+    return True
+
+
 def bind_criteria_to_evidence(
     task,
     *,
@@ -592,16 +728,47 @@ def bind_criteria_to_evidence(
 
     for c in criteria:
         sid = c.get("stage_id") or ""
-        stage_steps = [
-            s for s in steps if (not sid) or str(s.get("stage_id") or "") == sid
-        ]
-        # 优先同阶段；详情不得回落到列表步骤去重
-        if "detail" in str(sid).lower():
-            candidates = stage_steps
+        want = _criterion_operation_kind(c)
+        discovery = _is_discovery_stage(str(sid)) or str(sid) in {
+            "query_case_list",
+            "query_case_detail",
+            "query_modules",
+            "query_cases",
+        }
+        if discovery:
+            matched = [s for s in steps if _step_matches_criterion(s, c, facts)]
+            preferred_ops = set(_facts_operation_ids(facts, want or "list_cases"))
+            preferred = [
+                s
+                for s in matched
+                if str(s.get("operation_id") or "") in preferred_ops
+            ]
+            candidates = preferred or matched
         else:
-            candidates = stage_steps or list(steps)
+            stage_steps = [
+                s for s in steps if (not sid) or str(s.get("stage_id") or "") == sid
+            ]
+            # 优先同阶段；详情不得回落到列表步骤去重
+            if "detail" in str(sid).lower():
+                candidates = stage_steps
+            else:
+                candidates = [
+                    s
+                    for s in (stage_steps or list(steps))
+                    if _step_operation_kind(s) != "explain"
+                ]
         best = None
-        for s in reversed(candidates):  # 最近步骤优先
+        # 按匹配质量选，不按回执顺序取末条
+        ranked = sorted(
+            candidates,
+            key=lambda s: (
+                1 if str(s.get("status") or "") in {"succeeded", "skipped", "ok", "passed"} else 0,
+                1 if str(s.get("operation_id") or "") in set(_facts_operation_ids(facts, want or "")) else 0,
+                int(s.get("step_number") or 0),
+            ),
+            reverse=True,
+        )
+        for s in ranked:
             st = str(s.get("status") or "")
             if st in {"failed", "cancelled", "unknown", "blocked"}:
                 # 失败步骤也可作为「已执行」证据，但不能满足 verified
@@ -869,6 +1036,26 @@ def build_delivery_report(
             f.get("status") == "failed" for f in failures
         )
 
+    facts = dict(getattr(task, "facts", None) or {})
+    struct = (
+        facts.get("structured_results")
+        if isinstance(facts.get("structured_results"), dict)
+        else {}
+    )
+    if not struct:
+        try:
+            from orchestrator_integration.execute_flow_guard import (
+                sync_structured_results,
+            )
+
+            struct = dict(
+                (sync_structured_results(facts) or {}).get("structured_results") or {}
+            )
+        except Exception:
+            struct = {}
+    checkpoint_passed = struct.get("checkpoint_passed")
+    checkpoint_total = struct.get("checkpoint_total")
+
     return {
         "goal": getattr(task, "goal", "") or "",
         "task_id": getattr(task, "public_task_id", None) or str(getattr(task, "pk", "")),
@@ -880,11 +1067,33 @@ def build_delivery_report(
         "failures": failures,
         "contradictions": contradictions,
         "ok": ok,
+        "checkpoint_passed": checkpoint_passed,
+        "checkpoint_total": checkpoint_total,
+        "checkpoint_missing_evidence": list(
+            struct.get("checkpoint_missing_evidence") or []
+        ),
+        "result_version": struct.get("updated_at") or "",
+        "structured_results": {
+            "checkpoint_passed": checkpoint_passed,
+            "checkpoint_total": checkpoint_total,
+            "checkpoint_all_passed": struct.get("checkpoint_all_passed"),
+            "checkpoint_missing_evidence": list(
+                struct.get("checkpoint_missing_evidence") or []
+            ),
+            "case_count": struct.get("case_count"),
+            "detail_read_count": struct.get("detail_read_count"),
+            "required_detail_count": struct.get("required_detail_count"),
+            "detail_objects": list(struct.get("detail_objects") or [])[:50],
+            "list_empty_confirmed": struct.get("list_empty_confirmed"),
+            "updated_at": struct.get("updated_at") or "",
+        },
         "summary": {
             "criteria_total": len(bindings),
             "criteria_ok": len(completed_items),
             "failures": len(failures),
             "contradictions": len(contradictions),
+            "checkpoint_passed": checkpoint_passed,
+            "checkpoint_total": checkpoint_total,
         },
     }
 
