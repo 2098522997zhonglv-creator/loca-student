@@ -966,12 +966,18 @@ def evaluate_post_condition(
             list_ok = bool(
                 (
                     disc.get("list_query_ok")
-                    and disc.get("list_case_ids")
+                    and (
+                        disc.get("list_case_ids")
+                        or disc.get("list_empty_confirmed")
+                    )
                     and disc.get("list_operation_id")
                 )
                 or (
                     struct.get("list_query_ok")
-                    and struct.get("case_ids")
+                    and (
+                        struct.get("case_ids")
+                        or struct.get("list_empty_confirmed")
+                    )
                     and struct.get("list_operation_id")
                 )
             )
@@ -1210,12 +1216,18 @@ def evaluate_post_condition(
             list_ok = bool(
                 (
                     disc.get("list_query_ok")
-                    and disc.get("list_case_ids")
+                    and (
+                        disc.get("list_case_ids")
+                        or disc.get("list_empty_confirmed")
+                    )
                     and disc.get("list_operation_id")
                 )
                 or (
                     struct.get("list_query_ok")
-                    and struct.get("case_ids")
+                    and (
+                        struct.get("case_ids")
+                        or struct.get("list_empty_confirmed")
+                    )
                     and struct.get("list_operation_id")
                 )
             )

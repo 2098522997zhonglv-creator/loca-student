@@ -39,6 +39,11 @@ _CN_NUM = {
 }
 
 _FIRST_N_RE = re.compile(r"前\s*([一二两三四五六七八九十]|\d+)\s*条")
+_N_DETAIL_RE = re.compile(
+    r"(?:核验|核对|读取|查看|查|读)\s*(?:前\s*)?([一二两三四五六七八九十]|\d+)\s*条"
+    r".{0,8}详情"
+    r"|([一二两三四五六七八九十]|\d+)\s*条.{0,6}详情"
+)
 _MODULE_ID_RE = re.compile(r"模块\s*(\d+)")
 _PROJECT_ID_RE = re.compile(r"项目\s*(\d+)")
 _CASE_ID_RE = re.compile(
@@ -154,6 +159,12 @@ def _assign_action_counts(text: str) -> Tuple[Optional[int], Optional[int], bool
             detail_count = n
         elif any(k in text for k in ("列", "列表", "用例")) and "详情" not in after_clause:
             list_count = n if list_count is None else list_count
+    if detail_count is None:
+        m_detail = _N_DETAIL_RE.search(text)
+        if m_detail:
+            tok = next((g for g in m_detail.groups() if g), "")
+            if tok:
+                detail_count = _parse_count_token(tok)
     if detail_count is None and any(k in text for k in ("核对前", "核验前", "前三条", "前三详")):
         detail_count = 3
     execute_all = bool(re.search(r"(?:全部|所有)(?:测试)?用例", text))
