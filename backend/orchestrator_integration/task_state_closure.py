@@ -933,12 +933,16 @@ def close_task_after_stream(
     _captcha_code = str(
         blocker_now.get("blocker_code") or blocker_now.get("wait_kind") or ""
     )
+    # 用户「继续」后会清掉停环和唯一阻塞。leftover captcha_wait 不能单独把本轮再标回 paused。
     _captcha_still_blocking = (
-        bool(_captcha_wait)
-        and not _captcha_wait.get("resume_submitted")
-    ) or (
         _captcha_code == "waiting_user_captcha"
-        and str(facts_now.get("halt_agent_loop_reason") or "") == "waiting_user_captcha"
+        or str(facts_now.get("halt_agent_loop_reason") or "") == "waiting_user_captcha"
+        or (
+            bool(_captcha_wait)
+            and not _captcha_wait.get("resume_submitted")
+            and not _captcha_wait.get("resume_in_place")
+            and bool(facts_now.get("halt_agent_loop"))
+        )
     )
     if _captcha_still_blocking:
         if st != "paused":

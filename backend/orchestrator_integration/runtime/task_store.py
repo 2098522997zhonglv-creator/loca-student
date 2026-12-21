@@ -221,7 +221,10 @@ class TaskStore:
             task.task_scope = scope
         # 阶段2：续跑时落盘 resume_plan，供提示词与防重放使用
         try:
-            from orchestrator_integration.resume_execution import build_resume_plan
+            from orchestrator_integration.resume_execution import (
+                build_resume_plan,
+                format_resume_plan_hint,
+            )
             from orchestrator_integration.agent_runtime import append_event
 
             plan = build_resume_plan(task)
@@ -242,18 +245,49 @@ class TaskStore:
                 facts.get("captcha_wait")
                 or str(blocker.get("blocker_code") or "") == "waiting_user_captcha"
             ):
-                # 用户已经回来继续这一登录步。停环标记清掉，页面保持不动。
+                # 用户已经回来继续这一登录步。停环标记清掉。
+                # 登录页还在则原地填写；页已丢则允许重新打开或登录。
                 facts["halt_agent_loop"] = False
                 facts.pop("halt_agent_loop_reason", None)
                 wait = dict(facts.get("captcha_wait") or {})
-                wait["resume_in_place"] = True
+                page_lost = False
+                try:
+                    from orchestrator_integration.builtin_tools.persistent_playwright import (
+                        captcha_browser_page_lost,
+                    )
+
+                    page_lost = captcha_browser_page_lost(facts)
+                except Exception:
+                    page_lost = False
+                wait["page_lost"] = bool(page_lost)
+                wait["resume_in_place"] = not bool(page_lost)
                 wait["resume_submitted"] = False
                 facts["captcha_wait"] = wait
+                if page_lost:
+                    facts["session_login_required"] = True
                 if str(blocker.get("blocker_code") or "") == "waiting_user_captcha":
                     facts.pop("unique_blocker", None)
                 if str(getattr(task, "status", "") or "") in {"blocked", "paused"}:
                     task.status = "running"
                     task.error_message = ""
+                plan["hint"] = format_resume_plan_hint(
+                    {
+                        "must_reconcile": plan.get("must_reconcile"),
+                        "completed_steps": plan.get("completed_steps") or [],
+                        "uncertain_steps": plan.get("uncertain_steps") or [],
+                        "remaining_stages": plan.get("remaining_stages") or [],
+                        "side_effect_idempotency_keys": plan.get(
+                            "side_effect_idempotency_keys"
+                        )
+                        or [],
+                        "frozen_query_target": plan.get("frozen_query_target") or {},
+                        "captcha_wait": facts.get("captcha_wait") or {},
+                        "write_ledger": facts.get("write_ledger") or [],
+                        "session_login_required": bool(
+                            facts.get("session_login_required")
+                        ),
+                    }
+                )
             facts["resume_plan"] = {
                 "must_reconcile": plan.get("must_reconcile"),
                 "completed_count": len(plan.get("completed_steps") or []),

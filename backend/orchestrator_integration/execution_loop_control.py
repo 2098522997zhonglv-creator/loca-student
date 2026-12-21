@@ -125,19 +125,26 @@ _TIMEOUT_RE = re.compile(r"timeout|timed out|超时", re.I)
 
 
 def is_human_wait_blocker(facts: Optional[Dict[str, Any]] = None) -> bool:
-    """验证码/写确认/Skill 授权等人等待态：应停工具，等用户动作。"""
+    """验证码/写确认/Skill 授权等人等待态：应停工具，等用户动作。
+
+    用户已经「继续」后，停环和唯一阻塞会清掉。这时 leftover captcha_wait
+    只表示还要完成登录，不再把第一步挡在旧的等待条件上。
+    """
     fx = dict(facts or {})
-    if fx.get("session_login_required") and fx.get("captcha_wait"):
-        return True
-    if fx.get("captcha_wait") and not (
-        dict(fx.get("captcha_wait") or {}).get("resume_submitted")
-    ):
-        return True
     unique = dict(fx.get("unique_blocker") or {})
     code = str(unique.get("blocker_code") or unique.get("wait_kind") or "")
     if code in _HUMAN_WAIT_BLOCKERS:
         return True
     if fx.get("halt_agent_loop_reason") in _HUMAN_WAIT_BLOCKERS:
+        return True
+    wait = dict(fx.get("captcha_wait") or {})
+    still_waiting_user = bool(fx.get("halt_agent_loop")) or code in {
+        "waiting_user_captcha",
+        "captcha_required",
+    }
+    if still_waiting_user and fx.get("session_login_required") and wait:
+        return True
+    if still_waiting_user and wait and not wait.get("resume_submitted"):
         return True
     return False
 
@@ -2205,6 +2212,9 @@ def captcha_resume_navigation_block(
     facts = _facts(task)
     wait = facts.get("captcha_wait")
     if not isinstance(wait, dict) or not wait.get("resume_in_place"):
+        return {"ok": True}
+    # 登录页已经不在：允许重新打开业务页或登录，不能再按「验证码还在当前页」拦导航。
+    if wait.get("page_lost"):
         return {"ok": True}
     if not _CAPTCHA_NAV_RE.search(command or ""):
         wait = dict(wait)

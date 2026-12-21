@@ -71,8 +71,8 @@ def _evidence_blob(evidence: Sequence[Dict[str, Any]]) -> str:
 def _captcha_screenshot_present(
     text: str, evidence: Sequence[Dict[str, Any]]
 ) -> bool:
-    if _CAPTCHA_IMAGE_RE.search(text or ""):
-        return True
+    """只有落盘截图才算看见验证码图。脚本注释或计划文件名不算。"""
+    del text
     for row in evidence or []:
         if not isinstance(row, dict):
             name = os.path.basename(str(row or "")).lower()
@@ -115,26 +115,35 @@ def captcha_disposition(
 
     暂停条件（任一）：
     - 显式 status=waiting_captcha
-    - 结构化 captcha_required=true / 非空 captcha_fields / 验证码图
+    - 结构化 captcha_required=true / 非空 captcha_fields / 已落盘验证码图
     - 登录页验证码截图已落盘
     - 页面或登录响应出现「请输入验证码」「captcha错误」等挑战文案
     - 自写脚本填写验证码后仍停在登录页
 
     页面明确无验证码控件，或仅旁白含「验证码」且未见控件/图 → 不暂停。
+    业务页已丢、只剩 about:blank 时，也不得把脚本里的验证码字样当成挑战。
     """
     status = str(explicit_status or "")
     if status in {"waiting_captcha", "waiting_user_captcha"}:
         return "pause"
-    text = "\n".join([command or "", blob or "", _evidence_blob(evidence)])
+    command_text = command or ""
+    page_text = "\n".join([blob or "", _evidence_blob(evidence)])
+    text = "\n".join([command_text, page_text])
     # 登录助手已探测：页面无验证码控件 → 一律不因旁白误暂停
     if _CAPTCHA_ABSENT_RE.search(text):
         return ""
     if _login_succeeded_without_captcha(text):
         return ""
-    has_challenge = bool(_CAPTCHA_CHALLENGE_RE.search(text))
-    visible = has_challenge or _captcha_screenshot_present(text, evidence)
-    filled = bool(_CAPTCHA_FILL_RE.search(command or ""))
-    on_login = _on_login_page(text)
+    # 挑战文案和验证码图只认页面输出与落盘截图，不认脚本注释
+    has_challenge = bool(_CAPTCHA_CHALLENGE_RE.search(page_text))
+    visible = has_challenge or _captcha_screenshot_present(page_text, evidence)
+    filled = bool(_CAPTCHA_FILL_RE.search(command_text))
+    on_login = _on_login_page(page_text)
+    session_lost = bool(
+        re.search(r"page_session_lost|about:blank", page_text, re.I)
+    ) and not on_login
+    if session_lost and not has_challenge and not visible:
+        return ""
     if visible and (on_login or has_challenge or filled or not assertions):
         return "pause"
     if filled and on_login:
@@ -545,7 +554,6 @@ def record_from_blob(blob: Dict[str, Any], *, raw: str = "", command: str = "") 
             ).strip()[:120]
     captcha_blob = "\n".join(
         [
-            command or "",
             page_url,
             page_title,
             str(audit.get("stdout_excerpt") or ""),

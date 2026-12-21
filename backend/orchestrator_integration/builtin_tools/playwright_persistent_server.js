@@ -970,35 +970,14 @@ if (page) state.page = page;
             return;
           }
           const pref = await preferWorkingPage();
-          // 仅 blank 且脚本不含 goto/登录：拒跑（避免 Illegal invocation）。
-          // 含 loginAdminViaUC / page.goto 的冷启动必须放行。
-          if (pref && pref.lost && !codeBootstrapsFromBlank(code)) {
-            const tabs = (pref.openTabs || []).join(' | ') || '(none)';
-            const err = (
-              'page_session_lost: 持久会话仅剩 about:blank，业务页已关闭。'
-              + 'open_tabs=' + tabs
-              + '。下一脚本先 helpers.loginAdminViaUC / page.goto 业务 URL，'
-              + '或 bringPageByUrl(/goods-list/)；禁止在 blank 页上 evaluate 填表/断言。'
-            );
-            serverLog('[pages_before_exec]', 'PAGE_COUNT lost blank-only (no bootstrap)', tabs);
-            send({
-              id,
-              ok: false,
-              error: err,
-              stdout: ['PAGE_COUNT: ' + ((pref.openTabs || []).length || 1), 'about:blank'],
-              stderr: [err],
-              state: {
-                pageUrl: 'about:blank',
-                pages: pref.openTabs && pref.openTabs.length ? pref.openTabs : ['about:blank'],
-                pageCount: (pref.openTabs || []).length || 1,
-              },
-            });
-            return;
-          }
-          if (pref && pref.lost && codeBootstrapsFromBlank(code)) {
+          // 业务页已丢、只剩 blank：放行本脚本，让登录/goto 或后续同轮步骤恢复现场。
+          // 不再因缺少 goto 直接拒跑，否则自愈文案写完本轮已经停住。
+          if (pref && pref.lost) {
             serverLog(
               '[pages_before_exec]',
-              'PAGE_COUNT blank-only but bootstrap allowed',
+              codeBootstrapsFromBlank(code)
+                ? 'PAGE_COUNT blank-only bootstrap continues'
+                : 'PAGE_COUNT blank-only, script continues so login/goto can restore',
               (pref.openTabs || []).join(' | ') || 'about:blank'
             );
           }
