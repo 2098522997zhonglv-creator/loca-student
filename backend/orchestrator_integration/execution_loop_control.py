@@ -2186,7 +2186,10 @@ def _is_timeout_reconcile_read(command: str = "") -> bool:
 
 
 _CAPTCHA_NAV_RE = re.compile(
-    r"page\.goto|page\.reload|location\.href|window\.location|browser\.newPage|context\.newPage",
+    r"page\.goto|page\.reload|"
+    r"(?:window\.)?location(?:\.href)?\s*=(?!=)|"
+    r"(?:window\.)?location\.(?:assign|replace|reload)\s*\(|"
+    r"browser\.newPage|context\.newPage",
     re.I,
 )
 
