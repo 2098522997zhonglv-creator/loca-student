@@ -56,7 +56,7 @@ def null_bringtofront_heal_hint(output: str) -> str:
 def captcha_keep_page_env(facts: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
     """验证码等待或续跑时，让持久会话把当前页留在登录页。"""
     wait = dict((facts or {}).get("captcha_wait") or {})
-    if wait:
+    if wait and not wait.get("page_lost"):
         return {
             "PW_KEEP_CAPTCHA_PAGE": "1",
             "PW_CAPTCHA_PAGE_URL": str(wait.get("page_url") or ""),
@@ -65,6 +65,54 @@ def captcha_keep_page_env(facts: Optional[Dict[str, Any]] = None) -> Dict[str, s
         "PW_KEEP_CAPTCHA_PAGE": "",
         "PW_CAPTCHA_PAGE_URL": "",
     }
+
+
+def _blank_page_url(url: str) -> bool:
+    text = str(url or "").strip()
+    return (not text) or text == "about:blank" or text.startswith("about:blank") or text == "chrome://newtab/"
+
+
+def captcha_browser_page_lost(facts: Optional[Dict[str, Any]] = None) -> bool:
+    """续跑时判断验证码登录页是否还在。进程重启或空闲关会话后只剩 blank。"""
+    wait = dict((facts or {}).get("captcha_wait") or {})
+    if wait.get("page_lost"):
+        return True
+    try:
+        from orchestrator_integration.builtin_tools import skill_tools as _st
+
+        manager = getattr(_st, "_playwright_session_manager", None)
+        if manager is None:
+            return True
+        sid = str(wait.get("browser_session_id") or "")
+        with manager._lock:
+            entries = list(manager._entries.items())
+        if not entries:
+            return True
+        matched = [
+            (key, entry)
+            for key, entry in entries
+            if (not sid) or sid in str(key)
+        ]
+        if sid and not matched:
+            return True
+        for _key, entry in matched or entries:
+            meta = dict(getattr(entry, "meta", None) or {})
+            url = str(meta.get("last_url") or "")
+            proc = getattr(getattr(entry, "proc", None), "_proc", None)
+            alive = proc is not None and getattr(proc, "poll", lambda: 0)() is None
+            if alive and url and not _blank_page_url(url):
+                return False
+            if alive and (not url or _blank_page_url(url)):
+                try:
+                    probed = manager.refresh_session_meta(_key)
+                    probed_url = str((probed or {}).get("last_url") or "")
+                    if probed_url and not _blank_page_url(probed_url):
+                        return False
+                except Exception:
+                    pass
+        return True
+    except Exception:
+        return False
 
 
 def code_bootstraps_from_blank(code: str) -> bool:
@@ -103,7 +151,7 @@ def blank_page_session_heal_hint(output: str) -> str:
             return ""
     return (
         "[自愈] page_session_lost：持久会话业务标签已丢（仅 about:blank）。"
-        "下一脚本必须含 helpers.loginAdminViaUC 或 page.goto 业务 URL（冷启动 blank 可执行）；"
+        "同一轮内立即用 helpers.loginAdminViaUC 或 page.goto 重新打开业务页或登录，然后继续原任务；"
         "禁止在 blank 上直接断言表格/填表。"
     )
 

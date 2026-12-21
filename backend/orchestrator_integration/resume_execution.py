@@ -360,8 +360,14 @@ def format_resume_plan_hint(plan: Dict[str, Any]) -> str:
             + str(captcha.get("page_url") or "当前登录页")
             + "，截图 "
             + str(captcha.get("screenshot") or "")
-            + "。本轮用户原文就是验证码。留在当前 page 上填写用户名、密码和验证码并点击登录。"
-            + "禁止 page.goto、page.reload 和 location 跳转，刷新后验证码会变。"
+            + (
+                "。登录页已丢失，先重新打开业务页或登录，再继续原任务。"
+                if captcha.get("page_lost") or captcha.get("resume_in_place") is False
+                else (
+                    "。本轮用户原文就是验证码。留在当前 page 上填写用户名、密码和验证码并点击登录。"
+                    "禁止 page.goto、page.reload 和 location 跳转，刷新后验证码会变。"
+                )
+            )
         )
     if plan.get("session_login_required"):
         lines.append(
