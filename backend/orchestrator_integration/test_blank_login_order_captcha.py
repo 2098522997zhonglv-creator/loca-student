@@ -180,6 +180,59 @@ class OrderTaskNavigationTests(SimpleTestCase):
         self.assertIn(_PRODUCT_ADMIN + "#/goods-list", rewritten)
         self.assertNotIn("-web.", rewritten)
 
+    def test_product_center_id_is_not_missing_precondition_on_callie_list(self):
+        from orchestrator_integration.case_run_facts import (
+            remember_case_detail,
+            remember_navigation_outcome,
+            use_recorded_product_admin,
+        )
+        from orchestrator_integration.preview_entry import remember_check_status
+
+        facts = remember_case_detail(
+            {"goal": _ORDER_GOAL, "admin_url": _PRODUCT_ADMIN},
+            "python loca_stude_tools.py --action get_testcase_detail --case_id 606",
+            "前置条件：商品中心存在商品ID 264250。打开 "
+            + _PRODUCT_ADMIN
+            + " 查询该商品。",
+        )
+        self.assertIn("264250", facts.get("product_center_ids") or [])
+        command = (
+            "await page.goto("
+            "'https://callie-us-test-product-produce-1112-web.a.callie.cc/"
+            "wangXIang2020.php/product/manage?q=264250')"
+        )
+        rewritten = use_recorded_product_admin(command, facts)
+        self.assertIn(_PRODUCT_ADMIN + "#/goods-list", rewritten)
+        self.assertNotIn("product/manage", rewritten)
+
+        miss = remember_navigation_outcome(
+            facts,
+            command,
+            "URL: https://callie-us-test.example/wangXIang2020.php/product/manage?q=264250\n"
+            "没有找到匹配的记录\n"
+            '{"total":0,"hitCount":0}\n'
+            "id range 55-80",
+        )
+        checked = remember_check_status(
+            miss,
+            tool_status="succeeded",
+            business_passed=False,
+            assertions=[
+                {
+                    "name": "product_264250_exists_in_branch",
+                    "expected": "264250",
+                    "actual": "hitCount 0",
+                    "passed": False,
+                    "reason": "BLOCKED_PRECONDITION",
+                }
+            ],
+            stage="run_or_browser",
+        )
+        names = [str(row.get("name") or "") for row in (checked.get("business_assertions") or [])]
+        self.assertNotIn("product_264250_exists_in_branch", names)
+        self.assertNotEqual(checked.get("business_check_status"), "failed")
+        self.assertNotIn("BLOCKED_PRECONDITION", str(checked.get("business_check_reason") or ""))
+
 
 class CaptchaKeepPageReadTests(SimpleTestCase):
     def test_reading_location_href_is_allowed_during_captcha_resume(self):
@@ -196,6 +249,53 @@ class CaptchaKeepPageReadTests(SimpleTestCase):
         )
         out = captcha_resume_navigation_block(_CaptchaTask(), command=command)
         self.assertTrue(out.get("ok"))
+
+    def test_product_manage_without_captcha_clears_resume_and_allows_goto(self):
+        from orchestrator_integration.execution_loop_control import (
+            captcha_resume_navigation_block,
+        )
+        from orchestrator_integration.preview_entry import absorb_navigation_facts
+
+        class _Task:
+            def __init__(self, facts):
+                self.facts = facts
+
+            def save(self, update_fields=None):
+                return None
+
+        observed = absorb_navigation_facts(
+            {
+                "captcha_wait": {
+                    "resume_in_place": True,
+                    "page_url": "https://callie-us.example/wangXIang2020.php/index/login",
+                }
+            },
+            "console.log(await page.url()); console.log(await page.title());",
+            "URL: https://callie-us-test.example/wangXIang2020.php/product/manage?q=264370\n"
+            "TITLE: 商品管理\n"
+            "VISIBLE_BUTTONS: sku集, 批量修改商品信息\n"
+            "no captcha images",
+            stage="run_or_browser",
+        )
+        self.assertNotIn("captcha_wait", observed)
+        goto = (
+            "await page.goto("
+            "'https://callie-us-test.example/wangXIang2020.php/product/manage?q=264250')"
+        )
+        out = captcha_resume_navigation_block(_Task(observed), command=goto)
+        self.assertTrue(out.get("ok"))
+
+        still_login = absorb_navigation_facts(
+            {"captcha_wait": {"resume_in_place": True}},
+            "await page.fill('input[name=captcha]', code)",
+            "URL: https://callie-us-test.example/wangXIang2020.php/index/login\n"
+            "请输入验证码",
+            stage="run_or_browser",
+        )
+        self.assertTrue((still_login.get("captcha_wait") or {}).get("resume_in_place"))
+        blocked = captcha_resume_navigation_block(_Task(still_login), command=goto)
+        self.assertFalse(blocked.get("ok"))
+        self.assertEqual(blocked.get("blocker_code"), "captcha_keep_page")
 
     def test_goto_reload_location_assign_and_new_page_stay_blocked(self):
         from orchestrator_integration.execution_loop_control import (

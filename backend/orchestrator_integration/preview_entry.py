@@ -230,6 +230,37 @@ def build_forced_assert_preview(entry: Dict[str, str]) -> Dict[str, Any]:
     }
 
 
+_BACKEND_AFTER_LOGIN_RE = re.compile(r"panelboard|product/manage", re.I)
+_CAPTCHA_ABSENT_ON_PAGE_RE = re.compile(
+    r"没有验证码|无验证码|no captcha(?: images)?|"
+    r"captcha_images\"?\s*:\s*0|"
+    r"\"captcha_required\"\s*:\s*false",
+    re.I,
+)
+_CAPTCHA_STILL_ON_PAGE_RE = re.compile(
+    r"请输入验证码|请填写验证码|验证码错误|验证码不正确|"
+    r"captcha错误|captcha\s*error|"
+    r"\"captcha_required\"\s*:\s*true|"
+    r"\"captcha_images\"\s*:\s*[1-9]|"
+    r"/captcha|captcha_crop|login_captcha|captcha_now_region",
+    re.I,
+)
+
+
+def _left_login_backend_without_captcha(blob: str) -> bool:
+    """已离开登录页，停在 panelboard / product/manage，且页面没有验证码。"""
+    text = blob or ""
+    if _LOGIN_PAGE_URL_RE.search(text):
+        return False
+    if not _BACKEND_AFTER_LOGIN_RE.search(text):
+        return False
+    if _CAPTCHA_ABSENT_ON_PAGE_RE.search(text):
+        return True
+    if _CAPTCHA_STILL_ON_PAGE_RE.search(text):
+        return False
+    return True
+
+
 def _clear_stale_entry_halts(facts: Dict[str, Any]) -> Dict[str, Any]:
     """预览已打开或前台已过登录时，清掉会误停 astream 的粘滞阻塞。"""
     out = dict(facts or {})
@@ -692,12 +723,15 @@ def absorb_navigation_facts(
             "forced_action": FORCED_ACTION_ASSERT_PREVIEW,
         }
         # 已离开登录页并进入后台/预览时，才清 captcha 与 missing_evidence 误停
-        if re.search(
-            r"panelboard|product/manage|/product/index/tkid/|"
-            r"hasForm\"?\s*:\s*false|控制台 hot",
-            blob,
-            re.I,
-        ) and not _LOGIN_PAGE_URL_RE.search(blob):
+        if (
+            re.search(
+                r"panelboard|product/manage|/product/index/tkid/|"
+                r"hasForm\"?\s*:\s*false|控制台 hot",
+                blob,
+                re.I,
+            )
+            and not _LOGIN_PAGE_URL_RE.search(blob)
+        ) or _left_login_backend_without_captcha(blob):
             facts = _clear_stale_entry_halts(facts)
         return facts
     work = _WORK_URL_RE.search(blob)
@@ -761,6 +795,9 @@ def absorb_navigation_facts(
             "reason": "entry_not_found",
             "forced_action": FORCED_ACTION_CLICK_ROW_PREVIEW,
         }
+    # 已在商品管理或 panelboard、且没有验证码时，不必先抽出预览页再清验证码等待
+    if _left_login_backend_without_captcha(blob):
+        facts = _clear_stale_entry_halts(facts)
     return facts
 
 
@@ -855,6 +892,14 @@ def remember_check_status(
         tool_label = "unknown"
     else:
         tool_label = "failed"
+    try:
+        from orchestrator_integration.case_run_facts import (
+            drop_wrong_system_product_miss,
+        )
+
+        assertions = drop_wrong_system_product_miss(facts, assertions)
+    except Exception:
+        assertions = list(assertions or [])
     judged_failed = [
         row
         for row in assertions

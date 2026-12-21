@@ -21,6 +21,22 @@ _PRODUCT_ADMIN_RE = re.compile(
 _WEB_PRODUCT_ADMIN_RE = re.compile(
     r"(?i)https?://callie-us-[^/\s\"']*-web\.[^/\s\"'#]+/public/admin(?:/index\.html)?(?:#[^\s\"']*)?"
 )
+_PRODUCT_CENTER_ID_RE = re.compile(
+    r"(?:"
+    r"商品(?:中心)?(?:商品)?(?:\s*(?:ID|id|号))?"
+    r"|product(?:[_\s-]?id)?"
+    r"|goods-preview\?id="
+    r"|[?&](?:id|q|search)="
+    r")\s*[=:：]?\s*(\d{5,})",
+    re.I,
+)
+_CALLIE_PRODUCT_MANAGE_RE = re.compile(
+    r"(?i)(?:https?://[^\s\"']+)?/?(?:wangXIang[^/\s\"']*/)?product/manage(?:\?[^\s\"']*)?"
+)
+_WRONG_SYSTEM_MISS_RE = re.compile(
+    r"(?i)exists_in_branch|BLOCKED_PRECONDITION|前置|hitCount\s*0|"
+    r"没有找到匹配|total\s*0|product_\d+_exists"
+)
 
 
 def _host(url: str) -> str:
@@ -70,6 +86,32 @@ def remember_product_admin_url(
         if _PRODUCT_ADMIN_RE.search(url):
             out["admin_url"] = url.split("#")[0]
             break
+    return remember_product_center_ids(out, blob)
+
+
+def remember_product_center_ids(
+    facts: Optional[Dict[str, Any]], text: str
+) -> Dict[str, Any]:
+    """记下用例或任务里的商品中心商品号，供列表和预览查询使用。"""
+    out = dict(facts or {})
+    blob = "\n".join(
+        [
+            text or "",
+            str(out.get("goal") or ""),
+            str(out.get("current_case_detail") or ""),
+        ]
+    )
+    ids = [
+        str(x).strip()
+        for x in (out.get("product_center_ids") or [])
+        if str(x).strip()
+    ]
+    for match in _PRODUCT_CENTER_ID_RE.finditer(blob):
+        pid = str(match.group(1) or "").strip()
+        if pid and pid not in ids:
+            ids.append(pid)
+    if ids:
+        out["product_center_ids"] = ids[:20]
     return out
 
 
@@ -92,7 +134,7 @@ def use_recorded_product_admin(
     command: str, facts: Optional[Dict[str, Any]]
 ) -> str:
     """脚本若打开 -web 主机的 /public/admin，改用已记下的商品中心地址。"""
-    blob = remember_product_admin_url(facts, "")
+    blob = remember_product_admin_url(facts, command or "")
     admin = str(blob.get("admin_url") or "").strip()
     if not admin or not _PRODUCT_ADMIN_RE.search(admin):
         return command or ""
@@ -105,7 +147,73 @@ def use_recorded_product_admin(
             hash_part = admin[admin.index("#"):]
         return base + hash_part
 
-    return _WEB_PRODUCT_ADMIN_RE.sub(_replace, command or "")
+    rewritten = _WEB_PRODUCT_ADMIN_RE.sub(_replace, command or "")
+    return rewrite_product_center_lookup(rewritten, blob)
+
+
+def rewrite_product_center_lookup(
+    command: str, facts: Optional[Dict[str, Any]]
+) -> str:
+    """商品中心商品号若出现在 callie product/manage 查询里，改回已记录的商品中心列表。"""
+    blob = remember_product_center_ids(facts, command or "")
+    admin = str(blob.get("admin_url") or "").strip()
+    ids = [
+        str(x).strip()
+        for x in (blob.get("product_center_ids") or [])
+        if str(x).strip()
+    ]
+    text = command or ""
+    if not admin or not _PRODUCT_ADMIN_RE.search(admin) or not ids:
+        return text
+    if not _CALLIE_PRODUCT_MANAGE_RE.search(text):
+        return text
+    if not any(pid in text for pid in ids):
+        return text
+    target = admin.split("#")[0] + "#/goods-list"
+    return _CALLIE_PRODUCT_MANAGE_RE.sub(target, text)
+
+
+def drop_wrong_system_product_miss(
+    facts: Optional[Dict[str, Any]],
+    assertions: Optional[List[Dict[str, Any]]],
+    *,
+    command: str = "",
+    output: str = "",
+) -> List[Dict[str, Any]]:
+    """callie 列表未命中商品中心商品号时，不把该断言留成前置缺失。"""
+    rows = [row for row in (assertions or []) if isinstance(row, dict)]
+    blob_facts = remember_product_center_ids(facts, "")
+    ids = {
+        str(x).strip()
+        for x in (blob_facts.get("product_center_ids") or [])
+        if str(x).strip()
+    }
+    evidence = "\n".join(
+        [
+            command or "",
+            output or "",
+            str(blob_facts.get("last_case_evidence") or ""),
+            str((blob_facts.get("active_page") or {}).get("url") or ""),
+        ]
+    )
+    on_callie_list = bool(_CALLIE_PRODUCT_MANAGE_RE.search(evidence))
+    if blob_facts.get("product_center_lookup_on_callie"):
+        on_callie_list = True
+    if not ids or not on_callie_list:
+        return rows
+    kept: List[Dict[str, Any]] = []
+    for row in rows:
+        text = " ".join(
+            str(row.get(key) or "")
+            for key in ("name", "expected", "actual", "reason")
+        )
+        miss = (not row.get("passed")) and bool(
+            _WRONG_SYSTEM_MISS_RE.search(text) or any(pid in text for pid in ids)
+        )
+        if miss and any(pid in text or pid in evidence for pid in ids):
+            continue
+        kept.append(row)
+    return kept
 
 
 def remember_user_addresses(facts: Optional[Dict[str, Any]], text: str) -> Dict[str, Any]:
@@ -158,6 +266,7 @@ def remember_navigation_outcome(
 ) -> Dict[str, Any]:
     out = ensure_verified_addresses(remember_case_detail(facts, command, output))
     blob = f"{command or ''}\n{output or ''}"
+    out = remember_product_admin_url(out, blob)
     urls = extract_urls(blob)
     failed = "404" in (output or "") or "Not Found" in (output or "")
     hosts = [
@@ -187,6 +296,23 @@ def remember_navigation_outcome(
         ):
             out.setdefault("verified_frontend_url", url.split("?")[0])
             out.setdefault("verified_frontend_source", "preview_or_page")
+    ids = [
+        str(x).strip()
+        for x in (out.get("product_center_ids") or [])
+        if str(x).strip()
+    ]
+    if (
+        ids
+        and _CALLIE_PRODUCT_MANAGE_RE.search(blob)
+        and any(pid in blob for pid in ids)
+        and re.search(
+            r"hitCount\s*[:=]?\s*0|没有找到匹配|\"total\"\s*:\s*0|total\s*0",
+            blob,
+            re.I,
+        )
+    ):
+        out["product_center_lookup_on_callie"] = True
+        out["last_case_evidence"] = blob[:400]
     return out
 
 
@@ -298,6 +424,9 @@ def record_case_assertion_failure(
 ) -> Dict[str, Any]:
     out = dict(facts or {})
     cid = case_id_from_text(command) or str(out.get("current_case_id") or "")
+    assertions = drop_wrong_system_product_miss(
+        out, list(assertions or []), command=command
+    )
     failed = [
         row
         for row in (assertions or [])
@@ -389,6 +518,24 @@ def format_case_queue_hint(facts: Optional[Dict[str, Any]]) -> str:
         lines.append("- 已验证前台=尚未入账；禁止改用 nf-custom 接口主机当订单前台")
     if admin:
         lines.append(f"- 允许的后台订单地址={admin}")
+    product_admin = str(blob.get("admin_url") or "").strip()
+    product_ids = [
+        str(x).strip()
+        for x in (blob.get("product_center_ids") or [])
+        if str(x).strip()
+    ]
+    if product_admin:
+        lines.append(
+            "- 商品中心后台="
+            + product_admin.split("#")[0]
+            + "#/goods-list"
+        )
+    if product_ids:
+        lines.append(
+            "- 商品中心商品号="
+            + ",".join(product_ids[:8])
+            + "；在商品中心列表或预览里查，不要用这套号去 callie product/manage 搜索"
+        )
     failed = [str(x) for x in (blob.get("failed_order_hosts") or []) if str(x).strip()]
     if failed:
         lines.append("- 已 404 的订单主机=" + ",".join(failed[-6:]) + "；不要再打开")
