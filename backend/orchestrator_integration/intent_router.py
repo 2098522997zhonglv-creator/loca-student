@@ -7,6 +7,14 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, List, Optional, Sequence, Set
 
+from orchestrator_integration.task_goal import (
+    PATH_EXECUTE,
+    PATH_QA,
+    PATH_READONLY,
+    TaskGoal,
+    parse_task_goal,
+)
+
 logger = logging.getLogger(__name__)
 
 INTENT_QA = "qa"
@@ -331,11 +339,20 @@ class KbAccessPolicy:
     try_answer_cache: bool = True
 
 
-def classify_user_intent(message: str) -> IntentDecision:
+def decision_keep_meta_or_chitchat(found: Set[str]) -> bool:
+    return bool(found & {INTENT_CHITCHAT, INTENT_META}) and not (
+        found & {INTENT_WRITE, INTENT_WEB, INTENT_BROWSER, INTENT_PLATFORM, INTENT_SEARCH}
+    )
+
+
+def classify_user_intent(
+    message: str, *, task_goal: Optional[TaskGoal] = None
+) -> IntentDecision:
     """基于关键词的多标签意图识别（无 LLM，低延迟）。"""
     text = (message or "").strip()
     if not text:
         return IntentDecision(intents={INTENT_QA}, primary=INTENT_QA, reason="empty")
+    goal = task_goal or parse_task_goal(text)
 
     found: Set[str] = set()
     lower = text.lower()
@@ -476,6 +493,26 @@ def classify_user_intent(message: str) -> IntentDecision:
             INTENT_META,
             INTENT_CHITCHAT,
         )
+    # 与计划构建共用同一份结构化目标，避免「流程是什么」被执行子串抢走。
+    if (
+        goal.path == PATH_QA
+        and INTENT_WRITE not in found
+        and INTENT_WEB not in found
+        and INTENT_BROWSER not in found
+        and not decision_keep_meta_or_chitchat(found)
+    ):
+        found = {INTENT_QA}
+        if goal.retrieve_docs:
+            found.add(INTENT_SEARCH)
+    elif goal.path == PATH_READONLY and INTENT_BROWSER not in found:
+        found.add(INTENT_PLATFORM)
+        found.add(INTENT_QA)
+    elif goal.path == PATH_EXECUTE:
+        found.add(INTENT_PLATFORM)
+        found.add(INTENT_QA)
+        found.discard(INTENT_CHITCHAT)
+        found.discard(INTENT_META)
+
     primary = next((p for p in priority if p in found), INTENT_QA)
     reason = ",".join(sorted(found))
     return IntentDecision(intents=found, primary=primary, reason=reason)
@@ -555,6 +592,13 @@ def looks_like_testcase_execute_keywords(message: str) -> bool:
     # 诊断追问优先：避免「用例没有运行」被第二段 PLATFORM_RUN 误伤成新执行
     if looks_like_execution_diagnosis_ask(text):
         return False
+    goal = parse_task_goal(text)
+    if goal.explain_only or goal.do_not_execute or goal.path == PATH_QA:
+        return False
+    if goal.path == PATH_READONLY:
+        return False
+    if goal.path == PATH_EXECUTE:
+        return True
     if _PLATFORM_RUN_RE.search(text):
         return True
     # Regression requests often name the product/type and say "功能回归" without
@@ -639,6 +683,17 @@ def decide_kb_access_policy(
     text = (message or "").strip()
     decision = decision or classify_user_intent(text)
     pq = (prefetch_query or "").strip()
+    goal = parse_task_goal(text)
+
+    # 只查文档 / 只解释：直接检索，不走执行预检。
+    if goal.path == PATH_QA and goal.retrieve_docs:
+        return KbAccessPolicy(
+            skip_prefetch=False,
+            force_kb=True,
+            allow_knowledge_search=True,
+            reason="shared_task_goal_qa",
+            try_answer_cache=True,
+        )
 
     # 确认/执行用例：跳过预检索/精排，但保留 knowledge_search 供 UI 空时查入口 URL
     if is_testcase_execute_intent(text, decision):
@@ -960,7 +1015,8 @@ def apply_intent_routing(
     """
     from orchestrator_integration.skill_zones import resolve_skill_zone, zone_hint
 
-    decision = classify_user_intent(message)
+    goal = parse_task_goal(message)
+    decision = classify_user_intent(message, task_goal=goal)
     kb_policy = decide_kb_access_policy(
         message, decision, prefetch_query=prefetch_query
     )

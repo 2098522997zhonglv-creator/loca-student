@@ -1979,7 +1979,12 @@ class AgentLoopStreamAPIView(View):
             _prefetch_for_policy = sanitize_prefetch_query(
                 user_message, keep_hosts=False
             )
-            _early_decision = classify_user_intent(_routing_message)
+            from orchestrator_integration.task_goal import parse_task_goal
+
+            _shared_task_goal = parse_task_goal(_routing_message)
+            _early_decision = classify_user_intent(
+                _routing_message, task_goal=_shared_task_goal
+            )
             _early_kb_policy = decide_kb_access_policy(
                 _routing_message,
                 _early_decision,
@@ -2202,6 +2207,7 @@ class AgentLoopStreamAPIView(View):
                         task_id=getattr(task_commission, "task_id", None),
                         prior_facts=_prior_facts if _preserve_exec else None,
                         auth_scope=_auth_scope0,
+                        task_goal=_shared_task_goal,
                     )
                 _activated_fb = set()
                 if _preserve_exec:

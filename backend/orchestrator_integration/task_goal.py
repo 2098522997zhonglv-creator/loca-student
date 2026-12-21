@@ -1,0 +1,689 @@
+"""用户原话只解析一次：意图识别与计划构建共用的结构化任务目标。"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import asdict, dataclass, field
+from functools import lru_cache
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+PATH_QA = "qa"
+PATH_READONLY = "readonly"
+PATH_EXECUTE = "execute"
+PATH_WRITE = "write"
+PATH_BROWSER = "browser"
+PATH_WEB = "web"
+PATH_OTHER = "other"
+
+ACTION_EXPLAIN = "explain"
+ACTION_RETRIEVE = "retrieve"
+ACTION_QUERY_MODULES = "query_modules"
+ACTION_LIST = "list"
+ACTION_READ_DETAIL = "read_detail"
+ACTION_EXECUTE = "execute"
+ACTION_WRITE = "write"
+ACTION_BROWSE = "browse"
+
+_CN_NUM = {
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+    "十": 10,
+}
+
+_FIRST_N_RE = re.compile(r"前\s*([一二两三四五六七八九十]|\d+)\s*条")
+_MODULE_ID_RE = re.compile(r"模块\s*(\d+)")
+_PROJECT_ID_RE = re.compile(r"项目\s*(\d+)")
+_CASE_ID_RE = re.compile(
+    r"(?:测试)?用例\s*[#＃]?\s*(\d+)"
+    r"|执行(?:ID为|id\s*=?\s*|编号)?\s*(\d+).{0,10}(?:测试)?用例",
+    re.IGNORECASE,
+)
+_VERSION_RE = re.compile(r"(?<![a-z0-9])v?\d+\.\d+(?:\.\d+)*", re.IGNORECASE)
+
+_EXPLAIN_ONLY_RE = re.compile(
+    r"只解释|仅解释|只说明|仅说明|解释一下|说明一下|"
+    r"不要执行|别执行|勿执行|禁止执行|不用执行|"
+    r"不要运行|别运行|勿运行|禁止运行|"
+    r"不要跑|别跑|勿跑"
+)
+_DO_NOT_EXECUTE_RE = re.compile(
+    r"(?:不要|禁止|勿|别|不用|无需|不)(?:再)?(?:执行|运行|跑)(?:用例|测试|自动化)?"
+    r"|只读|仅查询|只要查询|只核对|只核验|只读验收|只读查询"
+)
+_DOC_RETRIEVE_RE = re.compile(
+    r"钉钉文档|知识库|需求.{0,12}(?:内容|说明|文档)|只查.{0,10}(?:钉钉|文档|知识库)|"
+    r"仅查.{0,10}(?:钉钉|文档|知识库)"
+)
+_PROCESS_QUESTION_RE = re.compile(
+    r"(?:流程|步骤|方法|怎么做|如何做|怎样做|是什么|什么意思)"
+    r"|[？?]$"
+)
+_IMPERATIVE_EXECUTE_RE = re.compile(
+    r"(?:帮我|请|确认|开始|直接)?(?:执行|运行|跑一?下|跑一下|跑下|启动)"
+    r".{0,120}(?:全部|所有)?(?:用例|测试用例|套件|自动化|场景|模块)"
+    r"|(?:用例|测试用例|套件|自动化)(?!.{0,24}(?:没有|并未|未|没)(?:执行|运行|跑))"
+    r".{0,24}(?:执行|运行|跑一?下|跑一下|跑下)"
+    r"|执行(?:ID为|id\s*=?\s*|编号)?\s*\d+.{0,10}(?:测试)?用例"
+    r"|执行用例\s*[#＃]?\s*\d+"
+    r"|跑(?:一?下)?用例\s*[#＃]?\s*\d+"
+    r"|帮我(?:执行|跑|运行).{0,40}用例"
+    r"|执行.{0,80}模块\s*\d+"
+    r"|execute_testcase|run_testcase|batch_run"
+    r"|执行\s*skill|继续推进执行"
+)
+_QUERY_ONLY_RE = re.compile(
+    r"查询|查一下|查下|列出|列一下|列前|列\s*前|读取|查看|核对|核验|有哪些|详情|列表"
+)
+_REGRESSION_EXECUTE_RE = re.compile(
+    r"全量回归|功能回归|分支\s*回归|模块回归|做\s*回归|开展回归"
+)
+_DIAGNOSIS_RE = re.compile(
+    r"(?:为什么|为何|怎么|咋).{0,40}(?:其余|剩下|其他|其它)?.{0,12}"
+    r"(?:用例|测试用例|任务|执行|自动化).{0,24}(?:没有|没|未)(?:运行|跑|执行|完成|跑完)"
+    r"|(?:其余|剩下|其他|其它).{0,12}(?:用例|测试用例).{0,24}(?:没有|没|未)(?:运行|跑|执行|完成)"
+    r"|(?:没有|没|未)(?:运行|跑|执行).{0,16}(?:具体原因|什么原因|原因是)"
+)
+_WRITE_RE = re.compile(
+    r"保存|写入|入库|落库|创建用例|添加用例|新建用例|删除用例|更新用例|"
+    r"创建模块|新建模块|写入平台|同步到平台|确认写入|确认保存"
+)
+_BROWSER_RE = re.compile(
+    r"加购|加入购物车|下单|提交订单|打开浏览器|playwright|截图|传图|上传图片"
+)
+_WEB_RE = re.compile(r"https?://|读网页|读取网页|url-reader")
+_QA_ASK_RE = re.compile(
+    r"是什么|什么是|怎么|如何|怎样|为什么|为何|流程|步骤|有哪些标准|[？?]$"
+)
+_REQUIREMENT_CONTENT_RE = re.compile(
+    r"内容|说明|文档|业务规则|接口设计|写了什么|讲了什么|"
+    r"(?<![a-z0-9])v?\d+\.\d+(?:\.\d+)*",
+    re.IGNORECASE,
+)
+_REQUIREMENT_PLATFORM_RE = re.compile(
+    r"用例|模块|项目|套件|执行记录|执行历史|测试结果|评审|缺陷|页面步骤|元素|"
+    r"自动化|截图|附件|文件|平台|列表|统计|多少|有哪些|"
+    r"需求\s*(?:id|编号|详情)",
+    re.IGNORECASE,
+)
+_LIST_VERB_RE = re.compile(r"列出|列一下|列前|列\s*前|用例列表|查询用例|查用例|拉取用例|get_testcases|list_testcases")
+_DETAIL_VERB_RE = re.compile(
+    r"用例详情|读取首条|读取详情|查详情|读前|读\s*前|核对前|核验前|前三条|前三详|"
+    r"get_testcase_detail|(?<!页)详情(?!页)"
+)
+_MODULE_QUERY_RE = re.compile(
+    r"查询模块|查模块|模块列表|get_modules|有哪些模块|模块总数|模块有哪些|列出模块|"
+    r"(?:查询|查一下|列出|统计).{0,8}模块"
+)
+_READ_VERB_RE = re.compile(
+    r"查看|查询|查一下|查下|查查|看看|看下|看一下|列出|列一下|有哪些|已有|现有|多少|统计|详情|打开|列前|读前|读\s*前|列\s*前"
+)
+
+
+def _parse_count_token(tok: str) -> int:
+    raw = (tok or "").strip()
+    if raw.isdigit():
+        return max(1, int(raw))
+    return max(1, int(_CN_NUM.get(raw, 1)))
+
+
+def _assign_action_counts(text: str) -> Tuple[Optional[int], Optional[int], bool]:
+    """分开记录列表数量与详情数量，避免把「列前 20 条」当成 20 条详情。"""
+    list_count: Optional[int] = None
+    detail_count: Optional[int] = None
+    matches = list(_FIRST_N_RE.finditer(text))
+    for m in matches:
+        n = _parse_count_token(m.group(1))
+        before = text[max(0, m.start() - 8) : m.start()]
+        after = text[m.end() : min(len(text), m.end() + 8)]
+        after_clause = re.split(r"[，,。；;]", after, maxsplit=1)[0]
+        detailish = "详情" in after_clause or any(
+            v in before for v in ("读", "读取", "核对", "核验")
+        )
+        listish = any(v in before for v in ("列", "列出", "列表")) or "列表" in after_clause
+        if listish and not detailish:
+            list_count = n
+        elif detailish:
+            detail_count = n
+        elif any(k in text for k in ("列", "列表", "用例")) and "详情" not in after_clause:
+            list_count = n if list_count is None else list_count
+    if detail_count is None and any(k in text for k in ("核对前", "核验前", "前三条", "前三详")):
+        detail_count = 3
+    execute_all = bool(re.search(r"(?:全部|所有)(?:测试)?用例", text))
+    return list_count, detail_count, execute_all
+
+
+def _is_requirement_content_query(text: str) -> bool:
+    return bool(
+        "需求" in text
+        and _REQUIREMENT_CONTENT_RE.search(text)
+        and not _REQUIREMENT_PLATFORM_RE.search(text)
+    )
+
+
+def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
+    list_with_module_filter = bool(
+        re.search(
+            r"(?:查询|查一下|拉取)?模块\s*\d+\s*.{0,12}(?:用例列表|用例|get_testcases)",
+            text,
+        )
+        or re.search(r"查询模块\s*\d+.*(?:用例|列表)", text)
+    )
+    wants_modules = bool(_MODULE_QUERY_RE.search(text)) and not (
+        list_with_module_filter
+        and "用例" in text
+        and not any(
+            k in text
+            for k in (
+                "模块列表",
+                "get_modules",
+                "有哪些模块",
+                "模块总数",
+                "模块有哪些",
+                "列出模块",
+                "当前项目模块",
+                "全部模块",
+            )
+        )
+    )
+    if "模块" in text and "用例" not in text and _READ_VERB_RE.search(text):
+        wants_modules = True
+    wants_list = bool(_LIST_VERB_RE.search(text) or list_with_module_filter)
+    if re.search(r"列\s*前\s*(?:[一二两三四五六七八九十]|\d+)\s*条", text):
+        wants_list = True
+    wants_detail = bool(
+        _DETAIL_VERB_RE.search(text)
+        or re.search(r"(?:读取|查看|查询)用例\s*\d*\s*详情", text)
+        or re.search(r"用例\s*\d+\s*详情", text)
+        or (
+            re.search(r"前\s*[一二三四五六七八九十\d]+\s*条", text)
+            and "详情" in text
+        )
+        or (
+            re.search(r"(?<!页)详情(?!页)", text)
+            and re.search(r"用例|归属|列表", text)
+        )
+    )
+    return wants_modules, wants_list, wants_detail
+
+
+def _readonly_scope(text: str, wants_modules: bool, wants_list: bool, wants_detail: bool) -> str:
+    three_explicit = any(
+        k in text
+        for k in ("三个检查点", "三检查点", "业务检查点", "三步检查点", "三步验收")
+    )
+    full_acceptance = any(
+        k in text for k in ("只读验收", "全面真实只读", "真实只读验收", "完整只读验收")
+    )
+    list_with_module_filter = bool(
+        re.search(
+            r"(?:查询|查一下|拉取)?模块\s*\d+\s*.{0,12}(?:用例列表|用例|get_testcases)",
+            text,
+        )
+        or re.search(r"查询模块\s*\d+.*(?:用例|列表)", text)
+    )
+    if three_explicit:
+        return "three_step"
+    if full_acceptance and (wants_modules + wants_list + wants_detail) >= 2:
+        return "three_step"
+    if wants_modules and wants_list and wants_detail:
+        return "three_step"
+    if list_with_module_filter and wants_detail and not wants_modules:
+        return "list_detail"
+    if wants_list and wants_detail and not wants_modules:
+        return "list_detail"
+    if list_with_module_filter and not wants_detail and not three_explicit:
+        return "list"
+    if wants_modules and wants_list and not wants_detail:
+        return "list" if list_with_module_filter else "three_step"
+    if wants_detail and not wants_modules:
+        if wants_list and "详情" in text:
+            return "list_detail"
+        return "detail"
+    if wants_list and not wants_modules:
+        return "list"
+    if wants_modules and not wants_list and not wants_detail:
+        return "modules"
+    if full_acceptance:
+        return "three_step"
+    if any(k in text for k in ("只读查询", "仅查询", "只要查询", "只核对", "只核验")):
+        if wants_detail:
+            return "detail"
+        if wants_list:
+            return "list"
+        if wants_modules or "模块" in text:
+            return "modules"
+        return "three_step"
+    return "none"
+
+
+@dataclass
+class GoalAction:
+    action: str
+    object: str = ""
+    filters: Dict[str, Any] = field(default_factory=dict)
+    count: Optional[int] = None
+    count_all: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class TaskGoal:
+    raw: str
+    path: str = PATH_OTHER
+    actions: List[GoalAction] = field(default_factory=list)
+    objects: List[str] = field(default_factory=list)
+    filters: Dict[str, Any] = field(default_factory=dict)
+    counts: Dict[str, Any] = field(default_factory=dict)
+    prohibitions: List[str] = field(default_factory=list)
+    acceptance: List[str] = field(default_factory=list)
+    explain_only: bool = False
+    do_not_execute: bool = False
+    retrieve_docs: bool = False
+    readonly_scope: str = "none"
+    module_id: Optional[int] = None
+    project_id: Optional[int] = None
+    list_count: Optional[int] = None
+    detail_count: Optional[int] = None
+    execute_all: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "raw": self.raw,
+            "path": self.path,
+            "actions": [a.to_dict() for a in self.actions],
+            "objects": list(self.objects),
+            "filters": dict(self.filters),
+            "counts": dict(self.counts),
+            "prohibitions": list(self.prohibitions),
+            "acceptance": list(self.acceptance),
+            "explain_only": self.explain_only,
+            "do_not_execute": self.do_not_execute,
+            "retrieve_docs": self.retrieve_docs,
+            "readonly_scope": self.readonly_scope,
+            "module_id": self.module_id,
+            "project_id": self.project_id,
+            "list_count": self.list_count,
+            "detail_count": self.detail_count,
+            "execute_all": self.execute_all,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> Optional["TaskGoal"]:
+        if not isinstance(data, dict) or not data:
+            return None
+        actions = []
+        for raw in data.get("actions") or []:
+            if not isinstance(raw, dict):
+                continue
+            actions.append(
+                GoalAction(
+                    action=str(raw.get("action") or ""),
+                    object=str(raw.get("object") or ""),
+                    filters=dict(raw.get("filters") or {}),
+                    count=raw.get("count"),
+                    count_all=bool(raw.get("count_all")),
+                )
+            )
+        return cls(
+            raw=str(data.get("raw") or ""),
+            path=str(data.get("path") or PATH_OTHER),
+            actions=actions,
+            objects=list(data.get("objects") or []),
+            filters=dict(data.get("filters") or {}),
+            counts=dict(data.get("counts") or {}),
+            prohibitions=list(data.get("prohibitions") or []),
+            acceptance=list(data.get("acceptance") or []),
+            explain_only=bool(data.get("explain_only")),
+            do_not_execute=bool(data.get("do_not_execute")),
+            retrieve_docs=bool(data.get("retrieve_docs")),
+            readonly_scope=str(data.get("readonly_scope") or "none"),
+            module_id=data.get("module_id"),
+            project_id=data.get("project_id"),
+            list_count=data.get("list_count"),
+            detail_count=data.get("detail_count"),
+            execute_all=bool(data.get("execute_all")),
+        )
+
+
+def _collect_filters(text: str) -> Dict[str, Any]:
+    filters: Dict[str, Any] = {}
+    m = _MODULE_ID_RE.search(text)
+    if m:
+        filters["module_id"] = int(m.group(1))
+    p = _PROJECT_ID_RE.search(text)
+    if p:
+        filters["project_id"] = int(p.group(1))
+    case_ids: List[int] = []
+    for cm in _CASE_ID_RE.finditer(text):
+        tok = cm.group(1) or cm.group(2)
+        if tok:
+            case_ids.append(int(tok))
+    if case_ids:
+        filters["case_ids"] = case_ids
+    ver = _VERSION_RE.search(text)
+    if ver:
+        filters["version"] = ver.group(0)
+    return filters
+
+
+def _looks_like_execute(text: str) -> bool:
+    if _DIAGNOSIS_RE.search(text):
+        return False
+    # 模块号只限定范围：没有执行动词的「模块N + 用例」是查询，不是执行。
+    if _IMPERATIVE_EXECUTE_RE.search(text):
+        if _QUERY_ONLY_RE.search(text) and not re.search(
+            r"执行|运行|跑一?下|跑一下|跑下|启动|确认执行|execute_testcase|run_testcase|batch_run",
+            text,
+        ):
+            return False
+        return True
+    regression_ask = bool(
+        re.search(r"有哪些|是什么|什么标准|怎么写|如何写|如何定义|文档在哪|标准是", text)
+    )
+    if (
+        "回归" in text
+        and not regression_ask
+        and any(
+            cue in text
+            for cue in (
+                "测试",
+                "功能",
+                "用例",
+                "常规品",
+                "模块",
+                "商品",
+                "检查点",
+                "截图",
+                "商品中心",
+                "分支",
+                "全量",
+            )
+        )
+        and (
+            re.search(r"执行|开始|运行|跑|验证|复测|开展|帮我|请你|恢复执行|待办", text)
+            or _REGRESSION_EXECUTE_RE.search(text)
+        )
+    ):
+        return True
+    if any(k in text for k in ("商品中心", "goods-list", "编辑展示", "定制设置", "定制价格")) and re.search(
+        r"检查点|截图|复测|验证|商品ID|商品\s*id", text, re.I
+    ):
+        return True
+    return False
+
+
+def _parse_task_goal_uncached(message: str) -> TaskGoal:
+    text = (message or "").strip()
+    goal = TaskGoal(raw=text)
+    if not text:
+        goal.path = PATH_QA
+        goal.actions = [GoalAction(action=ACTION_EXPLAIN, object="knowledge")]
+        goal.objects = ["knowledge"]
+        return goal
+
+    filters = _collect_filters(text)
+    goal.filters = filters
+    goal.module_id = filters.get("module_id")
+    goal.project_id = filters.get("project_id")
+    list_count, detail_count, execute_all = _assign_action_counts(text)
+    goal.list_count = list_count
+    goal.detail_count = detail_count
+    goal.execute_all = execute_all
+    if list_count is not None:
+        goal.counts["list"] = list_count
+    if detail_count is not None:
+        goal.counts["detail"] = detail_count
+    if execute_all:
+        goal.counts["execute"] = "all"
+
+    explain_marker = bool(_EXPLAIN_ONLY_RE.search(text))
+    do_not_execute = bool(_DO_NOT_EXECUTE_RE.search(text) or explain_marker)
+    retrieve_docs = bool(_DOC_RETRIEVE_RE.search(text) or _is_requirement_content_query(text))
+    process_question = bool(_PROCESS_QUESTION_RE.search(text) or _QA_ASK_RE.search(text))
+    wants_modules, wants_list, wants_detail = _readonly_flags(text)
+    executeish = _looks_like_execute(text)
+    diagnosis = bool(_DIAGNOSIS_RE.search(text))
+
+    # 「执行用例的流程是什么」是在问过程，不是下达执行指令。
+    process_about_execute = bool(
+        process_question
+        and re.search(r"执行|运行|跑", text)
+        and re.search(r"流程|步骤|方法|怎么|如何|怎样|是什么", text)
+        and not re.search(r"(?:帮我|请你|确认|开始执行|直接执行)", text)
+    )
+    explain_only = bool(
+        explain_marker
+        or process_about_execute
+        or (retrieve_docs and process_question and not executeish)
+        or (retrieve_docs and re.search(r"只查|仅查", text))
+    )
+    if diagnosis:
+        explain_only = False
+        executeish = False
+        goal.path = PATH_OTHER
+        goal.objects = ["testcase"]
+        return goal
+
+    goal.explain_only = explain_only
+    goal.do_not_execute = bool(do_not_execute or explain_only)
+    goal.retrieve_docs = retrieve_docs or _is_requirement_content_query(text)
+
+    objects: List[str] = []
+    if retrieve_docs or "钉钉" in text or "文档" in text or "知识库" in text:
+        objects.append("knowledge_doc")
+    if _is_requirement_content_query(text) or ("需求" in text and retrieve_docs):
+        objects.append("requirement_doc")
+    if wants_modules or ("模块" in text and not executeish):
+        objects.append("module")
+    if wants_list or wants_detail or "用例" in text or executeish:
+        objects.append("testcase")
+    if not objects and (_QA_ASK_RE.search(text) or retrieve_docs):
+        objects.append("knowledge")
+    goal.objects = list(dict.fromkeys(objects))
+
+    prohibitions: List[str] = []
+    if goal.explain_only:
+        prohibitions.append("explain_only")
+    if goal.do_not_execute:
+        prohibitions.append("do_not_execute")
+        prohibitions.append("execute_testcase")
+    if any(k in text for k in ("不要加购", "禁止加购")):
+        prohibitions.append("add_to_cart")
+    goal.prohibitions = prohibitions
+
+    acceptance: List[str] = []
+    if list_count is not None:
+        acceptance.append(f"list_first_{list_count}")
+    if detail_count is not None:
+        acceptance.append(f"detail_first_{detail_count}")
+    if execute_all and not goal.do_not_execute:
+        acceptance.append("execute_all_in_scope")
+    if goal.module_id is not None:
+        acceptance.append(f"scope_module_{goal.module_id}")
+    goal.acceptance = acceptance
+
+    readonly_scope = _readonly_scope(text, wants_modules, wants_list, wants_detail)
+    action_filters = dict(filters)
+
+    explicit_query = bool(
+        re.search(r"查询|查一下|查下|列出|列前|读取|查看|核对|核验|详情|列表|有哪些|只读", text)
+        or wants_detail
+        or wants_modules
+    )
+
+    # 明确的「只解释 / 不要执行」优先于子串里的「执行用例」。
+    if goal.explain_only and not explicit_query:
+        goal.path = PATH_QA
+        goal.readonly_scope = "none"
+        goal.actions = [
+            GoalAction(
+                action=ACTION_RETRIEVE if goal.retrieve_docs else ACTION_EXPLAIN,
+                object=goal.objects[0] if goal.objects else "knowledge",
+                filters=action_filters,
+            )
+        ]
+        return goal
+
+    if goal.do_not_execute and explicit_query:
+        goal.path = PATH_READONLY
+        goal.readonly_scope = readonly_scope if readonly_scope != "none" else (
+            "list_detail" if wants_list and wants_detail else
+            "detail" if wants_detail else
+            "list" if wants_list else
+            "modules"
+        )
+        executeish = False
+    elif goal.do_not_execute and not executeish:
+        goal.path = PATH_QA
+        goal.actions = [
+            GoalAction(action=ACTION_EXPLAIN, object="knowledge", filters=action_filters)
+        ]
+        return goal
+
+    if executeish and not goal.do_not_execute:
+        goal.path = PATH_EXECUTE
+        goal.readonly_scope = "none"
+        goal.actions = [
+            GoalAction(
+                action=ACTION_EXECUTE,
+                object="testcase",
+                filters=action_filters,
+                count=None,
+                count_all=execute_all or bool(goal.module_id),
+            )
+        ]
+        return goal
+
+    # 浏览器/写入/网页任务优先于只读查询，避免「详情页」被当成用例详情。
+    if _BROWSER_RE.search(text) or (
+        _WEB_RE.search(text) and re.search(r"加购|加入购物车|传图|下单|详情页|购物车", text)
+    ):
+        goal.path = PATH_BROWSER
+        goal.actions = [GoalAction(action=ACTION_BROWSE, object="site", filters=action_filters)]
+        return goal
+    if _WRITE_RE.search(text):
+        goal.path = PATH_WRITE
+        goal.actions = [GoalAction(action=ACTION_WRITE, object="testcase", filters=action_filters)]
+        return goal
+    if _WEB_RE.search(text):
+        goal.path = PATH_WEB
+        goal.actions = [GoalAction(action=ACTION_RETRIEVE, object="web", filters=action_filters)]
+        return goal
+
+    if (
+        readonly_scope != "none"
+        or wants_list
+        or wants_detail
+        or wants_modules
+        or (
+            (_READ_VERB_RE.search(text) or list_count or detail_count)
+            and (
+                "用例" in text
+                or "列表" in text
+                or "模块" in text
+                or bool(re.search(r"(?<!页)详情(?!页)", text))
+            )
+        )
+    ) and not _is_requirement_content_query(text) and not _WRITE_RE.search(text):
+        if readonly_scope == "none":
+            if wants_list and wants_detail:
+                readonly_scope = "list_detail"
+            elif wants_detail or detail_count:
+                readonly_scope = "list_detail" if (wants_list or list_count) else "detail"
+            elif wants_list or list_count:
+                readonly_scope = "list"
+            elif wants_modules:
+                readonly_scope = "modules"
+        goal.path = PATH_READONLY
+        goal.readonly_scope = readonly_scope
+        actions: List[GoalAction] = []
+        if readonly_scope in {"modules", "three_step"}:
+            actions.append(
+                GoalAction(action=ACTION_QUERY_MODULES, object="module", filters=action_filters)
+            )
+        if readonly_scope in {"list", "list_detail", "three_step"}:
+            actions.append(
+                GoalAction(
+                    action=ACTION_LIST,
+                    object="testcase",
+                    filters=action_filters,
+                    count=list_count,
+                )
+            )
+        if readonly_scope in {"detail", "list_detail", "three_step"}:
+            actions.append(
+                GoalAction(
+                    action=ACTION_READ_DETAIL,
+                    object="testcase",
+                    filters=action_filters,
+                    count=detail_count if detail_count is not None else 1,
+                )
+            )
+        goal.actions = actions
+        if "do_not_execute" not in goal.prohibitions:
+            goal.prohibitions.append("do_not_execute")
+            goal.do_not_execute = True
+        return goal
+
+    if _WRITE_RE.search(text):
+        goal.path = PATH_WRITE
+        goal.actions = [GoalAction(action=ACTION_WRITE, object="testcase", filters=action_filters)]
+        return goal
+    if _BROWSER_RE.search(text):
+        goal.path = PATH_BROWSER
+        goal.actions = [GoalAction(action=ACTION_BROWSE, object="site", filters=action_filters)]
+        return goal
+    if _WEB_RE.search(text):
+        goal.path = PATH_WEB
+        goal.actions = [GoalAction(action=ACTION_RETRIEVE, object="web", filters=action_filters)]
+        return goal
+    if _QA_ASK_RE.search(text) or retrieve_docs or _is_requirement_content_query(text):
+        goal.path = PATH_QA
+        goal.actions = [
+            GoalAction(
+                action=ACTION_RETRIEVE if goal.retrieve_docs else ACTION_EXPLAIN,
+                object=goal.objects[0] if goal.objects else "knowledge",
+                filters=action_filters,
+            )
+        ]
+        return goal
+
+    goal.path = PATH_OTHER
+    return goal
+
+
+@lru_cache(maxsize=256)
+def parse_task_goal(message: str) -> TaskGoal:
+    """同一句用户原话只解析一次，返回可共享的结构化目标。"""
+    return _parse_task_goal_uncached(message or "")
+
+
+def task_goal_from_mapping(data: Any, fallback_text: str = "") -> TaskGoal:
+    if isinstance(data, TaskGoal):
+        return data
+    parsed = TaskGoal.from_dict(data if isinstance(data, dict) else None)
+    if parsed is not None:
+        return parsed
+    return parse_task_goal(fallback_text)
+
+
+def readonly_scope_from_goal(goal: TaskGoal) -> str:
+    if goal.path != PATH_READONLY:
+        return "none"
+    return goal.readonly_scope or "none"
+
+
+def detail_count_from_goal(goal: TaskGoal, *, default: int = 1, cap: int = 20) -> int:
+    if goal.detail_count is not None:
+        return max(1, min(cap, int(goal.detail_count)))
+    return default

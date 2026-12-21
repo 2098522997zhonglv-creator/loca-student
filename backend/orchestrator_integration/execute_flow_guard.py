@@ -2628,10 +2628,23 @@ _CN_NUM = {
 
 
 def required_detail_count_from_goal(goal: str = "") -> int:
-    """从目标解析需核验的详情条数；默认 1（首条），「前三条」→ 3。"""
+    """从目标解析需核验的详情条数；默认 1（首条），「前三条」→ 3。
+
+    列表数量与详情数量分开记录：「列前 20 条，读前 3 条详情」只要 3 条详情。
+    """
     t = (goal or "").strip()
     if not t:
         return 1
+    try:
+        from orchestrator_integration.task_goal import parse_task_goal
+
+        parsed = parse_task_goal(t)
+        if parsed.detail_count is not None:
+            return max(1, min(20, int(parsed.detail_count)))
+        if parsed.list_count is not None:
+            return 1
+    except Exception:
+        pass
     m = re.search(r"前\s*([一二两三四五六七八九十]|\d+)\s*条", t)
     if m:
         tok = m.group(1)
