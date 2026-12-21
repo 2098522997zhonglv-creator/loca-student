@@ -138,6 +138,27 @@ def infer_plan_kind(
     ids = set(node_ids or [])
     pb = (playbook_id or "").strip()
     text = message or ""
+    shared_path = ""
+    if text:
+        try:
+            from orchestrator_integration.task_goal import (
+                PATH_EXECUTE,
+                PATH_QA,
+                PATH_READONLY,
+                parse_task_goal,
+            )
+
+            shared_path = parse_task_goal(text).path
+            if shared_path in {PATH_QA, PATH_READONLY} and not (
+                "query_cases" in ids or "run_or_browser" in ids
+            ):
+                if pb == PLAN_KIND_BROWSER or "add_to_cart" in ids or "check_executable" in ids:
+                    return PLAN_KIND_BROWSER
+                return PLAN_KIND_SIMPLE
+            if shared_path == PATH_EXECUTE:
+                return PLAN_KIND_TESTCASE
+        except Exception:
+            shared_path = ""
     if (
         pb == PLAN_KIND_TESTCASE
         or "query_cases" in ids

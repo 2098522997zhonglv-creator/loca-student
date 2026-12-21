@@ -25,6 +25,14 @@ from orchestrator_integration.task_orchestrator.capability_catalog import (
     capability_exists,
 )
 from orchestrator_integration.task_orchestrator.flag import STRATEGY_VERSION
+from orchestrator_integration.task_goal import (
+    PATH_EXECUTE,
+    PATH_QA,
+    PATH_READONLY,
+    TaskGoal,
+    parse_task_goal,
+    readonly_scope_from_goal,
+)
 
 NODE_PENDING = "pending"
 NODE_RUNNING = "running"
@@ -102,6 +110,7 @@ class TaskPlan:
     strategy_version: str = STRATEGY_VERSION
     plan_kind: str = ""
     budget_preset: Optional[Dict[str, Any]] = None
+    task_goal: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -119,6 +128,7 @@ class TaskPlan:
             "strategy_version": self.strategy_version,
             "plan_kind": self.plan_kind,
             "budget_preset": dict(self.budget_preset or {}),
+            "task_goal": dict(self.task_goal or {}),
         }
 
     def layer_budget(self) -> Optional[LayerBudgetPreset]:
@@ -214,6 +224,7 @@ def plan_from_dict(data: Optional[Dict[str, Any]]) -> Optional[TaskPlan]:
         strategy_version=str(data.get("strategy_version") or STRATEGY_VERSION),
         plan_kind=str(data.get("plan_kind") or ""),
         budget_preset=dict(data.get("budget_preset") or {}) or None,
+        task_goal=dict(data.get("task_goal") or {}) or None,
     )
 
 
@@ -245,9 +256,11 @@ def build_task_plan(
     task_id: Optional[str] = None,
     prior_facts: Optional[Dict[str, Any]] = None,
     auth_scope: Optional[Dict[str, Any]] = None,
+    task_goal: Optional[TaskGoal] = None,
 ) -> TaskPlan:
     """生成可推进的结构化计划；简单任务单节点。"""
     text = (message or "").strip()
+    goal_struct = task_goal or parse_task_goal(text)
     tid = (task_id or "").strip() or f"orch-{uuid.uuid4().hex[:12]}"
     scope = dict(auth_scope or infer_auth_scope(text))
     allow = set(scope.get("allow_actions") or [])
@@ -272,7 +285,9 @@ def build_task_plan(
                     key=k, value=v, source="prior", confirmed_at=_now_iso()
                 )
 
-    nodes = _build_nodes(text, decision, allow=allow, deny=deny, facts=facts)
+    nodes = _build_nodes(
+        text, decision, allow=allow, deny=deny, facts=facts, task_goal=goal_struct
+    )
     # 硬约束：禁止动作与计划节点无交集（权限门控只是兜底，不得靠它纠错计划）
     if deny:
         nodes = [n for n in nodes if str(n.node_id or "") not in deny]
@@ -337,6 +352,7 @@ def build_task_plan(
         strategy_version=STRATEGY_VERSION,
         plan_kind=plan_kind,
         budget_preset=budget.to_dict(),
+        task_goal=goal_struct.to_dict(),
     )
 
 
@@ -344,10 +360,18 @@ def classify_readonly_query_scope(text: str) -> str:
     """按用户目标判定只读查询范围：none / modules / list / detail / three_step。
 
     单步「查询模块」不得升格为三检查点；仅明确多步/验收口径才返回 three_step。
+    执行路径与知识问答不占用只读范围；模块号只作为过滤条件。
     """
     t = (text or "").strip()
     if not t:
         return "none"
+    shared = parse_task_goal(t)
+    if shared.path in {PATH_EXECUTE, PATH_QA}:
+        return "none"
+    if shared.path == PATH_READONLY:
+        scope = readonly_scope_from_goal(shared)
+        if scope and scope != "none":
+            return scope
 
     three_explicit = any(
         k in t
@@ -607,7 +631,23 @@ def _build_nodes(
     allow: set,
     deny: set,
     facts: Dict[str, PlanFact],
+    task_goal: Optional[TaskGoal] = None,
 ) -> List[PlanNode]:
+    goal_struct = task_goal or parse_task_goal(text)
+    if goal_struct.path == PATH_QA:
+        return [
+            PlanNode(
+                node_id="single",
+                goal=text[:200] or "完成本轮用户目标",
+                primary_candidates=["knowledge_search"],
+                fallback_candidates=["read_skill_content", "report_task_blocked"],
+                completion_checks=["完成用户目标且无越权"],
+            )
+        ]
+    if goal_struct.path == PATH_READONLY:
+        scope = readonly_scope_from_goal(goal_struct)
+        if scope and scope != "none":
+            return build_readonly_query_nodes(scope)
     browserish = INTENT_BROWSER in decision.intents or any(
         k in text
         for k in (
@@ -640,20 +680,24 @@ def _build_nodes(
             looks_like_testcase_execute_keywords,
         )
 
-        executeish = looks_like_testcase_execute_keywords(text) or any(
-            k in text
-            for k in (
-                "执行用例",
-                "执行测试",
-                "执行分支",
-                "跑用例",
-                "testcase",
-                "自动化执行",
-                "用例执行",
+        executeish = (
+            goal_struct.path == PATH_EXECUTE
+            or looks_like_testcase_execute_keywords(text)
+            or any(
+                k in text
+                for k in (
+                    "执行用例",
+                    "执行测试",
+                    "执行分支",
+                    "跑用例",
+                    "testcase",
+                    "自动化执行",
+                    "用例执行",
+                )
             )
         )
     except Exception:
-        executeish = any(
+        executeish = goal_struct.path == PATH_EXECUTE or any(
             k in text
             for k in (
                 "执行用例",
@@ -665,6 +709,10 @@ def _build_nodes(
                 "用例执行",
             )
         )
+    if goal_struct.path == PATH_EXECUTE:
+        executeish = True
+    elif goal_struct.path in {PATH_QA, PATH_READONLY}:
+        executeish = False
     searchish = INTENT_SEARCH in decision.intents or any(
         k in text for k in ("知识库", "查规则", "入口", "分支", "tip-")
     )
@@ -709,7 +757,7 @@ def _build_nodes(
             )
         )
     )
-    if readonly_verify or readonly_scope != "none":
+    if goal_struct.path != PATH_EXECUTE and (readonly_verify or readonly_scope != "none"):
         scope = readonly_scope if readonly_scope != "none" else (
             "three_step"
             if any(k in text for k in ("只读验收", "三个检查点", "业务检查点"))

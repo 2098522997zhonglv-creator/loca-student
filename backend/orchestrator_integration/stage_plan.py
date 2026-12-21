@@ -346,8 +346,26 @@ def infer_auth_scope(message: str) -> Dict[str, Any]:
     text = message or ""
     allow = []
     deny = []
+    shared_readonly = False
+    try:
+        from orchestrator_integration.task_goal import (
+            PATH_BROWSER,
+            PATH_READONLY,
+            parse_task_goal,
+        )
+
+        shared = parse_task_goal(text)
+        shared_readonly = bool(
+            shared.path == PATH_READONLY
+            or (
+                (shared.do_not_execute or shared.explain_only)
+                and shared.path != PATH_BROWSER
+            )
+        )
+    except Exception:
+        shared_readonly = False
     # 只读验收 / 禁止写入：明确 allow navigate，deny 登录与写操作
-    readonly_goal = any(
+    readonly_goal = shared_readonly or any(
         k in text
         for k in (
             "只读",
