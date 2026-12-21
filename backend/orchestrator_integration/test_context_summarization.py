@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
+from asgiref.sync import async_to_sync
 from django.contrib.auth import get_user_model
 from django.test import TestCase
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -95,6 +98,33 @@ class ContextSummarizationAcceptance(TestCase):
             f"out={out}",
         )
 
+    def test_v1b_empty_summary_does_not_replace_history(self):
+        """空文本仍判失败，不替换历史。"""
+        mw = self._fake_mw()
+        messages = [
+            HumanMessage(content="请做常规功能回归"),
+            AIMessage(content="", tool_calls=[{"name": "t", "args": {}, "id": "1"}]),
+            ToolMessage(content="x" * 200, tool_call_id="1"),
+            AIMessage(content="继续"),
+        ]
+        for i, m in enumerate(messages):
+            m.id = f"e{i}"
+        mw._should_summarize = lambda *_a, **_k: True  # type: ignore
+        mw._determine_cutoff_index = lambda _m: 3  # type: ignore
+        mw._create_summary = lambda _m: "   "  # type: ignore
+
+        async def _empty(_messages):
+            return ""
+
+        mw._acreate_summary = _empty  # type: ignore
+        sync_out = mw.before_model({"messages": messages}, None)
+        async_out = async_to_sync(mw.abefore_model)({"messages": messages}, None)
+        self._record(
+            "SUM-V1b-empty-no-replace",
+            sync_out is None and async_out is None,
+            f"sync={sync_out} async={async_out}",
+        )
+
     def test_v2_summary_is_system_not_human(self):
         """成功摘要必须是 SystemMessage，且带任务状态快照。"""
         from orchestrator_integration.context_summarization import (
@@ -166,4 +196,99 @@ class ContextSummarizationAcceptance(TestCase):
             and metric >= 84
             and task.status == "blocked",
             f"metric={metric} status={task.status}",
+        )
+
+    def test_v5_summary_request_disables_thinking(self):
+        """摘要请求关闭思考，并把输出额度留给摘要正文。"""
+        from langchain_openai import ChatOpenAI
+        from orchestrator_integration.middleware_config import (
+            SUMMARIZATION_EXTRA_BODY,
+            SUMMARIZATION_MAX_TOKENS,
+            get_summarization_middleware,
+        )
+
+        captured = {}
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                captured["body"] = json.loads(self.rfile.read(length).decode())
+                chunk = {
+                    "id": "chatcmpl-sum",
+                    "object": "chat.completion.chunk",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": "摘要正文"},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+                done = {
+                    "id": "chatcmpl-sum",
+                    "object": "chat.completion.chunk",
+                    "choices": [
+                        {"index": 0, "delta": {}, "finish_reason": "stop"}
+                    ],
+                    "usage": {
+                        "prompt_tokens": 3,
+                        "completion_tokens": 4,
+                        "total_tokens": 7,
+                    },
+                }
+                payload = (
+                    f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                    f"data: {json.dumps(done, ensure_ascii=False)}\n\n"
+                    "data: [DONE]\n\n"
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_args):
+                return
+
+        httpd = HTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            llm = ChatOpenAI(
+                model="qwen3.8-flash",
+                api_key="x",
+                base_url=f"http://127.0.0.1:{httpd.server_address[1]}/v1",
+                streaming=True,
+                stream_usage=False,
+                max_retries=0,
+                timeout=10,
+            )
+            mw = get_summarization_middleware(
+                model=llm,
+                trigger_tokens=1000,
+                model_name="qwen3.8-flash",
+            )
+            bound_kwargs = getattr(mw.model, "kwargs", {}) or {}
+            response = mw.model.invoke([HumanMessage(content="压缩这段执行上下文")])
+            body = captured.get("body") or {}
+            llm.invoke([HumanMessage(content="普通对话")])
+            normal_body = captured.get("body") or {}
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        self._record(
+            "SUM-V5-disable-thinking",
+            bound_kwargs.get("max_tokens") == SUMMARIZATION_MAX_TOKENS
+            and bound_kwargs.get("extra_body") == SUMMARIZATION_EXTRA_BODY
+            and body.get("enable_thinking") is False
+            and body.get("max_completion_tokens") == SUMMARIZATION_MAX_TOKENS
+            and "extra_body" not in body
+            and (response.text or "").strip() == "摘要正文"
+            and "enable_thinking" not in normal_body,
+            (
+                f"kwargs={bound_kwargs} summary_body="
+                f"{ {k: body.get(k) for k in ('enable_thinking', 'max_completion_tokens', 'max_tokens', 'extra_body')} } "
+                f"normal_has_flag={'enable_thinking' in normal_body} text={response.text!r}"
+            ),
         )

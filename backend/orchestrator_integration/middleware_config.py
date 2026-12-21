@@ -38,6 +38,12 @@ logger = logging.getLogger(__name__)
 
 # Bound context compaction output without limiting normal agent responses.
 SUMMARIZATION_MAX_TOKENS = 1500
+# langchain-openai maps max_tokens to max_completion_tokens, which caps
+# thinking + answer together. Hybrid Qwen models think by default and put
+# that text in reasoning_content; SummarizationMiddleware only reads
+# response.text. Disable thinking on summary calls so the cap is left for
+# the summary itself. ChatOpenAI extra_body is flattened onto the JSON body.
+SUMMARIZATION_EXTRA_BODY = {"enable_thinking": False}
 
 
 _CONTENT_AUDIT_ERROR_CODES = {"CHAT_HANDLER_INPUT_AUDIT_FAIL"}
@@ -799,7 +805,10 @@ def get_summarization_middleware(
         return None
 
     summary_model = (
-        model.bind(max_tokens=SUMMARIZATION_MAX_TOKENS)
+        model.bind(
+            max_tokens=SUMMARIZATION_MAX_TOKENS,
+            extra_body=dict(SUMMARIZATION_EXTRA_BODY),
+        )
         if callable(getattr(model, "bind", None))
         else model
     )
