@@ -3129,7 +3129,7 @@ def authorized_skill_names(task) -> set:
     if task is None:
         return live
     auth = dict(getattr(task, "auth_scope", None) or {})
-    for key in ("granted_skills", "effective_allowlist", "allowlist"):
+    for key in ("allowed_skills", "granted_skills", "effective_allowlist", "allowlist"):
         for s in auth.get(key) or []:
             if s:
                 live.add(str(s).strip())

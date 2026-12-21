@@ -24,7 +24,7 @@ def persist_granted_skills(
     *,
     commission: Any = None,
 ) -> Dict[str, Any]:
-    """将获批 Skill 持久化进任务有效授权，并同步 commission / telemetry。
+    """将获批 Skill 先写入数据库，确认落库后再更新内存。
 
     供 request_tool_expansion / 二层备用启用后调用，确保后续 read/execute
     门禁读取到同一份授权，而不是只改内存提示词。
@@ -32,27 +32,109 @@ def persist_granted_skills(
     names = {str(s).strip() for s in (skill_names or []) if str(s).strip()}
     if not names:
         return {"ok": False, "allowed_skills": [], "reason": "empty"}
-
-    allowed: Set[str] = set()
-    try:
-        auth = dict(getattr(task, "auth_scope", None) or {})
-        allowed = set(auth.get("allowed_skills") or []) | names
-        auth["allowed_skills"] = sorted(allowed)
-        task.auth_scope = auth
-        type(task).objects.filter(pk=task.pk).update(auth_scope=auth)
-    except Exception:
-        pass
+    if task is None or not getattr(task, "pk", None):
+        return {"ok": False, "allowed_skills": [], "reason": "no_task"}
 
     try:
-        facts = dict(getattr(task, "facts", None) or {})
-        prev_g = set(facts.get("granted_auxiliary") or [])
-        prev_fb = set(facts.get("activated_fallbacks") or [])
-        facts["granted_auxiliary"] = sorted(prev_g | names)
-        facts["activated_fallbacks"] = sorted(prev_fb | names)
-        task.facts = facts
-        type(task).objects.filter(pk=task.pk).update(facts=facts)
-    except Exception:
-        pass
+        fresh = type(task).objects.filter(pk=task.pk).values("auth_scope", "facts").first()
+    except Exception as exc:
+        return {
+            "ok": False,
+            "allowed_skills": sorted(
+                set((getattr(task, "auth_scope", None) or {}).get("allowed_skills") or [])
+            ),
+            "granted": sorted(names),
+            "reason": "persist_read_failed",
+            "error": str(exc)[:200],
+        }
+    if not fresh:
+        return {"ok": False, "allowed_skills": [], "reason": "task_missing"}
+
+    auth = dict(fresh.get("auth_scope") or {})
+    facts = dict(fresh.get("facts") or {})
+    allowed: Set[str] = set(auth.get("allowed_skills") or []) | names
+    auth["allowed_skills"] = sorted(allowed)
+    facts["granted_auxiliary"] = sorted(
+        set(facts.get("granted_auxiliary") or []) | names
+    )
+    facts["activated_fallbacks"] = sorted(
+        set(facts.get("activated_fallbacks") or []) | names
+    )
+
+    try:
+        updated = type(task).objects.filter(pk=task.pk).update(
+            auth_scope=auth, facts=facts
+        )
+    except Exception as exc:
+        try:
+            task.refresh_from_db()
+        except Exception:
+            pass
+        return {
+            "ok": False,
+            "allowed_skills": sorted(
+                set((getattr(task, "auth_scope", None) or {}).get("allowed_skills") or [])
+            ),
+            "granted": sorted(names),
+            "reason": "persist_failed",
+            "error": str(exc)[:200],
+        }
+    if not updated:
+        try:
+            task.refresh_from_db()
+        except Exception:
+            pass
+        return {
+            "ok": False,
+            "allowed_skills": sorted(
+                set((getattr(task, "auth_scope", None) or {}).get("allowed_skills") or [])
+            ),
+            "granted": sorted(names),
+            "reason": "persist_miss",
+        }
+
+    try:
+        verified = (
+            type(task).objects.filter(pk=task.pk).values("auth_scope", "facts").first()
+            or {}
+        )
+    except Exception as exc:
+        try:
+            task.refresh_from_db()
+        except Exception:
+            pass
+        return {
+            "ok": False,
+            "allowed_skills": [],
+            "granted": sorted(names),
+            "reason": "persist_verify_failed",
+            "error": str(exc)[:200],
+        }
+    db_allowed = {
+        str(s).strip()
+        for s in ((verified.get("auth_scope") or {}).get("allowed_skills") or [])
+        if s
+    }
+    db_granted = {
+        str(s).strip()
+        for s in ((verified.get("facts") or {}).get("granted_auxiliary") or [])
+        if s
+    }
+    if not names <= db_allowed or not names <= db_granted:
+        try:
+            task.refresh_from_db()
+        except Exception:
+            pass
+        return {
+            "ok": False,
+            "allowed_skills": sorted(db_allowed),
+            "granted": sorted(names),
+            "reason": "persist_verify_failed",
+        }
+
+    # 落库确认后再改内存
+    task.auth_scope = dict(verified.get("auth_scope") or auth)
+    task.facts = dict(verified.get("facts") or facts)
 
     if commission is not None:
         try:
@@ -92,10 +174,60 @@ def persist_granted_skills(
     except Exception:
         pass
 
+    callable_map: Dict[str, bool] = {}
+    retry = False
+    try:
+        from orchestrator_integration.project_tool_record import (
+            current_action_callable,
+            resolve_task_project_id,
+        )
+
+        pid = resolve_task_project_id(task)
+        for n in names:
+            ok_call = current_action_callable(
+                n,
+                project_id=pid,
+                task=task,
+                authorized_names=allowed | names,
+                executor_mounted=True,
+                mount_execute=True,
+            )
+            callable_map[n] = ok_call
+        retry = bool(callable_map) and all(callable_map.values())
+    except Exception:
+        retry = False
+
+    # 授权有效且当前动作可调用时，解除 waiting_skill_authorization，从原步骤恢复
+    try:
+        facts_now = dict(getattr(task, "facts", None) or {})
+        unique = dict(facts_now.get("unique_blocker") or {})
+        blocked_skill = str(unique.get("skill_name") or "").strip()
+        if (
+            str(unique.get("blocker_code") or "") == "waiting_skill_authorization"
+            and blocked_skill
+            and blocked_skill in (allowed | names)
+            and retry
+        ):
+            facts_now.pop("unique_blocker", None)
+            facts_now["halt_agent_loop"] = False
+            facts_now.pop("halt_agent_loop_reason", None)
+            facts_now["platform_auth_blocked"] = False
+            facts_now["auth_gate_reject_streak"] = 0
+            type(task).objects.filter(pk=task.pk).update(facts=facts_now)
+            task.facts = facts_now
+            if str(getattr(task, "status", "") or "") == "blocked":
+                type(task).objects.filter(pk=task.pk).update(status="running")
+                task.status = "running"
+    except Exception:
+        pass
+
     return {
         "ok": True,
         "allowed_skills": sorted(allowed | names),
         "granted": sorted(names),
+        "callable": callable_map,
+        "retry_blocked_step": retry,
+        "require_user_resend": False,
     }
 
 

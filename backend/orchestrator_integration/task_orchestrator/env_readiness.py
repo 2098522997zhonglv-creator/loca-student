@@ -20,6 +20,9 @@ def probe_required_capabilities(
     browser_required: bool = False,
     browser_alive: Optional[bool] = None,
     optional_skills: Optional[Sequence[str]] = None,
+    project_id: Optional[int] = None,
+    task=None,
+    auth_scope: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """探测任务所需能力是否可用。
 
@@ -31,9 +34,35 @@ def probe_required_capabilities(
     recovery: List[str] = []
 
     available: Set[str] = set(skill_names_available or [])
-    # 若未提供 available 列表，尝试从 DB + 打包目录解析
+    # 若未提供 available 列表，按项目解析已安装启用的 Skill，授权名单不算可用
     if skill_names_available is None:
-        available = resolve_available_skill_names()
+        available = resolve_available_skill_names(
+            project_id=project_id, task=task, auth_scope=auth_scope
+        )
+
+    tool_records: Dict[str, Any] = {}
+    try:
+        from orchestrator_integration.project_tool_record import (
+            resolve_project_tool_records,
+        )
+
+        probe_names = [
+            str(n).strip()
+            for n in list(required_skills or []) + list(optional_skills or [])
+            if str(n or "").strip()
+        ]
+        if probe_names:
+            tool_records = resolve_project_tool_records(
+                probe_names,
+                project_id=project_id,
+                task=task,
+                auth_scope=auth_scope,
+                candidate_names=probe_names,
+                executor_mounted=executor_mounted,
+                mount_execute=mount_execute,
+            )
+    except Exception:
+        tool_records = {}
 
     for name in required_skills or []:
         n = str(name or "").strip()
@@ -112,6 +141,7 @@ def probe_required_capabilities(
             if not ok
             else "ready"
         ),
+        "tool_records": tool_records,
     }
 
 
@@ -210,51 +240,35 @@ def resolve_available_skill_names(
     *,
     auth_scope: Optional[Dict[str, Any]] = None,
     mounted_tool_names: Optional[Sequence[str]] = None,
+    project_id: Optional[int] = None,
+    task=None,
 ) -> Set[str]:
-    """综合 DB / 挂载白名单 / 已挂载工具，判定可用 Skill。"""
+    """按项目解析已安装启用的 Skill。授权名单只表示已授权，不表示环境就绪。"""
     available: Set[str] = set()
     try:
-        from skills.models import Skill
-
-        available |= set(
-            Skill.objects.filter(is_active=True).values_list("name", flat=True)
+        from orchestrator_integration.project_tool_record import (
+            installed_enabled_skill_names,
+            resolve_task_project_id,
         )
+
+        pid = resolve_task_project_id(task, project_id)
+        available |= installed_enabled_skill_names(project_id=pid, task=task)
     except Exception:
-        pass
+        try:
+            from skills.models import Skill
 
-    scope = auth_scope or {}
-    for key in ("allowed_skills", "layer1", "skill_allowlist"):
-        for n in scope.get(key) or []:
-            if n:
-                available.add(str(n))
+            qs = Skill.objects.filter(is_active=True)
+            if project_id not in (None, "", 0, "0"):
+                qs = qs.filter(project_id=int(project_id))
+            available |= set(qs.values_list("name", flat=True))
+        except Exception:
+            pass
 
+    # 挂载的是执行器/内置工具名，不是 Skill 安装证明；仅保留非授权语义的工具名
+    _ = auth_scope
     for n in mounted_tool_names or []:
         if n:
             available.add(str(n))
-
-    # 目录存在也算「可安装/可挂载」弱可用，避免误杀已打包 Skill
-    try:
-        from pathlib import Path
-
-        root = Path(__file__).resolve().parents[3] / "bundled_skills"
-        if root.is_dir():
-            for child in root.iterdir():
-                if not child.is_dir():
-                    continue
-                # 目录名或 SKILL.md name
-                available.add(child.name)
-                skill_md = child / "SKILL.md"
-                if skill_md.is_file():
-                    try:
-                        text = skill_md.read_text(encoding="utf-8", errors="ignore")
-                        for line in text.splitlines()[:20]:
-                            if line.lower().startswith("name:"):
-                                available.add(line.split(":", 1)[1].strip())
-                                break
-                    except Exception:
-                        pass
-    except Exception:
-        pass
 
     return available
 

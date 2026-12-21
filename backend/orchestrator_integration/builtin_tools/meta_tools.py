@@ -101,8 +101,45 @@ def get_meta_tools() -> list:
                 user_id=ctx.user_id,
             )
             if ok:
+                allow = set(getattr(new_mount, "skill_allowlist", None) or []) | {
+                    skill_name
+                }
+                persisted = {"ok": True, "retry_blocked_step": False, "allowed_skills": sorted(allow)}
+                task = None
+                try:
+                    from orchestrator_integration.models import AgentTask
+                    from orchestrator_integration.task_orchestrator.tool_auth_orchestration import (
+                        persist_granted_skills,
+                    )
+
+                    if getattr(ctx, "runtime_task_id", None):
+                        task = AgentTask.objects.filter(
+                            pk=ctx.runtime_task_id
+                        ).first()
+                    if task is not None:
+                        persisted = persist_granted_skills(
+                            task, allow | {skill_name}, commission=commission
+                        )
+                        allow = set(persisted.get("allowed_skills") or allow)
+                except Exception as persist_err:
+                    logger.warning(
+                        "[request_tool_expansion] persist grant failed: %s",
+                        persist_err,
+                    )
+                    persisted = {"ok": False, "reason": "persist_failed"}
+                if task is not None and not persisted.get("ok"):
+                    return json.dumps(
+                        {
+                            "status": "denied",
+                            "layer": 2,
+                            "reason": persisted.get("reason") or "persist_failed",
+                            "skill_name": skill_name,
+                            "message": "授权未能写入任务记录，未更新内存授权。",
+                            "retry_blocked_step": False,
+                        },
+                        ensure_ascii=False,
+                    )
                 ctx.orchestrator_mount = new_mount
-                allow = set(new_mount.skill_allowlist) | {skill_name}
                 # 并入而非覆盖：保留已有主类/获批 Skill
                 ctx.granted_skills = set(ctx.granted_skills or []) | allow
                 if commission is not None:
@@ -119,7 +156,7 @@ def get_meta_tools() -> list:
                             allow = set(commission.effective_allowlist() or allow)
                     except Exception:
                         pass
-                # 同轮重绑定：commission + mount + 任务有效授权一并更新
+                # 同轮重绑定：落库成功后再更新 commission / mount
                 try:
                     from orchestrator_integration.task_orchestrator.node_runtime import (
                         apply_remount_to_context,
@@ -129,36 +166,29 @@ def get_meta_tools() -> list:
                     allow = set(ctx.granted_skills or []) | allow | {skill_name}
                 except Exception as remount_err:
                     logger.warning(
-                        "[request_tool_expansion] remount/persist failed: %s",
+                        "[request_tool_expansion] remount failed: %s",
                         remount_err,
                     )
-                    # 兜底：至少写任务有效授权
-                    try:
-                        from orchestrator_integration.models import AgentTask
-                        from orchestrator_integration.task_orchestrator.tool_auth_orchestration import (
-                            persist_granted_skills,
-                        )
-
-                        task = None
-                        if getattr(ctx, "runtime_task_id", None):
-                            task = AgentTask.objects.filter(
-                                pk=ctx.runtime_task_id
-                            ).first()
-                        if task is not None:
-                            persisted = persist_granted_skills(
-                                task, allow | {skill_name}, commission=commission
-                            )
-                            allow = set(persisted.get("allowed_skills") or allow)
-                    except Exception as persist_err:
-                        logger.warning(
-                            "[request_tool_expansion] persist grant failed: %s",
-                            persist_err,
-                        )
+                retry = bool(persisted.get("retry_blocked_step"))
+                if task is None:
+                    retry = True
                 logger.info(
-                    "[request_tool_expansion] orch L2 skill=%s reason=%s allow=%s",
+                    "[request_tool_expansion] orch L2 skill=%s reason=%s allow=%s retry=%s",
                     skill_name,
                     (reason or "")[:120],
                     sorted(allow),
+                    retry,
+                )
+                note = (
+                    "二层备用已写入任务有效授权；请立即重试刚才被拦截的 "
+                    "read_skill_content / execute_skill_script 步骤，"
+                    "无需用户发送「继续」。"
+                    if retry
+                    else (
+                        "授权已落库，但当前动作尚不可调用。"
+                        "保留原步骤，待 Skill 已安装启用且执行器可调用后再从该步恢复，"
+                        "无需重发整个任务。"
+                    )
                 )
                 return json.dumps(
                     {
@@ -167,12 +197,9 @@ def get_meta_tools() -> list:
                         "message": detail,
                         "skill_name": skill_name,
                         "effective_allowlist": sorted(allow),
-                        "note": (
-                            "二层备用已写入任务有效授权；请立即重试刚才被拦截的 "
-                            "read_skill_content / execute_skill_script 步骤，"
-                            "无需用户发送「继续」。"
-                        ),
-                        "retry_blocked_step": True,
+                        "note": note,
+                        "retry_blocked_step": retry,
+                        "require_user_resend": False,
                     },
                     ensure_ascii=False,
                 )
@@ -203,7 +230,50 @@ def get_meta_tools() -> list:
             )
             return msg
 
-        ok, detail = commission.grant_auxiliary(skill_name)
+        # 先确认可授权，落库成功后再改 commission 内存
+        name = (skill_name or "").strip()
+        preview_ok = bool(name) and (
+            name in (commission.primary_skills or [])
+            or name in (commission.granted_auxiliary or [])
+            or (
+                name in (commission.auxiliary_skills or [])
+                and commission.can_escape()
+            )
+        )
+        if not preview_ok:
+            ok, detail = commission.grant_auxiliary(skill_name)
+        else:
+            ok, detail = True, f"准备授权「{name}」"
+        persisted = {"ok": True, "retry_blocked_step": False}
+        task = None
+        if ok:
+            try:
+                from orchestrator_integration.models import AgentTask
+                from orchestrator_integration.task_orchestrator.tool_auth_orchestration import (
+                    persist_granted_skills,
+                )
+
+                if getattr(ctx, "runtime_task_id", None):
+                    task = AgentTask.objects.filter(pk=ctx.runtime_task_id).first()
+                if task is not None:
+                    persisted = persist_granted_skills(
+                        task, {name}, commission=None
+                    )
+                    if not persisted.get("ok"):
+                        ok = False
+                        detail = "授权未能写入任务记录，未更新内存授权。"
+            except Exception as persist_err:
+                logger.warning(
+                    "[request_tool_expansion] persist escape grant failed: %s",
+                    persist_err,
+                )
+                if task is not None:
+                    ok = False
+                    detail = "授权未能写入任务记录，未更新内存授权。"
+                    persisted = {"ok": False, "reason": "persist_failed"}
+        if ok:
+            granted_ok, detail = commission.grant_auxiliary(skill_name)
+            ok = bool(granted_ok)
         record_tool_telemetry(
             zone=commission.zone_id,
             playbook=commission.playbook_id,
@@ -232,33 +302,25 @@ def get_meta_tools() -> list:
                     "[request_tool_expansion] escape remount failed: %s",
                     remount_err,
                 )
-                try:
-                    from orchestrator_integration.models import AgentTask
-                    from orchestrator_integration.task_orchestrator.tool_auth_orchestration import (
-                        persist_granted_skills,
-                    )
-
-                    task = None
-                    if getattr(ctx, "runtime_task_id", None):
-                        task = AgentTask.objects.filter(
-                            pk=ctx.runtime_task_id
-                        ).first()
-                    if task is not None:
-                        persisted = persist_granted_skills(
-                            task, {skill_name} | set(allow), commission=commission
-                        )
-                        allow = set(persisted.get("allowed_skills") or allow)
-                except Exception as persist_err:
-                    logger.warning(
-                        "[request_tool_expansion] persist escape grant failed: %s",
-                        persist_err,
-                    )
+            retry = bool(persisted.get("retry_blocked_step"))
+            if task is None:
+                retry = True
             logger.info(
-                "[request_tool_expansion] granted skill=%s task=%s escape=%s reason=%s",
+                "[request_tool_expansion] granted skill=%s task=%s escape=%s reason=%s retry=%s",
                 skill_name,
                 commission.task_id,
                 commission.escape_used,
                 (reason or "")[:120],
+                retry,
+            )
+            note = (
+                "授权已持久化；请立即重试刚才被拦截的步骤，"
+                "无需用户发送「继续」。"
+                if retry
+                else (
+                    "授权已落库，但当前动作尚不可调用。"
+                    "保留原步骤，待能力就绪后恢复，无需重发整个任务。"
+                )
             )
             return json.dumps(
                 {
@@ -267,11 +329,9 @@ def get_meta_tools() -> list:
                     "skill_name": skill_name,
                     "effective_allowlist": sorted(allow),
                     "escape_used": commission.escape_used,
-                    "note": (
-                        "授权已持久化；请立即重试刚才被拦截的步骤，"
-                        "无需用户发送「继续」。"
-                    ),
-                    "retry_blocked_step": True,
+                    "note": note,
+                    "retry_blocked_step": retry,
+                    "require_user_resend": False,
                 },
                 ensure_ascii=False,
             )

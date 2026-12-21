@@ -41,6 +41,11 @@ class SkillCatalogEntry:
     reconcile_action: str = ""
     validator: str = ""
     resource_keys: FrozenSet[str] = field(default_factory=frozenset)
+    capability: str = ""
+    inputs: tuple = ()
+    outputs: str = ""
+    risk: str = ""
+    evidence_type: str = ""
 
 
 @dataclass(frozen=True)
@@ -91,6 +96,15 @@ def _parse_entry(raw: dict) -> SkillCatalogEntry:
         resource_keys=frozenset(
             str(k).strip() for k in (raw.get("resource_keys") or []) if k
         ),
+        capability=str(raw.get("capability") or raw.get("name") or "").strip(),
+        inputs=tuple(
+            str(x).strip()
+            for x in (raw.get("inputs") or [])
+            if str(x).strip()
+        ),
+        outputs=str(raw.get("outputs") or "").strip(),
+        risk=str(raw.get("risk") or raw.get("risk_level") or effect).strip(),
+        evidence_type=str(raw.get("evidence_type") or raw.get("evidence") or "").strip(),
     )
 
 
