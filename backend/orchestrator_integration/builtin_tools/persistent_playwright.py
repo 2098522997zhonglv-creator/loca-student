@@ -53,6 +53,20 @@ def null_bringtofront_heal_hint(output: str) -> str:
     )
 
 
+def captcha_keep_page_env(facts: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
+    """验证码等待或续跑时，让持久会话把当前页留在登录页。"""
+    wait = dict((facts or {}).get("captcha_wait") or {})
+    if wait:
+        return {
+            "PW_KEEP_CAPTCHA_PAGE": "1",
+            "PW_CAPTCHA_PAGE_URL": str(wait.get("page_url") or ""),
+        }
+    return {
+        "PW_KEEP_CAPTCHA_PAGE": "",
+        "PW_CAPTCHA_PAGE_URL": "",
+    }
+
+
 def code_bootstraps_from_blank(code: str) -> bool:
     """与 playwright_persistent_server.js codeBootstrapsFromBlank 对齐。"""
     import re

@@ -26,6 +26,63 @@ function send(msg) {
   process.stdout.write(JSON.stringify(msg) + '\n');
 }
 
+const LOGIN_PAGE_URL_RE = /\/login(?:\/|$|\?|#)|#\/login|\/index\/login/i;
+const WORK_PAGE_URL_RE = /stdGoods|goods-preview|\/custom\//i;
+
+function isLoginPageUrl(url) {
+  return LOGIN_PAGE_URL_RE.test(String(url || ''));
+}
+
+function captchaKeepActive(env) {
+  const flag = String((env && env.PW_KEEP_CAPTCHA_PAGE) || '').trim().toLowerCase();
+  return flag === '1' || flag === 'true' || flag === 'yes';
+}
+
+/** 验证码等待/续跑时，选出仍打开的登录标签地址。 */
+function chooseCaptchaLoginUrl(pageUrls, env) {
+  if (!captchaKeepActive(env)) return '';
+  const urls = (pageUrls || []).map((item) => String(item || ''));
+  const want = String((env && env.PW_CAPTCHA_PAGE_URL) || '').trim();
+  if (want && isLoginPageUrl(want)) {
+    const exact = urls.find((item) => item === want);
+    if (exact) return exact;
+    const partial = urls.find(
+      (item) => item && isLoginPageUrl(item) && (item.includes(want) || want.includes(item)),
+    );
+    if (partial) return partial;
+  }
+  for (let i = urls.length - 1; i >= 0; i--) {
+    if (isLoginPageUrl(urls[i])) return urls[i];
+  }
+  return '';
+}
+
+/**
+ * 脚本结束后的工作页。
+ * 验证码等待/续跑期间固定登录页；当前页仍是登录页时也不收回商品预览。
+ */
+function chooseAdoptedPageUrl(pageUrls, currentUrl, env) {
+  const urls = (pageUrls || []).map((item) => String(item || '')).filter(Boolean);
+  if (!urls.length) return String(currentUrl || '');
+  const kept = chooseCaptchaLoginUrl(urls, env);
+  if (kept) return kept;
+  const current = String(currentUrl || '');
+  if (current && isLoginPageUrl(current) && urls.includes(current)) {
+    return current;
+  }
+  const work = urls.filter((item) => WORK_PAGE_URL_RE.test(item));
+  const pool = work.length ? work : urls;
+  return pool[pool.length - 1];
+}
+
+/** 续跑开始时的当前页。验证码续跑即使当前已是商品预览，也回到登录页。 */
+function choosePreferWorkingPageUrl(pageUrls, currentUrl, env) {
+  const urls = (pageUrls || []).map((item) => String(item || ''));
+  const kept = chooseCaptchaLoginUrl(urls, env);
+  if (kept) return kept;
+  return String(currentUrl || '');
+}
+
 function serverLog(...args) {
   try {
     process.stderr.write(args.map(String).join(' ') + '\n');
@@ -442,18 +499,30 @@ async function main() {
 
   function adoptOpenedPages() {
     // 点击「定制设置」会打开新标签。脚本里的 page 仍指向列表页时，把工作页留住。
+    // 验证码所在登录页保持为当前页，避免被仍打开的 goods-preview 收回。
     if (!state.context || typeof state.context.pages !== 'function') return;
     const pages = (state.context.pages() || []).filter(
       (item) => !(typeof item.isClosed === 'function' && item.isClosed()),
     );
     if (!pages.length) return;
-    const work = pages.filter((item) => /stdGoods|goods-preview|\/custom\//i.test(pageUrl(item)));
-    const pool = work.length ? work : pages;
-    const pick = pool[pool.length - 1];
+    const currentOpen =
+      state.page && !(typeof state.page.isClosed === 'function' && state.page.isClosed());
+    const chosen = chooseAdoptedPageUrl(
+      pages.map((item) => pageUrl(item)),
+      currentOpen ? pageUrl(state.page) : '',
+      process.env,
+    );
+    let pick = null;
+    for (const item of pages) {
+      if (pageUrl(item) === chosen) pick = item;
+    }
+    if (!pick && currentOpen && pageUrl(state.page) === chosen) pick = state.page;
     if (pick) state.page = pick;
     serverLog(
       '[adoptOpenedPages]',
       pages.map((item) => pageUrl(item)).join(' | '),
+      'current=',
+      pageUrl(state.page),
     );
   }
 
@@ -543,6 +612,22 @@ async function main() {
       }
     } catch (_) {
       current = '';
+    }
+    const keptLogin = choosePreferWorkingPageUrl(
+      pages.map((item) => pageUrl(item)),
+      current,
+      process.env,
+    );
+    if (keptLogin && keptLogin !== current) {
+      const hit = pages.find((item) => pageUrl(item) === keptLogin);
+      if (hit) {
+        try {
+          await hit.bringToFront();
+        } catch (_) {}
+        state.page = hit;
+        serverLog('[preferWorkingPage] captcha login page →', keptLogin);
+        return { recovered: true, lost: false, url: keptLogin };
+      }
     }
     if (!isBlankUrl(current)) {
       return { recovered: false, lost: false, url: current };
@@ -953,7 +1038,17 @@ if (page) state.page = page;
   serverLog('[playwright_persistent_server] Ready. Waiting for commands...');
 }
 
-main().catch((e) => {
-  serverLog('[playwright_persistent_server] fatal:', e?.stack || String(e));
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((e) => {
+    serverLog('[playwright_persistent_server] fatal:', e?.stack || String(e));
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  isLoginPageUrl,
+  captchaKeepActive,
+  chooseCaptchaLoginUrl,
+  chooseAdoptedPageUrl,
+  choosePreferWorkingPageUrl,
+};
