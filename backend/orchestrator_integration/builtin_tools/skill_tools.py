@@ -4436,6 +4436,34 @@ def get_skill_tools(
                                     skill_name=skill_name or "",
                                     command=command or "",
                                 )
+                        try:
+                            from orchestrator_integration.builtin_tools.persistent_playwright import (
+                                captcha_keep_page_env,
+                            )
+                            from orchestrator_integration.models import AgentTask as _ATKeep
+                            from orchestrator_integration.telemetry_context import (
+                                get_telemetry_context as _gtc_keep,
+                            )
+
+                            _keep_facts = {}
+                            _ctx_keep = _gtc_keep()
+                            _keep_task = None
+                            if getattr(_ctx_keep, "runtime_task_id", None):
+                                _keep_task = _ATKeep.objects.filter(
+                                    pk=_ctx_keep.runtime_task_id
+                                ).first()
+                            if _keep_task is not None:
+                                try:
+                                    _keep_task.refresh_from_db()
+                                except Exception:
+                                    pass
+                                _keep_facts = dict(
+                                    getattr(_keep_task, "facts", None) or {}
+                                )
+                            env.update(captcha_keep_page_env(_keep_facts))
+                        except Exception:
+                            env["PW_KEEP_CAPTCHA_PAGE"] = ""
+                            env["PW_CAPTCHA_PAGE_URL"] = ""
                         manager = _get_playwright_session_manager()
                         output = manager.execute_run_js(
                             session_key=session_key,
