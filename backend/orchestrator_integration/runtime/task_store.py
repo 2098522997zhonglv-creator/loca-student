@@ -359,7 +359,13 @@ class TaskStore:
                             or ""
                         )
                         rp["stage_advanced"] = False
-                    if recovery.get("session_login_required") or recovery.get(
+                    if recovery.get("session_login_required") is False:
+                        rp["session_login_required"] = False
+                        rp["stall_cleared"] = recovery.get("action") in {
+                            "cleared_stall",
+                            "advanced",
+                        }
+                    elif recovery.get("session_login_required") or recovery.get(
                         "action"
                     ) in {"cleared_stall", "advanced"}:
                         rp["session_login_required"] = True
@@ -441,18 +447,21 @@ class TaskStore:
                 task.error_message = ""
                 plan = dict(facts.get("resume_plan") or {})
                 plan["hint"] = recovery.get("message") or plan.get("hint") or ""
-                plan["session_login_required"] = True
+                plan["session_login_required"] = (
+                    recovery.get("session_login_required") is not False
+                )
                 plan["stall_cleared"] = True
                 facts["resume_plan"] = plan
                 task.facts = facts
                 _log.info(
                     "blocker_recovery CLEARED_STALL public_task_id=%s task_pk=%s "
-                    "session_id=%s stage=%s session_login_required=1 "
+                    "session_id=%s stage=%s session_login_required=%s "
                     "from_status=%s",
                     _pid,
                     _pk,
                     _sess,
                     getattr(task, "current_stage", ""),
+                    int(bool(plan.get("session_login_required"))),
                     _status_now,
                 )
             elif (
@@ -470,6 +479,26 @@ class TaskStore:
                     _pk,
                     _sess,
                     getattr(task, "current_stage", ""),
+                )
+            elif recovery.get("action") == "keep_blocked" and (
+                facts.get("unique_blocker") or {}
+            ):
+                # 租约已把 blocked 改成 running。阻塞未解除时写回 blocked，
+                # 避免 keep_blocked 短路看不到 blocked，模型再跑一步后被残留 halt 停住。
+                if str(task.status or "") != "blocked":
+                    task.status = "blocked"
+                _log.info(
+                    "blocker_recovery KEEP_BLOCKED public_task_id=%s task_pk=%s "
+                    "session_id=%s action=%s advanced=%s status=%s stage=%s "
+                    "from_status=%s",
+                    _pid,
+                    _pk,
+                    _sess,
+                    recovery.get("action"),
+                    bool(recovery.get("advanced")),
+                    task.status,
+                    getattr(task, "current_stage", ""),
+                    _status_now,
                 )
             elif task.status in {"blocked", "paused"}:
                 _log.info(
