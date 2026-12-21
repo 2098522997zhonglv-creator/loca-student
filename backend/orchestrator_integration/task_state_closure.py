@@ -882,12 +882,17 @@ def close_task_after_stream(
     auto_continue_attempted: bool = False,
     auto_continue_succeeded: bool = False,
     tool_error: bool = False,
+    lease_owner: str = "",
+    stream_disconnected: bool = False,
+    executor_crashed: bool = False,
 ) -> Dict[str, Any]:
     """SSE / 对话流结束后强制收口。
 
     规则：
     - 用户停止 → cancelled
-    - 审批中断 → waiting_approval（保持 awaiting_approval）
+    - 仅当存在可处理审批或明确人机交互请求时 → waiting_approval
+    - 聊天连接关闭、执行者崩溃分别处理，不得写成假审批
+    - 旧执行者（租约已易主）不得收尾
     - 验收通过且有证据 → completed（已由 apply_acceptance 处理则保留）
     - 未完成检查点且预算足够：若本轮已尝试续跑仍未完成 → blocked + 恢复方式
     - 预算耗尽 / 工具异常 → blocked
@@ -907,6 +912,41 @@ def close_task_after_stream(
         task.refresh_from_db()
     except Exception:
         pass
+
+    from orchestrator_integration.runtime.execution_ownership import (
+        cas_update_task,
+        may_enter_waiting,
+        stale_executor,
+    )
+
+    if lease_owner and stale_executor(task, lease_owner):
+        return {
+            "action": "stale_executor",
+            "status": str(getattr(task, "status", "") or ""),
+            "lease_owner": getattr(task, "lease_owner", ""),
+        }
+
+    if executor_crashed and not user_stopped:
+        tool_error = True
+        interrupt_detected = False
+        acceptance = dict(acceptance or {})
+        acceptance.setdefault("ok", False)
+        acceptance.setdefault("root_cause", "executor_crashed")
+        acceptance.setdefault(
+            "reasons", ["执行者崩溃，任务未完成，不能进入审批等待"]
+        )
+        try:
+            append_event(
+                task,
+                "executor_crashed",
+                status="blocked",
+                payload={
+                    "reason": "executor_crashed",
+                    "recovery": "执行者已中断。发送「继续」由新执行者接管，勿当作审批等待。",
+                },
+            )
+        except Exception:
+            pass
 
     # 流结束前回填：工具台账已有成功结果但检查点未登记时复用，避免误判缺证据
     try:
@@ -1232,18 +1272,20 @@ def close_task_after_stream(
                 or "",
             }
 
-    if interrupt_detected or st == "awaiting_approval":
+    wait_ok = may_enter_waiting(task)
+    if (interrupt_detected or st == "awaiting_approval") and wait_ok:
         if st != "awaiting_approval":
-            from orchestrator_integration.models import AgentTask
-
-            AgentTask.objects.filter(pk=task.pk).exclude(
-                status__in=list(TERMINAL_STATUSES) + ["cancelling"]
-            ).update(
+            cas_update_task(
+                task,
+                holder=lease_owner,
+                require_holder=bool(lease_owner),
                 status="awaiting_approval",
-                updated_at=timezone.now(),
                 error_message="waiting_approval: 等待用户确认后恢复",
             )
-            task.status = "awaiting_approval"
+            try:
+                task.refresh_from_db()
+            except Exception:
+                task.status = "awaiting_approval"
             try:
                 append_event(
                     task,
@@ -1261,6 +1303,36 @@ def close_task_after_stream(
             "status": "waiting_approval",
             "recovery": "批准或拒绝后 resume；勿重新下发整单。",
         }
+
+    if st == "awaiting_approval" and not wait_ok:
+        # 假审批：没有可处理审批，退回可续跑，不得继续停在 waiting_approval
+        cas_update_task(
+            task,
+            holder=lease_owner,
+            status="running",
+            error_message="",
+        )
+        try:
+            task.refresh_from_db()
+        except Exception:
+            task.status = "running"
+        st = "running"
+
+    if stream_disconnected and not user_stopped and not executor_crashed:
+        try:
+            append_event(
+                task,
+                "stream_disconnected",
+                status=str(getattr(task, "status", "") or "running"),
+                payload={
+                    "reason": "chat_connection_closed",
+                    "recovery": "聊天连接已关闭。任务仍由当前执行者推进，或发送「继续」接管。",
+                },
+            )
+        except Exception:
+            pass
+        # 断流不是停止，也不是审批。未完成则按普通收口，禁止写成 waiting_approval。
+        interrupt_detected = False
 
     if user_stopped or st == "cancelling":
         if st == "cancelling":

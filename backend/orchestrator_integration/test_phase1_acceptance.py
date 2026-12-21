@@ -201,6 +201,16 @@ class Phase1AcceptanceReport(TestCase):
         from orchestrator_integration.task_state_closure import close_task_after_stream
 
         task = self._make_task()
+        from orchestrator_integration.models import ApprovalRequest
+
+        ApprovalRequest.objects.create(
+            interrupt_id=f"write_confirm_p1_{task.pk}",
+            task=task,
+            user=task.user,
+            session_id=task.session.session_id,
+            action_name="execute_skill_script",
+            status="pending",
+        )
         result = close_task_after_stream(task, interrupt_detected=True)
         task, _, _, _, view = self._reload(task.pk)
         passed = (

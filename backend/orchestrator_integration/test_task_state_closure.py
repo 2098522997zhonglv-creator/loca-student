@@ -89,13 +89,32 @@ class TaskStateClosureTests(TestCase):
         self.assertEqual(task.status, "cancelled")
 
     def test_interrupt_keeps_waiting_approval(self):
+        from orchestrator_integration.models import ApprovalRequest
+        from orchestrator_integration.task_state_closure import close_task_after_stream
+
+        task = self._task()
+        ApprovalRequest.objects.create(
+            interrupt_id="write_confirm_closure1",
+            task=task,
+            user=task.user,
+            session_id=task.session.session_id,
+            action_name="execute_skill_script",
+            action_args={"pending": {"command": "save"}},
+            status="pending",
+        )
+        result = close_task_after_stream(task, interrupt_detected=True)
+        task.refresh_from_db()
+        self.assertEqual(result["status"], "waiting_approval")
+        self.assertEqual(task.status, "awaiting_approval")
+
+    def test_interrupt_without_approval_is_not_waiting(self):
         from orchestrator_integration.task_state_closure import close_task_after_stream
 
         task = self._task()
         result = close_task_after_stream(task, interrupt_detected=True)
         task.refresh_from_db()
-        self.assertEqual(result["status"], "waiting_approval")
-        self.assertEqual(task.status, "awaiting_approval")
+        self.assertNotEqual(result.get("status"), "waiting_approval")
+        self.assertNotEqual(task.status, "awaiting_approval")
 
     def test_budget_exhausted_blocks(self):
         from orchestrator_integration.task_state_closure import close_task_after_stream

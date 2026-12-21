@@ -647,6 +647,14 @@ def apply_action_receipts(
                 else "already_terminal",
                 "status": row.status,
             }
+        held = str(row.lease_owner or "")
+        if lease_owner and held and held != str(lease_owner):
+            return {
+                "ok": False,
+                "error_code": "stale_executor",
+                "status": row.status,
+                "lease_owner": held,
+            }
 
         facts = dict(row.facts or {})
         ledger = dict(facts.get("action_receipts") or {})
@@ -883,7 +891,17 @@ def apply_action_receipts(
                 update_fields["lease_owner"] = ""
                 update_fields["lease_expires_at"] = None
 
-        AgentTask.objects.filter(pk=row.pk).update(**update_fields)
+        cas_qs = AgentTask.objects.filter(pk=row.pk, version=int(row.version or 0))
+        if lease_owner:
+            cas_qs = cas_qs.filter(lease_owner__in=["", str(lease_owner)])
+        updated = cas_qs.update(**update_fields)
+        if not updated:
+            transaction.set_rollback(True)
+            return {
+                "ok": False,
+                "error_code": "version_conflict",
+                "status": row.status,
+            }
 
         def _append(event_type: str, status: str, payload: Dict[str, Any], step_id: str = ""):
             seq = TaskEvent.objects.filter(task=row).count() + 1
