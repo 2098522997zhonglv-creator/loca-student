@@ -8491,27 +8491,72 @@ class AgentLoopResumeAPIView(View):
                         getattr(runtime_task, "public_task_id", None)
                         or runtime_task.pk,
                     )
+                    from orchestrator_integration.action_receipt import (
+                        apply_action_receipts,
+                        item_from_structured,
+                        sse_events_for_transition,
+                    )
+
+                    unknown_items = []
+                    for raw_step in preflight.get("uncertain_steps") or []:
+                        if not isinstance(raw_step, dict):
+                            continue
+                        unknown_items.append(
+                            item_from_structured(
+                                {
+                                    "status": "unknown",
+                                    "operation_id": raw_step.get("operation_id")
+                                    or raw_step.get("step_id")
+                                    or "",
+                                    "idempotency_key": raw_step.get("idempotency_key")
+                                    or "",
+                                    "summary": raw_step.get("reason")
+                                    or "uncertain_must_reconcile",
+                                },
+                                summary=str(raw_step.get("reason") or ""),
+                                idempotency_key=str(
+                                    raw_step.get("idempotency_key") or ""
+                                ),
+                            )
+                        )
+                    transition = await sync_to_async(apply_action_receipts)(
+                        runtime_task,
+                        unknown_items
+                        or [
+                            item_from_structured(
+                                {"status": "unknown", "summary": "must_reconcile"}
+                            )
+                        ],
+                        source="auto_resume",
+                        finalize=True,
+                        persist_steps=False,
+                        lease_owner=getattr(agent_runtime, "lease_owner", "") or "",
+                        release_lease_on_exit=True,
+                    )
                     yield create_sse_data(
                         {
                             "type": "task_blocked",
                             "task_id": runtime_task.public_task_id
                             or str(runtime_task.id),
-                            "status": "blocked",
+                            "status": transition.get("task_status") or "blocked",
                             "payload": {
                                 "blocker_code": "uncertain_side_effect",
                                 "uncertain_steps": preflight.get("uncertain_steps"),
                                 "hint": preflight.get("hint"),
+                                "delivery_version": transition.get("delivery_version"),
                             },
                             "message": preflight.get("hint")
                             or "存在未核对副作用，禁止盲目重放",
                         }
                     )
-                    # R10：核对完成前不得继续 resume_start / 消费业务动作
+                    for evt in sse_events_for_transition(transition):
+                        yield create_sse_data(evt)
                     yield create_sse_data(
                         {
                             "type": "complete",
                             "status": "blocked",
                             "error_code": "must_reconcile",
+                            "task_status": transition.get("task_status") or "blocked",
                         }
                     )
                     return
@@ -8541,19 +8586,50 @@ class AgentLoopResumeAPIView(View):
                     project_id=int(project_id) if project_id else None,
                     session_id=session_id or "",
                 )
+                consumed_recovery = False
                 if (
                     not consumed.get("ok")
                     and consumed.get("mode") != "memory_only"
                     and consumed.get("error_code")
                 ):
-                    yield create_sse_data(
-                        {
-                            "type": "error",
-                            "error_code": consumed.get("error_code"),
-                            "message": f"审批无法消费: {consumed.get('error_code')}",
-                        }
-                    )
-                    return
+                    # 已消费的批准允许按回执恢复核对，不再次改写审批结论
+                    if (
+                        consumed.get("error_code") == "approval_consumed"
+                        and decision_type == "approve"
+                    ):
+                        consumed_recovery = True
+                        try:
+                            from orchestrator_integration.models import (
+                                ApprovalRequest as _AR,
+                            )
+
+                            row = await sync_to_async(
+                                lambda: _AR.objects.filter(
+                                    interrupt_id=interrupt_id
+                                ).first()
+                            )()
+                            if row is not None:
+                                consumed = {
+                                    "ok": True,
+                                    "status": row.status,
+                                    "decision": row.decision or "approve",
+                                    "action_args": row.action_args,
+                                    "param_fingerprint": row.param_fingerprint,
+                                    "task_id": row.task_id,
+                                    "step_id": row.step_id,
+                                    "recovery": True,
+                                }
+                        except Exception:
+                            consumed_recovery = False
+                    if not consumed.get("ok") and not consumed_recovery:
+                        yield create_sse_data(
+                            {
+                                "type": "error",
+                                "error_code": consumed.get("error_code"),
+                                "message": f"审批无法消费: {consumed.get('error_code')}",
+                            }
+                        )
+                        return
             except Exception as consume_err:
                 logger.warning(
                     "AgentLoopResumeAPI: consume_approval failed: %s", consume_err
@@ -8611,6 +8687,11 @@ class AgentLoopResumeAPIView(View):
             and isinstance(write_confirm_pending, dict)
         ):
             try:
+                from orchestrator_integration.action_receipt import (
+                    apply_action_receipts,
+                    sse_events_for_transition,
+                )
+                from orchestrator_integration.models import AgentTask as _AT
                 from orchestrator_integration.write_confirmation import (
                     execute_approved_pending,
                 )
@@ -8618,6 +8699,19 @@ class AgentLoopResumeAPIView(View):
                 pending_body = write_confirm_pending.get("pending")
                 if not isinstance(pending_body, dict):
                     pending_body = {}
+                approval_task_id = None
+                try:
+                    approval_task_id = (consumed or {}).get("task_id")
+                except Exception:
+                    approval_task_id = None
+                if approval_task_id:
+                    bound = await sync_to_async(
+                        lambda: _AT.objects.filter(pk=approval_task_id).first()
+                    )()
+                    if bound is not None:
+                        runtime_task = bound
+                        if agent_runtime is not None:
+                            agent_runtime.task = bound
                 logger.info(
                     "AgentLoopResumeAPI: executing approved pending before agent "
                     "session=%s project=%s cmds=%s",
@@ -8633,11 +8727,13 @@ class AgentLoopResumeAPIView(View):
                         )
                     ),
                 )
+                # 远端动作在事务外执行
                 server_executed = await sync_to_async(execute_approved_pending)(
                     pending_body,
                     user_id=int(user.id),
                     project_id=exec_project_id,
                     chat_session_id=session_id or "",
+                    task=runtime_task,
                 )
                 for item in server_executed.get("results") or []:
                     out_text = ""
@@ -8652,9 +8748,9 @@ class AgentLoopResumeAPIView(View):
                                 "tool_name": "execute_skill_script",
                                 "tool_output": out_text,
                                 "summary": (
-                                    "已批准写入已由服务端执行"
+                                    "已批准写入回执已核对"
                                     if server_executed.get("ok")
-                                    else "已批准写入执行失败"
+                                    else "已批准写入未全部成功"
                                 )[:200],
                                 "step": 0,
                                 "approval_executed": True,
@@ -8696,35 +8792,35 @@ class AgentLoopResumeAPIView(View):
                             apply_remount_to_context(l3.get("remount_skills") or [])
                 except Exception as l3_err:
                     logger.debug("L3 approval sync skipped: %s", l3_err)
-                # 落库完成后即可向用户收口；后续 LLM 摘要失败也不应回滚已写入
-                if server_executed.get("ok"):
-                    try:
-                        if agent_runtime is not None and runtime_task is not None:
-                            from orchestrator_integration.agent_runtime import (
-                                release_lease,
-                            )
-
-                            await sync_to_async(release_lease)(
-                                runtime_task,
-                                owner=getattr(agent_runtime, "lease_owner", "") or "",
-                            )
-                    except Exception:
-                        pass
+                items = list(server_executed.get("items") or [])
+                if runtime_task is None:
                     yield create_sse_data(
                         {
-                            "type": "stream",
-                            "data": "已确认并完成写入保存。",
-                            "message_kind": "final",
+                            "type": "error",
+                            "error_code": "task_missing",
+                            "message": "确认后找不到对应任务，不能宣称完成",
                         }
                     )
                     yield create_sse_data(
-                        {
-                            "type": "complete",
-                            "status": "finished",
-                            "approval_executed": True,
-                        }
+                        {"type": "complete", "status": "blocked"}
                     )
                     return
+                # 提交本地事务后再推送
+                transition = await sync_to_async(apply_action_receipts)(
+                    runtime_task,
+                    items,
+                    source="approval_resume",
+                    finalize=True,
+                    persist_steps=True,
+                    lease_owner=getattr(agent_runtime, "lease_owner", "") or "",
+                    interrupt_id=interrupt_id or "",
+                    release_lease_on_exit=True,
+                )
+                if agent_runtime is not None:
+                    agent_runtime.task = runtime_task
+                for evt in sse_events_for_transition(transition):
+                    yield create_sse_data(evt)
+                return
             except Exception as exec_err:
                 logger.exception(
                     "AgentLoopResumeAPI: execute_approved_pending failed: %s",
@@ -8735,15 +8831,41 @@ class AgentLoopResumeAPIView(View):
                     "error_code": "server_execute_exception",
                     "message": str(exec_err),
                     "results": [],
+                    "items": [],
                 }
                 try:
-                    if agent_runtime is not None and runtime_task is not None:
-                        from orchestrator_integration.agent_runtime import release_lease
-
-                        await sync_to_async(release_lease)(
-                            runtime_task,
-                            owner=getattr(agent_runtime, "lease_owner", "") or "",
+                    if runtime_task is not None:
+                        from orchestrator_integration.action_receipt import (
+                            apply_action_receipts,
+                            classify_item_receipt,
+                            sse_events_for_transition,
                         )
+
+                        failed_item = classify_item_receipt(
+                            "",
+                            error=str(exec_err),
+                        )
+                        transition = await sync_to_async(apply_action_receipts)(
+                            runtime_task,
+                            [failed_item],
+                            source="approval_resume",
+                            finalize=True,
+                            persist_steps=True,
+                            lease_owner=getattr(agent_runtime, "lease_owner", "")
+                            or "",
+                            interrupt_id=interrupt_id or "",
+                            release_lease_on_exit=True,
+                        )
+                        yield create_sse_data(
+                            {
+                                "type": "error",
+                                "error_code": "server_execute_exception",
+                                "message": f"确认后写入执行失败: {exec_err}",
+                            }
+                        )
+                        for evt in sse_events_for_transition(transition):
+                            yield create_sse_data(evt)
+                        return
                 except Exception:
                     pass
                 yield create_sse_data(
