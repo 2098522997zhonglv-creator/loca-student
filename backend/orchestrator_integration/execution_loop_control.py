@@ -4053,6 +4053,81 @@ def _clear_identical_failure_cap_on_resume(
     }
 
 
+def _resume_detail_read_limit_on_continue(
+    task,
+    *,
+    stage: str = "",
+) -> Dict[str, Any]:
+    """「继续」时按当前事实重算详情上限。
+
+    列表已入账且已读条数仍低于上限时，清停环并保留 detail_reads。
+    上限仍用满时保持阻塞，不清已读记录。
+    """
+    from orchestrator_integration.execute_flow_guard import detail_read_cap
+
+    facts = _facts(task)
+    disc = dict(facts.get("discovery_evidence") or {})
+    reads = list(disc.get("detail_reads") or [])
+    auth = dict(getattr(task, "auth_scope", None) or {})
+    cap = int(detail_read_cap(facts, None, auth_scope=auth) or 0)
+    from_stage = stage or str(getattr(task, "current_stage", "") or "")
+    if len(reads) < cap:
+        facts.pop("unique_blocker", None)
+        facts.pop("halt_agent_loop", None)
+        facts.pop("halt_agent_loop_reason", None)
+        facts.pop("detail_read_limit", None)
+        if disc.get("detail_limit_hit"):
+            disc.pop("detail_limit_hit", None)
+            facts["discovery_evidence"] = disc
+        skip_forced_relogin = _execute_progress_allows_skip_forced_relogin(facts)
+        if skip_forced_relogin:
+            facts.pop("session_login_required", None)
+            facts.pop("session_login_required_reason", None)
+            facts["resume_skipped_forced_relogin"] = True
+        facts["resume_cleared_detail_read_limit"] = {
+            "already": reads[:20],
+            "cap": cap,
+            "from_stage": from_stage,
+            "at": timezone.now().isoformat(),
+        }
+        _save_facts(task, facts)
+        try:
+            type(task).objects.filter(pk=task.pk).update(
+                status="running",
+                error_message="",
+                updated_at=timezone.now(),
+            )
+            task.status = "running"
+            task.error_message = ""
+        except Exception:
+            task.status = "running"
+        return {
+            "ok": True,
+            "action": "cleared_stall",
+            "advanced": False,
+            "from_stage": from_stage,
+            "stage": from_stage,
+            "blocker_code": "",
+            "session_login_required": not skip_forced_relogin,
+            "message": (
+                f"当前详情读取上限 {cap}，已读 {len(reads)} 条，可继续读取；"
+                "已读记录保留。"
+            ),
+        }
+    return {
+        "ok": False,
+        "action": "keep_blocked",
+        "blocker_code": "detail_read_limit",
+        "stage": from_stage,
+        "advanced": False,
+        "message": (
+            f"详情读取上限仍为 {cap}，已读 {reads}。"
+            "发送「继续」不会抬高上限，也不会清空已读记录。"
+        ),
+        "recovery": str((facts.get("unique_blocker") or {}).get("recovery") or ""),
+    }
+
+
 def reset_evidence_progress_clock(
     facts: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
@@ -4371,6 +4446,10 @@ def attempt_blocker_recovery(
         return _clear_identical_failure_cap_on_resume(
             task, stage=stage, code=code
         )
+
+    # 详情上限：按当前列表/只读事实重算。未用满则恢复读取；用满则保持阻塞。
+    if code == "detail_read_limit":
+        return _resume_detail_read_limit_on_continue(task, stage=stage)
 
     if code in {"evidence_gate_failed", "missing_evidence"} and evidence_gate_blocker_is_stale(
         task
