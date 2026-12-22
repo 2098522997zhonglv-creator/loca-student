@@ -1173,7 +1173,11 @@ def discovery_cases_ready(facts: Optional[Dict[str, Any]] = None) -> bool:
         or list(disc.get("case_ids") or [])
         or list(struct.get("case_ids") or [])
     )
+    failed = bool(disc.get("list_query_failed") or struct.get("list_query_failed"))
     ok = bool(disc.get("list_query_ok") or struct.get("list_query_ok"))
+    # 成功列表的 operation_id 与用例 ID 已入账时，即使标志被旁路失败清掉，也视为已查到用例。
+    if not ok and not failed and ids:
+        ok = bool(disc.get("list_operation_id") or struct.get("list_operation_id"))
     return bool(ok and ids)
 
 
@@ -1621,22 +1625,44 @@ def note_tool_outcome(
             and re.search(r"(?i)get_testcases|list_testcases", command or "")
         ):
             disc = dict(facts.get("discovery_evidence") or {})
-            disc["list_query_failed"] = True
-            disc["list_query_ok"] = False
-            if operation_id:
-                disc["list_failed_operation_id"] = operation_id
-            fails = list(disc.get("list_query_failures") or [])
-            fails.append(
-                {
-                    "operation_id": operation_id,
-                    "error_code": code,
-                    "summary": (summary or "")[:240],
-                    "command": (command or "")[:160],
-                    "at": timezone.now().isoformat(),
-                }
+            prior_list_ok = bool(
+                disc.get("list_query_ok")
+                and disc.get("list_operation_id")
+                and (disc.get("list_case_ids") or disc.get("list_empty_confirmed"))
             )
-            disc["list_query_failures"] = fails[-10:]
-            facts["discovery_evidence"] = disc
+            # 已有成功列表时，后续 get_testcases 拒绝不得反写成功台账
+            if prior_list_ok:
+                fails = list(disc.get("list_recount_failures") or [])
+                fails.append(
+                    {
+                        "operation_id": operation_id,
+                        "error_code": code,
+                        "summary": "已有成功用例列表，本次拒绝不反写",
+                        "command": (command or "")[:160],
+                        "at": timezone.now().isoformat(),
+                    }
+                )
+                disc["list_recount_failures"] = fails[-10:]
+                disc["list_recount_failed"] = True
+                disc["list_query_failed"] = False
+                facts["discovery_evidence"] = disc
+            else:
+                disc["list_query_failed"] = True
+                disc["list_query_ok"] = False
+                if operation_id:
+                    disc["list_failed_operation_id"] = operation_id
+                fails = list(disc.get("list_query_failures") or [])
+                fails.append(
+                    {
+                        "operation_id": operation_id,
+                        "error_code": code,
+                        "summary": (summary or "")[:240],
+                        "command": (command or "")[:160],
+                        "at": timezone.now().isoformat(),
+                    }
+                )
+                disc["list_query_failures"] = fails[-10:]
+                facts["discovery_evidence"] = disc
         # 超时/未知：标记必须先核对（结果未知 ≠ 已确认失败/成功）
         if st == "unknown" or code == "timeout_unknown" or _TIMEOUT_RE.search(
             summary or ""

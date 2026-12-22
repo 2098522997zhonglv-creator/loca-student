@@ -2260,6 +2260,42 @@ def sync_structured_results(
 ) -> Dict[str, Any]:
     """任务卡与最终报告唯一结构化口径。"""
     target = dict(facts or {})
+    # 执行计划：查到功能用例或确认可转浏览器后，query_cases 即可通过
+    if execute_query_cases_ready(target):
+        disc_ready = (
+            target.get("discovery_evidence")
+            if isinstance(target.get("discovery_evidence"), dict)
+            else {}
+        )
+        target = update_checkpoint_evidence(
+            target,
+            stage_id="query_cases",
+            status="passed",
+            evidence={
+                "op_kind": "query_cases",
+                "operation_id": disc_ready.get("list_operation_id") or "",
+                "list_operation_id": disc_ready.get("list_operation_id") or "",
+                "ids": list(disc_ready.get("list_case_ids") or [])[:20],
+                "object_id": str(
+                    disc_ready.get("first_case_id")
+                    or (
+                        (disc_ready.get("list_case_ids") or [""])[0]
+                        if disc_ready.get("list_case_ids")
+                        else ""
+                    )
+                ),
+                "summary": (
+                    "执行计划已确认用例来源"
+                    if disc_ready.get("list_case_ids")
+                    else "无结构化 UI 用例，可转浏览器实测"
+                ),
+            },
+            reason=(
+                "execute_case_bound"
+                if disc_ready.get("list_case_ids")
+                else "browser_fallback"
+            ),
+        )
     d = dict(target.get("discovery_evidence") or {})
     case_ids_now = list(d.get("list_case_ids") or d.get("case_ids") or [])
     # 模块数优先用 get_modules 成功列表，避免详情零星 module_id 污染
@@ -2443,10 +2479,14 @@ def sync_structured_results(
     if "query_case_detail" in expected_ids and not detail_ok:
         if "query_case_detail" not in missing_ev:
             missing_ev.append("query_case_detail")
-    # 旧合并节点 query_cases：列表+详情都要
-    if "query_cases" in expected_ids and (not list_ok or not detail_ok):
-        if "query_cases" not in missing_ev:
-            missing_ev.append("query_cases")
+    # 旧合并节点 query_cases：只读要列表+详情；执行计划查到用例或可转浏览器即可
+    if "query_cases" in expected_ids:
+        if plan_is_execute_query(target):
+            if not execute_query_cases_ready(target) and "query_cases" not in missing_ev:
+                missing_ev.append("query_cases")
+        elif not list_ok or not detail_ok:
+            if "query_cases" not in missing_ev:
+                missing_ev.append("query_cases")
     # kb_rules 若仍在期望中（旧计划）则要求内容满足
     if "kb_rules" in expected_ids and kb.get("satisfies_checkpoint") is not True:
         if "kb_rules" not in missing_ev:
@@ -2745,6 +2785,82 @@ NON_BUSINESS_CHECKPOINT_STAGES = frozenset(
         "execute",
     }
 )
+
+
+def plan_is_execute_query(facts: Optional[Dict[str, Any]] = None) -> bool:
+    """执行计划含 run_or_browser 等节点；只读授权仍按只读处理。"""
+    facts = dict(facts or {})
+    auth = facts.get("authorization_scope") or facts.get("auth_scope") or {}
+    if not isinstance(auth, dict):
+        auth = {}
+    if (
+        facts.get("readonly_verify")
+        or auth.get("readonly_verify")
+        or auth.get("forbid_case_execution")
+        or "execute_testcase" in (auth.get("deny_actions") or [])
+    ):
+        return False
+    plan = facts.get("task_plan") if isinstance(facts.get("task_plan"), dict) else {}
+    nids = {
+        str(n.get("node_id") or "")
+        for n in (plan.get("nodes") or [])
+        if isinstance(n, dict)
+    }
+    return bool(
+        nids
+        & {
+            "run_or_browser",
+            "prepare_data",
+            "api_prepare_or_run",
+            "execute",
+            "execute_testcase",
+        }
+    )
+
+
+def execute_query_cases_ready(facts: Optional[Dict[str, Any]] = None) -> bool:
+    """执行计划的 query_cases：已绑定功能用例，或已确认无 UI 用例可转浏览器。"""
+    facts = dict(facts or {})
+    if not plan_is_execute_query(facts):
+        return False
+    disc = (
+        facts.get("discovery_evidence")
+        if isinstance(facts.get("discovery_evidence"), dict)
+        else {}
+    )
+    struct = (
+        facts.get("structured_results")
+        if isinstance(facts.get("structured_results"), dict)
+        else {}
+    )
+    list_failed = bool(disc.get("list_query_failed") or struct.get("list_query_failed"))
+    ids = [
+        x
+        for x in (
+            list(disc.get("list_case_ids") or [])
+            or list(struct.get("case_ids") or [])
+            or list(disc.get("case_ids") or [])
+        )
+        if x not in (None, "", "browser_fallback")
+    ]
+    list_ok = bool(
+        not list_failed
+        and ids
+        and (
+            disc.get("list_query_ok")
+            or struct.get("list_query_ok")
+            or disc.get("list_operation_id")
+            or struct.get("list_operation_id")
+        )
+    )
+    if list_ok:
+        return True
+    outcome = str(facts.get("query_outcome") or "")
+    if outcome in {"browser_fallback", "temp_browser_script", "ad_hoc_browser"}:
+        return True
+    if disc.get("ui_cases_empty") and disc.get("query_attempted"):
+        return True
+    return False
 
 
 def is_business_checkpoint_stage(stage_id: str = "") -> bool:
@@ -4322,17 +4438,29 @@ def absorb_discovery_into_facts(
                         )
                     ),
                 )
-                # 旧合并节点兼容：仅列表时 query_cases 仍 pending
+                # 旧合并节点兼容：只读列表后仍待详情；执行计划有用例即可过 query_cases
                 if stage_id == "query_cases" or "query_cases" in (
                     out.get("checkpoint_evidence") or {}
                 ):
-                    out = update_checkpoint_evidence(
-                        out,
-                        stage_id="query_cases",
-                        status="pending",
-                        evidence={**list_ev, "summary": "列表已入账，详情待核验"},
-                        reason="readonly_detail_required",
-                    )
+                    if plan_is_execute_query(out) and list_cases:
+                        out = update_checkpoint_evidence(
+                            out,
+                            stage_id="query_cases",
+                            status="passed",
+                            evidence={
+                                **list_ev,
+                                "summary": f"执行计划已入账用例，首条={first}",
+                            },
+                            reason="execute_case_bound",
+                        )
+                    else:
+                        out = update_checkpoint_evidence(
+                            out,
+                            stage_id="query_cases",
+                            status="pending",
+                            evidence={**list_ev, "summary": "列表已入账，详情待核验"},
+                            reason="readonly_detail_required",
+                        )
                 out["discovery_evidence"] = disc
                 out = refresh_detail_cursor(out)
                 disc = dict(out.get("discovery_evidence") or disc)
@@ -4353,7 +4481,22 @@ def absorb_discovery_into_facts(
                     or ctx.get("project_id") is not None
                     or cmd_ctx.get("project_id") is not None
                 )
-                if op_id and scope_ok:
+                prior_functional_ids = [
+                    x
+                    for x in (disc.get("list_case_ids") or [])
+                    if x not in (None, "", "browser_fallback")
+                ]
+                if (
+                    prior_functional_ids
+                    and disc.get("list_query_ok")
+                    and disc.get("list_operation_id")
+                ):
+                    # UI 用例空列表不得冲掉已成功的功能用例列表
+                    disc["ui_cases_empty"] = True
+                    disc["query_attempted"] = True
+                    out["discovery_evidence"] = disc
+                    changed = True
+                elif op_id and scope_ok:
                     disc["list_query_ok"] = True
                     disc["list_query_failed"] = False
                     disc["list_case_ids"] = []
