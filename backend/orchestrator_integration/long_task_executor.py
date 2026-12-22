@@ -154,7 +154,12 @@ def execute_claimed_task(task_pk: int, *, owner: str = "") -> Dict[str, Any]:
         return {"ok": False, "error": "task_terminal", "status": task.status}
 
     owner = owner or f"executor-{uuid.uuid4().hex[:8]}"
-    claim = try_claim_execution(task, owner)
+    claim = try_claim_execution(
+        task,
+        owner,
+        expected_version=int(getattr(task, "version", 0) or 0),
+        expected_holder=str(getattr(task, "lease_owner", "") or ""),
+    )
     if not claim.get("acquired"):
         with _ACTIVE_LOCK:
             _ACTIVE.discard(int(task_pk))
