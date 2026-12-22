@@ -35,6 +35,18 @@ class CaseDetailCommandClassifyTests(SimpleTestCase):
                 "--module_id 35"
             )
         )
+        self.assertFalse(
+            is_case_detail_read_command(
+                "python ui_automation_tools.py --action get_execution_records "
+                "--testcase_id 686 --limit 3"
+            )
+        )
+        self.assertFalse(
+            is_case_detail_read_command(
+                "python ui_automation_tools.py --action get_testcase_execute_data "
+                "--testcase_id 686"
+            )
+        )
 
     def test_execute_testcase_fail_does_not_set_detail_read_failed(self):
         from orchestrator_integration.execute_flow_guard import (
@@ -73,6 +85,71 @@ class CaseDetailCommandClassifyTests(SimpleTestCase):
         self.assertFalse(facts.get("detail_read_failed"))
         disc = facts.get("discovery_evidence") or {}
         self.assertFalse(disc.get("detail_read_failures"))
+
+    def test_execution_records_fail_does_not_set_detail_read_failed(self):
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+        )
+
+        facts = absorb_discovery_into_facts(
+            {},
+            json.dumps({"cases": [{"id": 686, "name": "订单用例"}]}),
+            command="--action get_testcases --module_id 35 --project_id 2",
+            stage_id="query_cases",
+            tool_succeeded=True,
+            operation_id="list-ok",
+        )
+        facts = absorb_discovery_into_facts(
+            facts,
+            (
+                "命令失败 exit_code=1: 请求参数有误或处理失败 "
+                'fields={"test_case": ["选择一个有效的选项： 该选择不在可用的选项中。"]}\n'
+                '{"status":"error","http_status":400,'
+                '"params":{"test_case":686},'
+                '"errors":{"test_case":["选择一个有效的选项： 该选择不在可用的选项中。"]}}'
+            ),
+            command=(
+                "python ui_automation_tools.py --action get_execution_records "
+                "--testcase_id 686 --limit 3"
+            ),
+            stage_id="query_cases",
+            tool_succeeded=False,
+            operation_id="records-400",
+        )
+        self.assertFalse(facts.get("detail_read_failed"))
+        disc = facts.get("discovery_evidence") or {}
+        self.assertFalse(disc.get("detail_read_failures"))
+        self.assertFalse(disc.get("detail_reads"))
+
+    def test_get_testcase_fail_still_sets_detail_read_failed(self):
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+        )
+
+        facts = absorb_discovery_into_facts(
+            {},
+            json.dumps({"cases": [{"id": 686, "name": "订单用例"}]}),
+            command="--action get_testcases --module_id 35 --project_id 2",
+            stage_id="query_cases",
+            tool_succeeded=True,
+            operation_id="list-ok",
+        )
+        facts = absorb_discovery_into_facts(
+            facts,
+            '命令失败 exit_code=1: {"status":"error","http_status":404}',
+            command=(
+                "python ui_automation_tools.py --action get_testcase "
+                "--testcase_id 686"
+            ),
+            stage_id="query_cases",
+            tool_succeeded=False,
+            operation_id="detail-404",
+        )
+        self.assertTrue(facts.get("detail_read_failed"))
+        self.assertEqual(
+            (facts.get("detail_read_failed") or {}).get("case_id"),
+            686,
+        )
 
     def test_sticky_detail_flag_cleared_on_execute(self):
         from orchestrator_integration.execute_flow_guard import (

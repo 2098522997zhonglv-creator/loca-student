@@ -140,22 +140,16 @@ _EXECUTE_CASE_ACTION_RE = re.compile(
 def is_case_detail_read_command(command: str = "") -> bool:
     """是否用例详情读取（非列表、非执行）。
 
-    历史坑：`--testcase_id N` 曾把 execute_testcase 误判成详情读，
-    缺 websocket 等执行失败会被标 detail_read_failed 停机。
+    只认 get_testcase / get_testcase_detail / get_case_detail。
+    `--testcase_id` 也出现在 get_execution_records、update_testcase 等命令上，
+    这些失败不得记成详情读取失败并停机。
     """
     cmd = command or ""
     if _EXECUTE_CASE_ACTION_RE.search(cmd):
         return False
     if re.search(r"(?i)get_testcases|list_testcases", cmd):
         return False
-    if _DETAIL_READ_ACTION_RE.search(cmd):
-        return True
-    # 仅当不是 execute_* 时，裸 --testcase_id 才可能是详情
-    if re.search(r"(?i)--(?:case|testcase)_?id\s+\d+", cmd):
-        return not bool(
-            re.search(r"(?i)execute_|run_testcase|batch_run", cmd)
-        )
-    return False
+    return bool(_DETAIL_READ_ACTION_RE.search(cmd))
 
 FORCE_RUN_NUDGE = (
     "\n\n【编排强制推进】已查到可执行用例线索，但尚未真正执行。"
