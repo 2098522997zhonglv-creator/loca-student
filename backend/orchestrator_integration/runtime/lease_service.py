@@ -17,6 +17,7 @@ def try_claim_execution(
 
     now = timezone.now()
     expires = now + timedelta(minutes=ttl_minutes)
+    was_awaiting = False
     with transaction.atomic():
         row = AgentTask.objects.select_for_update().filter(pk=task.pk).first()
         if row is None:
@@ -37,6 +38,7 @@ def try_claim_execution(
             }
         # 审批等待中允许 resume 接管租约（FLOW01）
         awaiting = row.status == "awaiting_approval"
+        was_awaiting = awaiting
         lease_ok = (
             not row.lease_owner
             or row.lease_owner == owner
@@ -73,13 +75,21 @@ def try_claim_execution(
         task.lease_expires_at = expires
         task.version = row.version + 1
         task.status = new_status
-        return {
+        claimed = {
             "acquired": True,
             "status": new_status,
             "task_id": row.public_task_id or str(row.id),
             "version": task.version,
             "lease_owner": owner,
         }
+    if was_awaiting and claimed.get("acquired"):
+        try:
+            from orchestrator_integration.latency_attribution import close_approval_wait
+
+            close_approval_wait(task)
+        except Exception:
+            pass
+    return claimed
 
 
 def acquire_lease(task, owner: str, ttl_minutes: int = 15) -> bool:
@@ -191,6 +201,14 @@ def park_for_approval(task, *, interrupt_id: str = "") -> None:
         status="awaiting_approval",
         payload={"interrupt_id": iid},
     )
+    try:
+        from orchestrator_integration.latency_attribution import (
+            mark_approval_wait_started,
+        )
+
+        mark_approval_wait_started(task)
+    except Exception:
+        pass
 
 
 class LeaseService:

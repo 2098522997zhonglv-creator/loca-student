@@ -13,6 +13,13 @@ import time
 import uuid
 from dataclasses import replace
 
+from orchestrator_integration.latency_attribution import (
+    finish_model_timing,
+    mark_model_started,
+    record_latency,
+    record_step_duration,
+)
+
 from asgiref.sync import sync_to_async
 from django.db import IntegrityError, OperationalError, transaction
 from django.db.models import F, Max
@@ -305,18 +312,55 @@ def _is_step_allocation_conflict(exc):
 
 def start_call(task_id, call_id, name, args):
     """Allocate a per-task step safely when parallel calls share SQLite."""
-    for attempt in range(4):
+    started = time.monotonic()
+    info = {}
+    try:
+        for attempt in range(4):
+            try:
+                info = _start_call_once(task_id, call_id, name, args)
+                break
+            except (IntegrityError, OperationalError) as exc:
+                if attempt >= 3 or not _is_step_allocation_conflict(exc):
+                    raise
+                # The failed atomic transaction has rolled back, so re-read the
+                # task and the maximum persisted step on the next attempt.
+                time.sleep(0.02 * (attempt + 1))
+        else:
+            info = {"reject": "start_call_failed", "precharged": False}
+        return info
+    finally:
+        db_wait_ms = max(0, int((time.monotonic() - started) * 1000))
+        if isinstance(info, dict):
+            info["db_wait_ms"] = db_wait_ms
         try:
-            return _start_call_once(task_id, call_id, name, args)
-        except (IntegrityError, OperationalError) as exc:
-            if attempt >= 3 or not _is_step_allocation_conflict(exc):
-                raise
-            # The failed atomic transaction has rolled back, so re-read the
-            # task and the maximum persisted step on the next attempt.
-            time.sleep(0.02 * (attempt + 1))
+            from .models import AgentTask
+
+            task = AgentTask.objects.filter(pk=task_id).first()
+            if task is not None and db_wait_ms:
+                record_latency(task, db_wait_ms=db_wait_ms)
+        except Exception:
+            pass
 
 
-def finish_call(task_id, call_id, name, args, result, duration_ms):
+def _record_finished_duration(task_id, name, duration_ms, queue_ms=0, exec_ms=None):
+    try:
+        from .models import AgentTask
+
+        task = AgentTask.objects.filter(pk=task_id).first()
+        if task is None:
+            return
+        record_step_duration(
+            task,
+            duration_ms,
+            tool_name=name or "",
+            queue_ms=queue_ms,
+            exec_ms=exec_ms,
+        )
+    except Exception:
+        pass
+
+
+def finish_call(task_id, call_id, name, args, result, duration_ms, queue_ms=0, exec_ms=None):
     """工具收尾与阶段推进分成两段短事务。
 
     推进若包在本函数的 atomic 里，advance_task_stage 的 savepoint 就嵌在外层
@@ -328,6 +372,7 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
         task_id, call_id, name, args, result, duration_ms, outside
     )
     if not outside.get("defer"):
+        _record_finished_duration(task_id, name, duration_ms, queue_ms, exec_ms)
         return recorded
     from .models import AgentStep, AgentTask
     from .agent_runtime import advance_task_stage
@@ -352,7 +397,7 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
                 "updated_at",
             ]
         )
-        return _persist_finished_step(
+        recorded = _persist_finished_step(
             task,
             step,
             result,
@@ -362,6 +407,14 @@ def finish_call(task_id, call_id, name, args, result, duration_ms):
             loop_guard_blocked=outside["loop_guard_blocked"],
             state=outside["state"],
         )
+    _record_finished_duration(
+        task_id,
+        name,
+        duration_ms,
+        queue_ms,
+        exec_ms,
+    )
+    return recorded
 
 
 def _note_advance_failure(task, result, adv, call_id):
@@ -1011,6 +1064,7 @@ def account_model_call(task_id, messages):
         output_tokens = int(usage.get("output_tokens") or 0)
         cache = int((usage.get("input_token_details") or {}).get("cache_read") or 0)
         budget["used_tokens"] = int(budget.get("used_tokens") or 0) + input_tokens + output_tokens
+        budget["used_model_calls"] = int(budget.get("used_model_calls") or 0) + 1
         if task.session_id:
             ChatSession.objects.filter(pk=task.session_id).update(
                 total_input_tokens=F("total_input_tokens") + input_tokens,
@@ -1035,15 +1089,35 @@ class RuntimeProgressMiddleware(AgentMiddleware):
                       active_tool_call_id=call_id, budget_precharged=precharged, current_stage=stage)
         set_telemetry_context(ctx)
 
-    def _finish(self, call, result, started):
+    def _finish(self, call, result, started, queued_at=None, db_wait_ms=0):
         tr = adapt_mcp_tool_result(result.content, tool_name=call["name"]).to_dict()
-        tr = finish_call(self.task_id, call["id"], call["name"], call.get("args") or {}, tr, round((time.monotonic() - started) * 1000))
+        ended = time.monotonic()
+        queue_ms = 0
+        exec_ms = round((ended - started) * 1000)
+        if queued_at is not None:
+            queue_ms = max(
+                0,
+                round((queued_at - started) * 1000) - int(db_wait_ms or 0),
+            )
+            exec_ms = max(0, round((ended - queued_at) * 1000))
+        tr = finish_call(
+            self.task_id,
+            call["id"],
+            call["name"],
+            call.get("args") or {},
+            tr,
+            queue_ms + exec_ms,
+            queue_ms=queue_ms,
+            exec_ms=exec_ms,
+        )
         return result.model_copy(update={"content": json.dumps(tr, ensure_ascii=False)})
 
     def wrap_tool_call(self, request, handler):
         call = request.tool_call
         started = time.monotonic()
         info = start_call(self.task_id, call["id"], call["name"], call.get("args") or {})
+        queued_at = time.monotonic()
+        db_wait_ms = int(info.get("db_wait_ms") or 0)
         self._context(call["id"], info["precharged"], info.get("stage", ""))
         if info.get("replay"):
             return ToolMessage(content=json.dumps(info["replay"], ensure_ascii=False), tool_call_id=call["id"], name=call["name"])
@@ -1058,14 +1132,16 @@ class RuntimeProgressMiddleware(AgentMiddleware):
                 else handler(request)
             )
         except Exception as error:
-            self._finish(call, self._unknown(call, error), started)
+            self._finish(call, self._unknown(call, error), started, queued_at, db_wait_ms)
             raise
-        return self._finish(call, result, started)
+        return self._finish(call, result, started, queued_at, db_wait_ms)
 
     async def awrap_tool_call(self, request, handler):
         call = request.tool_call
         started = time.monotonic()
         info = await sync_to_async(start_call, thread_sensitive=True)(self.task_id, call["id"], call["name"], call.get("args") or {})
+        queued_at = time.monotonic()
+        db_wait_ms = int(info.get("db_wait_ms") or 0)
         self._context(call["id"], info["precharged"], info.get("stage", ""))
         if info.get("replay"):
             return ToolMessage(content=json.dumps(info["replay"], ensure_ascii=False), tool_call_id=call["id"], name=call["name"])
@@ -1078,6 +1154,8 @@ class RuntimeProgressMiddleware(AgentMiddleware):
                     reject_code=str(info.get("reject_code") or ""),
                 ),
                 started,
+                queued_at,
+                db_wait_ms,
             )
         work = asyncio.create_task(handler(request))
         _BACKGROUND_CALLS.add(work)
@@ -1087,9 +1165,9 @@ class RuntimeProgressMiddleware(AgentMiddleware):
             async def settle():
                 try:
                     result = await work
-                    await sync_to_async(self._finish, thread_sensitive=True)(call, result, started)
+                    await sync_to_async(self._finish, thread_sensitive=True)(call, result, started, queued_at, db_wait_ms)
                 except Exception as error:
-                    await sync_to_async(self._finish, thread_sensitive=True)(call, self._unknown(call, error), started)
+                    await sync_to_async(self._finish, thread_sensitive=True)(call, self._unknown(call, error), started, queued_at, db_wait_ms)
                 finally:
                     _BACKGROUND_CALLS.discard(work)
             observer = asyncio.create_task(settle())
@@ -1098,11 +1176,11 @@ class RuntimeProgressMiddleware(AgentMiddleware):
             raise
         except Exception as error:
             _BACKGROUND_CALLS.discard(work)
-            await sync_to_async(self._finish, thread_sensitive=True)(call, self._unknown(call, error), started)
+            await sync_to_async(self._finish, thread_sensitive=True)(call, self._unknown(call, error), started, queued_at, db_wait_ms)
             raise
         else:
             _BACKGROUND_CALLS.discard(work)
-            return await sync_to_async(self._finish, thread_sensitive=True)(call, result, started)
+            return await sync_to_async(self._finish, thread_sensitive=True)(call, result, started, queued_at, db_wait_ms)
 
     @staticmethod
     def _unknown(call, error):
@@ -1131,8 +1209,20 @@ class RuntimeProgressMiddleware(AgentMiddleware):
         report = prepare_delivery(self.task_id)
         if report:
             return ModelResponse(result=[AIMessage(content=report, additional_kwargs={"runtime_report": True})])
+        mark_model_started(self.task_id)
+        started = time.monotonic()
         response = handler(self._with_directive(request))
         account_model_call(self.task_id, response.result)
+        try:
+            from .models import AgentTask
+
+            task = AgentTask.objects.filter(pk=self.task_id).first()
+            finish_model_timing(
+                task,
+                total_ms=max(0, int((time.monotonic() - started) * 1000)),
+            )
+        except Exception:
+            pass
         return response
 
     async def awrap_model_call(self, request, handler):
@@ -1140,8 +1230,23 @@ class RuntimeProgressMiddleware(AgentMiddleware):
         if report:
             return ModelResponse(result=[AIMessage(content=report, additional_kwargs={"runtime_report": True})])
         updated = await sync_to_async(self._with_directive, thread_sensitive=True)(request)
+        mark_model_started(self.task_id)
+        started = time.monotonic()
         response = await handler(updated)
         await sync_to_async(account_model_call, thread_sensitive=True)(self.task_id, response.result)
+        try:
+            from .models import AgentTask
+
+            task = await sync_to_async(
+                lambda: AgentTask.objects.filter(pk=self.task_id).first(),
+                thread_sensitive=True,
+            )()
+            await sync_to_async(finish_model_timing, thread_sensitive=True)(
+                task,
+                total_ms=max(0, int((time.monotonic() - started) * 1000)),
+            )
+        except Exception:
+            pass
         return response
 
     def _with_directive(self, request):
