@@ -103,6 +103,51 @@ def align_budget_after_server_direct(
     return out
 
 
+def platform_direct_result_ok(text: str = "") -> bool:
+    """直调结果只有明确执行成功才算完成。
+
+    执行器缺失时，失败 JSON 出现在「获取当前用户信息成功」之后，
+    前 200 字不含 error。不能把这种非空输出当成已执行。
+    """
+    blob = text or ""
+    if not blob.strip():
+        return False
+    low = blob.lower()
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            looks_like_platform_executor_unavailable,
+        )
+
+        if looks_like_platform_executor_unavailable(blob):
+            return False
+    except Exception:
+        pass
+    fail_markers = (
+        '"status": "error"',
+        '"status":"error"',
+        '"status": "failed"',
+        '"status":"failed"',
+        '"status": "skipped"',
+        '"status":"skipped"',
+        '"status": "blocked"',
+        '"status":"blocked"',
+        "命令失败",
+        "命令执行失败",
+        "traceback",
+        "platform_executor_unavailable",
+    )
+    if any(marker in low or marker in blob for marker in fail_markers):
+        return False
+    return bool(
+        "step_pass" in low
+        or "judge_ok" in low
+        or '"status": "success"' in low
+        or '"status":"success"' in low
+        or '"test_result": "success"' in low
+        or '"test_result":"success"' in low
+    )
+
+
 def build_platform_head_command(facts: Optional[Dict[str, Any]] = None) -> str:
     try:
         from orchestrator_integration.execute_step_ledger import (
@@ -194,31 +239,7 @@ def try_server_execute_pending_head(
             }
 
         text = raw if isinstance(raw, str) else str(raw)
-        low = text.lower()
-        succeeded = not any(
-            x in low
-            for x in (
-                '"status": "error"',
-                '"status":"error"',
-                '"status": "skipped"',
-                '"status": "blocked"',
-                "traceback",
-                "websocket",
-                "platform_executor_unavailable",
-            )
-        ) and (
-            "step_pass" in low
-            or "succeeded" in low
-            or "passed" in low
-            or "case_" in low
-            or "ok" in low
-        )
-        # 宽松：无显式失败也算尝试完成，交给 absorb
-        soft_ok = succeeded or (
-            "error" not in low[:200]
-            and "skipped" not in low[:200]
-            and len(text.strip()) > 0
-        )
+        soft_ok = platform_direct_result_ok(text)
         try:
             from orchestrator_integration.execute_flow_guard import (
                 absorb_executed_case_ids,

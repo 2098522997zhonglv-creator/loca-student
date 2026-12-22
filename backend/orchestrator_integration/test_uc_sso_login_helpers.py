@@ -57,6 +57,61 @@ class UcAuthorizeTextTests(unittest.TestCase):
         self.assertIn("前往.{0,24}授权", src)
         self.assertIn("clickAdminMenuItem,", src)
         self.assertIn("isUcAuthorizeButtonText,", src)
+        self.assertIn(".sidebar-menu a", src)
+        self.assertIn("dt a, dd a", src)
+
+    def test_click_admin_menu_item_finds_fastadmin_sidebar(self):
+        """站点后台菜单不在 .el-menu-item 上；已列出的文案必须能点到。"""
+        import json
+        import subprocess
+
+        helpers = str(_HELPERS)
+        script = r"""
+const Module = require('module');
+const orig = Module.prototype.require;
+Module.prototype.require = function(id) {
+  if (id === 'playwright') return { chromium: {}, firefox: {}, webkit: {} };
+  return orig.apply(this, arguments);
+};
+const helpers = require(process.argv[1]);
+const clicked = [];
+function node(text) {
+  return {
+    innerText: text,
+    textContent: text,
+    closest() { return this; },
+    click() { clicked.push(text); },
+  };
+}
+const nodes = [
+  node('产品管理 商品属性翻译管理 商品管理'),
+  node('商品属性翻译管理'),
+  node('订单'),
+];
+global.document = {
+  querySelectorAll() { return nodes; },
+};
+const page = {
+  evaluate: async (fn, arg) => fn(arg),
+  waitForTimeout: async () => {},
+};
+helpers.clickAdminMenuItem(page, '商品属性翻译管理').then((out) => {
+  process.stdout.write(JSON.stringify({ out, clicked }));
+}).catch((err) => {
+  console.error(err && err.stack || err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            ["node", "-e", script, helpers],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["out"]["clicked"])
+        self.assertEqual(payload["clicked"], ["商品属性翻译管理"])
 
 
 class HeadDetailGateTests(SimpleTestCase):

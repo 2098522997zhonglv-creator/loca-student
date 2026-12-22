@@ -759,23 +759,36 @@ async function _clickAgreeAuthorizeIfPresent(page) {
 }
 
 /**
- * Element 侧栏/顶栏菜单：DOM 可见性不可靠时用 evaluate 直点，避免「找到但 not visible」。
+ * 后台菜单：Element 侧栏，以及站点后台 FastAdmin 的 dt/dd、sidebar 链接。
+ * DOM 可见性不可靠时用 evaluate 直点，避免「找到但 not visible」。
+ * 同文案取最短节点，避免点到包含子菜单全文的父级。
  */
 async function clickAdminMenuItem(page, label) {
   const text = String(label || '').trim();
   if (!text) throw new Error('clickAdminMenuItem: empty label');
   const info = await page.evaluate((t) => {
     const els = Array.from(
-      document.querySelectorAll('.el-menu-item, .el-submenu__title, [role="menuitem"]')
+      document.querySelectorAll(
+        '.el-menu-item, .el-submenu__title, [role="menuitem"], '
+        + '.sidebar-menu a, .sidebar a, ul.treeview-menu a, dt a, dd a, a'
+      )
     );
     const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
-    const el = els.find((e) => {
-      const tx = norm(e.innerText || e.textContent || '');
-      return tx === t || tx.includes(t);
+    const hits = [];
+    for (const el of els) {
+      const tx = norm(el.innerText || el.textContent || '');
+      if (!tx) continue;
+      if (tx === t || tx.includes(t)) hits.push({ el, tx, exact: tx === t });
+    }
+    hits.sort((a, b) => {
+      if (a.exact !== b.exact) return a.exact ? -1 : 1;
+      return a.tx.length - b.tx.length;
     });
-    if (!el) return { found: false };
-    el.click();
-    return { found: true, text: norm(el.innerText || '').slice(0, 40) };
+    const hit = hits[0];
+    if (!hit) return { found: false };
+    const clickable = (hit.el.closest && hit.el.closest('a')) || hit.el;
+    clickable.click();
+    return { found: true, text: hit.tx.slice(0, 40) };
   }, text);
   if (!info || !info.found) {
     throw new Error(`menu item not found: ${text}`);

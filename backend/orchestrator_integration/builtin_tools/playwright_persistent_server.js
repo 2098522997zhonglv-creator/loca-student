@@ -440,6 +440,7 @@ async function main() {
     const attach = (page) => {
       instrumentPageClose(page);
       capScreenshotPath(page);
+      capPageLocators(page);
       page.on('close', () => logCount('close', page));
     };
     try {
@@ -696,6 +697,40 @@ async function main() {
     target.__shotPathCapped = true;
   }
 
+  /** locator.screenshot 不会走 page.screenshot；验证码裁剪必须同样落到 SCREENSHOT_DIR。 */
+  function capLocatorTree(locator) {
+    if (!locator || typeof locator !== 'object') return locator;
+    capScreenshotPath(locator);
+    if (locator.__locatorShotCapped) return locator;
+    locator.__locatorShotCapped = true;
+    const rebind = (name) => {
+      if (typeof locator[name] !== 'function') return;
+      const orig = locator[name].bind(locator);
+      locator[name] = (...args) => capLocatorTree(orig(...args));
+    };
+    ['locator', 'filter', 'nth', 'first', 'last', 'and', 'or'].forEach(rebind);
+    return locator;
+  }
+
+  function capPageLocators(page) {
+    if (!page || page.__locatorShotCapped || typeof page.locator !== 'function') return;
+    page.__locatorShotCapped = true;
+    const origLocator = page.locator.bind(page);
+    page.locator = (...args) => capLocatorTree(origLocator(...args));
+    if (typeof page.frameLocator === 'function') {
+      const origFrame = page.frameLocator.bind(page);
+      page.frameLocator = (...args) => {
+        const frame = origFrame(...args);
+        if (frame && typeof frame.locator === 'function' && !frame.__locatorShotCapped) {
+          frame.__locatorShotCapped = true;
+          const origFrameLocator = frame.locator.bind(frame);
+          frame.locator = (...inner) => capLocatorTree(origFrameLocator(...inner));
+        }
+        return frame;
+      };
+    }
+  }
+
   function capWaitTarget(target) {
     if (!target || target.__waitCapped) return;
     if (typeof target.goto === 'function') {
@@ -721,6 +756,7 @@ async function main() {
     }
     target.__waitCapped = true;
     capScreenshotPath(target);
+    capPageLocators(target);
   }
 
   async function runUserCode(code) {
@@ -734,6 +770,7 @@ async function main() {
         : [];
       for (const pg of pages) {
         capScreenshotPath(pg);
+        capPageLocators(pg);
         capWaitTarget(pg);
       }
     } catch (_) {}
