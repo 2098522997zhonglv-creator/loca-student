@@ -672,9 +672,24 @@ def assess_module_case_coverage(
         listed = len(listed_ids)
     executed_ids = _executed_ids_for_coverage(facts)
     executed = len({str(x) for x in executed_ids if x not in (None, "")})
-    # 无列表时不拦；列表≥2 才要求覆盖
-    remaining = max(0, listed - executed) if listed >= 2 else 0
-    complete = listed < 2 or executed >= listed
+    readonly = False
+    try:
+        from orchestrator_integration.readonly_list_continue import (
+            readonly_query_forbids_execute,
+        )
+
+        readonly = readonly_query_forbids_execute(facts)
+    except Exception:
+        goal = facts.get("task_goal") if isinstance(facts.get("task_goal"), dict) else {}
+        readonly = bool(
+            facts.get("readonly_verify")
+            or facts.get("forbid_case_execution")
+            or goal.get("do_not_execute")
+            or str(goal.get("path") or "") == "readonly"
+        )
+    # 无列表时不拦；列表≥2 才要求覆盖。只读查询禁止执行，不以执行条数验收。
+    remaining = 0 if readonly else (max(0, listed - executed) if listed >= 2 else 0)
+    complete = True if readonly else (listed < 2 or executed >= listed)
     return {
         "listed": listed,
         "executed": executed,

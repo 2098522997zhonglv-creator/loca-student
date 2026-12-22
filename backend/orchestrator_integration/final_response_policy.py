@@ -689,6 +689,15 @@ def should_attempt_pending_consume(
     """run_cases+pending 且有预算时，同轮强制再消费队首（压缩 LLM 空档）。"""
     fx = dict(facts or {})
     try:
+        from orchestrator_integration.readonly_list_continue import (
+            readonly_query_forbids_execute,
+        )
+
+        if readonly_query_forbids_execute(fx):
+            return False
+    except Exception:
+        pass
+    try:
         from orchestrator_integration.execute_step_ledger import (
             PENDING_AUTO_CONSUME_MAX_PER_TURN,
             run_cases_pending_active,
