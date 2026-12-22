@@ -1742,11 +1742,25 @@ def update_checkpoint_evidence(
         and status == "passed"
     )
     disc_now = out.get("discovery_evidence") if isinstance(out.get("discovery_evidence"), dict) else {}
-    if prev_failed_list or (
+    # 后续真正成功的列表查询可以覆盖先前失败；详情/旁路步骤仍不得把失败列表改回通过。
+    list_recovered = bool(
         status == "passed"
-        and str(sid) in {"query_case_list", "query_cases"}
-        and disc_now.get("list_query_failed")
-        and not disc_now.get("list_query_ok")
+        and str(sid) == "query_case_list"
+        and disc_now.get("list_query_ok")
+        and not disc_now.get("list_query_failed")
+        and disc_now.get("list_operation_id")
+        and (
+            disc_now.get("list_case_ids")
+            or disc_now.get("list_empty_confirmed")
+        )
+    )
+    if (not list_recovered) and (
+        prev_failed_list or (
+            status == "passed"
+            and str(sid) in {"query_case_list", "query_cases"}
+            and disc_now.get("list_query_failed")
+            and not disc_now.get("list_query_ok")
+        )
     ):
         entry = dict(prev) if prev else {
             "status": "failed",
@@ -4079,7 +4093,20 @@ def absorb_discovery_into_facts(
         mid = ctx.get("module_id")
 
         # 用例列表业务失败：明确失败，禁止后续用失败正文冒充成功列表
-        if is_list_cases and biz_failed:
+        # 执行账本跳过（例如批次里夹带 get_modules 被拒）不是列表查询失败。
+        list_gate_skip = bool(
+            is_list_cases
+            and biz_failed
+            and re.search(
+                r'(?i)"status"\s*:\s*"skipped"|execute_step_no_rediscovery|'
+                r"execute_step_gate|execute_step_module_id_required|"
+                r"execute_step_list_frozen",
+                blob or "",
+            )
+        )
+        if list_gate_skip:
+            changed = True
+        elif is_list_cases and biz_failed:
             prior_list_ok = bool(
                 disc.get("list_query_ok") and disc.get("list_operation_id")
             )
@@ -4090,7 +4117,9 @@ def absorb_discovery_into_facts(
             # 计数复核失败都不得反写台账或把检查点改成失败。
             # ui-automation 对功能模块查询会固定 400，不能覆盖 loca-stude 的成功列表。
             if prior_list_ok and (
-                not primary_list_cmd or disc.get("list_case_ids")
+                not primary_list_cmd
+                or disc.get("list_case_ids")
+                or disc.get("list_empty_confirmed")
             ):
                 fails = list(disc.get("list_recount_failures") or [])
                 fails.append(
@@ -4283,6 +4312,7 @@ def absorb_discovery_into_facts(
                         + (f"（op={op_id}）" if op_id else "（缺 list_operation_id）")
                     ),
                 }
+                out["discovery_evidence"] = disc
                 out = update_checkpoint_evidence(
                     out,
                     stage_id=stage_id or "query_case_list",
@@ -4378,6 +4408,7 @@ def absorb_discovery_into_facts(
                     if targets.get("purpose") == "detail":
                         # 列表本身仍可确认 0 条；详情检查点保持未完成
                         list_status = "passed"
+                    out["discovery_evidence"] = disc
                     out = update_checkpoint_evidence(
                         out,
                         stage_id=stage_id or "query_case_list",
