@@ -9,7 +9,13 @@ from orchestrator_integration.intent_router import (
 )
 from orchestrator_integration.playbooks import resolve_playbook
 from orchestrator_integration.skill_zones import ZONE_KB_QA, resolve_skill_zone
-from orchestrator_integration.stage_plan import build_stage_plan, stage_mount_policy
+from orchestrator_integration.stage_plan import (
+    build_stage_plan,
+    infer_auth_scope,
+    stage_mount_policy,
+)
+from orchestrator_integration.task_goal import parse_task_goal
+from orchestrator_integration.task_orchestrator.plan import build_task_plan
 
 
 class _Tool:
@@ -51,6 +57,37 @@ class RequirementContentRoutingTests(SimpleTestCase):
                 names = {tool.name for tool in tools}
                 self.assertIn("knowledge_search", names)
                 self.assertNotIn("execute_skill_script", names)
+
+    def test_document_changes_keep_kb_path_when_listing_items(self):
+        for message in (
+            "查看需求 V2.3.2 内容",
+            "查看需求 V2.3.2 内容，有哪些主要改动，请列出两项",
+            "查看需求 V2.3.2 内容，有哪些主要改动",
+        ):
+            with self.subTest(message=message):
+                goal = parse_task_goal(message)
+                self.assertEqual(goal.path, "qa", goal)
+                self.assertTrue(goal.retrieve_docs, goal)
+                self.assertIn("requirement_doc", goal.objects)
+                self.assertNotIn("testcase", goal.objects)
+                self.assertEqual(goal.readonly_scope, "none")
+                self.assertFalse(goal.platform_record, goal)
+                decision = classify_user_intent(message, task_goal=goal)
+                self.assertTrue(decision.pure_kb_qa, decision)
+                policy = decide_kb_access_policy(message, decision, task_goal=goal)
+                zone = resolve_skill_zone(message, decision, policy)
+                self.assertEqual(zone.zone_id, ZONE_KB_QA, zone)
+                plan = build_task_plan(
+                    message,
+                    decision,
+                    auth_scope=infer_auth_scope(message),
+                    task_goal=goal,
+                )
+                self.assertEqual([n.node_id for n in plan.nodes], ["single"])
+                self.assertNotIn("query_case_list", [n.node_id for n in plan.nodes])
+                if "列出两项" in message:
+                    self.assertEqual(goal.counts.get("answer_items"), 2)
+                    self.assertEqual(goal.actions[0].count, 2)
 
     def test_platform_records_and_mixed_actions_still_use_platform(self):
         for message in (

@@ -16,6 +16,7 @@ RELEASE_TEST_LABELS = [
     "orchestrator_integration.test_single_executor_approval_bind",
     "orchestrator_integration.test_unknown_write_recovery",
     "orchestrator_integration.test_shared_task_goal",
+    "orchestrator_integration.test_requirement_content_routing",
     "orchestrator_integration.test_batch_object_acceptance",
     "orchestrator_integration.test_auth_vs_callable_tools",
     "orchestrator_integration.test_project_skill_runtime_registry",

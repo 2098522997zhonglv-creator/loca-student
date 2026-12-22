@@ -64,11 +64,11 @@ _REQUIREMENT_PLATFORM_RECORD_RE = re.compile(
 
 
 def _is_requirement_content_query(text: str) -> bool:
-    return bool(
-        "需求" in text
-        and _REQUIREMENT_CONTENT_RE.search(text)
-        and not _REQUIREMENT_PLATFORM_RECORD_RE.search(text)
+    from orchestrator_integration.task_goal import (
+        _is_requirement_content_query as _shared_requirement_content_query,
     )
+
+    return _shared_requirement_content_query(text)
 
 
 # 跑用例 / 执行自动化：必须挂上 execute_skill_script（开着知识库也不能裁掉）

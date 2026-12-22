@@ -115,11 +115,17 @@ _REQUIREMENT_CONTENT_RE = re.compile(
     r"(?<![a-z0-9])v?\d+\.\d+(?:\.\d+)*",
     re.IGNORECASE,
 )
+# 平台对象和平台动作。不要把「有哪些 / 列出 / 统计 / 多少」本身当成平台对象，
+# 这些词在文档问答里只是在问改动或指定输出条数。
 _REQUIREMENT_PLATFORM_RE = re.compile(
     r"用例|模块|项目|套件|执行记录|执行历史|测试结果|评审|缺陷|页面步骤|元素|"
-    r"自动化|截图|附件|文件|平台|列表|统计|多少|有哪些|"
-    r"需求\s*(?:id|编号|详情)",
+    r"自动化|截图|附件|文件|平台|"
+    r"需求\s*(?:id|编号|详情)|需求列表|有哪些需求|"
+    r"(?:创建|添加|新建|删除|更新)用例",
     re.IGNORECASE,
+)
+_ANSWER_ITEM_COUNT_RE = re.compile(
+    r"列出\s*([一二两三四五六七八九十]|\d+)\s*(?:项|点|条)"
 )
 _LIST_VERB_RE = re.compile(r"列出|列一下|列前|列\s*前|用例列表|查询用例|查用例|拉取用例|get_testcases|list_testcases")
 _DETAIL_VERB_RE = re.compile(
@@ -174,15 +180,33 @@ def _assign_action_counts(text: str) -> Tuple[Optional[int], Optional[int], bool
     return list_count, detail_count, execute_all
 
 
+def _has_requirement_document_object(text: str) -> bool:
+    """需求正文、版本说明或需求文档是文档对象，不是平台记录查询。"""
+    return bool("需求" in text and _REQUIREMENT_CONTENT_RE.search(text))
+
+
 def _is_requirement_content_query(text: str) -> bool:
-    return bool(
-        "需求" in text
-        and _REQUIREMENT_CONTENT_RE.search(text)
-        and not _REQUIREMENT_PLATFORM_RE.search(text)
-    )
+    """只查知识库文档：先认文档对象，再排除平台对象和写入/执行。"""
+    if not _has_requirement_document_object(text):
+        return False
+    if _REQUIREMENT_PLATFORM_RE.search(text):
+        return False
+    if _WRITE_RE.search(text) or _looks_like_execute(text):
+        return False
+    return True
+
+
+def _answer_item_count(text: str) -> Optional[int]:
+    match = _ANSWER_ITEM_COUNT_RE.search(text or "")
+    if not match:
+        return None
+    return _parse_count_token(match.group(1))
 
 
 def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
+    if _is_requirement_content_query(text):
+        # 「列出两项」在文档问答里是输出格式，不是用例列表查询。
+        return False, False, False
     list_with_module_filter = bool(
         re.search(
             r"(?:查询|查一下|拉取)?模块\s*\d+\s*.{0,12}(?:用例列表|用例|get_testcases)",
@@ -552,7 +576,8 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
 
     explain_marker = bool(_EXPLAIN_ONLY_RE.search(text))
     do_not_execute = bool(_DO_NOT_EXECUTE_RE.search(text) or explain_marker)
-    retrieve_docs = bool(_DOC_RETRIEVE_RE.search(text) or _is_requirement_content_query(text))
+    requirement_doc_only = _is_requirement_content_query(text)
+    retrieve_docs = bool(_DOC_RETRIEVE_RE.search(text) or requirement_doc_only)
     process_question = bool(_PROCESS_QUESTION_RE.search(text) or _QA_ASK_RE.search(text))
     wants_modules, wants_list, wants_detail = _readonly_flags(text)
     executeish = _looks_like_execute(text)
@@ -580,16 +605,21 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
 
     goal.explain_only = explain_only
     goal.do_not_execute = bool(do_not_execute or explain_only)
-    goal.retrieve_docs = retrieve_docs or _is_requirement_content_query(text)
+    goal.retrieve_docs = retrieve_docs or requirement_doc_only
+    answer_items = _answer_item_count(text) if requirement_doc_only else None
+    if answer_items is not None:
+        goal.counts["answer_items"] = answer_items
 
     objects: List[str] = []
     if retrieve_docs or "钉钉" in text or "文档" in text or "知识库" in text:
         objects.append("knowledge_doc")
-    if _is_requirement_content_query(text) or ("需求" in text and retrieve_docs):
+    if requirement_doc_only or ("需求" in text and retrieve_docs):
         objects.append("requirement_doc")
-    if wants_modules or ("模块" in text and not executeish):
+    if not requirement_doc_only and (wants_modules or ("模块" in text and not executeish)):
         objects.append("module")
-    if wants_list or wants_detail or "用例" in text or executeish:
+    if not requirement_doc_only and (
+        wants_list or wants_detail or "用例" in text or executeish
+    ):
         objects.append("testcase")
     if not objects and (_QA_ASK_RE.search(text) or retrieve_docs):
         objects.append("knowledge")
@@ -618,6 +648,21 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
 
     readonly_scope = _readonly_scope(text, wants_modules, wants_list, wants_detail)
     action_filters = dict(filters)
+
+    # 先识别文档对象和只查知识库的意图，再解释「列出两项」这类输出格式。
+    if requirement_doc_only:
+        goal.path = PATH_QA
+        goal.readonly_scope = "none"
+        goal.retrieve_docs = True
+        goal.actions = [
+            GoalAction(
+                action=ACTION_RETRIEVE,
+                object="requirement_doc",
+                filters=action_filters,
+                count=answer_items,
+            )
+        ]
+        return goal
 
     explicit_query = bool(
         re.search(r"查询|查一下|查下|列出|列前|读取|查看|核对|核验|详情|列表|有哪些|只读", text)
