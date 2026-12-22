@@ -15,7 +15,7 @@
   ],
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "vite build && node scripts/write-build-id.mjs",
     "typecheck": "vue-tsc -b",
     "test:unit": "node --test tests/stream-ui.test.mjs",
     "preview": "vite preview"

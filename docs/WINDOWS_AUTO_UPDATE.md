@@ -2,10 +2,11 @@
 
 Mac / 开发机 `git push` 到 `main` 后，Windows 通过**计划任务**定时执行：
 
-1. `git pull`
-2. 有依赖变更则 `pip install`
-3. 有前端变更则 `npm run build`
-4. 有代码变更则重启 Django；若服务挂了也会自动拉起
+1. `git fetch` 后快进到 `origin/main`
+2. 有代码变更时先跑 `scripts/run_release_regression.py`；失败则保留当前健康服务
+3. 有依赖变更则 `pip install`
+4. 有前端变更则 `npm run build`（写入 `frontend/dist/build-id.json`）
+5. 新版本就绪且对话空闲后，再切换到 `Start-KnowledgeCenter` 的 Daphne 入口，并等待 `/api/health/`
 
 不依赖 GitHub Actions SSH，适合局域网机器 `192.168.32.138`。
 
@@ -67,4 +68,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File E:\loca_student\scripts\wind
 1. 计划任务用户必须已保存 GitHub HTTPS 凭据（你平时能 `git pull` 的那个账号）。
 2. 机器需已安装 Git、Node.js（或 conda 环境里有 npm）、以及 conda 环境 `loca_stude`。
 3. 更新后若只改了后端 Python，会重启服务；只改文档也可能触发重启（任意 commit 变化都会重启）。
-4. 不要用旧的 GitHub Actions `deploy.yml`（已改为说明性 workflow，不再误 SSH）。
+4. GitHub Actions `deploy.yml` 只跑发布回归，不 SSH、不启动线上进程。Windows 物理机更新走本页的计划任务。线上机器是否已注册该任务，仓库看不到。
+5. 每次切换成功后会写 `data/logs/release.json`：前端构建号、后端运行提交、执行者版本、模型和策略版本。详见 [RELEASE.md](./RELEASE.md)。

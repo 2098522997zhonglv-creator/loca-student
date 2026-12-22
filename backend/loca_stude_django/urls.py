@@ -3,6 +3,7 @@
 from django.conf import settings
 from django.conf.urls.static import static
 from django.contrib import admin
+from django.http import JsonResponse
 from django.urls import include, path, re_path
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 from rest_framework.routers import DefaultRouter
@@ -34,7 +35,15 @@ project_router.register(
 project_router.register(r"skills", SkillViewSet, basename="project-skills")
 project_router.register(r"files", FileAssetViewSet, basename="project-files")
 
+def release_health(_request):
+    """未登录可访问的就绪检查。只返回版本字段，不含凭据。"""
+    from orchestrator_integration.release_evidence import health_payload
+
+    return JsonResponse(health_payload())
+
+
 urlpatterns = [
+    path("api/health/", release_health, name="release-health"),
     path("admin/", admin.site.urls),
     path("api/token/", MyTokenObtainPairView.as_view(), name="token_obtain_pair"),
     path("api/token/refresh/", TokenRefreshView.as_view(), name="token_refresh"),
