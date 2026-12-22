@@ -414,3 +414,51 @@ class PreviewEntryTests(SimpleTestCase):
             step_id="click",
         )
         self.assertNotIn("unique_blocker", script_error)
+
+    def test_execute_head_does_not_refuse_site_admin_goto(self):
+        """849cfcf 日志：队首 forced_next 不是预览封锁，站点后台 page.goto 不得改写成点预览。"""
+        from orchestrator_integration.preview_entry import navigation_refusal
+
+        hint = (
+            "python ui_automation_tools.py --action execute_testcase "
+            "--testcase_id 680 --wait_result；同窗口可并行/串行跑 "
+            "pending[:5]=[680,679,678,677,615]（须带 --testcase_id，禁止窗外跳号）；"
+            "失败则切 playwright helper 流水线。"
+        )
+        facts = {
+            "forced_next_action": {
+                "action": "execute_head",
+                "command_hint": hint,
+            }
+        }
+        dynamic = (
+            "const target = info.href.startsWith('http') ? info.href : "
+            "(new URL(info.href, page.url()).href);\n"
+            "await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 30000 });"
+        )
+        self.assertEqual(navigation_refusal(facts, dynamic), "")
+        order_facts = dict(facts)
+        order_facts["goal"] = "执行常规品多语言回归模块订单相关用例"
+        order = navigation_refusal(
+            order_facts,
+            "await page.goto("
+            "'https://callie-us-test-product-produce-1112-web.a.callie.cc/"
+            "wangXIang2020.php/order/manage')",
+        )
+        self.assertEqual(order, "")
+        storefront = navigation_refusal(
+            {},
+            "await page.goto('https://callie-us-test-product-produce-1112-web.a.callie.cc/')",
+        )
+        self.assertIn("url_guess_forbidden=yes", storefront)
+        locked = navigation_refusal(
+            {
+                "navigation_guess_blocked": {
+                    "reason": "entry_not_found",
+                    "url_guess_forbidden": True,
+                }
+            },
+            dynamic,
+        )
+        self.assertIn("url_guess_forbidden=yes", locked)
+        self.assertIn("预览", locked)

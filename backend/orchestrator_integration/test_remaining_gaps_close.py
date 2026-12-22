@@ -205,6 +205,30 @@ class ServerDirectExecuteTests(SimpleTestCase):
         self.assertEqual(int(budget.get("used") or 0), 1)
         self.assertFalse(budget.get("charged_now"))
 
+    def test_missing_actuator_is_not_direct_success(self):
+        """849cfcf：无执行器的失败输出不能记成 server_direct_execute ok。"""
+        facts = _pending_facts()
+        task = _FakeTask(facts=facts, pk=77)
+        failure = (
+            "命令失败 exit_code=1: 没有可用的执行器，请先启动执行器服务\n\n"
+            "命令执行失败 (退出码: 1)\n"
+            "获取当前用户信息成功，原始数据: {'status': 'success'}\n"
+            "成功获取当前用户信息: ID=2, 用户名=admin\n"
+            "{\n  \"status\": \"error\",\n"
+            "  \"message\": \"没有可用的执行器，请先启动执行器服务\"\n}"
+        )
+
+        out = try_server_execute_pending_head(
+            task, invoke_tool=lambda *_a: failure
+        )
+        self.assertFalse(out.get("ok"))
+        self.assertEqual(str(out.get("case_id")), "501")
+        executed = (
+            (task.facts.get("discovery_evidence") or {}).get("executed_case_ids") or []
+        )
+        self.assertNotIn(501, executed)
+        self.assertFalse((task.facts.get("server_direct_execute") or {}).get("ok"))
+
     def test_align_charges_when_invoke_did_not(self):
         from orchestrator_integration.server_direct_execute import (
             align_budget_after_server_direct,

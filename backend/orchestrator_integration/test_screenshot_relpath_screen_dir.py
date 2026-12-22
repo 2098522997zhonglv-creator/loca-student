@@ -17,6 +17,11 @@ class ScreenshotRelpathScreenDirTests(SimpleTestCase):
         # 新页与执行前均挂载
         self.assertIn("capScreenshotPath(page)", text)
         self.assertIn("capScreenshotPath(pg)", text)
+        # 验证码裁剪走 locator.screenshot，不能只改写 page.screenshot
+        self.assertIn("function capPageLocators", text)
+        self.assertIn("function capLocatorTree", text)
+        self.assertIn("capPageLocators(page)", text)
+        self.assertIn("capPageLocators(pg)", text)
 
     def test_element_absorb_log_skips_stale_meta(self):
         """本轮无交互元素时不得再打「元素入库 remembered=… goods-list」粘滞日志。"""

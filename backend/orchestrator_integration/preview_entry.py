@@ -71,6 +71,27 @@ _STOREFRONT_EXPLORE_RE = re.compile(
 
 FORCED_ACTION_CLICK_ROW_PREVIEW = "click_row_preview"
 FORCED_ACTION_ASSERT_PREVIEW = "assert_on_preview"
+_PREVIEW_NAV_ACTIONS = frozenset(
+    {FORCED_ACTION_CLICK_ROW_PREVIEW, FORCED_ACTION_ASSERT_PREVIEW}
+)
+
+
+def _preview_nav_locked(facts: Optional[Dict[str, Any]]) -> bool:
+    """只有预览强制步或已记录的入口失败才锁导航。
+
+    跑用例队首的 forced_next_action=execute_head 不是预览封锁。
+    把它当成封锁时，已登录站点后台里的 page.goto 会被拒，
+    并被改写成「回到商品列表点预览」。
+    """
+    blob = facts if isinstance(facts, dict) else {}
+    if blob.get("navigation_guess_blocked"):
+        return True
+    forced = blob.get("forced_next_action")
+    if not isinstance(forced, dict):
+        return False
+    return str(forced.get("action") or "") in _PREVIEW_NAV_ACTIONS
+
+
 # 仅匹配前台控制台/宿主：callie-us-test… / callie-us.example；
 # 勿匹配站点名 Callie-Us、key=callie_us（后台站点字段探测会误拒）
 _STOREFRONT_CONSOLE_RE = re.compile(
@@ -402,7 +423,7 @@ def _is_forbidden_preview_probe(url: str, facts: Dict[str, Any]) -> bool:
     """预览步白名单：商品列表 / 已知 goods-preview / 同域安全路径；封锁中禁异域猜探。"""
     if _allowed_goto(url, facts):
         return False
-    if facts.get("navigation_guess_blocked") or facts.get("forced_next_action"):
+    if _preview_nav_locked(facts):
         return True
     if "goods-preview" in (url or ""):
         entry = facts.get("preview_entry") if isinstance(facts.get("preview_entry"), dict) else {}
@@ -592,7 +613,7 @@ def navigation_refusal(facts: Dict[str, Any], command: str) -> str:
         else {}
     )
     entry = facts.get("preview_entry") if isinstance(facts.get("preview_entry"), dict) else {}
-    blocked = bool(facts.get("navigation_guess_blocked") or forced)
+    blocked = _preview_nav_locked(facts)
     probes = _extract_probe_urls(cmd)
     rejected = [url for url in probes if _is_forbidden_preview_probe(url, facts)]
 
