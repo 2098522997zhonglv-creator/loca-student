@@ -11,6 +11,22 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 from orchestrator_integration.skill_catalog import load_skill_catalog
 
 
+class BundledSkillRecord:
+    """打包目录中的平台 Skill，供运行时读取说明并执行脚本。"""
+
+    def __init__(self, name: str, skill_content: str, path: Path):
+        self.name = name
+        self.skill_content = skill_content
+        self.is_active = True
+        self.skill_path = str(path)
+        self.id = None
+        self.project_id = None
+        self._path = path
+
+    def get_full_path(self) -> str:
+        return str(self._path)
+
+
 def _norm_name(name: Any) -> str:
     return str(name or "").strip()
 
@@ -125,37 +141,172 @@ def collect_authorized_skill_names(
     return names
 
 
+def platform_shared_skill_names() -> Set[str]:
+    """平台预置 Skill 名称：目录登记名与打包目录中的 SKILL.md 名。"""
+    names: Set[str] = set()
+    try:
+        names |= {str(n).strip() for n in load_skill_catalog().skills.keys() if n}
+    except Exception:
+        pass
+    root = bundled_skills_root()
+    if root.is_dir():
+        try:
+            for child in root.iterdir():
+                if not child.is_dir():
+                    continue
+                skill_md = child / "SKILL.md"
+                if not skill_md.is_file():
+                    continue
+                try:
+                    text = skill_md.read_text(encoding="utf-8", errors="ignore")
+                except Exception:
+                    continue
+                parsed = ""
+                for line in text.splitlines()[:20]:
+                    if line.lower().startswith("name:"):
+                        parsed = line.split(":", 1)[1].strip()
+                        break
+                if parsed:
+                    names.add(parsed)
+        except Exception:
+            pass
+    return {n for n in names if n}
+
+
+def is_platform_shared_skill(name: str) -> bool:
+    want = _norm_name(name)
+    if not want:
+        return False
+    if want in platform_shared_skill_names():
+        return True
+    return bundled_skill_dir(want) is not None
+
+
+def _bundled_skill_record(name: str) -> Optional[BundledSkillRecord]:
+    path = bundled_skill_dir(name)
+    if path is None:
+        return None
+    skill_md = path / "SKILL.md"
+    try:
+        content = skill_md.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        content = ""
+    return BundledSkillRecord(name=_norm_name(name), skill_content=content, path=path)
+
+
+def _lookup_platform_db_skill(qs, *, active_only: bool):
+    if active_only:
+        return qs.filter(is_active=True).order_by("id").first()
+    hit = qs.filter(is_active=True).order_by("id").first()
+    if hit is not None:
+        return hit
+    return qs.order_by("id").first()
+
+
 def lookup_project_skill(
     name: str,
     project_id: Optional[int] = None,
     *,
     active_only: bool = False,
 ):
-    """按项目查找 Skill。有项目 ID 时绝不回落到其它项目的同名记录。"""
+    """按项目查找 Skill。
+
+    用户上传的同名 Skill 只认本项目记录。平台预置 Skill 在本项目没有覆盖
+    记录时，回落到其它项目已安装副本或打包目录，避免运行时注册表被滤空。
+    """
     want = _norm_name(name)
     if not want:
         return None
     try:
         from skills.models import Skill
     except Exception:
-        return None
-    qs = Skill.objects.filter(name=want)
+        Skill = None  # type: ignore[assignment]
+    qs = Skill.objects.filter(name=want) if Skill is not None else None
     pid = None
     if project_id not in (None, "", 0, "0"):
         try:
             pid = int(project_id)
         except (TypeError, ValueError):
             pid = None
-    if pid:
+    if pid and qs is not None:
         skill = qs.filter(project_id=pid).first()
-        if skill is None:
+        if skill is not None:
+            if active_only and not bool(getattr(skill, "is_active", False)):
+                return None
+            return skill
+        if not is_platform_shared_skill(want):
             return None
-        if active_only and not bool(getattr(skill, "is_active", False)):
+        platform = _lookup_platform_db_skill(qs, active_only=active_only)
+        if platform is not None:
+            return platform
+        bundled = _bundled_skill_record(want)
+        if bundled is None:
             return None
-        return skill
+        if active_only and not bundled.is_active:
+            return None
+        return bundled
+    if qs is None:
+        if is_platform_shared_skill(want):
+            return _bundled_skill_record(want)
+        return None
+    if pid is None and is_platform_shared_skill(want) and not qs.exists():
+        return _bundled_skill_record(want)
     if active_only:
         qs = qs.filter(is_active=True)
     return qs.first()
+
+
+def list_visible_project_skill_names(
+    project_id: Optional[int] = None,
+    *,
+    active_only: bool = True,
+) -> List[str]:
+    """当前项目运行时可见的 Skill 名：本项目记录 + 未覆盖的平台预置。"""
+    pid = None
+    if project_id not in (None, "", 0, "0"):
+        try:
+            pid = int(project_id)
+        except (TypeError, ValueError):
+            pid = None
+    names: Set[str] = set()
+    inactive: Set[str] = set()
+    try:
+        from skills.models import Skill
+
+        qs = Skill.objects.all()
+        if pid:
+            local = qs.filter(project_id=pid)
+            if active_only:
+                names |= {
+                    str(n).strip()
+                    for n in local.filter(is_active=True).values_list("name", flat=True)
+                    if n
+                }
+            else:
+                names |= {
+                    str(n).strip() for n in local.values_list("name", flat=True) if n
+                }
+            inactive = {
+                str(n).strip()
+                for n in Skill.objects.filter(project_id=pid, is_active=False).values_list(
+                    "name", flat=True
+                )
+                if n
+            }
+        else:
+            if active_only:
+                qs = qs.filter(is_active=True)
+            names |= {str(n).strip() for n in qs.values_list("name", flat=True) if n}
+    except Exception:
+        pass
+    if pid:
+        for shared in platform_shared_skill_names():
+            if shared in inactive:
+                continue
+            rec = lookup_project_skill(shared, pid, active_only=active_only)
+            if rec is not None:
+                names.add(shared)
+    return sorted(names)
 
 
 def _skill_dir_ready(skill) -> bool:
@@ -386,16 +537,12 @@ def installed_enabled_skill_names(
 ) -> Set[str]:
     """环境是否具备该 Skill：只看本项目安装启用或平台预置，不看授权名单。"""
     pid = resolve_task_project_id(task, project_id)
-    names: Set[str] = set()
-    try:
-        from skills.models import Skill
+    names: Set[str] = set(list_visible_project_skill_names(pid, active_only=True))
+    inactive: Set[str] = set()
+    if pid:
+        try:
+            from skills.models import Skill
 
-        qs = Skill.objects.filter(is_active=True)
-        if pid:
-            qs = qs.filter(project_id=pid)
-        names |= {str(n).strip() for n in qs.values_list("name", flat=True) if n}
-        if pid:
-            # 本项目已有记录但未启用的名字，不能被打包目录重新算作可用
             inactive = {
                 str(n).strip()
                 for n in Skill.objects.filter(project_id=pid, is_active=False).values_list(
@@ -403,10 +550,8 @@ def installed_enabled_skill_names(
                 )
                 if n
             }
-        else:
+        except Exception:
             inactive = set()
-    except Exception:
-        inactive = set()
     for bundled in list_bundled_skill_names():
         if bundled not in inactive:
             names.add(bundled)
