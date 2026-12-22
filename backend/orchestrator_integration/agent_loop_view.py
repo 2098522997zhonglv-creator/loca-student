@@ -1482,6 +1482,124 @@ class AgentLoopStreamAPIView(View):
                 return
             await asyncio.sleep(0.8)
 
+    async def _accept_and_subscribe_long_task(
+        self,
+        request,
+        user_message: str,
+        session_id: str,
+        project_id: str,
+        project: Project,
+        knowledge_base_id: Optional[int] = None,
+        use_knowledge_base: bool = True,
+        prompt_id: Optional[int] = None,
+        uploaded_images_base64: Optional[List[str]] = None,
+        generate_playwright_script: bool = False,
+        test_case_id: Optional[int] = None,
+        use_pytest: bool = True,
+        file_ids: Optional[List[int]] = None,
+        similarity_threshold: float = 0.3,
+        top_k: int = 5,
+        config_overrides: Optional[Dict[str, Any]] = None,
+        resume_task_id: str = "",
+        after_sequence: int = 0,
+    ):
+        """聊天入口仅受理并按事件序号订阅；执行由后台执行者领取。"""
+        from orchestrator_integration.long_task_executor import dispatch_long_task
+        from orchestrator_integration.long_task_runtime import (
+            SUBSCRIBE_OPEN_STATUSES,
+            accept_long_task,
+            chat_sse_after,
+        )
+
+        turn = {
+            "message": user_message,
+            "session_id": session_id,
+            "project_id": int(project_id) if str(project_id).isdigit() else project_id,
+            "knowledge_base_id": knowledge_base_id,
+            "use_knowledge_base": use_knowledge_base,
+            "prompt_id": prompt_id,
+            "uploaded_images_base64": uploaded_images_base64,
+            "generate_playwright_script": generate_playwright_script,
+            "test_case_id": test_case_id,
+            "use_pytest": use_pytest,
+            "file_ids": file_ids or [],
+            "similarity_threshold": similarity_threshold,
+            "top_k": top_k,
+            "config_overrides": config_overrides,
+            "resume_task_id": resume_task_id,
+            "user_id": getattr(request.user, "id", None),
+        }
+        task = await sync_to_async(accept_long_task, thread_sensitive=False)(
+            user=request.user,
+            project=project,
+            session_id=session_id,
+            message=user_message,
+            resume_task_id=resume_task_id,
+            turn=turn,
+        )
+        yield create_sse_data(
+            {
+                "type": "start",
+                "session_id": session_id,
+                "project_id": project_id,
+                "display_message": user_message,
+                "mode": "agent_loop",
+                "task_id": getattr(task, "public_task_id", None) or str(task.pk),
+                "independent_run": True,
+                "subscribe_only": True,
+            }
+        )
+        await sync_to_async(dispatch_long_task, thread_sensitive=False)(task.pk)
+
+        last_seq = int(after_sequence or 0)
+        idle_rounds = 0
+        while True:
+            def _poll():
+                task.refresh_from_db()
+                return (
+                    chat_sse_after(task, last_seq),
+                    str(task.status or ""),
+                    task.lease_owner,
+                )
+
+            try:
+                events, status_now, owner_now = await sync_to_async(
+                    _poll, thread_sensitive=False
+                )()
+            except Exception:
+                break
+            for payload in events:
+                last_seq = int(payload.get("sequence") or last_seq)
+                yield create_sse_data(payload)
+            if status_now not in SUBSCRIBE_OPEN_STATUSES:
+                yield create_sse_data(
+                    {
+                        "type": "complete",
+                        "status": status_now,
+                        "task_status": status_now,
+                        "task_id": task.public_task_id or str(task.pk),
+                        "subscribe_only": True,
+                        "sequence": last_seq,
+                    }
+                )
+                yield "data: [DONE]\n\n"
+                return
+            idle_rounds += 1
+            if idle_rounds > 3600:
+                yield create_sse_data(
+                    {
+                        "type": "complete",
+                        "status": status_now,
+                        "task_status": status_now,
+                        "subscribe_only": True,
+                        "lease_owner": owner_now,
+                        "sequence": last_seq,
+                    }
+                )
+                yield "data: [DONE]\n\n"
+                return
+            await asyncio.sleep(0.4)
+
     async def _create_stream_generator(
         self,
         request,
@@ -1501,6 +1619,7 @@ class AgentLoopStreamAPIView(View):
         top_k: int = 5,
         config_overrides: Optional[Dict[str, Any]] = None,
         resume_task_id: str = "",
+        executor_lease_owner: str = "",
     ):
         """
         创建 SSE 流式生成器（LangChain v1 重构版）
@@ -3162,7 +3281,9 @@ class AgentLoopStreamAPIView(View):
                             )
                     except Exception:
                         pass
-                agent_runtime = AgentRuntime()
+                agent_runtime = AgentRuntime(
+                    lease_owner=str(executor_lease_owner or "")
+                )
                 logger.info(
                     "AgentLoopStreamAPI: runtime.start begin session=%s turn=%s",
                     session_id,
@@ -7682,6 +7803,10 @@ class AgentLoopStreamAPIView(View):
             or body_data.get("resume_task_id")
             or ""
         ).strip()
+        try:
+            after_sequence = int(body_data.get("after_sequence") or 0)
+        except (TypeError, ValueError):
+            after_sequence = 0
 
         # 兜底：如果前端没传 test_case_id，尝试从消息中解析
         # 勿在本函数内再 import re（会遮蔽模块级名）
@@ -7749,6 +7874,51 @@ class AgentLoopStreamAPIView(View):
 
         # 6. 根据 stream 参数决定响应方式
         if stream_mode:
+            independent = False
+            try:
+                from langgraph_integration.models import ChatSession
+                from orchestrator_integration.long_task_runtime import (
+                    should_accept_independently,
+                )
+
+                chat_for_route = await sync_to_async(
+                    ChatSession.objects.filter(session_id=session_id).first
+                )()
+                independent = should_accept_independently(
+                    user_message,
+                    chat_for_route,
+                    resume_task_id=resume_task_id,
+                )
+            except Exception as route_err:
+                logger.warning("independent route check failed: %s", route_err)
+                independent = False
+
+            if independent:
+                async def independent_generator():
+                    async for chunk in self._accept_and_subscribe_long_task(
+                        request,
+                        user_message,
+                        session_id,
+                        project_id,
+                        project,
+                        knowledge_base_id,
+                        use_knowledge_base,
+                        prompt_id,
+                        uploaded_images_base64,
+                        generate_playwright_script,
+                        test_case_id,
+                        use_pytest,
+                        file_ids,
+                        similarity_threshold,
+                        top_k,
+                        config_overrides,
+                        resume_task_id,
+                        after_sequence,
+                    ):
+                        yield chunk
+
+                return sse_response(independent_generator)
+
             # 流式响应 (SSE)
             async def async_generator():
                 async for chunk in self._create_stream_generator(
@@ -8062,6 +8232,10 @@ class AgentTaskSnapshotAPIView(View):
         task_id = request.GET.get("task_id") or ""
         session_id = request.GET.get("session_id") or ""
         after_event_id = request.GET.get("after_event_id") or ""
+        try:
+            after_sequence = int(request.GET.get("after_sequence") or 0)
+        except (TypeError, ValueError):
+            after_sequence = 0
         if not task_id and not session_id:
             return api_error_response("task_id or session_id required", 400)
 
@@ -8107,7 +8281,10 @@ class AgentTaskSnapshotAPIView(View):
                     return "forbidden"
                 # R19：在数据库按游标过滤后再分页
                 snap = task_snapshot(
-                    task, after_event_id=after_event_id or "", limit=200
+                    task,
+                    after_event_id=after_event_id or "",
+                    after_sequence=after_sequence,
+                    limit=200,
                 )
                 return snap
 

@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from django.utils import timezone
 
 OPEN_STATUSES = (
+    "queued",
     "pending",
     "running",
     "awaiting_approval",

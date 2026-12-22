@@ -47,7 +47,8 @@ INSTALLED_APPS = [
     "drf_spectacular", "accounts.apps.AccountsConfig", "projects", "api_keys",
     "prompts", "file_management.apps.FileManagementConfig",
     "knowledge.apps.KnowledgeConfig", "requirements", "mcp_tools.apps.McpToolsConfig",
-    "skills", "langgraph_integration", "orchestrator_integration",
+    "skills", "langgraph_integration",
+    "orchestrator_integration.apps.OrchestratorIntegrationConfig",
     "operation_logs.apps.OperationLogsConfig",
     "testcases",
     "testcase_templates",
@@ -195,6 +196,10 @@ CELERY_BEAT_SCHEDULE = {
     "dingtalk-sync-tick": {
         "task": "knowledge.sync_due_dingtalk_bindings",
         "schedule": 900.0,  # 15 minutes
+    },
+    "reclaim-and-claim-long-tasks": {
+        "task": "orchestrator.reclaim_and_claim_long_tasks",
+        "schedule": 60.0,
     },
 }
 

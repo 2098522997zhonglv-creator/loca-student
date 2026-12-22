@@ -14,6 +14,7 @@ TURN_AMBIGUOUS = "ambiguous"
 TURN_CORRECT = "correct"
 
 _OPEN_STATUSES = (
+    "queued",
     "pending",
     "running",
     "awaiting_approval",

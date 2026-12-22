@@ -31,6 +31,9 @@ export interface ChatRequest {
     max_attempts_per_step?: number;
     max_duration_seconds?: number;
   };
+  /** 独立长任务：按事件序号补读 */
+  after_sequence?: number;
+  task_id?: string;
 }
 
 /**
