@@ -9,7 +9,7 @@ from io import StringIO
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, TransactionTestCase
 from django.utils import timezone
 
 from langgraph_integration.models import ChatSession
@@ -338,3 +338,74 @@ class LongTaskIndependentRunTests(TestCase):
         self.assertEqual(task.lease_owner, "executor-a")
         append_event(task, "progress", status="running", payload={"n": 1})
         self.assertGreaterEqual(TaskEvent.objects.filter(task=task).count(), 1)
+
+
+class LongTaskAsyncPersistTests(TransactionTestCase):
+    """事件循环里的同步写库会撞上 TestCase 事务锁，这里用真实提交验证。"""
+
+    def setUp(self):
+        User = get_user_model()
+        self.user = User.objects.create_user(username="longasync", password="x")
+        self.project = Project.objects.create(name="long-async", creator=self.user)
+        self.session = ChatSession.objects.create(
+            user=self.user,
+            session_id="sess-long-async",
+            title="long-async",
+            project=self.project,
+        )
+
+    def test_default_runner_persists_sse_inside_async_drain(self):
+        """后台 drain 在事件循环里落库，不能在首个模型调用前因同步 ORM 中断。"""
+        from unittest.mock import patch
+
+        from orchestrator_integration.agent_loop_view import AgentLoopStreamAPIView
+        from orchestrator_integration.long_task_executor import _default_runner
+
+        task = accept_long_task(
+            user=self.user,
+            project=self.project,
+            session_id=self.session.session_id,
+            message=GOAL,
+        )
+        turn = dict((task.facts or {}).get("pending_turn") or {})
+
+        async def fake_stream(*args, **kwargs):
+            yield 'data: {"type":"stream","content":"drain-ok"}\n\n'
+
+        with patch.object(
+            AgentLoopStreamAPIView, "_create_stream_generator", fake_stream
+        ):
+            _default_runner(task, turn, "executor-drain")
+
+        rows = list(
+            TaskEvent.objects.filter(task=task, event_type="chat_sse").order_by(
+                "sequence"
+            )
+        )
+        self.assertTrue(rows)
+        self.assertTrue(
+            any(
+                (row.payload or {}).get("content") == "drain-ok"
+                or (row.payload or {}).get("type") == "stream"
+                for row in rows
+            )
+        )
+
+    def test_continue_route_orm_runs_in_sync_thread(self):
+        import asyncio
+
+        from asgiref.sync import sync_to_async
+
+        task = accept_long_task(
+            user=self.user,
+            project=self.project,
+            session_id=self.session.session_id,
+            message=GOAL,
+        )
+
+        async def route():
+            return await sync_to_async(should_accept_independently)(
+                "继续", self.session, resume_task_id=task.public_task_id
+            )
+
+        self.assertTrue(asyncio.run(route()))
