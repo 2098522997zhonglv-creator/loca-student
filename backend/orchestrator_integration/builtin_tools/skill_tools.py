@@ -2890,7 +2890,7 @@ def get_skill_tools(
     allowed_skill_names: Optional[set[str]] = None,
     allow_execute: bool = True,
 ) -> list[object]:
-    """获取 Skill 工具列表（Skills 全局共享，不限制项目）。
+    """获取 Skill 工具列表。用户 Skill 按项目隔离；平台预置 Skill 对各项目可见。
 
     allowed_skill_names: 本轮分区白名单；None 表示不限制，空 set 表示禁止执行任何 skill。
     allow_execute: 历史参数；工具列表始终包含 execute_skill_script，实际能否执行
@@ -2928,15 +2928,13 @@ def get_skill_tools(
         )
 
     def _project_skill_names(*, active_only: bool = True) -> list:
-        from skills.models import Skill
+        from orchestrator_integration.project_tool_record import (
+            list_visible_project_skill_names,
+        )
 
-        qs = Skill.objects.all()
-        pid = _runtime_project_id()
-        if pid:
-            qs = qs.filter(project_id=pid)
-        if active_only:
-            qs = qs.filter(is_active=True)
-        return list(qs.values_list("name", flat=True))
+        return list_visible_project_skill_names(
+            _runtime_project_id(), active_only=active_only
+        )
     allowed_names = (
         {n.strip() for n in allowed_skill_names if n and str(n).strip()}
         if allowed_skill_names is not None
