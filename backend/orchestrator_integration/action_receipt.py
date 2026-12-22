@@ -599,6 +599,61 @@ def _next_step_number(task) -> int:
     return max(int(last or 0), current) + 1
 
 
+def _plan_requires_readback(task, facts: Optional[Dict[str, Any]] = None) -> bool:
+    blob_parts = []
+    plan = getattr(task, "task_plan", None)
+    if not isinstance(plan, dict):
+        plan = (facts or {}).get("task_plan") if isinstance(facts, dict) else {}
+    if isinstance(plan, dict):
+        blob_parts.append(json.dumps(plan, ensure_ascii=False))
+    goal = str(getattr(task, "goal", "") or "")
+    blob_parts.append(goal)
+    blob = "\n".join(blob_parts)
+    return "回读" in blob
+
+
+def _readback_done(task, facts: Dict[str, Any], items: List[Dict[str, Any]]) -> bool:
+    if facts.get("write_readback_ok"):
+        return True
+    readback = facts.get("write_readback") if isinstance(facts.get("write_readback"), dict) else {}
+    if readback.get("ok"):
+        return True
+    remote_ids = {
+        str(item.get("remote_object_id") or "")
+        for item in items
+        if str(item.get("remote_object_id") or "")
+    }
+    if not remote_ids:
+        return False
+    try:
+        from orchestrator_integration.models import AgentStep
+
+        for step in AgentStep.objects.filter(task=task, status="succeeded"):
+            args = step.tool_input if isinstance(getattr(step, "tool_input", None), dict) else {}
+            cmd = str(args.get("command") or "")
+            ev = step.evidence if isinstance(step.evidence, dict) else {}
+            if "get_testcase" not in cmd and "get_testcase_detail" not in cmd:
+                if str(ev.get("op_kind") or "") not in {"detail_case", "readback"}:
+                    continue
+            oid = str(
+                ev.get("object_id")
+                or ev.get("remote_object_id")
+                or (step.structured_result or {}).get("case_id")
+                or ""
+            )
+            if oid and oid in remote_ids:
+                return True
+            if any(rid in cmd for rid in remote_ids):
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _readback_pending(task, facts: Dict[str, Any], items: List[Dict[str, Any]]) -> bool:
+    return _plan_requires_readback(task, facts) and not _readback_done(task, facts, items)
+
+
 def apply_action_receipts(
     task,
     items: List[Dict[str, Any]],
@@ -820,6 +875,8 @@ def apply_action_receipts(
                         "command": item.get("command") or "",
                         "credential_ok": bool(item.get("credential_ok")),
                         "summary": item.get("summary") or "",
+                        "dispatch_state": item.get("dispatch_state") or "",
+                        "input_digest": item.get("input_digest") or "",
                     }
                 item["step_id"] = step_id
         else:
@@ -843,6 +900,12 @@ def apply_action_receipts(
                     "command": item.get("command") or "",
                     "credential_ok": bool(item.get("credential_ok")),
                     "summary": item.get("summary") or "",
+                    "dispatch_state": item.get("dispatch_state")
+                    or prev.get("dispatch_state")
+                    or "",
+                    "input_digest": item.get("input_digest")
+                    or prev.get("input_digest")
+                    or "",
                 }
 
         delivery_version = int(facts.get("delivery_version") or 0) + 1
@@ -867,7 +930,7 @@ def apply_action_receipts(
         final_response = row.final_response or ""
 
         if finalize:
-            if outcome["can_complete"]:
+            if outcome["can_complete"] and not _readback_pending(row, facts, normalized):
                 next_status = "completed"
                 acceptance = {
                     "ok": True,
@@ -879,6 +942,24 @@ def apply_action_receipts(
                 final_response = report
                 completed_at = timezone.now()
                 error_message = ""
+            elif outcome["can_complete"]:
+                next_status = "running"
+                acceptance = {
+                    "ok": False,
+                    "root_cause": "readback_required",
+                    "unique_blocker_code": "readback_required",
+                    "final_report": report,
+                    "delivery_version": delivery_version,
+                    "receipt_counts": outcome["counts"],
+                    "reasons": ["写入已成功，计划要求的回读尚未完成"],
+                }
+                final_response = report
+                error_message = ""
+                facts["unique_blocker"] = {
+                    "blocker_code": "readback_required",
+                    "role": "root_cause",
+                    "reasons": ["写入已成功，计划要求的回读尚未完成"],
+                }
             else:
                 next_status = outcome["task_status"]
                 acceptance = {

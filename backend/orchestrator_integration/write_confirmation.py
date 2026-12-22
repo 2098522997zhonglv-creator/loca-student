@@ -604,8 +604,39 @@ def _default_execute_one(
     }
     if cmd.get("session_id"):
         payload["session_id"] = cmd.get("session_id")
-    raw = invoke(payload)
+    from orchestrator_integration.idempotency import idempotency_override
+
+    with idempotency_override(str(cmd.get("idempotency_key") or "")):
+        raw = invoke(payload)
     return raw if isinstance(raw, str) else str(raw)
+
+
+def persist_dispatch_intent(task, item: Dict[str, Any]) -> bool:
+    """调用远端前先落操作 ID、输入摘要和幂等键。写库失败则不得派发。"""
+    if task is None:
+        return True
+    key = str(item.get("idempotency_key") or "")
+    if not key:
+        return False
+    try:
+        from django.db import transaction
+        from orchestrator_integration.models import AgentTask
+
+        with transaction.atomic():
+            row = AgentTask.objects.select_for_update().filter(pk=task.pk).first()
+            if row is None:
+                return False
+            facts = dict(row.facts or {})
+            ledger = dict(facts.get("action_receipts") or {})
+            ledger[key] = dict(item)
+            facts["action_receipts"] = ledger
+            row.facts = facts
+            row.save(update_fields=["facts", "updated_at"])
+        task.facts = facts
+        return True
+    except Exception:
+        logger.exception("persist_dispatch_intent failed")
+        return False
 
 
 def execute_approved_pending(
@@ -662,6 +693,23 @@ def execute_approved_pending(
             task, skill_name=skill, command=command, step_id=step_id
         )
         prev = prior.get(key) if isinstance(prior.get(key), dict) else None
+        try:
+            from orchestrator_integration.agent_runtime import fingerprint_payload
+            from orchestrator_integration.tool_result import new_operation_id
+
+            input_digest = fingerprint_payload(
+                {"skill_name": skill, "command": command, "step_id": step_id}
+            )
+            operation_id = str((prev or {}).get("operation_id") or "") or new_operation_id()
+        except Exception:
+            input_digest = ""
+            operation_id = str((prev or {}).get("operation_id") or "") or uuid.uuid4().hex[:16]
+        cmd = {
+            **cmd,
+            "idempotency_key": key,
+            "operation_id": operation_id,
+            "input_digest": input_digest,
+        }
 
         cred = find_success_credential(
             task, idempotency_key=key, skill_name=skill, command=command
@@ -689,7 +737,12 @@ def execute_approved_pending(
             results.append({"commands": [cmd], "output": item["receipt"], "item": item})
             continue
 
-        if prev and str(prev.get("status") or "") == "unknown":
+        prior_dispatch = str((prev or {}).get("dispatch_state") or "")
+        prior_status = str((prev or {}).get("status") or "")
+        if prev and (
+            prior_status == "unknown"
+            or prior_dispatch in {"pending_dispatch", "dispatched"}
+        ):
             looked = reconcile_unknown_item(
                 task,
                 {
@@ -697,9 +750,15 @@ def execute_approved_pending(
                     "skill_name": skill,
                     "command": command,
                     "idempotency_key": key,
+                    "operation_id": operation_id,
                 },
             )
-            if looked.get("status") == "success":
+            looked_status = str(looked.get("status") or "")
+            recon = looked.get("reconcile") if isinstance(looked.get("reconcile"), dict) else {}
+            source = str(recon.get("source") or "")
+            if looked_status == "success" or (
+                looked_status == "failed" and prior_status != "failed"
+            ):
                 items.append(looked)
                 results.append(
                     {
@@ -709,17 +768,28 @@ def execute_approved_pending(
                     }
                 )
                 continue
-            # 仍未知：禁止再次写入，远端新增记录保持最多一条
-            looked["status"] = "unknown"
-            items.append(looked)
-            results.append(
-                {
-                    "commands": [cmd],
-                    "output": looked.get("receipt") or "",
-                    "item": looked,
-                }
+            remote_miss = (
+                looked_status != "success"
+                and source in {"remote_miss", "remote"}
+                and not recon.get("matched")
             )
-            continue
+            # 明确失败可在核对未命中后重试；发出前中断也可重试。
+            # 已发出但无法证明未写入时保持未知，禁止再发。
+            can_retry = remote_miss and (
+                prior_status == "failed" or prior_dispatch == "pending_dispatch"
+            )
+            if not can_retry:
+                looked["status"] = "unknown"
+                looked["dispatch_state"] = prior_dispatch or "dispatched"
+                items.append(looked)
+                results.append(
+                    {
+                        "commands": [cmd],
+                        "output": looked.get("receipt") or "",
+                        "item": looked,
+                    }
+                )
+                continue
 
         if prev and str(prev.get("status") or "") == "skipped":
             skipped = apply_skip_credential_rule(
@@ -742,7 +812,51 @@ def execute_approved_pending(
                 )
                 continue
 
-        # 失败项或首次执行：远端动作在事务外
+        # 失败项或首次执行：先落意图，再在事务外调用远端
+        intent = {
+            "status": "unknown",
+            "dispatch_state": "pending_dispatch",
+            "operation_id": operation_id,
+            "input_digest": input_digest,
+            "idempotency_key": key,
+            "skill_name": skill,
+            "command": command,
+            "summary": "已记录待派发写入，尚未收到回执",
+        }
+        if not persist_dispatch_intent(task, intent):
+            blocked = {
+                **intent,
+                "status": "unknown",
+                "dispatch_state": "not_dispatched",
+                "summary": "派发前落库失败，未调用远端",
+            }
+            items.append(blocked)
+            results.append({"commands": [cmd], "item": blocked, "error": "persist_before_dispatch_failed"})
+            continue
+        prior[key] = intent
+        # 即将发出：先改成 dispatched。发出后中断只能核对，不能按未派发重发。
+        dispatched_intent = {
+            **intent,
+            "dispatch_state": "dispatched",
+            "summary": "写入已发出，等待回执",
+        }
+        if not persist_dispatch_intent(task, dispatched_intent):
+            blocked = {
+                **intent,
+                "status": "unknown",
+                "dispatch_state": "not_dispatched",
+                "summary": "发出前状态落库失败，未调用远端",
+            }
+            items.append(blocked)
+            results.append(
+                {
+                    "commands": [cmd],
+                    "item": blocked,
+                    "error": "persist_before_dispatch_failed",
+                }
+            )
+            continue
+        prior[key] = dispatched_intent
         error = ""
         text = ""
         try:
@@ -767,9 +881,18 @@ def execute_approved_pending(
                 command=command,
                 idempotency_key=key,
             )
+            # 已发出后进程中断且没有回执，按未知处理，恢复时先核对。
+            if error and not text:
+                item["status"] = "unknown"
+                item["credential_ok"] = False
+                item["summary"] = "调用中断，结果未知"
         item["skill_name"] = skill
         item["command"] = command
         item["idempotency_key"] = key
+        item["operation_id"] = str(item.get("operation_id") or operation_id)
+        item["input_digest"] = input_digest
+        item["dispatch_state"] = "dispatched"
+        persist_dispatch_intent(task, item)
         if item.get("status") == "unknown":
             item = reconcile_unknown_item(task, item)
         elif item.get("status") == "skipped":

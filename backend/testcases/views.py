@@ -5,7 +5,7 @@ from django_filters.rest_framework import (
 from rest_framework.response import Response
 from rest_framework.decorators import action
 from django.shortcuts import get_object_or_404
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.http import HttpResponse
 from django.conf import settings
 from openpyxl import Workbook
@@ -140,6 +140,38 @@ class TestCaseViewSet(viewsets.ModelViewSet):
         # 返回空 queryset 或根据需求抛出错误
         return TestCase.objects.none()
 
+    def _request_idempotency_key(self):
+        headers = getattr(self.request, "headers", {}) or {}
+        return str(
+            headers.get("Idempotency-Key")
+            or headers.get("X-Idempotency-Key")
+            or ""
+        ).strip()
+
+    def create(self, request, *args, **kwargs):
+        key = self._request_idempotency_key()
+        if key:
+            project_pk = coerce_project_pk(self.kwargs.get("project_pk"))
+            existing = TestCase.objects.filter(
+                project_id=project_pk, idempotency_key=key
+            ).first()
+            if existing is not None:
+                serializer = self.get_serializer(existing)
+                return Response(serializer.data, status=status.HTTP_200_OK)
+        try:
+            return super().create(request, *args, **kwargs)
+        except IntegrityError:
+            if not key:
+                raise
+            project_pk = coerce_project_pk(self.kwargs.get("project_pk"))
+            existing = TestCase.objects.filter(
+                project_id=project_pk, idempotency_key=key
+            ).first()
+            if existing is None:
+                raise
+            serializer = self.get_serializer(existing)
+            return Response(serializer.data, status=status.HTTP_200_OK)
+
     def perform_create(self, serializer):
         """
         在创建用例时，自动关联项目和创建人。
@@ -147,7 +179,11 @@ class TestCaseViewSet(viewsets.ModelViewSet):
         project_pk = coerce_project_pk(self.kwargs.get("project_pk"))
         project = get_object_or_404(Project, pk=project_pk)
         # 权限类 IsProjectMemberForTestCase 已经确保用户是项目成员
-        serializer.save(creator=self.request.user, project=project)
+        extra = {}
+        key = self._request_idempotency_key()
+        if key:
+            extra["idempotency_key"] = key
+        serializer.save(creator=self.request.user, project=project, **extra)
 
     # create 和 update 方法将使用序列化器中定义的嵌套写入逻辑。
     # DRF 的 ModelViewSet 会自动调用 serializer.save()，
