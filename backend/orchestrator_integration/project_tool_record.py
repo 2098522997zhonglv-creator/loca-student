@@ -221,39 +221,50 @@ def lookup_project_skill(
         from skills.models import Skill
     except Exception:
         Skill = None  # type: ignore[assignment]
-    qs = Skill.objects.filter(name=want) if Skill is not None else None
     pid = None
     if project_id not in (None, "", 0, "0"):
         try:
             pid = int(project_id)
         except (TypeError, ValueError):
             pid = None
-    if pid and qs is not None:
-        skill = qs.filter(project_id=pid).first()
-        if skill is not None:
-            if active_only and not bool(getattr(skill, "is_active", False)):
+    try:
+        qs = Skill.objects.filter(name=want) if Skill is not None else None
+        if pid and qs is not None:
+            skill = qs.filter(project_id=pid).first()
+            if skill is not None:
+                if active_only and not bool(getattr(skill, "is_active", False)):
+                    return None
+                return skill
+            if not is_platform_shared_skill(want):
                 return None
-            return skill
-        if not is_platform_shared_skill(want):
+            platform = _lookup_platform_db_skill(qs, active_only=active_only)
+            if platform is not None:
+                return platform
+            bundled = _bundled_skill_record(want)
+            if bundled is None:
+                return None
+            if active_only and not bundled.is_active:
+                return None
+            return bundled
+        if qs is None:
+            if is_platform_shared_skill(want):
+                return _bundled_skill_record(want)
             return None
-        platform = _lookup_platform_db_skill(qs, active_only=active_only)
-        if platform is not None:
-            return platform
-        bundled = _bundled_skill_record(want)
-        if bundled is None:
-            return None
-        if active_only and not bundled.is_active:
-            return None
-        return bundled
-    if qs is None:
-        if is_platform_shared_skill(want):
+        if pid is None and is_platform_shared_skill(want) and not qs.exists():
             return _bundled_skill_record(want)
+        if active_only:
+            qs = qs.filter(is_active=True)
+        return qs.first()
+    except Exception:
+        # 异步流里直接查库会失败；平台预置 Skill 仍可从打包目录读取。
+        if is_platform_shared_skill(want):
+            bundled = _bundled_skill_record(want)
+            if bundled is None:
+                return None
+            if active_only and not bundled.is_active:
+                return None
+            return bundled
         return None
-    if pid is None and is_platform_shared_skill(want) and not qs.exists():
-        return _bundled_skill_record(want)
-    if active_only:
-        qs = qs.filter(is_active=True)
-    return qs.first()
 
 
 def list_visible_project_skill_names(
@@ -303,9 +314,15 @@ def list_visible_project_skill_names(
         for shared in platform_shared_skill_names():
             if shared in inactive:
                 continue
-            rec = lookup_project_skill(shared, pid, active_only=active_only)
-            if rec is not None:
-                names.add(shared)
+            try:
+                rec = lookup_project_skill(shared, pid, active_only=active_only)
+            except Exception:
+                rec = _bundled_skill_record(shared)
+            if rec is None:
+                continue
+            if active_only and not bool(getattr(rec, "is_active", False)):
+                continue
+            names.add(shared)
     return sorted(names)
 
 
@@ -537,7 +554,10 @@ def installed_enabled_skill_names(
 ) -> Set[str]:
     """环境是否具备该 Skill：只看本项目安装启用或平台预置，不看授权名单。"""
     pid = resolve_task_project_id(task, project_id)
-    names: Set[str] = set(list_visible_project_skill_names(pid, active_only=True))
+    try:
+        names: Set[str] = set(list_visible_project_skill_names(pid, active_only=True))
+    except Exception:
+        names = set()
     inactive: Set[str] = set()
     if pid:
         try:
