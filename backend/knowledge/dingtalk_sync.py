@@ -103,7 +103,10 @@ def upsert_dingtalk_document(
             existing.save(update_fields=["status", "error_message"])
             if process:
                 _process_now(existing)
+            _invalidate_kb_cache_after_document_change(knowledge_base)
             return existing, "updated"
+        if changed:
+            _invalidate_kb_cache_after_document_change(knowledge_base)
         return existing, "skipped"
 
     doc = Document.objects.create(
@@ -121,7 +124,21 @@ def upsert_dingtalk_document(
     )
     if process:
         _process_now(doc)
+    _invalidate_kb_cache_after_document_change(knowledge_base)
     return doc, "created"
+
+
+def _invalidate_kb_cache_after_document_change(knowledge_base) -> None:
+    """钉钉文档更新后让问答缓存失效，下一轮按新版本重查。"""
+    try:
+        from orchestrator_integration.knowledge_scope import (
+            invalidate_stale_kb_qa_cache,
+        )
+
+        kb_id = getattr(knowledge_base, "id", knowledge_base)
+        invalidate_stale_kb_qa_cache(kb_id)
+    except Exception as exc:
+        logger.debug("钉钉文档更新后失效问答缓存跳过: %s", exc)
 
 
 def _process_now(document: Document) -> None:
@@ -237,6 +254,7 @@ def sync_binding(binding_id: str, uploader=None) -> Dict[str, Any]:
                 try:
                     archive_document(doc)
                     report["archived"] += 1
+                    _invalidate_kb_cache_after_document_change(binding.knowledge_base)
                 except Exception as e:
                     report["failed"] += 1
                     report["errors"].append(f"归档 {doc.title}: {e}"[:300])

@@ -769,37 +769,14 @@ def get_effective_system_prompt(user, prompt_id=None):
 
 async def _format_project_credentials(project):
     """
-    格式化项目凭据信息为文本
-
-    Args:
-        project: 项目对象
-
-    Returns:
-        str: 格式化后的凭据信息文本
+    格式化项目凭据信息为文本。只注入引用，密码由执行器读取。
     """
     try:
-        from projects.models import ProjectCredential
-
-        # 获取项目的所有凭据
-        credentials = await sync_to_async(list)(
-            ProjectCredential.objects.filter(project=project).all()
+        from orchestrator_integration.credential_refs import (
+            format_project_credentials_for_prompt,
         )
 
-        if not credentials:
-            return "当前项目未配置登录信息。\n"
-
-        # 格式化凭据信息
-        credentials_text = "**当前项目已配置以下登录信息**：\n"
-        for cred in credentials:
-            role = cred.user_role or "未指定角色"
-            url = cred.system_url or "未指定URL"
-            username = cred.username or "未指定用户名"
-            password = cred.password or "未指定密码"
-            credentials_text += f"- **{role}**：系统地址: {url} / 用户名: {username} / 密码: {password}\n"
-
-        credentials_text += "\n"
-        return credentials_text
-
+        return await sync_to_async(format_project_credentials_for_prompt)(project)
     except Exception as e:
         logger.error(f"Format project credentials error: {e}")
         return ""
@@ -901,10 +878,16 @@ async def _inject_project_context(
     ):
         prompt_content = f"{project_scope_hint}\n\n{prompt_content}".strip()
 
-    # 注入凭据信息
+    # 注入凭据引用。没有占位符时也追加，避免模型从知识库原文里找密码。
+    credentials_text = await _format_project_credentials(project)
     if "{credentials_info}" in prompt_content:
-        credentials_text = await _format_project_credentials(project)
         prompt_content = prompt_content.replace("{credentials_info}", credentials_text)
+    elif (
+        credentials_text
+        and "密码引用:" in credentials_text
+        and "密码引用:" not in prompt_content
+    ):
+        prompt_content = (prompt_content.rstrip() + "\n\n" + credentials_text).strip()
 
     # 注入 Skills 信息
     if include_skills:

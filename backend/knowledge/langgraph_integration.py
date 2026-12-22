@@ -608,11 +608,15 @@ def create_knowledge_tool(
                 tid = getattr(ctx, "runtime_task_id", None)
                 if tid:
                     from orchestrator_integration.models import AgentTask
+                    from orchestrator_integration.knowledge_scope import (
+                        knowledge_base_document_version,
+                    )
 
                     task = AgentTask.objects.filter(pk=tid).first()
                     if task is not None:
+                        doc_version = knowledge_base_document_version(knowledge_base_id)
                         qkey = hashlib.sha1(
-                            f"{knowledge_base_id}|{(query or '').strip().lower()}".encode(
+                            f"{knowledge_base_id}|{doc_version}|{(query or '').strip().lower()}".encode(
                                 "utf-8"
                             )
                         ).hexdigest()[:16]
@@ -826,8 +830,15 @@ def create_knowledge_tool(
                     if tid:
                         task = AgentTask.objects.filter(pk=tid).first()
                         if task is not None:
+                            from orchestrator_integration.knowledge_scope import (
+                                knowledge_base_document_version,
+                            )
+
+                            doc_version = knowledge_base_document_version(
+                                knowledge_base_id
+                            )
                             qkey = hashlib.sha1(
-                                f"{knowledge_base_id}|{(query or '').strip().lower()}".encode(
+                                f"{knowledge_base_id}|{doc_version}|{(query or '').strip().lower()}".encode(
                                     "utf-8"
                                 )
                             ).hexdigest()[:16]
@@ -837,6 +848,7 @@ def create_knowledge_tool(
                                 "query": (query or "")[:200],
                                 "text": empty_msg[:2000],
                                 "empty": True,
+                                "document_version": doc_version,
                                 "updated_at": _tz.now().isoformat(),
                             }
                             facts["knowledge_search_cache"] = cache
@@ -847,11 +859,15 @@ def create_knowledge_tool(
 
             # 格式化结果（返回全部 top_k，避免材料多却只看见 3 条）
             formatted_results = []
+            from orchestrator_integration.knowledge_scope import format_source_label
+
             for i, result in enumerate(search_results[:top_k], 1):
                 content = result.get("content", "")
                 score = result.get("similarity_score", 0.0)
-                metadata = result.get("metadata", {})
-                source = metadata.get("source", "未知来源")
+                metadata = result.get("metadata", {}) or {}
+                source = format_source_label(
+                    metadata, fallback=metadata.get("source", "未知来源")
+                )
 
                 # 将相似度转换为百分比显示
                 similarity_percentage = score * 100
@@ -893,6 +909,17 @@ def create_knowledge_tool(
             except Exception:
                 pass
             logger.info(f"知识库工具返回 {len(search_results)} 个结果")
+            try:
+                from orchestrator_integration.credential_refs import (
+                    redact_secrets_for_model,
+                )
+
+                kb_project = getattr(knowledge_base, "project", None)
+                result_text = redact_secrets_for_model(
+                    result_text, project=kb_project
+                )
+            except Exception:
+                pass
 
             try:
                 import hashlib
@@ -906,11 +933,15 @@ def create_knowledge_tool(
                 tid = getattr(ctx, "runtime_task_id", None)
                 if tid and result_text:
                     from orchestrator_integration.models import AgentTask
+                    from orchestrator_integration.knowledge_scope import (
+                        knowledge_base_document_version,
+                    )
 
                     task = AgentTask.objects.filter(pk=tid).first()
                     if task is not None:
+                        doc_version = knowledge_base_document_version(knowledge_base_id)
                         qkey = hashlib.sha1(
-                            f"{knowledge_base_id}|{(query or '').strip().lower()}".encode(
+                            f"{knowledge_base_id}|{doc_version}|{(query or '').strip().lower()}".encode(
                                 "utf-8"
                             )
                         ).hexdigest()[:16]
