@@ -2698,7 +2698,7 @@ def _finalize_skill_result(
                                 "勿照抄提示示例；示例名 EXAMPLE_ONLY 不算验收），"
                                 "并带上截图路径。不要只打印 STEP1_ASSERT_OK。"
                                 "登录页出现验证码控件或验证码图时，截图发给用户并暂停等待。"
-                                "禁止自行填写验证码并提交。用户回验证码后留在当前页填写。"
+                                "禁止自行填写验证码并提交。用户回验证码后留在当前页，脚本使用 {{turn_secret:captcha}}，由执行器按引用填写。"
                                 "商品列表查常规品要先点「常规品」Tab，默认「所见所得品」搜不到常规商品。"
                                 "商品行用 browser_plan action=goods_row_action：tab=常规品，keyword=商品ID，button=定制设置或预览。"
                                 "也可 helpers.openGoodsRow(page, {tab, keyword, button})，它会切 Tab、搜索、hover 再点，并返回预览 Page"
@@ -3646,6 +3646,17 @@ def get_skill_tools(
             chat_session_id=current_chat_session_id,
             user_id=current_user_id,
         )
+
+        try:
+            from orchestrator_integration.credential_refs import resolve_credential_refs
+
+            command = resolve_credential_refs(
+                command or "",
+                project_id=current_project_id,
+                session_id=current_chat_session_id or session_id,
+            )
+        except Exception as cred_err:
+            logger.debug("credential ref resolve skipped: %s", cred_err)
 
         logger.info(
             "[execute_skill_script] skill_name=%s, command=%s",

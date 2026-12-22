@@ -236,6 +236,7 @@ def _prefetch_knowledge_context(
     query: str,
     similarity_threshold: float = 0.3,
     top_k: int = 5,
+    project=None,
 ) -> str:
     """服务端预检索知识库，避免模型不调工具导致「库里有材料却答得蠢」。"""
     if not knowledge_base_id or not (query or "").strip():
@@ -267,13 +268,17 @@ def _prefetch_knowledge_context(
             except Exception:
                 annotate_prefetch_chunk = None  # type: ignore
                 kb_applicability_footer = lambda: ""  # noqa: E731
+            from orchestrator_integration.knowledge_scope import format_source_label
+
             for i, item in enumerate(results[:top_k], 1):
                 content = (item.get("content") or "").strip()
                 if not content:
                     continue
                 score = float(item.get("similarity_score") or 0.0)
                 meta = item.get("metadata") or {}
-                source = meta.get("source") or meta.get("title") or "未知来源"
+                source = format_source_label(
+                    meta, fallback=meta.get("source") or meta.get("title") or "未知来源"
+                )
                 if annotate_prefetch_chunk:
                     parts.append(
                         annotate_prefetch_chunk(
@@ -287,7 +292,7 @@ def _prefetch_knowledge_context(
                 scored_chunks.append((i, item))
             if parts:
                 conflict = _build_prefetch_conflict_note(scored_chunks)
-                return (
+                prefetch_text = (
                     "## 知识库预检索结果\n"
                     + "\n\n".join(parts)
                     + "\n\n"
@@ -296,6 +301,14 @@ def _prefetch_knowledge_context(
                     + kb_applicability_footer()
                     + "\n\n（如需更多资料，请继续调用 knowledge_search）"
                 )
+                try:
+                    from orchestrator_integration.credential_refs import (
+                        redact_secrets_for_model,
+                    )
+
+                    return redact_secrets_for_model(prefetch_text, project=project)
+                except Exception:
+                    return prefetch_text
 
         counts = dict(
             Counter(
@@ -1715,6 +1728,20 @@ class AgentLoopStreamAPIView(View):
                     knowledge_base_id = resolved_kb
                     use_knowledge_base = True
                     _kb_auto_mounted = True
+            if knowledge_base_id:
+                from orchestrator_integration.knowledge_scope import (
+                    resolve_bound_knowledge_base_id,
+                )
+
+                bound_kb = await sync_to_async(resolve_bound_knowledge_base_id)(
+                    knowledge_base_id, project_id, auto_mount=True
+                )
+                if bound_kb:
+                    if str(bound_kb) != str(knowledge_base_id):
+                        _kb_auto_mounted = True
+                    knowledge_base_id = bound_kb
+                else:
+                    knowledge_base_id = None
             logger.info(
                 "AgentLoopStreamAPI: 检查知识库工具 - knowledge_base_id=%s "
                 "use_knowledge_base=%s auto=%s",
@@ -4389,6 +4416,7 @@ class AgentLoopStreamAPIView(View):
                         request.user.id,
                         knowledge_base_id,
                         _prefetch_query or user_message,
+                        project_id=int(project_id) if project_id else None,
                     )
                     logger.info(
                         "AgentLoopStreamAPI: 纠错失效 QA 缓存 count=%s",
@@ -4397,7 +4425,12 @@ class AgentLoopStreamAPIView(View):
                 if not _skip_prefetch and _prefetch_query:
                     behavior_prefetch = await sync_to_async(
                         prefetch_user_behavior_context
-                    )(request.user.id, _prefetch_query, 5)
+                    )(
+                        request.user.id,
+                        _prefetch_query,
+                        5,
+                        int(project_id) if project_id else None,
+                    )
                     if behavior_prefetch:
                         effective_prompt = (
                             (effective_prompt or "").rstrip()
@@ -4455,10 +4488,21 @@ class AgentLoopStreamAPIView(View):
                         request.user.id,
                         knowledge_base_id,
                         _prefetch_query,
+                        project_id=int(project_id) if project_id else None,
                     )
                     if cache_hit:
                         _kb_cache_hit = True
                         cached_ctx = format_cached_answer_context(cache_hit)
+                        try:
+                            from orchestrator_integration.credential_refs import (
+                                redact_secrets_for_model,
+                            )
+
+                            cached_ctx = await sync_to_async(redact_secrets_for_model)(
+                                cached_ctx, project=project, session_id=session_id
+                            )
+                        except Exception:
+                            pass
                         effective_prompt = (
                             (effective_prompt or "").rstrip()
                             + "\n\n"
@@ -4503,6 +4547,7 @@ class AgentLoopStreamAPIView(View):
                     _prefetch_query,
                     similarity_threshold,
                     top_k,
+                    project,
                 )
                 if runtime_task is not None:
                     try:
@@ -4621,6 +4666,41 @@ class AgentLoopStreamAPIView(View):
                 supports_vision=active_config.supports_vision,
                 uploaded_images_base64=uploaded_images_base64,
             )
+            try:
+                from orchestrator_integration.credential_refs import (
+                    redact_secrets_for_model,
+                )
+
+                def _redact_human_content(content):
+                    if isinstance(content, str):
+                        return redact_secrets_for_model(
+                            content,
+                            project=project,
+                            session_id=session_id,
+                            capture_turn_secrets=True,
+                        )
+                    if isinstance(content, list):
+                        redacted_parts = []
+                        for part in content:
+                            if isinstance(part, dict) and part.get("type") == "text":
+                                cloned = dict(part)
+                                cloned["text"] = redact_secrets_for_model(
+                                    str(part.get("text") or ""),
+                                    project=project,
+                                    session_id=session_id,
+                                    capture_turn_secrets=True,
+                                )
+                                redacted_parts.append(cloned)
+                            else:
+                                redacted_parts.append(part)
+                        return redacted_parts
+                    return content
+
+                human_message_content = await sync_to_async(_redact_human_content)(
+                    human_message_content
+                )
+            except Exception as redact_err:
+                logger.debug("human message credential redact skipped: %s", redact_err)
             user_msg = HumanMessage(
                 content=human_message_content,
                 additional_kwargs=human_message_kwargs,
@@ -9274,6 +9354,15 @@ class AgentLoopResumeAPIView(View):
                     if resolved_kb:
                         knowledge_base_id = resolved_kb
                         use_knowledge_base = True
+                if knowledge_base_id:
+                    from orchestrator_integration.knowledge_scope import (
+                        resolve_bound_knowledge_base_id,
+                    )
+
+                    bound_kb = await sync_to_async(resolve_bound_knowledge_base_id)(
+                        knowledge_base_id, project_id, auto_mount=True
+                    )
+                    knowledge_base_id = bound_kb
                 if knowledge_base_id and use_knowledge_base:
                     try:
                         from knowledge.langgraph_integration import (

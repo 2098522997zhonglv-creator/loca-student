@@ -305,50 +305,85 @@ class UserBehaviorStore:
             return vector_id
 
     def search(
-        self, user_id: int, query: str, top_k: int = 5
+        self,
+        user_id: int,
+        query: str,
+        top_k: int = 5,
+        project_id: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         query = (query or "").strip()
         if not user_id or not query:
             return []
 
         collection = collection_name_for_user(user_id)
+        limit = max(1, min(int(top_k or 5), 10))
+        results: List[Dict[str, Any]] = []
         try:
             client = _get_qdrant_client()
+            collection_ready = False
             try:
-                if not client.collection_exists(collection):
-                    return []
+                collection_ready = bool(client.collection_exists(collection))
             except Exception:
                 try:
                     client.get_collection(collection)
+                    collection_ready = True
                 except Exception:
-                    return []
+                    collection_ready = False
 
-            embeddings = _get_embeddings()
-            vector = embeddings.embed_query(query)
-            from qdrant_client.models import NamedVector
-
-            hits = client.search(
-                collection_name=collection,
-                query_vector=NamedVector(name=DENSE_VECTOR_NAME, vector=vector),
-                limit=max(1, min(int(top_k or 5), 10)),
-                with_payload=True,
-            )
-            results = []
-            for hit in hits:
-                payload = hit.payload or {}
-                results.append(
-                    {
-                        "id": str(hit.id),
-                        "score": float(hit.score or 0.0),
-                        "event_type": payload.get("event_type"),
-                        "summary_text": payload.get("summary_text") or "",
-                        "metadata": payload.get("metadata") or {},
-                    }
+            if collection_ready:
+                embeddings = _get_embeddings()
+                vector = embeddings.embed_query(query)
+                from qdrant_client.models import (
+                    FieldCondition,
+                    Filter,
+                    MatchValue,
+                    NamedVector,
                 )
-            return results
+
+                query_filter = None
+                if project_id not in (None, "", 0, "0"):
+                    query_filter = Filter(
+                        must=[
+                            FieldCondition(
+                                key="project_id",
+                                match=MatchValue(value=int(project_id)),
+                            )
+                        ]
+                    )
+                hits = client.search(
+                    collection_name=collection,
+                    query_vector=NamedVector(name=DENSE_VECTOR_NAME, vector=vector),
+                    query_filter=query_filter,
+                    limit=limit,
+                    with_payload=True,
+                )
+                for hit in hits:
+                    payload = hit.payload or {}
+                    hit_project = payload.get("project_id")
+                    if project_id not in (None, "", 0, "0"):
+                        try:
+                            if int(hit_project) != int(project_id):
+                                continue
+                        except (TypeError, ValueError):
+                            continue
+                    results.append(
+                        {
+                            "id": str(hit.id),
+                            "score": float(hit.score or 0.0),
+                            "event_type": payload.get("event_type"),
+                            "summary_text": payload.get("summary_text") or "",
+                            "metadata": payload.get("metadata") or {},
+                            "project_id": hit_project,
+                        }
+                    )
         except Exception as e:
             logger.warning("账号行为检索失败 user=%s: %s", user_id, e)
-            return []
+
+        if results:
+            return results[:limit]
+        return _search_behavior_events(
+            user_id, query, top_k=limit, project_id=project_id
+        )
 
     def drop_collection(self, user_id: int) -> None:
         collection = collection_name_for_user(user_id)
@@ -386,17 +421,63 @@ def rank_behavior_hits(hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return ranked
 
 
+def _search_behavior_events(
+    user_id: int,
+    query: str,
+    top_k: int = 5,
+    project_id: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """向量库不可用时，按用户和项目从事件表回读，避免跨项目串读。"""
+    try:
+        from .models import UserBehaviorEvent
+
+        qs = UserBehaviorEvent.objects.filter(user_id=user_id).exclude(
+            event_type="kb_qa_answer"
+        )
+        if project_id not in (None, "", 0, "0"):
+            qs = qs.filter(project_id=int(project_id))
+        tokens = [tok for tok in re.split(r"\s+", query or "") if tok]
+        hits = []
+        for event in qs.order_by("-created_at")[:40]:
+            summary = event.summary_text or ""
+            if query not in summary and not any(tok in summary for tok in tokens or [query]):
+                continue
+            hits.append(
+                {
+                    "id": str(event.vector_id or event.id),
+                    "score": 0.7 if event.event_type == "user_correction" else 0.55,
+                    "event_type": event.event_type,
+                    "summary_text": summary,
+                    "metadata": event.metadata or {},
+                    "project_id": event.project_id,
+                }
+            )
+            if len(hits) >= max(1, min(int(top_k or 5), 10)):
+                break
+        return hits
+    except Exception as exc:
+        logger.debug("behavior event fallback skipped: %s", exc)
+        return []
+
+
 def prefetch_user_behavior_context(
-    user_id: int, query: str, top_k: int = 5
+    user_id: int, query: str, top_k: int = 5, project_id: Optional[int] = None
 ) -> str:
-    """对话前注入的账号偏好摘要；失败返回空串。"""
+    """对话前注入的账号偏好摘要；失败返回空串。按项目隔离。"""
     static = product_center_pitfalls_for_query(query)
     if not user_id or not (query or "").strip():
         return static
     try:
         store = UserBehaviorStore()
         # 多取一些再加权截断，提高纠错命中率
-        hits = rank_behavior_hits(store.search(user_id, query, top_k=max(top_k * 2, 6)))
+        hits = rank_behavior_hits(
+            store.search(
+                user_id,
+                query,
+                top_k=max(top_k * 2, 6),
+                project_id=project_id,
+            )
+        )
         hits = hits[: max(1, min(int(top_k or 5), 8))]
         if not hits:
             return static
@@ -411,7 +492,10 @@ def prefetch_user_behavior_context(
             summary = sanitize_behavior_text(hit.get("summary_text") or "", max_len=240)
             lines.append(f"{i}. [{et} score={score_s}] {summary}")
         logger.info(
-            "账号行为预检索命中 user=%s hits=%s", user_id, len(hits)
+            "账号行为预检索命中 user=%s project=%s hits=%s",
+            user_id,
+            project_id,
+            len(hits),
         )
         dynamic = "\n".join(lines)
         return f"{static}\n\n{dynamic}" if static else dynamic
