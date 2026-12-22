@@ -1136,28 +1136,54 @@ async def _persist_corrected_final_message(
     log_prefix: str,
 ) -> bool:
     """Persist a server-side correction so a refresh cannot resurrect a bad final answer."""
-    if not original_text or not corrected_text:
+    if not corrected_text:
         return False
     try:
         state = await agent.aget_state(invoke_config)
         values = state.values if getattr(state, "values", None) else {}
         messages = list(values.get("messages", [])) if isinstance(values, dict) else []
         target_index = None
-        for index in range(len(messages) - 1, -1, -1):
-            msg = messages[index]
-            if not isinstance(msg, AIMessage) or getattr(msg, "tool_calls", None):
-                continue
-            content = msg.content
-            if isinstance(content, list):
-                content = "".join(
-                    item.get("text", "") if isinstance(item, dict)
-                    else (item if isinstance(item, str) else "")
-                    for item in content
-                )
-            if str(content or "").strip() == original_text:
-                target_index = index
-                break
+        if original_text:
+            for index in range(len(messages) - 1, -1, -1):
+                msg = messages[index]
+                if not isinstance(msg, AIMessage) or getattr(msg, "tool_calls", None):
+                    continue
+                content = msg.content
+                if isinstance(content, list):
+                    content = "".join(
+                        item.get("text", "") if isinstance(item, dict)
+                        else (item if isinstance(item, str) else "")
+                        for item in content
+                    )
+                if str(content or "").strip() == original_text:
+                    target_index = index
+                    break
+        if target_index is None and original_text:
+            logger.warning("%s: corrected final message not found in checkpoint", log_prefix)
+            return False
         if target_index is None:
+            # 唯一阻塞停在工具结果之后时，模型没有终答可替换，直接追加中文阻塞说明
+            messages.append(AIMessage(content=corrected_text))
+            payload = [RemoveMessage(id="__remove_all__"), *messages]
+            nodes = list(getattr(agent, "nodes", {}).keys())
+            preferred = [node for node in ("model", "agent", "tools") if node in nodes]
+            if nodes and nodes[0] not in preferred:
+                preferred.append(nodes[0])
+            preferred.append(None)
+            for as_node in preferred:
+                try:
+                    if as_node is None:
+                        await agent.aupdate_state(invoke_config, {"messages": payload})
+                    else:
+                        await agent.aupdate_state(
+                            invoke_config, {"messages": payload}, as_node=as_node
+                        )
+                    logger.info(
+                        "%s: appended blocked final answer in checkpoint", log_prefix
+                    )
+                    return True
+                except Exception:
+                    continue
             logger.warning("%s: corrected final message not found in checkpoint", log_prefix)
             return False
 
@@ -1745,6 +1771,7 @@ class AgentLoopStreamAPIView(View):
         agent_runtime = None
         user_stopped = False
         interrupt_detected = False
+        unique_block_halt = False
         _captcha_announced = False
         try:
             # 3. 初始化 LLM
@@ -5017,6 +5044,7 @@ class AgentLoopStreamAPIView(View):
                 step_count = 0
                 current_tool_calls = []
                 interrupt_detected = False
+                unique_block_halt = False
                 user_stopped = False
                 deferred_execution_recovered = False
                 closure_result = None
@@ -5838,6 +5866,7 @@ class AgentLoopStreamAPIView(View):
                                                         ),
                                                     )
                                                     interrupt_detected = True
+                                                    unique_block_halt = True
                                                     _captcha_pause = (
                                                         _hcode == "waiting_user_captcha"
                                                         or str(
@@ -5849,6 +5878,7 @@ class AgentLoopStreamAPIView(View):
                                                         == "waiting_user_captcha"
                                                     )
                                                     if _captcha_pause:
+                                                        unique_block_halt = False
                                                         try:
                                                             from orchestrator_integration.execution_evidence import (
                                                                 captcha_pause_event as _cpe,
@@ -7014,7 +7044,7 @@ class AgentLoopStreamAPIView(View):
                         if (
                             _c_status == "blocked"
                             and not user_stopped
-                            and not interrupt_detected
+                            and (not interrupt_detected or unique_block_halt)
                         ):
                             _kept_kb_qa_answer = False
                             try:
@@ -7335,7 +7365,7 @@ class AgentLoopStreamAPIView(View):
                 # 证据门禁失败 / 未验证交付 / 台账冲突：纠偏终答
                 if (
                     not user_stopped
-                    and not interrupt_detected
+                    and (not interrupt_detected or unique_block_halt)
                     and not final_response_corrected
                 ):
                     try:
@@ -7527,7 +7557,7 @@ class AgentLoopStreamAPIView(View):
                 # 流式 token 仅为 progress 预览；未验收完成则标阶段性结果
                 if (
                     not user_stopped
-                    and not interrupt_detected
+                    and (not interrupt_detected or unique_block_halt)
                     and not final_response_corrected
                     and "task_commission" in locals()
                     and task_commission is not None
@@ -7636,7 +7666,7 @@ class AgentLoopStreamAPIView(View):
                             "steps": step_count,
                         }
                     )
-                elif interrupt_detected:
+                elif interrupt_detected and not unique_block_halt:
                     _cap_done = None
                     try:
                         _cap_task = None

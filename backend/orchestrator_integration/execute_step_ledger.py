@@ -62,6 +62,17 @@ _LONG_EXPLORE_RE = re.compile(
 _LOGIN_HELPER_RE = re.compile(
     r"(?i)loginWithPassword|loginAdminViaUC|helpers\.login|/login"
 )
+# 注释里的用例号不能把纯扫描/dump 放成队首执行
+_RUN_CASES_DUMP_RE = re.compile(
+    r"(?i)page\.evaluate\s*\(|\.evaluate\s*\(|\$\$eval\s*\(|querySelectorAll\s*\("
+)
+_RUN_CASES_CASE_WORK_RE = re.compile(
+    r"(?i)(?:\.click\s*\(|\.fill\s*\(|\.type\s*\(|\.press\s*\(|"
+    r"\.selectOption\s*\(|\.check\s*\(|\.uncheck\s*\(|\.setInputFiles\s*\(|"
+    r"openGoodsRow\s*\(|goods_row_action|clickTableAction|clickButton\s*\(|"
+    r"page\.goto\s*\(|execute_testcase|run_testcase|"
+    r"loginWithPassword|loginAdminViaUC|helpers\.login)"
+)
 # 浏览器批跑：同脚本可覆盖队首起连续若干 pending
 _PENDING_BATCH_WINDOW = 5
 FORCED_ACTION_EXECUTE_HEAD = "execute_head"
@@ -548,6 +559,18 @@ def explicit_case_bound_in_command(command: str, case_id: str) -> bool:
     if not cid or not cid.isdigit():
         return False
     return bool(_explicit_case_bind_re(cid).search(command or ""))
+
+
+def command_is_run_cases_probe_dump(command: str) -> bool:
+    """run_cases 下只扫描/dump、没有用例操作的脚本。"""
+    cmd = command or ""
+    if not _RUN_CASES_DUMP_RE.search(cmd):
+        return False
+    if _RUN_CASES_CASE_WORK_RE.search(cmd):
+        return False
+    if _DETAIL_READ_RE.search(cmd) and not _GET_TESTCASES_RE.search(cmd):
+        return False
+    return True
 
 
 def command_binds_pending_batch(
@@ -1059,6 +1082,29 @@ def assert_execute_step_allowed(
                         f"{pending_drive_command_hint(blob)}"
                     ),
                 }
+
+    # run_cases：注释绑定用例号也不能放行纯扫描。队首必须有真实操作或跳转。
+    if (
+        step == STEP_RUN_CASES
+        and pending
+        and _login_ready(blob, ledger)
+        and command_is_run_cases_probe_dump(command or "")
+    ):
+        head = str(pending[0])
+        return {
+            "status": "skipped",
+            "reason": "execute_step_probe_dump",
+            "blocker_code": "execute_step_gate",
+            "current_step": step,
+            "next_case_id": head,
+            "pending_case_ids": pending[:12],
+            "forced_next_action": FORCED_ACTION_EXECUTE_HEAD,
+            "message": (
+                f"run_cases 不能只扫描页面链接或 dump DOM。"
+                f"注释里的用例号不算执行队首 {head}。"
+                f"请打开对应用例页面并执行步骤：{pending_drive_command_hint(blob)}"
+            ),
+        }
 
     # run_cases：禁止长探测/再 discovery，逼回队首执行
     if (

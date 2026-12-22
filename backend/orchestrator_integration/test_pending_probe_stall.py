@@ -49,6 +49,37 @@ class PendingProbeStallTests(SimpleTestCase):
         self.assertIsNotNone(rej)
         self.assertEqual(rej["reason"], "execute_step_no_long_explore")
 
+    def test_comment_case_bind_does_not_allow_link_scan(self):
+        facts = self._run_cases_facts()
+        scan = (
+            "// @testcase_id: 101\n"
+            "// @case_bind: 101\n"
+            "const links = await page.evaluate(() => "
+            "[...document.querySelectorAll('a')].map(a => a.href));\n"
+            "console.log(JSON.stringify(links));"
+        )
+        rej = assert_execute_step_allowed(
+            facts,
+            scan,
+            skill_name="playwright-skill",
+        )
+        self.assertIsNotNone(rej)
+        self.assertEqual(rej["reason"], "execute_step_probe_dump")
+        self.assertEqual(rej["next_case_id"], "101")
+        self.assertEqual(
+            classify_tool_call(skill_name="playwright-skill", command=scan),
+            "probe",
+        )
+
+    def test_bound_click_still_allowed_on_run_cases(self):
+        facts = self._run_cases_facts()
+        ok = assert_execute_step_allowed(
+            facts,
+            "// CASE_101\nawait page.getByText('订单管理').click();",
+            skill_name="playwright-skill",
+        )
+        self.assertIsNone(ok)
+
     def test_explicit_bind_allows_goto(self):
         facts = self._run_cases_facts()
         ok = assert_execute_step_allowed(
