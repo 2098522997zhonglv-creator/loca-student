@@ -1,7 +1,9 @@
 """无 LLM：服务端直接对 pending 队首发 execute（平台通道）。"""
 from __future__ import annotations
 
+import json
 import logging
+import re
 from typing import Any, Dict, Optional
 
 from django.utils import timezone
@@ -103,15 +105,74 @@ def align_budget_after_server_direct(
     return out
 
 
-def platform_direct_result_ok(text: str = "") -> bool:
-    """直调结果只有明确执行成功才算完成。
+def _direct_result_ids(text: str = "") -> set:
+    ids = set()
+    blob = text or ""
+    for match in re.finditer(
+        r"(?i)(?:CASE[_-]?|case_id|testcase_id|\"id\")\s*[\"']?\s*[:=]?\s*(\d{2,8})",
+        blob,
+    ):
+        ids.add(match.group(1))
+    try:
+        parsed = json.loads(blob) if blob.strip().startswith("{") else None
+    except Exception:
+        parsed = None
+    if isinstance(parsed, dict):
+        for key in ("case_id", "testcase_id", "CASE_ID", "id"):
+            value = parsed.get(key)
+            if value not in (None, ""):
+                ids.add(str(value))
+        nested = parsed.get("data") if isinstance(parsed.get("data"), dict) else {}
+        for key in ("case_id", "testcase_id", "id"):
+            value = nested.get(key)
+            if value not in (None, ""):
+                ids.add(str(value))
+    return ids
+
+
+def _direct_business_status(text: str = "") -> str:
+    blob = text or ""
+    low = blob.lower()
+    try:
+        parsed = json.loads(blob) if blob.strip().startswith("{") else None
+    except Exception:
+        parsed = None
+    if isinstance(parsed, dict):
+        status = str(
+            parsed.get("status")
+            or parsed.get("execution_status")
+            or parsed.get("test_result")
+            or ""
+        ).lower()
+        if status:
+            return status
+    if "step_pass" in low or "judge_ok" in low or '"status": "success"' in low or '"status":"success"' in low:
+        return "success"
+    if '"status": "failed"' in low or '"status":"failed"' in low or "命令失败" in blob:
+        return "failed"
+    return ""
+
+
+def platform_direct_result_ok(text: str = "", expected_case_id: str = "") -> bool:
+    """直调结果只有明确执行成功，且结果对象与请求一致时，才算完成。
 
     执行器缺失时，失败 JSON 出现在「获取当前用户信息成功」之后，
     前 200 字不含 error。不能把这种非空输出当成已执行。
+    请求 609 却返回 608 成功，也不能记成 609 已执行。
     """
     blob = text or ""
     if not blob.strip():
         return False
+    expected = str(expected_case_id or "").strip()
+    if expected:
+        result_ids = _direct_result_ids(blob)
+        if not result_ids or expected not in result_ids or any(
+            item != expected for item in result_ids
+        ):
+            return False
+        business = _direct_business_status(blob)
+        if business and business not in {"success", "succeeded", "passed", "ok"}:
+            return False
     low = blob.lower()
     try:
         from orchestrator_integration.execute_flow_guard import (
@@ -239,7 +300,7 @@ def try_server_execute_pending_head(
             }
 
         text = raw if isinstance(raw, str) else str(raw)
-        soft_ok = platform_direct_result_ok(text)
+        soft_ok = platform_direct_result_ok(text, expected_case_id=str(cid))
         try:
             from orchestrator_integration.execute_flow_guard import (
                 absorb_executed_case_ids,

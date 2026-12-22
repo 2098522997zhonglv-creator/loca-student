@@ -150,6 +150,70 @@ async function goodsRowAction(page, plan) {
   };
 }
 
+function hrefOf(page) {
+  try { return String(typeof page.url === 'function' ? page.url() : page.url || ''); } catch (_) { return ''; }
+}
+
+function parseHref(raw) {
+  const text = String(raw || '');
+  try {
+    const url = new URL(text);
+    return { href: text, origin: url.origin, host: url.host, path: url.pathname, hash: url.hash.split('?')[0] };
+  } catch (_) {
+    return { href: text, origin: '', host: '', path: text, hash: '' };
+  }
+}
+
+function objectIdFrom(raw) {
+  const text = String(raw || '');
+  const patterns = [
+    /[?&#](?:goods_?id|product_?id|case_?id|testcase_?id|id)=(\d{2,8})/i,
+    /\/(?:goods-preview|goods|products?|preview|cases?)\/(\d{2,8})(?:\/|$|\?|#)/i,
+    /(?:CASE[_-]?|goods[_-]|product[_-])(\d{2,8})\b/i,
+  ];
+  for (const re of patterns) {
+    const match = text.match(re);
+    if (match) return String(match[1]);
+  }
+  return '';
+}
+
+function wantedObjectId(plan, want) {
+  return String(
+    (plan && (plan.product_id || plan.goods_id || plan.case_id || plan.testcase_id || plan.id))
+    || objectIdFrom(want)
+    || ''
+  );
+}
+
+function selectExactPage(pages, want) {
+  const target = String(want || '');
+  if (!target) return null;
+  return (pages || []).find((item) => hrefOf(item) === target) || null;
+}
+
+function pageIdentityError(href, plan, want) {
+  const got = parseHref(href);
+  const expected = parseHref(want);
+  if (expected.origin && got.origin && got.origin !== expected.origin) {
+    return 'cross_origin';
+  }
+  if (plan && plan.env) {
+    const env = String(plan.env);
+    if (got.host && env && !got.host.includes(env) && !String(want || '').includes(env)) {
+      return 'env_mismatch';
+    }
+    if (got.host && env && want && parseHref(want).host && got.host !== parseHref(want).host) {
+      return 'env_mismatch';
+    }
+  }
+  const wantId = wantedObjectId(plan, want);
+  const gotId = objectIdFrom(href);
+  if (wantId && gotId && wantId !== gotId) return 'object_mismatch';
+  if (wantId && !gotId) return 'object_missing';
+  return '';
+}
+
 async function execute(page, plan) {
   const started = Date.now();
   const result = {action:plan.action, status:'needs_binding', rows:[], steps:[], duration_ms:0};
@@ -162,29 +226,37 @@ async function execute(page, plan) {
     if (plan.action === 'page_info') {
       const pages = (page.context() && page.context().pages()) || [page];
       const want = String(plan.url || '');
-      let active = page;
+      result.page_count = pages.length;
+      let active = null;
       if (want) {
-        const hash = want.includes('#') ? want.slice(want.indexOf('#')) : '';
-        const hashPath = hash ? hash.split('?')[0] : '';
-        const hit = pages.find((p) => {
-          try {
-            const href = String(p.url() || '');
-            return href === want
-              || href.includes(want)
-              || (hash && href.includes(hash))
-              || (hashPath && href.includes(hashPath));
-          } catch (_) {
-            return false;
-          }
-        });
-        if (hit) active = hit;
+        active = selectExactPage(pages, want);
+        if (!active) {
+          result.status = 'needs_relocate';
+          result.message = '指定页面不存在，需要重新定位';
+          result.url = hrefOf(page);
+          return result;
+        }
+      } else {
+        active = page;
+      }
+      const identityError = want ? pageIdentityError(hrefOf(active), plan, want) : '';
+      if (identityError) {
+        result.status = 'needs_relocate';
+        result.identity_error = identityError;
+        result.message = '页面域名、环境或对象与目标不一致，需要重新定位';
+        result.url = hrefOf(active);
+        return result;
       }
       try { await active.bringToFront(); } catch (_) {}
-      result.url = typeof active.url === 'function' ? active.url() : '';
+      result.url = hrefOf(active);
       result.title = await active.title().catch(() => '');
-      result.page_count = pages.length;
       result.snapshot = await discover(active).catch(() => null);
       result.text = await active.evaluate(() => ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim().slice(0, 800)).catch(() => '');
+      if (!result.snapshot && !result.text) {
+        result.status = 'needs_relocate';
+        result.message = '页面正文和快照都读取失败，需要重新定位';
+        return result;
+      }
       if (plan.screenshots) await screenshot(active, plan, 'page_info');
       result.status = 'completed';
       return result;
@@ -329,4 +401,12 @@ async function execute(page, plan) {
   } finally {result.duration_ms=Date.now()-started;}
 }
 
-module.exports={execute,discover,selectExact,goodsRowAction};
+module.exports={
+  execute,
+  discover,
+  selectExact,
+  goodsRowAction,
+  selectExactPage,
+  pageIdentityError,
+  objectIdFrom,
+};
