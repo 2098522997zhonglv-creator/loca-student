@@ -343,10 +343,6 @@ def confirm_capability_expand(task, *, approve: bool) -> Dict[str, Any]:
             allow.add(na)
     auth["allow_actions"] = sorted(allow)
     # deny 不变
-    skills = set(auth.get("allowed_skills") or [])
-    if pending.get("skill_name"):
-        skills.add(pending["skill_name"])
-        auth["allowed_skills"] = sorted(skills)
     pending["status"] = "approved"
     facts["pending_capability_expand"] = pending
     budget = dict(task.budget or {})
@@ -360,6 +356,33 @@ def confirm_capability_expand(task, *, approve: bool) -> Dict[str, Any]:
     task.auth_scope = auth
     task.facts = facts
     task.budget = budget
+    persisted = {"ok": True, "retry_blocked_step": False}
+    skill_name = str(pending.get("skill_name") or "").strip()
+    if skill_name:
+        try:
+            from orchestrator_integration.task_orchestrator.tool_auth_orchestration import (
+                persist_granted_skills,
+            )
+
+            persisted = persist_granted_skills(task, {skill_name})
+            if not persisted.get("ok"):
+                return {
+                    "ok": False,
+                    "status": "persist_failed",
+                    "error_code": persisted.get("reason") or "persist_failed",
+                    "retry_blocked_step": False,
+                    "require_user_resend": False,
+                }
+            auth = dict(task.auth_scope or auth)
+            facts = dict(task.facts or facts)
+        except Exception:
+            return {
+                "ok": False,
+                "status": "persist_failed",
+                "error_code": "persist_failed",
+                "retry_blocked_step": False,
+                "require_user_resend": False,
+            }
     # L3：扩权确认同步到 task_plan.pending_auth
     try:
         from orchestrator_integration.task_orchestrator.gates import (
@@ -383,9 +406,14 @@ def confirm_capability_expand(task, *, approve: bool) -> Dict[str, Any]:
     task.auth_scope = auth
     task.facts = facts
     task.budget = budget
+    retry = bool(persisted.get("retry_blocked_step")) if skill_name else True
+    resume_from_step = str(getattr(task, "current_stage", "") or "")
     return {
         "ok": True,
         "status": "approved",
         "auth_scope": auth,
         "config_version": budget["config_version"],
+        "retry_blocked_step": retry,
+        "resume_from_step": resume_from_step,
+        "require_user_resend": False,
     }

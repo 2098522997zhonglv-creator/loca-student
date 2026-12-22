@@ -1973,6 +1973,27 @@ def apply_remount_to_context(remount_skills: List[str] | Set[str]) -> None:
         from orchestrator_integration.telemetry_context import get_telemetry_context
 
         ctx = get_telemetry_context()
+        persisted = {"ok": True, "retry_blocked_step": False}
+        task = None
+        try:
+            from orchestrator_integration.models import AgentTask
+            from orchestrator_integration.task_orchestrator.tool_auth_orchestration import (
+                persist_granted_skills,
+            )
+
+            if getattr(ctx, "runtime_task_id", None):
+                task = AgentTask.objects.filter(pk=ctx.runtime_task_id).first()
+            if task is not None:
+                persisted = persist_granted_skills(
+                    task, skills, commission=ctx.commission
+                )
+        except Exception:
+            persisted = {"ok": False, "retry_blocked_step": False}
+
+        # 有任务时必须先落库成功，才更新内存授权
+        if task is not None and not persisted.get("ok"):
+            return
+
         expand_commission_skills(ctx.commission, skills)
         ctx.granted_skills = set(ctx.granted_skills or []) | skills
         if ctx.orchestrator_mount is not None:
@@ -1998,28 +2019,14 @@ def apply_remount_to_context(remount_skills: List[str] | Set[str]) -> None:
             )
         except Exception:
             pass
-        # 写入任务有效授权（同轮后续调用 + 跨轮恢复）
-        try:
-            from orchestrator_integration.models import AgentTask
-            from orchestrator_integration.task_orchestrator.tool_auth_orchestration import (
-                persist_granted_skills,
-            )
-
-            task = None
-            if getattr(ctx, "runtime_task_id", None):
-                task = AgentTask.objects.filter(pk=ctx.runtime_task_id).first()
-            if task is not None:
-                persist_granted_skills(task, skills, commission=ctx.commission)
-                # 标记：扩权后下一跳若仍被分区/授权门拒，应停预算并报平台阻塞
-                try:
-                    facts = dict(getattr(task, "facts", None) or {})
-                    facts["expansion_awaiting_retry"] = True
-                    facts["auth_gate_reject_streak"] = 0
-                    task.facts = facts
-                    type(task).objects.filter(pk=task.pk).update(facts=facts)
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        if task is not None and persisted.get("retry_blocked_step"):
+            try:
+                facts = dict(getattr(task, "facts", None) or {})
+                facts["expansion_awaiting_retry"] = True
+                facts["auth_gate_reject_streak"] = 0
+                task.facts = facts
+                type(task).objects.filter(pk=task.pk).update(facts=facts)
+            except Exception:
+                pass
     except Exception:
         pass

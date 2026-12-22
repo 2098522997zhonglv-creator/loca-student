@@ -135,13 +135,19 @@ def load_capability_catalog(version_token: str = "v1") -> Dict[str, CapabilityDe
             idempotent=bool(getattr(entry, "idempotent", False)),
             zones=tuple(entry.zones or ()),
             actions=actions,
-            inputs=["command", "action"],
-            outputs="Skill 脚本结果；执行类须含本次 execution_id/record_id",
+            inputs=list(getattr(entry, "inputs", None) or ["command", "action"]),
+            outputs=str(
+                getattr(entry, "outputs", None)
+                or "Skill 脚本结果；执行类须含本次 execution_id/record_id"
+            ),
             retry_policy=str(getattr(entry, "retry_policy", "") or ""),
             raw={
                 "timeout_sec": getattr(entry, "timeout_sec", None),
                 "depends_on": list(getattr(entry, "depends_on", None) or []),
                 "action_count": len(actions),
+                "capability": getattr(entry, "capability", "") or name,
+                "risk": getattr(entry, "risk", "") or str(entry.side_effect or "unknown"),
+                "evidence_type": getattr(entry, "evidence_type", "") or "tool_output",
             },
         )
 

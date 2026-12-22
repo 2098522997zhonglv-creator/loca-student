@@ -2900,6 +2900,43 @@ def get_skill_tools(
     current_project_id = project_id if project_id is not None else 0
     current_test_case_id = test_case_id
     current_chat_session_id = chat_session_id
+
+    def _runtime_project_id() -> Optional[int]:
+        try:
+            from orchestrator_integration.project_tool_record import (
+                resolve_task_project_id,
+            )
+            from orchestrator_integration.telemetry_context import get_telemetry_context
+            from orchestrator_integration.models import AgentTask
+
+            ctx = get_telemetry_context()
+            task = None
+            if getattr(ctx, "runtime_task_id", None):
+                task = AgentTask.objects.filter(pk=ctx.runtime_task_id).first()
+            return resolve_task_project_id(task, current_project_id)
+        except Exception:
+            try:
+                return int(current_project_id) if current_project_id else None
+            except (TypeError, ValueError):
+                return None
+
+    def _lookup_runtime_skill(skill_name: str, *, active_only: bool = False):
+        from orchestrator_integration.project_tool_record import lookup_project_skill
+
+        return lookup_project_skill(
+            skill_name, _runtime_project_id(), active_only=active_only
+        )
+
+    def _project_skill_names(*, active_only: bool = True) -> list:
+        from skills.models import Skill
+
+        qs = Skill.objects.all()
+        pid = _runtime_project_id()
+        if pid:
+            qs = qs.filter(project_id=pid)
+        if active_only:
+            qs = qs.filter(is_active=True)
+        return list(qs.values_list("name", flat=True))
     allowed_names = (
         {n.strip() for n in allowed_skill_names if n and str(n).strip()}
         if allowed_skill_names is not None
@@ -3506,9 +3543,7 @@ def get_skill_tools(
         builtin_note = explain_builtin_not_skill(skill_name)
         if builtin_note:
             try:
-                names = list(
-                    Skill.objects.filter(is_active=True).values_list("name", flat=True)[:40]
-                )
+                names = _project_skill_names(active_only=True)[:40]
                 builtin_note = explain_builtin_not_skill(skill_name, names)
             except Exception:
                 pass
@@ -3567,14 +3602,13 @@ def get_skill_tools(
         # 读取说明成功 ≠ 执行通道已通；勿清掉 expansion_awaiting_retry
 
         try:
-            skill = Skill.objects.filter(name=skill_name, is_active=True).first()
+            skill = _lookup_runtime_skill(skill_name, active_only=False)
 
             if not skill:
-                available = Skill.objects.filter(is_active=True).values_list(
-                    "name", flat=True
-                )
-                available_list = list(available)
+                available_list = _project_skill_names(active_only=True)
                 return f"错误: 未找到名为 '{skill_name}' 的 Skill。可用的 Skills: {available_list}"
+            if not skill.is_active:
+                return f"错误: Skill '{skill_name}' 未启用"
 
             if not skill.skill_content:
                 return f"错误: Skill '{skill_name}' 没有 SKILL.md 内容"
@@ -3620,14 +3654,13 @@ def get_skill_tools(
         )
 
         try:
-            skill = Skill.objects.filter(name=skill_name, is_active=True).first()
+            skill = _lookup_runtime_skill(skill_name, active_only=False)
 
             if not skill:
-                available = Skill.objects.filter(is_active=True).values_list(
-                    "name", flat=True
-                )
-                available_list = list(available)
+                available_list = _project_skill_names(active_only=True)
                 return f"错误: 未找到名为 '{skill_name}' 的 Skill。可用的 Skills: {available_list}"
+            if not skill.is_active:
+                return f"错误: Skill '{skill_name}' 未启用"
 
             skill_dir = skill.get_full_path()
             if not skill_dir or not os.path.isdir(skill_dir):

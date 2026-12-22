@@ -3510,11 +3510,18 @@ class AgentLoopStreamAPIView(View):
                                 "AgentLoopStreamAPI: pre-probe remount failed: %s",
                                 _pre_bind_err,
                             )
+                        _probe_project_id = None
+                        try:
+                            _probe_project_id = int(project_id) if project_id else None
+                        except (TypeError, ValueError):
+                            _probe_project_id = getattr(runtime_task, "project_id", None)
                         _avail = resolve_available_skill_names(
                             auth_scope=auth_scope,
                             mounted_tool_names=[
                                 getattr(t, "name", "") for t in (tools or [])
                             ],
+                            project_id=_probe_project_id,
+                            task=runtime_task,
                         )
                         _probe = probe_required_capabilities(
                             required_skills=_need_skills,
@@ -3529,6 +3536,9 @@ class AgentLoopStreamAPIView(View):
                             skill_names_available=sorted(_avail),
                             browser_required=_browser_needed,
                             browser_alive=None,  # 未探测时不因浏览器误杀
+                            project_id=_probe_project_id,
+                            task=runtime_task,
+                            auth_scope=auth_scope,
                         )
                         if not _probe.get("ok"):
                             _blk = await sync_to_async(block_task_for_missing_env)(
