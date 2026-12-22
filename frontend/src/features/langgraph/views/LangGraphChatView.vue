@@ -2699,10 +2699,16 @@ async function restoreTaskProgressFromSnapshot(targetSessionId?: string) {
   const evts = stream?.taskEvents || [];
   const lastEvt = evts.length ? evts[evts.length - 1] : undefined;
   const afterId = lastEvt?.event_id ? String(lastEvt.event_id) : '';
+  const afterSeq = Number(
+    stream?.lastEventSequence
+    || lastEvt?.sequence
+    || 0
+  );
   const snap = await fetchTaskSnapshot({
     taskId: stream?.taskId != null ? String(stream.taskId) : undefined,
     sessionId: sid,
-    afterEventId: afterId || undefined,
+    afterSequence: afterSeq > 0 ? afterSeq : undefined,
+    afterEventId: afterSeq > 0 ? undefined : (afterId || undefined),
   });
   if (snap) {
     applyTaskSnapshotToStream(sid, snap);

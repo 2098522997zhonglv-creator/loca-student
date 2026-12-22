@@ -1,10 +1,10 @@
-"""超时回收悬挂任务 + 异常告警（阶段 5）。"""
+"""超时回收悬挂任务 + 异常告警（阶段 5）。独立长任务回收后重新排队。"""
 
 from django.core.management.base import BaseCommand
 
 
 class Command(BaseCommand):
-    help = "回收租约过期/陈旧 running 任务，并输出运营异常告警"
+    help = "回收租约过期/陈旧 running 任务，独立长任务重新排队，并输出运营异常告警"
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -26,6 +26,9 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        from orchestrator_integration.long_task_runtime import (
+            reclaim_independent_long_tasks,
+        )
         from orchestrator_integration.production_observability import (
             compute_ops_metrics,
             reclaim_stale_tasks,
@@ -33,6 +36,7 @@ class Command(BaseCommand):
 
         older = int(options.get("older_than") or 900)
         limit = int(options.get("limit") or 50)
+        independent = reclaim_independent_long_tasks(limit=limit)
         result = reclaim_stale_tasks(
             older_than_seconds=older,
             limit=limit,
@@ -42,6 +46,8 @@ class Command(BaseCommand):
         self.stdout.write(
             self.style.SUCCESS(
                 f"reclaimed={result.get('reclaimed')} "
+                f"independent_requeued={len(independent.get('requeued') or [])} "
+                f"independent_blocked={len(independent.get('blocked') or [])} "
                 f"hanging_before={result.get('hanging_before')} "
                 f"hanging_now={metrics.get('hanging_task_count')}"
             )

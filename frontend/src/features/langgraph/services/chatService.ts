@@ -126,6 +126,7 @@ interface StreamState {
   stagePlan?: Array<{ stage_id: string; goal?: string; acceptance?: string }>;
   acceptance?: Record<string, unknown>;
   taskEvents?: Array<Record<string, unknown>>;
+  lastEventSequence?: number;
   /** D04/RC06：业务检查点 vs 工具调用双计数 */
   effectiveConfig?: {
     expected_business_steps?: number;
@@ -663,9 +664,24 @@ export async function sendChatMessageStream(
             !activeStreams.value[streamSessionId].isComplete &&
             !activeStreams.value[streamSessionId].isWaitingForApproval) {
             console.warn('[ChatService] Stream ended without complete event, possible network interruption');
-            // 设置错误状态而非完成状态，让用户知道可能需要重试
-            activeStreams.value[streamSessionId].error = '连接意外中断，请重试';
-            activeStreams.value[streamSessionId].isComplete = true;
+            const stream = activeStreams.value[streamSessionId];
+            const snap = await fetchTaskSnapshot({
+              taskId: stream.taskId != null ? String(stream.taskId) : undefined,
+              sessionId: streamSessionId,
+              afterSequence: Number(stream.lastEventSequence || 0) || undefined,
+            });
+            if (snap) {
+              applyTaskSnapshotToStream(streamSessionId, snap);
+              const status = String(snap.status || '');
+              if (['queued', 'pending', 'running', 'cancelling'].includes(status)) {
+                stream.liveGeneration = true;
+                stream.isComplete = false;
+                stream.error = undefined;
+              }
+            } else {
+              stream.error = '连接意外中断，请重试';
+              stream.isComplete = true;
+            }
         }
         break;
       }
@@ -692,6 +708,11 @@ export async function sendChatMessageStream(
           const parsed = JSON.parse(jsonData);
           if (streamSessionId && activeStreams.value[streamSessionId]) {
             projectRuntimeProgress(activeStreams.value[streamSessionId], parsed);
+            const seq = Number(parsed.sequence || parsed.event?.sequence || 0);
+            if (seq > 0) {
+              const stream = activeStreams.value[streamSessionId];
+              stream.lastEventSequence = Math.max(Number(stream.lastEventSequence || 0), seq);
+            }
           }
 
 
@@ -1432,13 +1453,18 @@ export async function fetchTaskSnapshot(options: {
   taskId?: string;
   sessionId?: string;
   afterEventId?: string;
+  afterSequence?: number;
 }): Promise<Record<string, unknown> | null> {
   const authStore = useAuthStore();
   const token = authStore.getAccessToken;
   const params = new URLSearchParams();
   if (options.taskId) params.set('task_id', options.taskId);
   if (options.sessionId) params.set('session_id', options.sessionId);
-  if (options.afterEventId) params.set('after_event_id', options.afterEventId);
+  if (options.afterSequence && options.afterSequence > 0) {
+    params.set('after_sequence', String(options.afterSequence));
+  } else if (options.afterEventId) {
+    params.set('after_event_id', options.afterEventId);
+  }
   try {
     const response = await fetch(
       `${getApiBaseUrl()}${AGENT_LOOP_TASK_API_URL}/?${params.toString()}`,
@@ -1766,6 +1792,15 @@ export function applyTaskSnapshotToStream(
     }
     merged.sort((a, b) => Number(a.sequence || 0) - Number(b.sequence || 0));
     stream.taskEvents = merged;
+    const lastSeq = merged.reduce(
+      (max, ev) => Math.max(max, Number(ev.sequence || 0)),
+      Number(stream.lastEventSequence || 0)
+    );
+    if (lastSeq > 0) stream.lastEventSequence = lastSeq;
+  }
+  const snapSeq = Number(snap.last_event_sequence || 0);
+  if (snapSeq > 0) {
+    stream.lastEventSequence = Math.max(Number(stream.lastEventSequence || 0), snapSeq);
   }
 
   // 切回页面只恢复阶段条/审批卡片；不得把 isComplete 置 false 冒充正在对话，

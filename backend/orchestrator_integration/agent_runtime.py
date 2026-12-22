@@ -1358,7 +1358,7 @@ def apply_acceptance(task, acceptance: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def task_snapshot(
-    task, *, after_event_id: str = "", limit: int = 200
+    task, *, after_event_id: str = "", after_sequence: int = 0, limit: int = 200
 ) -> Dict[str, Any]:
     from orchestrator_integration.models import AgentStep, ApprovalRequest, TaskEvent
 
@@ -1422,8 +1422,10 @@ def task_snapshot(
                 ],
             }
     event_qs = TaskEvent.objects.filter(task=task).order_by("sequence")
-    after_seq = 0
-    if after_event_id:
+    after_seq = int(after_sequence or 0)
+    if after_seq > 0:
+        event_qs = event_qs.filter(sequence__gt=after_seq)
+    elif after_event_id:
         after = (
             TaskEvent.objects.filter(event_id=after_event_id, task=task)
             .values_list("sequence", flat=True)
@@ -1489,6 +1491,9 @@ def task_snapshot(
         "steps": steps,
         "has_more": has_more,
         "next_cursor": next_cursor,
+        "last_event_sequence": (
+            int(events[-1]["sequence"]) if events else after_seq
+        ),
         "progress_view": progress_view,
         "final_report": last_report,
         "delivery_version": int(facts.get("delivery_version") or 0),
