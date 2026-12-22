@@ -199,10 +199,13 @@ def topup_budget_for_user_continuation(
         or saved_preset.get("plan_kind")
         or ""
     )
+    _facts_for_goal = dict(getattr(task, "facts", None) or {})
     plan_kind = infer_plan_kind(
         node_ids=node_ids,
         playbook_id=persisted_kind or playbook_id,
         message=str(task_scope.get("raw_goal") or getattr(task, "goal", "") or ""),
+        task_goal=_facts_for_goal.get("task_goal")
+        or ((_facts_for_goal.get("task_plan") or {}).get("task_goal") if isinstance(_facts_for_goal.get("task_plan"), dict) else None),
     )
     preset = build_layer_budget_preset(
         plan_kind=plan_kind,
@@ -1228,9 +1231,8 @@ def apply_acceptance(task, acceptance: Dict[str, Any]) -> Dict[str, Any]:
                 is_product_frontend_lookup_goal,
             )
 
-            goal = str(facts.get("goal") or getattr(task, "goal", "") or "")
-            if is_product_frontend_lookup_goal(goal, facts):
-                arts = evaluate_lookup_artifacts(goal=goal, facts=facts)
+            if is_product_frontend_lookup_goal("", facts):
+                arts = evaluate_lookup_artifacts(goal="", facts=facts)
                 if not arts.get("complete"):
                     acceptance = dict(acceptance)
                     acceptance["ok"] = False

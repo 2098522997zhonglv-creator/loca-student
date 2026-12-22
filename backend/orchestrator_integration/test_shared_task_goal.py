@@ -4,16 +4,35 @@ from __future__ import annotations
 
 from django.test import SimpleTestCase
 
-from orchestrator_integration.execute_flow_guard import required_detail_count_from_goal
+from orchestrator_integration.execute_flow_guard import (
+    plan_query_targets,
+    required_detail_count_from_goal,
+    resolve_single_step_checkpoint,
+)
 from orchestrator_integration.intent_router import (
     classify_user_intent,
     decide_kb_access_policy,
     is_testcase_execute_intent,
     looks_like_testcase_execute_keywords,
 )
-from orchestrator_integration.skill_zones import ZONE_EXECUTE, ZONE_KB_QA, resolve_skill_zone
+from orchestrator_integration.playbooks import resolve_playbook
+from orchestrator_integration.skill_zones import (
+    ZONE_BROWSER,
+    ZONE_EXECUTE,
+    ZONE_KB_QA,
+    ZONE_PLATFORM,
+    ZONE_TICKET_KB,
+    resolve_skill_zone,
+)
 from orchestrator_integration.stage_plan import infer_auth_scope
-from orchestrator_integration.task_goal import parse_task_goal
+from orchestrator_integration.goal_artifacts import is_product_frontend_lookup_goal
+from orchestrator_integration.task_goal import (
+    parse_task_goal,
+    persist_task_goal_into_facts,
+    resolve_task_goal,
+    select_shared_task_goal,
+)
+from orchestrator_integration.turn_context import is_turn_control_reply
 from orchestrator_integration.task_orchestrator.plan import (
     build_task_plan,
     classify_readonly_query_scope,
@@ -156,3 +175,233 @@ class SharedTaskGoalParseTests(SimpleTestCase):
         self.assertIn("query_cases", [n.node_id for n in exec_plan.nodes])
         self.assertIn("run_or_browser", [n.node_id for n in exec_plan.nodes])
         self.assertEqual(required_detail_count_from_goal("核对前三条详情"), 3)
+
+
+class PersistedTaskGoalDownstreamTests(SimpleTestCase):
+    def test_intent_reads_shared_goal_before_keywords(self):
+        stored = parse_task_goal("只查钉钉文档，执行用例的流程是什么")
+        self.assertEqual(stored.path, "qa")
+        decision = classify_user_intent(
+            "执行模块 27 的全部用例",
+            task_goal=stored,
+        )
+        self.assertTrue(decision.pure_kb_qa, decision)
+        self.assertFalse(
+            is_testcase_execute_intent(
+                "执行模块 27 的全部用例", decision, task_goal=stored
+            )
+        )
+
+    def test_plan_and_auth_keep_stored_readonly_goal(self):
+        stored = parse_task_goal("查询模块2的用例列表")
+        plan = build_task_plan(
+            "执行模块 27 的全部用例",
+            classify_user_intent("查询模块2的用例列表", task_goal=stored),
+            auth_scope=infer_auth_scope(
+                "执行模块 27 的全部用例", task_goal=stored
+            ),
+            task_goal=stored,
+        )
+        self.assertEqual([n.node_id for n in plan.nodes], ["query_case_list"])
+        self.assertEqual((plan.task_goal or {}).get("path"), "readonly")
+        self.assertTrue(
+            infer_auth_scope("执行模块 27 的全部用例", task_goal=stored).get(
+                "readonly_verify"
+            )
+        )
+
+    def test_execution_and_acceptance_read_persisted_goal(self):
+        stored = parse_task_goal("核验 4 条详情")
+        facts = persist_task_goal_into_facts(
+            {
+                "goal": "列前 20 条",
+                "task_plan": {"nodes": [{"node_id": "query_case_detail"}]},
+            },
+            stored,
+        )
+        targets = plan_query_targets(facts)
+        self.assertEqual(targets["required_detail_count"], 4)
+        self.assertEqual(targets["readonly_scope"], stored.readonly_scope)
+        self.assertEqual(resolve_single_step_checkpoint(facts), "query_case_detail")
+        self.assertEqual(
+            resolve_task_goal("列前 20 条", facts=facts).detail_count, 4
+        )
+
+    def test_continue_reuses_stored_goal_instead_of_reparsing_text(self):
+        stored = parse_task_goal("列前 20 条，读前 3 条详情")
+        facts = persist_task_goal_into_facts({"goal": "继续"}, stored)
+        self.assertEqual(plan_query_targets(facts)["list_count"], 20)
+        self.assertEqual(plan_query_targets(facts)["required_detail_count"], 3)
+        self.assertEqual(
+            classify_readonly_query_scope(facts=facts),
+            stored.readonly_scope,
+        )
+
+    def test_lookup_acceptance_reads_persisted_goal(self):
+        stored = parse_task_goal(
+            "根据商品 URL key=summer-ring-01 和分支，找到该商品的前台地址"
+        )
+        self.assertTrue(stored.lookup_storefront)
+        self.assertEqual(stored.url_key, "summer-ring-01")
+        facts = persist_task_goal_into_facts(
+            {"goal": "执行模块 27 的全部用例"},
+            stored,
+        )
+        self.assertTrue(is_product_frontend_lookup_goal("", facts))
+        self.assertTrue(
+            is_product_frontend_lookup_goal("执行模块 27 的全部用例", facts)
+        )
+
+    def test_api_prepare_plan_reads_persisted_goal(self):
+        stored = parse_task_goal("执行接口用例并准备数据")
+        self.assertTrue(stored.api_execute)
+        self.assertTrue(stored.need_prepare)
+        plan = build_task_plan(
+            "查询模块2的用例列表",
+            classify_user_intent("查询模块2的用例列表", task_goal=stored),
+            task_goal=stored,
+        )
+        ids = [n.node_id for n in plan.nodes]
+        self.assertIn("query_cases", ids)
+        self.assertIn("prepare_data", ids)
+        self.assertNotEqual(ids, ["query_case_list"])
+
+    def test_auth_cart_order_pay_reads_persisted_goal(self):
+        stored = parse_task_goal("只加购，不要支付，不要下单")
+        self.assertIn("add_to_cart", stored.allow_actions)
+        self.assertIn("pay", stored.deny_actions)
+        self.assertIn("submit_order", stored.deny_actions)
+        scope = infer_auth_scope("提交订单并支付", task_goal=stored)
+        self.assertIn("add_to_cart", scope["allow_actions"])
+        self.assertNotIn("pay", scope["allow_actions"])
+        self.assertNotIn("submit_order", scope["allow_actions"])
+        self.assertIn("pay", scope["deny_actions"])
+        self.assertIn("submit_order", scope["deny_actions"])
+
+    def test_continue_and_confirm_reuse_stored_goal(self):
+        stored = parse_task_goal("列前 20 条，读前 3 条详情")
+        facts = persist_task_goal_into_facts({"goal": stored.raw}, stored)
+        self.assertTrue(is_turn_control_reply("继续"))
+        self.assertTrue(is_turn_control_reply("确认写入"))
+        reused, is_new = select_shared_task_goal(
+            "继续",
+            prior_facts=facts,
+            turn_relation="continue",
+            preserve_exec=True,
+            control_reply=True,
+        )
+        self.assertFalse(is_new)
+        self.assertEqual(reused.list_count, 20)
+        self.assertEqual(reused.detail_count, 3)
+        confirmed, confirm_new = select_shared_task_goal(
+            "确认写入",
+            prior_facts=facts,
+            turn_relation="supplement",
+            preserve_exec=True,
+            control_reply=True,
+        )
+        self.assertFalse(confirm_new)
+        self.assertEqual(confirmed.detail_count, 3)
+
+    def test_new_requirement_reparses_once_and_updates_goal(self):
+        stored = parse_task_goal("查询模块2的用例列表")
+        facts = persist_task_goal_into_facts({"goal": stored.raw}, stored)
+        updated, is_new = select_shared_task_goal(
+            "执行模块 27 的全部用例",
+            prior_facts=facts,
+            turn_relation="new_question",
+        )
+        self.assertTrue(is_new)
+        self.assertEqual(updated.path, "execute")
+        self.assertEqual(updated.module_id, 27)
+
+    def test_prior_module_lock_reads_persisted_goal(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from orchestrator_integration import target_module_resolution as tmr
+        from orchestrator_integration.task_goal import persist_task_goal_into_facts
+
+        stored = parse_task_goal("查询模块35的用例列表")
+        prior = SimpleNamespace(
+            public_task_id="t-prior",
+            project_id=1,
+            goal="执行模块 2 的全部用例",
+            facts=persist_task_goal_into_facts({}, stored),
+        )
+        mod = SimpleNamespace(pk=35, name="m35", project_id=1)
+        with patch.object(tmr, "_recent_session_tasks", return_value=[prior]), patch.object(
+            tmr, "_lookup_module_by_id", side_effect=lambda mid, p: mod if mid == 35 else None
+        ):
+            res = tmr.resolve_target_module(
+                "执行该模块用例", session=object(), project_id=1
+            )
+        self.assertEqual(res["module_id"], 35)
+
+    def test_zone_routing_keeps_stored_goal_against_keywords(self):
+        cases = (
+            (
+                parse_task_goal("只查钉钉文档，执行用例的流程是什么"),
+                "打开浏览器加购下单 https://callie-us-test.example.callie.cc",
+                ZONE_KB_QA,
+            ),
+            (
+                parse_task_goal(
+                    "打开 https://callie-us-test.example.callie.cc 加购，不要支付"
+                ),
+                "查询模块2的用例列表",
+                ZONE_BROWSER,
+            ),
+            (
+                parse_task_goal("查询模块2的用例列表"),
+                "用 playwright 打开站点截图并加购",
+                ZONE_PLATFORM,
+            ),
+            (
+                parse_task_goal("把上面用例保存入库"),
+                "读取 https://example.com/docs 的内容",
+                ZONE_PLATFORM,
+            ),
+            (
+                parse_task_goal(
+                    "https://www.teambition.com/task/6ad57ab55690775793262052查看下这个钉钉工单"
+                ),
+                "读取 https://example.com/docs 的内容",
+                ZONE_TICKET_KB,
+            ),
+        )
+        for stored, conflict, zone_id in cases:
+            with self.subTest(path=stored.path, conflict=conflict):
+                decision = classify_user_intent(conflict, task_goal=stored)
+                kb = decide_kb_access_policy(
+                    conflict, decision, task_goal=stored
+                )
+                zone = resolve_skill_zone(
+                    conflict, decision, kb, task_goal=stored
+                )
+                self.assertEqual(zone.zone_id, zone_id, (stored.path, zone, decision))
+                playbook = resolve_playbook(
+                    conflict, zone, decision, kb, task_goal=stored
+                )
+                if zone_id == ZONE_BROWSER:
+                    self.assertEqual(playbook.playbook_id, "browser_act")
+                if zone_id == ZONE_TICKET_KB:
+                    self.assertEqual(playbook.playbook_id, "ticket_kb_upsert")
+                if zone_id == ZONE_KB_QA:
+                    self.assertTrue(decision.pure_kb_qa, decision)
+
+    def test_old_task_continue_falls_back_to_facts_goal(self):
+        goal, is_new = select_shared_task_goal(
+            "继续",
+            prior_facts={"goal": "打开 https://callie-us-test.example.callie.cc 加购，不要支付"},
+            prior_goal_text="打开 https://callie-us-test.example.callie.cc 加购，不要支付",
+            turn_relation="continue",
+            preserve_exec=True,
+            control_reply=True,
+        )
+        self.assertFalse(is_new)
+        self.assertEqual(goal.path, "browser")
+        decision = classify_user_intent("继续", task_goal=goal)
+        kb = decide_kb_access_policy("继续", decision, task_goal=goal)
+        zone = resolve_skill_zone("继续", decision, kb, task_goal=goal)
+        self.assertEqual(zone.zone_id, ZONE_BROWSER)

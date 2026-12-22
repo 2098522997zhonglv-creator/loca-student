@@ -1244,7 +1244,7 @@ def orch_node_acceptance(
 
                 gate = lookup_node_gate(
                     sid,
-                    goal=str((facts or {}).get("goal") or ""),
+                    goal="",
                     facts=facts if isinstance(facts, dict) else {},
                     ids=ids,
                     blob=all_blob,
@@ -1288,7 +1288,7 @@ def orch_node_acceptance(
 
                 gate = lookup_node_gate(
                     sid,
-                    goal=str((facts or {}).get("goal") or ""),
+                    goal="",
                     facts=facts if isinstance(facts, dict) else {},
                     ids=ids,
                     blob=all_blob,
@@ -1859,9 +1859,9 @@ def advance_orchestrator_on_task(
                 is_product_frontend_lookup_goal,
             )
 
-            if is_product_frontend_lookup_goal(str(facts.get("goal") or ""), facts):
+            if is_product_frontend_lookup_goal("", facts):
                 arts = evaluate_lookup_artifacts(
-                    goal=str(facts.get("goal") or ""), facts=facts, ids=ids
+                    goal="", facts=facts, ids=ids
                 )
                 facts["business_artifacts"] = {
                     "matched_product": arts.get("matched_product") or {},

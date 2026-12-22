@@ -44,22 +44,18 @@ def resolve_playbook(
     zone: SkillZone,
     decision: IntentDecision,
     kb_policy: Optional[KbAccessPolicy] = None,
+    *,
+    task_goal: Any = None,
 ) -> Optional[Playbook]:
     text = (message or "").strip()
+    from orchestrator_integration.task_goal import resolve_task_goal
+
+    goal = resolve_task_goal(text, task_goal=task_goal)
 
     if zone.zone_id == ZONE_TICKET_KB or (
         kb_policy and "ticket" in (kb_policy.reason or "")
     ):
-        want_upsert = any(
-            h in text
-            for h in (
-                "沉淀到知识库",
-                "写入知识库",
-                "知识沉淀",
-                "同步到知识库",
-                "upsert_knowledge",
-            )
-        )
+        want_upsert = bool(goal.ticket_upsert)
         if want_upsert:
             return Playbook(
                 PLAYBOOK_TICKET_KB,
@@ -93,7 +89,7 @@ def resolve_playbook(
 
     if zone.zone_id == ZONE_EXECUTE or (
         kb_policy and kb_policy.reason == "testcase_execute"
-    ) or is_testcase_execute_intent(text, decision):
+    ) or is_testcase_execute_intent(text, decision, task_goal=goal):
         return Playbook(
             PLAYBOOK_TESTCASE_EXECUTE,
             "执行测试用例/自动化",

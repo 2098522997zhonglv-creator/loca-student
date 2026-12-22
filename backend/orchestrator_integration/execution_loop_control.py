@@ -2097,9 +2097,7 @@ def note_tool_outcome(
             is_product_frontend_lookup_goal,
         )
 
-        if is_product_frontend_lookup_goal(
-            str(facts.get("goal") or getattr(task, "goal", "") or ""), facts
-        ):
+        if is_product_frontend_lookup_goal("", facts):
             _fc_stall_limit = LOOKUP_FETCH_CONDITIONS_STALL_TOOLS
     except Exception:
         pass
@@ -2558,19 +2556,11 @@ def preflight_stage_capabilities(
             propose_storefront_candidate,
         )
 
-        goal_text = str(
-            facts.get("goal") or getattr(task, "goal", "") or ""
-        ).strip()
-        if goal_text and not str(facts.get("goal") or "").strip():
-            facts["goal"] = goal_text
-            try:
-                _save_facts(task, facts)
-            except Exception:
-                pass
-        if is_product_frontend_lookup_goal(goal_text, facts):
-            arts = evaluate_lookup_artifacts(goal=goal_text, facts=facts)
+        goal_text = ""
+        if is_product_frontend_lookup_goal("", facts):
+            arts = evaluate_lookup_artifacts(goal="", facts=facts)
             candidate = propose_storefront_candidate(
-                goal_text, facts, command=command or ""
+                "", facts, command=command or ""
             )
             adminish = command_targets_admin(command or "")
             gotoish = bool(
@@ -3233,13 +3223,10 @@ def evaluate_stage_exit_fetch_conditions(
                 propose_storefront_candidate,
             )
 
-            _goal_fc = str(
-                facts_now.get("goal") or getattr(task, "goal", "") or ""
-            )
-            if is_product_frontend_lookup_goal(_goal_fc, facts_now):
+            if is_product_frontend_lookup_goal("", facts_now):
                 stall_limit = LOOKUP_FETCH_CONDITIONS_STALL_TOOLS
         except Exception:
-            _goal_fc = ""
+            pass
         if tools_since >= stall_limit:
             reasons = [
                 "fetch_conditions 未取得可推进证据且持续消耗工具预算。",

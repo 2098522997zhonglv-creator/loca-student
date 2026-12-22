@@ -199,7 +199,7 @@ def _plan_facts(message: str) -> Dict[str, Any]:
 
     goal = parse_task_goal(message or "")
     decision = classify_user_intent(message or "", task_goal=goal)
-    auth_scope = infer_auth_scope(message or "")
+    auth_scope = infer_auth_scope(message or "", task_goal=goal)
     if goal.path == "readonly" or goal.do_not_execute:
         auth_scope["readonly_verify"] = True
         auth_scope["forbid_case_execution"] = True

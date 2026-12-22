@@ -13,7 +13,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
-from orchestrator_integration.task_goal import PATH_OTHER, parse_task_goal
+from orchestrator_integration.task_goal import PATH_OTHER
 
 INTERCEPT_TYPES = frozenset({"idempotent_replay_blocked", "duplicate_step"})
 INTERCEPT_REASONS = frozenset({"idempotent_replay_blocked"})
@@ -123,7 +123,9 @@ def task_type_of(task) -> str:
             return str(nested.get("path"))
     goal = str(getattr(task, "goal", "") or "")
     try:
-        parsed = parse_task_goal(goal)
+        from orchestrator_integration.task_goal import resolve_task_goal
+
+        parsed = resolve_task_goal(goal, facts=facts)
         return str(getattr(parsed, "path", "") or PATH_OTHER)
     except Exception:
         return PATH_OTHER

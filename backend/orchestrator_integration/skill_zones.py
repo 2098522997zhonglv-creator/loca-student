@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import FrozenSet, Optional, Set
+from typing import Any, FrozenSet, Optional, Set
 
 from orchestrator_integration.intent_router import (
     INTENT_BROWSER,
@@ -17,8 +17,8 @@ from orchestrator_integration.intent_router import (
     IntentDecision,
     KbAccessPolicy,
     is_testcase_execute_intent,
-    is_ticket_workorder_intent,
 )
+from orchestrator_integration.task_goal import resolve_task_goal
 from orchestrator_integration.skill_catalog import load_skill_catalog
 
 # 分区 ID
@@ -178,6 +178,7 @@ def correct_misrouted_zone(
     prior_stage: str = "",
     prior_auth: Optional[dict] = None,
     turn_relation: str = "",
+    task_goal: Any = None,
 ) -> SkillZone:
     """有界路由纠正（FR08.6）：分区与已授权浏览器目标冲突时升到 browser，不扩大写权限。"""
     text = (message or "").strip()
@@ -210,26 +211,10 @@ def correct_misrouted_zone(
             reason=f"route_correct:prior_task:{zone.zone_id}->browser",
         )
 
-    from orchestrator_integration.intent_router import (
-        _BROWSER_SESSION_FOLLOWUP_RE,
-        _INTERACTIVE_SPA_HOST_RE,
-        _INTERACTIVE_SITE_HINTS,
-        _PURE_STATIC_READ_HINTS,
-        _SITE_ACTION_CUES,
-        _URL_RE,
-    )
+    from orchestrator_integration.task_goal import PATH_BROWSER, resolve_task_goal
 
-    spa = bool(_INTERACTIVE_SPA_HOST_RE.search(text)) and not any(
-        h in text for h in _PURE_STATIC_READ_HINTS
-    )
-    interactive = any(h in text for h in _INTERACTIVE_SITE_HINTS)
-    action = (
-        any(c in text for c in _SITE_ACTION_CUES)
-        or bool(_URL_RE.search(text))
-        or bool(_BROWSER_SESSION_FOLLOWUP_RE.search(text))
-    )
-    session_follow = bool(_BROWSER_SESSION_FOLLOWUP_RE.search(text))
-    if spa or session_follow or (interactive and action) or (
+    goal = resolve_task_goal(text, task_goal=task_goal)
+    if goal.path == PATH_BROWSER or goal.ticket_workorder or (
         INTENT_BROWSER in decision.intents
     ):
         if zone.zone_id in {ZONE_KB_QA, ZONE_WEB, ZONE_GENERAL}:
@@ -250,6 +235,7 @@ def resolve_skill_zone(
     prior_stage: str = "",
     prior_auth: Optional[dict] = None,
     turn_relation: str = "",
+    task_goal: Any = None,
 ) -> SkillZone:
     text = (message or "").strip()
     zone: SkillZone
@@ -265,7 +251,7 @@ def resolve_skill_zone(
             allow_execute=True,
             reason="testcase_execute",
         )
-    elif is_testcase_execute_intent(text, decision):
+    elif is_testcase_execute_intent(text, decision, task_goal=task_goal):
         from orchestrator_integration.skill_governance import (
             filter_skills_for_execute_zone,
         )
@@ -276,8 +262,9 @@ def resolve_skill_zone(
             allow_execute=True,
             reason="run_testcase",
         )
-    elif is_ticket_workorder_intent(text) or (
-        kb_policy and kb_policy.reason == "ticket_workorder"
+    elif (
+        resolve_task_goal(text, task_goal=task_goal).ticket_workorder
+        or (kb_policy and kb_policy.reason == "ticket_workorder")
     ):
         zone = SkillZone(
             ZONE_TICKET_KB,
@@ -336,6 +323,7 @@ def resolve_skill_zone(
         prior_stage=prior_stage,
         prior_auth=prior_auth,
         turn_relation=turn_relation,
+        task_goal=task_goal,
     )
 
 

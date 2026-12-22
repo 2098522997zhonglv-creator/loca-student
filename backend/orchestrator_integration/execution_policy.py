@@ -1004,12 +1004,12 @@ def evaluate_post_condition(
                 )
             try:
                 from orchestrator_integration.execute_flow_guard import (
-                    required_detail_count_from_goal as _req_detail_n,
+                    required_detail_count_from_facts as _req_detail_n,
                 )
 
                 req_details = int(
                     struct.get("required_detail_count")
-                    or _req_detail_n(str(fx.get("goal") or ""))
+                    or _req_detail_n(fx)
                     or 1
                 )
             except Exception:
@@ -1193,7 +1193,7 @@ def evaluate_post_condition(
             # 这里直接调用只读同款检查
             from orchestrator_integration.execute_flow_guard import (
                 business_checkpoint_ids_from_facts,
-                required_detail_count_from_goal,
+                required_detail_count_from_facts,
                 sync_structured_results,
             )
 
@@ -1246,9 +1246,7 @@ def evaluate_post_condition(
             )
             req_details = int(
                 struct.get("required_detail_count")
-                or required_detail_count_from_goal(
-                    str(fx.get("goal") or plan_w.get("goal") or "")
-                )
+                or required_detail_count_from_facts(fx)
                 or 1
             )
             if need_modules and not modules_op:
@@ -1398,12 +1396,7 @@ def evaluate_post_condition(
             )
 
             fx_b = dict(facts or {})
-            goal_b = str(
-                fx_b.get("goal")
-                or ((fx_b.get("task_plan") or {}).get("goal") if isinstance(fx_b.get("task_plan"), dict) else "")
-                or ""
-            )
-            if is_product_frontend_lookup_goal(goal_b, fx_b):
+            if is_product_frontend_lookup_goal("", fx_b):
                 lookup_handled = True
                 # 从本轮工具输出补入 frontend_url（若 facts 尚未吸收）
                 try:
@@ -1421,7 +1414,7 @@ def evaluate_post_condition(
                 except Exception:
                     pass
                 arts = evaluate_lookup_artifacts(
-                    goal=goal_b, facts=fx_b, ids=dict(fx_b.get("execution_ids") or {})
+                    goal="", facts=fx_b, ids=dict(fx_b.get("execution_ids") or {})
                 )
                 extra["lookup_artifacts"] = {
                     "frontend_url": arts.get("frontend_url") or "",

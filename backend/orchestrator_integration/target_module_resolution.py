@@ -169,8 +169,23 @@ def _recent_written_module(session, tasks, project_id: Optional[int]) -> Optiona
 
 def _resolve_from_task(task, project_id: Optional[int]) -> Optional[Dict[str, Any]]:
     pid = project_id or getattr(task, "project_id", None)
-    goal = str(getattr(task, "goal", "") or "")
-    ref = explicit_module_ref(goal)
+    facts = dict(getattr(task, "facts", None) or {})
+    stored = None
+    try:
+        from orchestrator_integration.task_goal import stored_task_goal
+
+        stored = stored_task_goal(facts)
+    except Exception:
+        stored = None
+    if stored is not None and stored.module_id:
+        ref = {"module_id": int(stored.module_id)}
+        goal = stored.raw or ""
+    elif stored is not None:
+        goal = stored.raw or ""
+        ref = explicit_module_ref(goal)
+    else:
+        goal = str(getattr(task, "goal", "") or "")
+        ref = explicit_module_ref(goal)
     if ref.get("module_id"):
         mod = _lookup_module_by_id(ref["module_id"], pid)
         if mod is not None:
@@ -189,7 +204,7 @@ def _resolve_from_task(task, project_id: Optional[int]) -> Optional[Dict[str, An
         )
     except Exception:
         inputs = []
-    mid = module_id_from_facts(dict(getattr(task, "facts", None) or {}))
+    mid = module_id_from_facts(facts)
     label = "pinned"
     if mid is None:
         mid = module_id_from_step_inputs(inputs)
