@@ -31,7 +31,7 @@ python loca_stude_tools.py --action <action_name> [--参数名 参数值]
 | Action | 描述 | 参数 |
 |--------|------|------|
 | `get_levels` | 获取用例等级列表 | 无 |
-| `get_testcases` | 获取模块下的用例列表 | `--project_id`, `--module_id` |
+| `get_testcases` | 获取模块下的用例列表，返回平台总数、当前页和用例 ID | `--project_id`, `--module_id`, `--limit`, `--level`, `--page`, `--all` |
 | `get_testcase_detail` | 获取用例详情 | `--project_id`, `--case_id` |
 | `add_testcase` | 新增测试用例 | `--project_id`, `--module_id`, `--name`, `--level`, `--precondition`, `--steps` 或 `--steps_file`, `--notes`, `--review_status`, `--test_type` |
 | `edit_testcase` | 编辑测试用例 | `--project_id`, `--case_id`, `--name`, `--level`, `--module_id`, `--precondition`, `--steps` 或 `--steps_file`, `--notes`, `--review_status`, `--test_type`, `--is_optimization` |
@@ -110,6 +110,9 @@ python loca_stude_tools.py --action add_module --project_id 1 --name "子功能�
 
 # 获取用例列表
 python loca_stude_tools.py --action get_testcases --project_id 1 --module_id 5
+python loca_stude_tools.py --action get_testcases --project_id 1 --module_id 5 --limit 2
+python loca_stude_tools.py --action get_testcases --project_id 1 --module_id 5 --level P0
+python loca_stude_tools.py --action get_testcases --project_id 1 --module_id 5 --all
 
 # 新增用例（短步骤可用 --steps；Windows / 多步骤 / 中文引号一律用 --steps_file）
 # 若仍传内联 --steps，execute_skill_script 会在执行前自动改写成 --steps_file。

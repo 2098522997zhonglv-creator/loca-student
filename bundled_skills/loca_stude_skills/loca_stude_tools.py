@@ -188,6 +188,33 @@ def _unwrap_list(payload):
     return []
 
 
+def _page_count(payload):
+    """读取平台 count/total；没有声明时返回 None。"""
+    bodies = []
+    if isinstance(payload, dict):
+        bodies.append(payload)
+        nested = payload.get("data")
+        if isinstance(nested, dict):
+            bodies.append(nested)
+    for body in bodies:
+        for key in ("count", "total", "total_count", "case_count"):
+            if body.get(key) is None:
+                continue
+            try:
+                return int(body.get(key))
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _unwrap_page(payload):
+    rows = _unwrap_list(payload)
+    count = _page_count(payload)
+    if count is None:
+        count = len(rows)
+    return rows, count
+
+
 def get_projects():
     """获取项目列表"""
     url = f"{_base_url()}/api/projects/"
@@ -236,39 +263,134 @@ def get_levels():
     return ["P0", "P1", "P2", "P3"]
 
 
-def get_testcases(project_id: int, module_id: int):
-    """获取用例列表。module_id 必填；不确定时先 get_modules。"""
+def _testcase_row(item):
+    if not isinstance(item, dict):
+        return None
+    real_module = item.get("module_id")
+    if isinstance(real_module, dict):
+        real_module = real_module.get("id") or real_module.get("module_id")
+    row = {
+        "id": item.get("id"),
+        "case_id": item.get("id"),
+        "title": item.get("name") or item.get("title") or "",
+        "status": item.get("review_status") or item.get("status") or "",
+        "level": item.get("level") or "",
+    }
+    if real_module not in (None, ""):
+        row["module_id"] = real_module
+    return row
+
+
+def get_testcases(
+    project_id: int,
+    module_id: int,
+    page: int = 1,
+    page_size: int = 20,
+    level: str = None,
+    ordering: str = None,
+    fetch_all: bool = False,
+    limit: int = None,
+):
+    """获取用例列表。module_id 必填；不确定时先 get_modules。
+
+    保留平台 count、当前页和已返回 ID。筛选在分页前交给接口。
+    只要前 N 条时用 limit；明确要求全部时 fetch_all 翻页。20 只是默认页大小。
+    """
     if module_id is None:
         return {
             "error": "module_id 必填。请先调用 get_modules 获取模块列表，再传入具体 module_id。"
         }
-    url = f"{_base_url()}/api/projects/{project_id}/testcases/?page=1&page_size=1000&module_id={module_id}"
     try:
-        resp = requests.get(url, headers=_headers())
+        page = max(1, int(page or 1))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        page_size = int(page_size or 20)
+    except (TypeError, ValueError):
+        page_size = 20
+    page_size = max(1, min(page_size, 200))
+    if limit not in (None, ""):
+        try:
+            limit = max(1, int(limit))
+        except (TypeError, ValueError):
+            limit = None
+    if limit and not fetch_all:
+        page_size = min(page_size, limit)
+    level = str(level or "").strip().upper() or None
+    ordering = str(ordering or "").strip() or None
+
+    def _fetch(page_no, size):
+        params = [
+            f"page={page_no}",
+            f"page_size={size}",
+            f"module_id={module_id}",
+        ]
+        if level:
+            params.append(f"level={level}")
+        if ordering:
+            params.append(f"ordering={ordering}")
+        req_url = (
+            f"{_base_url()}/api/projects/{project_id}/testcases/?"
+            + "&".join(params)
+        )
+        resp = requests.get(req_url, headers=_headers())
         resp.raise_for_status()
-        data = _unwrap_list(resp.json().get("data", []))
-        rows = []
-        for item in data:
-            if not isinstance(item, dict):
-                continue
-            real_module = item.get("module_id")
-            if isinstance(real_module, dict):
-                real_module = real_module.get("id") or real_module.get("module_id")
-            row = {
-                "id": item.get("id"),
-                "case_id": item.get("id"),
-                "title": item.get("name") or item.get("title") or "",
-                "status": item.get("review_status") or item.get("status") or "",
+        rows, total = _unwrap_page(resp.json())
+        parsed = []
+        for item in rows:
+            row = _testcase_row(item)
+            if row is not None:
+                parsed.append(row)
+        return parsed, total, req_url
+
+    url = ""
+    try:
+        if fetch_all:
+            collected = []
+            total = 0
+            page_no = 1
+            size = 200
+            while True:
+                rows, total, url = _fetch(page_no, size)
+                collected.extend(rows)
+                if not rows or len(collected) >= int(total or 0):
+                    break
+                page_no += 1
+                if page_no > 50:
+                    break
+            cases = collected[:limit] if limit else collected
+            return {
+                "project_id": project_id,
+                "module_id": module_id,
+                "total": int(total or 0),
+                "count": int(total or 0),
+                "page": 1,
+                "page_size": size,
+                "level": level or "",
+                "ordering": ordering or "",
+                "fetch_all": True,
+                "cases": cases,
+                "returned_ids": [row.get("case_id") for row in cases],
+                "truncated": len(cases) < int(total or 0),
             }
-            if real_module not in (None, ""):
-                row["module_id"] = real_module
-            rows.append(row)
-        total = len(rows)
+        rows, total, url = _fetch(page, page_size)
+        if limit:
+            rows = rows[:limit]
         return {
+            "project_id": project_id,
             "module_id": module_id,
-            "total": total,
-            "cases": rows[:20],
-            "truncated": total > 20,
+            "total": int(total or 0),
+            "count": int(total or 0),
+            "page": page,
+            "page_size": page_size,
+            "level": level or "",
+            "ordering": ordering or "",
+            "fetch_all": False,
+            "cases": rows,
+            "returned_ids": [row.get("case_id") for row in rows],
+            "truncated": bool(
+                limit is None and (page - 1) * page_size + len(rows) < int(total or 0)
+            ),
         }
     except Exception as e:
         resp = getattr(e, "response", None)
@@ -881,7 +1003,16 @@ ACTIONS = {
     "get_modules": lambda args: get_modules(args.project_id),
     "add_module": lambda args: add_module(args.project_id, args.name, args.parent_id),
     "get_levels": lambda args: get_levels(),
-    "get_testcases": lambda args: get_testcases(args.project_id, args.module_id),
+    "get_testcases": lambda args: get_testcases(
+        args.project_id,
+        args.module_id,
+        page=args.page,
+        page_size=args.page_size,
+        level=args.level,
+        ordering=args.ordering,
+        fetch_all=bool(getattr(args, "all", False)),
+        limit=getattr(args, "limit", None),
+    ),
     "get_testcase_detail": lambda args: get_testcase_detail(args.project_id, args.case_id),
     "add_testcase": lambda args: (
         (lambda steps: (
@@ -966,10 +1097,20 @@ def main():
     parser.add_argument("--page", type=int, default=1, help="页码")
     parser.add_argument(
         "--page_size",
-        "--limit",
         type=int,
         default=20,
-        help="每页数量（--limit 与 --page_size 相同）",
+        help="每页数量，默认 20，最大 200",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="只返回前 N 条；与 --page_size 分开，便于同时保留总数",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="翻页取回当前筛选下的全部用例",
     )
     parser.add_argument("--search", help="搜索关键词")
     parser.add_argument("--status", help="文件状态过滤 (available/processing/broken/deleted)")

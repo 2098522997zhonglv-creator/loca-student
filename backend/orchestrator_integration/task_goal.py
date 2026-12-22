@@ -48,9 +48,12 @@ _MODULE_ID_RE = re.compile(r"模块\s*(\d+)")
 _PROJECT_ID_RE = re.compile(r"项目\s*(\d+)")
 _CASE_ID_RE = re.compile(
     r"(?:测试)?用例\s*[#＃]?\s*(\d+)"
-    r"|执行(?:ID为|id\s*=?\s*|编号)?\s*(\d+).{0,10}(?:测试)?用例",
+    r"|执行(?:ID为|id\s*=?\s*|编号)?\s*(\d+).{0,10}(?:测试)?用例"
+    r"|(?:指定查|指定查询|查|查询|读取|核对|核验)\s*(?:用例\s*)?(?:ID|id|编号)\s*[=:：]?\s*(\d+)"
+    r"|用例\s*(?:ID|id|编号)\s*[=:：]?\s*(\d+)",
     re.IGNORECASE,
 )
+_LEVEL_RE = re.compile(r"(?<![A-Za-z0-9])(P[0-3])(?![A-Za-z0-9])", re.IGNORECASE)
 _VERSION_RE = re.compile(r"(?<![a-z0-9])v?\d+\.\d+(?:\.\d+)*", re.IGNORECASE)
 
 _EXPLAIN_ONLY_RE = re.compile(
@@ -463,11 +466,14 @@ def _collect_filters(text: str) -> Dict[str, Any]:
         filters["project_id"] = int(p.group(1))
     case_ids: List[int] = []
     for cm in _CASE_ID_RE.finditer(text):
-        tok = cm.group(1) or cm.group(2)
+        tok = next((g for g in cm.groups() if g), "")
         if tok:
             case_ids.append(int(tok))
     if case_ids:
         filters["case_ids"] = case_ids
+    level = _LEVEL_RE.search(text)
+    if level:
+        filters["level"] = level.group(1).upper()
     ver = _VERSION_RE.search(text)
     if ver:
         filters["version"] = ver.group(0)
@@ -651,13 +657,22 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
     if executeish and not goal.do_not_execute:
         goal.path = PATH_EXECUTE
         goal.readonly_scope = "none"
+        case_ids = list(action_filters.get("case_ids") or [])
+        exec_count = None
+        exec_all = bool(execute_all)
+        if case_ids:
+            exec_count = len(case_ids)
+            exec_all = False
+        elif list_count is not None:
+            exec_count = list_count
+            exec_all = False
         goal.actions = [
             GoalAction(
                 action=ACTION_EXECUTE,
                 object="testcase",
                 filters=action_filters,
-                count=None,
-                count_all=execute_all or bool(goal.module_id),
+                count=exec_count,
+                count_all=exec_all,
             )
         ]
         return goal
@@ -721,6 +736,7 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
                     object="testcase",
                     filters=action_filters,
                     count=list_count,
+                    count_all=bool(execute_all),
                 )
             )
         if readonly_scope in {"detail", "list_detail", "three_step"}:
@@ -1332,7 +1348,10 @@ def readonly_scope_from_goal(goal: TaskGoal) -> str:
     return goal.readonly_scope or "none"
 
 
-def detail_count_from_goal(goal: TaskGoal, *, default: int = 1, cap: int = 20) -> int:
+def detail_count_from_goal(goal: TaskGoal, *, default: int = 1, cap: int = 0) -> int:
     if goal.detail_count is not None:
-        return max(1, min(cap, int(goal.detail_count)))
+        n = max(1, int(goal.detail_count))
+        if cap and cap > 0:
+            return min(cap, n)
+        return n
     return default
