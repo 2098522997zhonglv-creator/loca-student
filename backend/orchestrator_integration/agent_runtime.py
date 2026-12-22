@@ -1102,6 +1102,10 @@ def record_step_result(
             "param_fingerprint": fp,
             "no_progress_streak": streak,
             "retry_of": facts.get("retry_of") or "",
+            "reason": structured.get("reason") or "",
+            "idempotency_key": (evidence or {}).get("idempotency_key")
+            or structured.get("idempotency_key")
+            or "",
         },
     )
     if no_progress_blocked:
@@ -2693,7 +2697,16 @@ def quality_metrics(*, user_id: Optional[int] = None, limit: int = 200) -> Dict[
         "hanging_task_count": ops.get("hanging_task_count"),
         "resume_success_rate": ops.get("resume_success_rate"),
         "duplicate_op_rate": ops.get("duplicate_op_rate"),
+        "duplicate_request_count": ops.get("duplicate_request_count"),
+        "successful_intercept_count": ops.get("successful_intercept_count"),
+        "remote_confirmed_duplicate_write_count": ops.get(
+            "remote_confirmed_duplicate_write_count"
+        ),
+        "by_task_type": ops.get("by_task_type") or {},
+        "avg_wait_user_ms": ops.get("avg_wait_user_ms"),
+        "avg_active_execution_ms": ops.get("avg_active_execution_ms"),
         "avg_duration_ms": ops.get("avg_duration_ms"),
+        "production_distribution": False,
     }
 
 

@@ -341,7 +341,14 @@ def compute_ops_metrics(
     task_pks = [t.id for t in recent]
     events = list(
         TaskEvent.objects.filter(task_id__in=task_pks).values(
-            "task_id", "event_type", "payload", "status"
+            "task_id",
+            "event_id",
+            "sequence",
+            "step_id",
+            "event_type",
+            "payload",
+            "status",
+            "created_at",
         )
     )
 
@@ -370,24 +377,18 @@ def compute_ops_metrics(
         round(len(resume_success) / resume_total, 4) if resume_total else None
     )
 
-    # 重复操作：idempotent skip / duplicate_completion / replay blocked
-    dup_events = 0
-    for e in events:
-        et = e.get("event_type") or ""
-        pl = e.get("payload") if isinstance(e.get("payload"), dict) else {}
-        if et in {"idempotent_replay_blocked", "duplicate_step"}:
-            dup_events += 1
-        if pl.get("reason") in {
-            "idempotent_replay_blocked",
-            "duplicate_completion",
-        }:
-            dup_events += 1
-        if (pl.get("acceptance") or {}).get("error_code") == "duplicate_completion":
-            dup_events += 1
-    # 步骤级：同 idempotency_key 多次
+    # 步骤级：同任务同 idempotency_key 多次，供阶段5抽样对照。拦截步骤不计入远端重复写入。
     steps = list(
         AgentStep.objects.filter(task_id__in=task_pks).values(
-            "task_id", "evidence", "status", "duration_ms", "attempt_count"
+            "id",
+            "task_id",
+            "step_id",
+            "evidence",
+            "structured_result",
+            "status",
+            "duration_ms",
+            "attempt_count",
+            "created_at",
         )
     )
     key_counts: Dict[str, int] = {}
@@ -395,10 +396,25 @@ def compute_ops_metrics(
         ev = s.get("evidence") if isinstance(s.get("evidence"), dict) else {}
         key = str(ev.get("idempotency_key") or "")
         if key:
-            key_counts[key] = key_counts.get(key, 0) + 1
+            scoped = f"{s.get('task_id')}:{key}"
+            key_counts[scoped] = key_counts.get(scoped, 0) + 1
     dup_keys = sum(1 for c in key_counts.values() if c > 1)
-    tool_steps = len(steps) or 1
-    duplicate_op_rate = round((dup_events + dup_keys) / tool_steps, 4)
+
+    from orchestrator_integration.models import ApprovalRequest
+    from orchestrator_integration.stability_metrics import compute_stability_metrics
+
+    approval_counts: Dict[int, int] = {}
+    for row in ApprovalRequest.objects.filter(task_id__in=task_pks).values("task_id"):
+        tid = row.get("task_id")
+        approval_counts[tid] = approval_counts.get(tid, 0) + 1
+    stability = compute_stability_metrics(
+        recent,
+        events=events,
+        steps=steps,
+        approval_counts=approval_counts,
+    )
+    dup_events = int(stability.get("successful_intercept_count") or 0)
+    duplicate_op_rate = float(stability.get("duplicate_op_rate") or 0)
 
     hanging = find_hanging_tasks(
         older_than_seconds=hanging_older_than_seconds, limit=100
@@ -418,6 +434,22 @@ def compute_ops_metrics(
         "duplicate_op_events": dup_events,
         "duplicate_idempotency_keys": dup_keys,
         "duplicate_op_rate": duplicate_op_rate,
+        "duplicate_request_count": stability.get("duplicate_request_count"),
+        "successful_intercept_count": stability.get("successful_intercept_count"),
+        "remote_confirmed_duplicate_write_count": stability.get(
+            "remote_confirmed_duplicate_write_count"
+        ),
+        "duplicate_request_rate": stability.get("duplicate_request_rate"),
+        "successful_intercept_rate": stability.get("successful_intercept_rate"),
+        "remote_confirmed_duplicate_write_rate": stability.get(
+            "remote_confirmed_duplicate_write_rate"
+        ),
+        "by_task_type": stability.get("by_task_type") or {},
+        "avg_wait_user_ms": stability.get("avg_wait_user_ms"),
+        "avg_active_execution_ms": stability.get("avg_active_execution_ms"),
+        "sample_scope": stability.get("sample_scope"),
+        "production_distribution": False,
+        "production_distribution_note": stability.get("production_distribution_note"),
         "completion_rate": round(completed / n, 4),
         "avg_duration_ms": avg_duration_ms,
         "duration_samples": len(durations),
@@ -448,14 +480,17 @@ def detect_anomalies(
                 "recovery": "运行 reconcile_stale_tasks；或用户发送「继续」恢复。",
             }
         )
-    dup_rate = metrics.get("duplicate_op_rate") or 0
+    dup_rate = metrics.get("remote_confirmed_duplicate_write_rate")
+    if dup_rate is None:
+        dup_rate = metrics.get("duplicate_op_rate") or 0
     if dup_rate >= 0.25:
         alerts.append(
             {
                 "code": "high_duplicate_op_rate",
                 "severity": "medium",
-                "message": f"重复操作率偏高: {dup_rate}",
+                "message": f"远端确认的重复写入率偏高: {dup_rate}",
                 "duplicate_op_rate": dup_rate,
+                "remote_confirmed_duplicate_write_rate": dup_rate,
                 "recovery": "检查续跑是否误重放；核对 idempotency_key 与副作用守卫。",
             }
         )
@@ -481,8 +516,15 @@ def detect_anomalies(
             "hanging_task_count": metrics.get("hanging_task_count"),
             "resume_success_rate": metrics.get("resume_success_rate"),
             "duplicate_op_rate": metrics.get("duplicate_op_rate"),
+            "duplicate_request_count": metrics.get("duplicate_request_count"),
+            "successful_intercept_count": metrics.get("successful_intercept_count"),
+            "remote_confirmed_duplicate_write_count": metrics.get(
+                "remote_confirmed_duplicate_write_count"
+            ),
             "completion_rate": metrics.get("completion_rate"),
             "avg_duration_ms": metrics.get("avg_duration_ms"),
+            "avg_wait_user_ms": metrics.get("avg_wait_user_ms"),
+            "avg_active_execution_ms": metrics.get("avg_active_execution_ms"),
         },
     }
 
