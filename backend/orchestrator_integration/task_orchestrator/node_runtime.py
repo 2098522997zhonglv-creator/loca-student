@@ -413,7 +413,8 @@ def orch_node_acceptance(
             or "execute_testcase" in (auth.get("deny_actions") or [])
         ):
             return True
-        # 任务计划含只读业务三步 / verify_ui_coverage 也视为只读
+        # 任务计划含只读业务三步 / verify_ui_coverage 也视为只读。
+        # 执行计划同样有 query_cases，但后面还有 run_or_browser，不能套只读详情闸门。
         plan = fx.get("task_plan") if isinstance(fx.get("task_plan"), dict) else {}
         nodes = plan.get("nodes") if isinstance(plan.get("nodes"), list) else []
         nids = {
@@ -421,6 +422,16 @@ def orch_node_acceptance(
             for n in nodes
             if isinstance(n, dict)
         }
+        if nids & {
+            "run_or_browser",
+            "prepare_data",
+            "api_prepare_or_run",
+            "execute",
+            "execute_testcase",
+            "assert_and_deliver",
+            "cleanup_data",
+        }:
+            return False
         return bool(
             nids
             & {
@@ -780,6 +791,25 @@ def orch_node_acceptance(
                 and struct.get("case_ids")
             )
         )
+        # 列表 ID 与成功 operation_id 仍在时，旁路失败清掉标志也不能否定已查到的用例
+        if not list_ok and not list_failed:
+            recovered_ids = []
+            recovered_op = ""
+            if isinstance(disc, dict):
+                recovered_ids = list(disc.get("list_case_ids") or [])
+                recovered_op = str(disc.get("list_operation_id") or "")
+            if not recovered_ids and isinstance(struct, dict):
+                recovered_ids = list(struct.get("case_ids") or [])
+            if not recovered_op and isinstance(struct, dict):
+                recovered_op = str(struct.get("list_operation_id") or "")
+            recovered_ids = [
+                x for x in recovered_ids if x not in (None, "", "browser_fallback")
+            ]
+            if recovered_ids and recovered_op:
+                list_ok = True
+                if isinstance(disc, dict) and not disc.get("first_case_id"):
+                    disc = dict(disc)
+                    disc["first_case_id"] = recovered_ids[0]
         if readonly_plan and list_failed and not list_ok:
             return {
                 "ok": False,
