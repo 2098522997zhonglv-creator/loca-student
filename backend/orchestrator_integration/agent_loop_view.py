@@ -1697,49 +1697,8 @@ class AgentLoopStreamAPIView(View):
                 active_config.context_limit, llm, model_name
             )
 
-            # 4. 加载 MCP 工具
+            # 4. 工具列表先留空；MCP 等意图分区确定需求后再按需加载
             tools: List[Any] = []
-            try:
-                active_mcp_configs = await sync_to_async(list)(
-                    RemoteMCPConfig.objects.filter(is_active=True)
-                )
-                if active_mcp_configs:
-                    client_config = {}
-                    for cfg in active_mcp_configs:
-                        key = cfg.name or f"remote_{cfg.id}"
-                        client_config[key] = {
-                            "url": cfg.url,
-                            "transport": (cfg.transport or "streamable_http").replace(
-                                "-", "_"
-                            ),
-                        }
-                        if cfg.headers:
-                            client_config[key]["headers"] = cfg.headers
-
-                    if client_config:
-                        mcp_tools = await mcp_session_manager.get_tools_for_config(
-                            client_config,
-                            user_id=str(request.user.id),
-                            project_id=str(project_id),
-                            session_id=session_id,
-                        )
-                        tools.extend(mcp_tools)
-                        logger.info(
-                            f"AgentLoopStreamAPI: Loaded {len(mcp_tools)} MCP tools"
-                        )
-                        yield create_sse_data(
-                            {
-                                "type": "info",
-                                "message": f"已加载 {len(mcp_tools)} 个工具",
-                            }
-                        )
-            except Exception as e:
-                logger.error(
-                    f"AgentLoopStreamAPI: MCP tools loading failed: {e}", exc_info=True
-                )
-                yield create_sse_data(
-                    {"type": "warning", "message": f"MCP 工具加载失败: {str(e)}"}
-                )
 
             # 5. 添加知识库工具
             _requested_knowledge_base_id = knowledge_base_id
@@ -2782,6 +2741,57 @@ class AgentLoopStreamAPIView(View):
                     mount_execute = True
             except Exception:
                 pass
+            try:
+                from orchestrator_integration.mcp_load_policy import (
+                    demand_needs_mcp_tools,
+                    load_mcp_tools_for_demand,
+                    remember_mcp_loaded,
+                )
+
+                _need_mcp = demand_needs_mcp_tools(
+                    message=user_message or "",
+                    zone_id=getattr(skill_zone, "zone_id", "") or "",
+                    allow_execute=bool(mount_execute),
+                    preserve_exec=bool(_preserve_exec or _keep_execute_open),
+                    plan=_orch_plan,
+                    prior_task=_prior_task,
+                )
+                if _need_mcp:
+                    mcp_tools = await load_mcp_tools_for_demand(
+                        needed=True,
+                        user_id=request.user.id,
+                        project_id=project_id,
+                        session_id=session_id,
+                    )
+                    if mcp_tools:
+                        tools.extend(mcp_tools)
+                        logger.info(
+                            "AgentLoopStreamAPI: Loaded %s MCP tools after demand",
+                            len(mcp_tools),
+                        )
+                        yield create_sse_data(
+                            {
+                                "type": "info",
+                                "message": f"已加载 {len(mcp_tools)} 个工具",
+                            }
+                        )
+                        if "runtime_task" in locals() and runtime_task is not None:
+                            await sync_to_async(remember_mcp_loaded)(
+                                runtime_task, mcp_tools
+                            )
+                else:
+                    logger.info(
+                        "AgentLoopStreamAPI: skip MCP load zone=%s allow_execute=%s",
+                        getattr(skill_zone, "zone_id", ""),
+                        mount_execute,
+                    )
+            except Exception as e:
+                logger.error(
+                    f"AgentLoopStreamAPI: MCP tools loading failed: {e}", exc_info=True
+                )
+                yield create_sse_data(
+                    {"type": "warning", "message": f"MCP 工具加载失败: {str(e)}"}
+                )
             intent_decision, tools, intent_hint, kb_policy = apply_intent_routing(
                 _routing_message,
                 tools,
@@ -4487,12 +4497,27 @@ class AgentLoopStreamAPIView(View):
                         "message": "正在检索知识库…",
                     }
                 )
+                _retr_t0 = time.monotonic()
                 kb_prefetch = await sync_to_async(_prefetch_knowledge_context)(
                     knowledge_base_id,
                     _prefetch_query,
                     similarity_threshold,
                     top_k,
                 )
+                if runtime_task is not None:
+                    try:
+                        from orchestrator_integration.latency_attribution import (
+                            record_latency,
+                        )
+
+                        await sync_to_async(record_latency)(
+                            runtime_task,
+                            retrieval_ms=max(
+                                0, int((time.monotonic() - _retr_t0) * 1000)
+                            ),
+                        )
+                    except Exception:
+                        logger.debug("record retrieval latency skipped", exc_info=True)
                 _should_record_qa_cache = True
                 effective_prompt = (
                     (effective_prompt or "").rstrip()
@@ -5764,6 +5789,20 @@ class AgentLoopStreamAPIView(View):
                                             for c in content
                                         )
                                     if content:
+                                        if (
+                                            agent_runtime is not None
+                                            and agent_runtime.task is not None
+                                        ):
+                                            try:
+                                                from orchestrator_integration.latency_attribution import (
+                                                    note_model_first_token,
+                                                )
+
+                                                note_model_first_token(
+                                                    agent_runtime.task.pk
+                                                )
+                                            except Exception:
+                                                pass
                                         # 有任务委托时：流式正文仅为进度预览，最终交付在验收后发出
                                         _stream_kind = (
                                             "progress"
@@ -9219,40 +9258,8 @@ class AgentLoopResumeAPIView(View):
                     active_config.context_limit, llm, model_name
                 )
 
-                # 4. 加载工具
+                # 4. 加载工具。MCP 等确认原任务需求后再按需加载。
                 tools = []
-
-                # 加载 MCP 工具
-                try:
-                    active_mcp_configs = await sync_to_async(list)(
-                        RemoteMCPConfig.objects.filter(is_active=True)
-                    )
-                    if active_mcp_configs:
-                        client_config = {}
-                        for cfg in active_mcp_configs:
-                            key = cfg.name or f"remote_{cfg.id}"
-                            client_config[key] = {
-                                "url": cfg.url,
-                                "transport": (
-                                    cfg.transport or "streamable_http"
-                                ).replace("-", "_"),
-                            }
-                            if cfg.headers:
-                                client_config[key]["headers"] = cfg.headers
-
-                        if client_config:
-                            mcp_tools = await mcp_session_manager.get_tools_for_config(
-                                client_config,
-                                user_id=str(user.id),
-                                project_id=str(project_id) if project_id else "0",
-                                session_id=session_id,
-                            )
-                            tools.extend(mcp_tools)
-                            logger.info(
-                                f"AgentLoopResumeAPI: Loaded {len(mcp_tools)} MCP tools"
-                            )
-                except Exception as e:
-                    logger.warning(f"AgentLoopResumeAPI: MCP tools loading failed: {e}")
 
                 # 加载知识库工具。未指定时按项目挂载唯一/默认库，不因此改成问答模式。
                 _resume_requested_kb = knowledge_base_id
@@ -9408,6 +9415,56 @@ class AgentLoopResumeAPIView(View):
                     logger.warning(
                         f"AgentLoopResumeAPI: Builtin tools loading failed: {e}"
                     )
+
+                try:
+                    from orchestrator_integration.mcp_load_policy import (
+                        demand_needs_mcp_tools,
+                        load_mcp_tools_for_demand,
+                        remember_mcp_loaded,
+                    )
+
+                    resume_zone = ""
+                    resume_allow_execute = True
+                    _resume_allowlist = locals().get("resume_allowlist")
+                    _resume_stage = str(locals().get("resume_stage") or "")
+                    if runtime_task is not None:
+                        facts_r = dict(getattr(runtime_task, "facts", None) or {})
+                        resume_zone = str(
+                            facts_r.get("skill_zone")
+                            or facts_r.get("zone_id")
+                            or ""
+                        )
+                        resume_allow_execute = bool(
+                            _resume_allowlist
+                            or _resume_stage not in {"", "kb_qa", "answer"}
+                        )
+                    _need_mcp = demand_needs_mcp_tools(
+                        message=str(
+                            getattr(runtime_task, "goal", "") or ""
+                        ),
+                        zone_id=resume_zone,
+                        allow_execute=resume_allow_execute,
+                        resume_task=runtime_task,
+                    )
+                    if _need_mcp:
+                        mcp_tools = await load_mcp_tools_for_demand(
+                            needed=True,
+                            user_id=user.id,
+                            project_id=project_id,
+                            session_id=session_id,
+                        )
+                        if mcp_tools:
+                            tools.extend(mcp_tools)
+                            logger.info(
+                                "AgentLoopResumeAPI: Loaded %s MCP tools after demand",
+                                len(mcp_tools),
+                            )
+                            if runtime_task is not None:
+                                await sync_to_async(remember_mcp_loaded)(
+                                    runtime_task, mcp_tools
+                                )
+                except Exception as e:
+                    logger.warning(f"AgentLoopResumeAPI: MCP tools loading failed: {e}")
 
                 # 5. 获取工具名列表和中间件配置
                 # 尝试从 ChatSession 关联的 prompt 获取系统提示词，用于精确计算 overhead

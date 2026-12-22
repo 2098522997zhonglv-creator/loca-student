@@ -12,6 +12,7 @@ LangChain SummarizationMiddleware 在长工具环场景可能：
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Callable, Dict, List, Optional
 
 from langchain.agents.middleware import SummarizationMiddleware
@@ -171,6 +172,20 @@ class TaskAwareSummarizationMiddleware(SummarizationMiddleware):
     def bind_task(self, task_pk: Optional[int]) -> None:
         self._task_pk = task_pk
 
+    def _record_summary_latency(self, started: float) -> None:
+        task = self._load_task()
+        if task is None:
+            return
+        try:
+            from orchestrator_integration.latency_attribution import record_latency
+
+            record_latency(
+                task,
+                summary_ms=max(0, int((time.monotonic() - started) * 1000)),
+            )
+        except Exception:
+            logger.debug("record summary latency skipped", exc_info=True)
+
     def _load_task(self):
         if not self._task_pk:
             return None
@@ -295,7 +310,9 @@ class TaskAwareSummarizationMiddleware(SummarizationMiddleware):
         messages_to_summarize, preserved_messages = self._partition_messages(
             messages, cutoff_index
         )
+        started = time.monotonic()
         summary = self._create_summary(messages_to_summarize)
+        self._record_summary_latency(started)
         if self._is_failed_summary(summary):
             logger.warning(
                 "TaskAwareSummarization: skip replace on failed summary placeholder"
@@ -330,7 +347,9 @@ class TaskAwareSummarizationMiddleware(SummarizationMiddleware):
         messages_to_summarize, preserved_messages = self._partition_messages(
             messages, cutoff_index
         )
+        started = time.monotonic()
         summary = await self._acreate_summary(messages_to_summarize)
+        self._record_summary_latency(started)
         if self._is_failed_summary(summary):
             logger.warning(
                 "TaskAwareSummarization: skip replace on failed summary placeholder (async)"

@@ -1173,6 +1173,15 @@ def record_step_result(
         task.refresh_from_db()
     except Exception as receipt_err:
         logger.debug("receipt transition skipped: %s", receipt_err)
+    try:
+        from orchestrator_integration.latency_attribution import record_step_duration
+
+        duration = int(structured.get("duration_ms") or getattr(step, "duration_ms", 0) or 0)
+        if duration:
+            record_step_duration(task, duration, tool_name=tool_name or "")
+            task.refresh_from_db(fields=["facts", "budget"])
+    except Exception:
+        logger.debug("record step duration skipped", exc_info=True)
     return step
 
 
@@ -1495,6 +1504,11 @@ def task_snapshot(
             int(events[-1]["sequence"]) if events else after_seq
         ),
         "progress_view": progress_view,
+        "latency": (
+            (task.facts or {}).get("latency")
+            if isinstance((task.facts or {}).get("latency"), dict)
+            else ((task.budget or {}).get("latency") or {})
+        ),
         "final_report": last_report,
         "delivery_version": int(facts.get("delivery_version") or 0),
         "action_receipts": facts.get("action_receipts") or {},
