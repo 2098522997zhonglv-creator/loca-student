@@ -10,9 +10,18 @@ from django.utils import timezone
 
 
 def try_claim_execution(
-    task, owner: str, ttl_minutes: int = 15
+    task,
+    owner: str,
+    ttl_minutes: int = 15,
+    *,
+    expected_version: Optional[int] = None,
+    expected_holder: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """认领执行权（AC08）：成功或返回现有执行者状态，不抛异常。"""
+    """认领执行权（AC08）：成功或返回现有执行者状态，不抛异常。
+
+    领取时核对当前持有者与版本。调用方传入领取前看到的持有者和版本时，
+    任一已变化都拒绝，避免按过期快照抢走仍有效的租约。
+    """
     from orchestrator_integration.models import AgentTask
 
     now = timezone.now()
@@ -36,12 +45,32 @@ def try_claim_execution(
                 "status": row.status,
                 "task_id": row.public_task_id or str(row.id),
             }
+        current_holder = str(row.lease_owner or "")
+        current_version = int(row.version or 0)
+        if expected_version is not None and current_version != int(expected_version):
+            return {
+                "acquired": False,
+                "error_code": "version_conflict",
+                "status": row.status,
+                "lease_owner": current_holder,
+                "version": current_version,
+                "task_id": row.public_task_id or str(row.id),
+            }
+        if expected_holder is not None and current_holder != str(expected_holder or ""):
+            return {
+                "acquired": False,
+                "error_code": "holder_mismatch",
+                "status": row.status,
+                "lease_owner": current_holder,
+                "version": current_version,
+                "task_id": row.public_task_id or str(row.id),
+            }
         # 审批等待中允许 resume 接管租约（FLOW01）
         awaiting = row.status == "awaiting_approval"
         was_awaiting = awaiting
         lease_ok = (
-            not row.lease_owner
-            or row.lease_owner == owner
+            not current_holder
+            or current_holder == owner
             or (row.lease_expires_at and row.lease_expires_at <= now)
             or awaiting
         )
@@ -59,7 +88,8 @@ def try_claim_execution(
             }
         new_status = (
             "running"
-            if row.status in ("pending", "blocked", "paused", "awaiting_approval")
+            if row.status
+            in ("pending", "queued", "blocked", "paused", "awaiting_approval")
             else row.status
         )
         updated = AgentTask.objects.filter(pk=row.pk, version=row.version).update(

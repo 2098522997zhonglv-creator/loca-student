@@ -24,6 +24,16 @@ SUBSCRIBE_OPEN_STATUSES = frozenset(
     {"pending", "queued", "running", "cancelling"}
 )
 PASSED_STATUSES = frozenset({"passed", "verified", "succeeded", "done"})
+AUTH_WAIT_CODES = frozenset(
+    {
+        "waiting_skill_authorization",
+        "skill_not_authorized",
+        "waiting_approval",
+        "awaiting_approval",
+        "waiting_user_captcha",
+        "captcha_required",
+    }
+)
 
 
 def is_independent_run(task) -> bool:
@@ -237,6 +247,33 @@ def _store_pending_turn(task, turn: Dict[str, Any]) -> None:
     task.save(update_fields=["facts", "updated_at"])
 
 
+def _resume_turn(message: str, resume_task_id: str = "") -> bool:
+    if str(resume_task_id or "").strip():
+        return True
+    text = str(message or "").strip()
+    if not text:
+        return True
+    from orchestrator_integration.turn_context import is_bare_continue_phrase
+
+    return bool(is_bare_continue_phrase(text))
+
+
+def _new_goal_conflicts(task, message: str, resume_task_id: str = "") -> bool:
+    if task is None or _resume_turn(message, resume_task_id):
+        return False
+    from orchestrator_integration.task_goal import (
+        goals_share_query_records,
+        parse_task_goal,
+        stored_task_goal,
+    )
+
+    stored = stored_task_goal(dict(getattr(task, "facts", None) or {}))
+    if stored is None:
+        stored = parse_task_goal(str(getattr(task, "goal", "") or ""))
+    incoming = parse_task_goal(message or "")
+    return not goals_share_query_records(stored, incoming)
+
+
 def accept_long_task(
     *,
     user,
@@ -273,6 +310,10 @@ def accept_long_task(
     if existing is None and is_complex_readonly_message(message):
         existing = session_independent_task(chat)
 
+    if existing is not None and _new_goal_conflicts(existing, message, resume_task_id):
+        # 新的模块目标不能挂到原任务上，否则会共用互相矛盾的检查点记录。
+        existing = None
+
     if existing is not None:
         existing.refresh_from_db()
         live_holder = str(existing.lease_owner or "")
@@ -281,6 +322,8 @@ def accept_long_task(
             return existing
         _store_pending_turn(existing, pending)
         if existing.status in {"blocked", "paused", "pending"}:
+            if waiting_for_authorization(existing):
+                return existing
             AgentTask.objects.filter(pk=existing.pk).update(
                 status="queued",
                 lease_owner="",
@@ -364,6 +407,42 @@ def accept_long_task(
     return task
 
 
+def lease_is_live(task, *, now=None) -> bool:
+    holder = str(getattr(task, "lease_owner", "") or "")
+    expires = getattr(task, "lease_expires_at", None)
+    if not holder or expires is None:
+        return False
+    current = now or timezone.now()
+    return expires > current
+
+
+def waiting_for_authorization(task) -> bool:
+    """阻塞原因是等待授权、审批或验证码时，回收不得重新排队。"""
+    if task is None:
+        return False
+    status = str(getattr(task, "status", "") or "")
+    if status == "awaiting_approval":
+        return True
+    if status != "blocked":
+        return False
+    facts = dict(getattr(task, "facts", None) or {})
+    if facts.get("platform_auth_blocked"):
+        return True
+    acceptance = dict(getattr(task, "acceptance", None) or {})
+    unique = dict(facts.get("unique_blocker") or {})
+    codes = {
+        str(unique.get("blocker_code") or ""),
+        str(unique.get("wait_kind") or ""),
+        str(acceptance.get("root_cause") or ""),
+        str(acceptance.get("unique_blocker_code") or ""),
+    }
+    for blocker in acceptance.get("blockers") or []:
+        if isinstance(blocker, dict):
+            codes.add(str(blocker.get("blocker_code") or ""))
+            codes.add(str(blocker.get("wait_kind") or ""))
+    return bool(codes & AUTH_WAIT_CODES)
+
+
 def has_unknown_writes(task) -> bool:
     from orchestrator_integration.models import AgentStep
 
@@ -387,6 +466,10 @@ def requeue_independent_task(task, *, reason: str = "process_interrupted") -> bo
     except Exception:
         return False
     if str(task.status or "") in TERMINAL_STATUSES | {"cancelling", "awaiting_approval"}:
+        return False
+    if lease_is_live(task):
+        return False
+    if waiting_for_authorization(task):
         return False
     if has_unknown_writes(task):
         return False
@@ -450,18 +533,21 @@ def reclaim_independent_long_tasks(*, limit: int = 50) -> Dict[str, Any]:
         if not is_independent_run(task):
             continue
         scanned += 1
-        lease_exp = getattr(task, "lease_expires_at", None)
         holder = str(getattr(task, "lease_owner", "") or "")
-        lease_live = bool(holder) and lease_exp is not None and lease_exp > now
-        if task.status == "running" and lease_live:
+        if lease_is_live(task, now=now):
+            # 有效持有者仍在：排队、运行中的任务都不能清租约或改状态。
             continue
         if task.status == "queued" and not holder:
+            continue
+        if waiting_for_authorization(task):
             continue
         try:
             marked = mark_interrupted_steps(task)
             task.refresh_from_db()
         except Exception:
             marked = {"unknown_writes": []}
+        if lease_is_live(task, now=now) or waiting_for_authorization(task):
+            continue
         unknown_writes = list(marked.get("unknown_writes") or [])
         if unknown_writes or has_unknown_writes(task):
             from orchestrator_integration.task_state_closure import _block_task
@@ -495,11 +581,9 @@ def claimable_independent_tasks(*, limit: int = 20) -> Iterable[Any]:
     for task in qs:
         if not is_independent_run(task):
             continue
-        holder = str(task.lease_owner or "")
-        expires = task.lease_expires_at
-        if holder and expires is not None and expires > now:
+        if lease_is_live(task, now=now):
             continue
-        if str(task.status or "") == "running" and holder and expires and expires > now:
+        if waiting_for_authorization(task):
             continue
         rows.append(task)
         if len(rows) >= limit:

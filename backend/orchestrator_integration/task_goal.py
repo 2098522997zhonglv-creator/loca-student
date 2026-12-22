@@ -1312,11 +1312,62 @@ def select_shared_task_goal(
     return parse_task_goal(text), True
 
 
+_GOAL_RECORD_KEYS = (
+    "checkpoint_evidence",
+    "discovery_evidence",
+    "structured_results",
+    "readonly_query_scope",
+    "claimed_checkpoint",
+    "independent_recovery",
+)
+
+
+def goal_record_identity(goal: Optional[TaskGoal]) -> Tuple[Any, ...]:
+    """能决定查询记录是否仍属于同一目标的字段。模块、范围或条数不同即视为不同目标。"""
+    if goal is None:
+        return ()
+    filters = dict(goal.filters or {})
+    case_ids = tuple(int(x) for x in (filters.get("case_ids") or []) if str(x).isdigit() or isinstance(x, int))
+    return (
+        str(goal.path or ""),
+        str(goal.readonly_scope or ""),
+        goal.module_id,
+        goal.project_id,
+        goal.list_count,
+        goal.detail_count,
+        case_ids,
+    )
+
+
+def goals_share_query_records(
+    left: Optional[TaskGoal], right: Optional[TaskGoal]
+) -> bool:
+    if left is None or right is None:
+        return False
+    return goal_record_identity(left) == goal_record_identity(right)
+
+
+def isolate_conflicting_goal_records(
+    facts: Optional[Dict[str, Any]], goal: TaskGoal
+) -> Dict[str, Any]:
+    """新目标与已落盘目标范围不一致时，丢掉上一目标留下的查询记录。"""
+    out = dict(facts or {})
+    stored = stored_task_goal(out)
+    if stored is None or goals_share_query_records(stored, goal):
+        return out
+    for key in _GOAL_RECORD_KEYS:
+        out.pop(key, None)
+    return out
+
+
 def persist_task_goal_into_facts(
     facts: Optional[Dict[str, Any]], goal: TaskGoal
 ) -> Dict[str, Any]:
-    """把同一份已解析目标写入 facts 与 task_plan。"""
-    out = dict(facts or {})
+    """把同一份已解析目标写入 facts 与 task_plan。
+
+    新模块目标不得继续共用原任务目标下互相矛盾的检查点、发现结果和范围记录。
+    """
+    out = isolate_conflicting_goal_records(facts, goal)
     payload = goal.to_dict()
     out["task_goal"] = payload
     plan = out.get("task_plan")
