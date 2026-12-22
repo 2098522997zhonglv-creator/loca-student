@@ -165,6 +165,20 @@ def _pending_head_detail_gate(
     return None
 
 
+def readonly_query_stops_at_list(facts: Optional[Dict[str, Any]]) -> bool:
+    """只读查询只取模块/列表/详情，不得把列表结果推进到执行用例。"""
+    try:
+        from orchestrator_integration.readonly_list_continue import (
+            readonly_query_forbids_execute,
+        )
+
+        return readonly_query_forbids_execute(facts)
+    except Exception:
+        blob = dict(facts or {})
+        goal = blob.get("task_goal") if isinstance(blob.get("task_goal"), dict) else {}
+        return bool(goal.get("do_not_execute") or str(goal.get("path") or "") == "readonly")
+
+
 def is_execute_playbook(facts: Optional[Dict[str, Any]]) -> bool:
     pb = str((facts or {}).get("playbook_id") or "").strip()
     if pb in _EXECUTE_PLAYBOOKS:
@@ -501,6 +515,8 @@ def run_cases_pending_active(facts: Optional[Dict[str, Any]]) -> bool:
         return False
     if str(ledger.get("current_step") or "") != STEP_RUN_CASES:
         return False
+    if readonly_query_stops_at_list(blob):
+        return False
     pending = list(ledger.get("pending_case_ids") or []) or _pending_from_facts(blob)
     return bool(pending) and _login_ready(blob, ledger)
 
@@ -646,7 +662,9 @@ def sync_execute_ledger_from_discovery(
         step = STEP_LIST_CASES
 
     if _list_frozen(out):
-        if step in {STEP_LIST_MODULES, STEP_LIST_CASES}:
+        if readonly_query_stops_at_list(out):
+            step = STEP_DELIVER
+        elif step in {STEP_LIST_MODULES, STEP_LIST_CASES}:
             step = STEP_LOGIN_READY if not login_ok else STEP_RUN_CASES
         elif step == STEP_LOGIN_READY and login_ok:
             step = STEP_RUN_CASES

@@ -50,6 +50,27 @@ class ModuleCaseCoverageTests(SimpleTestCase):
         self.assertFalse(cov["complete"])
         self.assertEqual(cov["remaining"], 31)
 
+    def test_readonly_list_does_not_require_execution(self):
+        from orchestrator_integration.execute_flow_guard import (
+            assess_module_case_coverage,
+        )
+
+        facts = {
+            "task_goal": {"path": "readonly", "do_not_execute": True},
+            "readonly_verify": True,
+            "discovery_evidence": {
+                "list_query_ok": True,
+                "list_case_ids": [1, 2],
+                "list_case_count_parsed": 2,
+                "executed_case_ids": [],
+            },
+        }
+        cov = assess_module_case_coverage(facts)
+        self.assertEqual(cov["listed"], 2)
+        self.assertEqual(cov["executed"], 0)
+        self.assertTrue(cov["complete"])
+        self.assertEqual(cov["remaining"], 0)
+
     def test_coverage_complete_when_executed_ge_listed(self):
         from orchestrator_integration.execute_flow_guard import (
             assess_module_case_coverage,

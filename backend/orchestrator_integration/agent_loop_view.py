@@ -6672,6 +6672,86 @@ class AgentLoopStreamAPIView(View):
                                             cleanup_err,
                                         )
 
+                # 只读列表：模型若停在 Skill 说明或提前终答，服务端继续查出列表/总数。
+                if (
+                    not user_stopped
+                    and not interrupt_detected
+                    and executor_mounted
+                    and runtime_task is not None
+                ):
+                    try:
+                        from orchestrator_integration.readonly_list_continue import (
+                            format_readonly_list_reply,
+                            readonly_list_unfinished,
+                            try_server_readonly_case_list,
+                        )
+
+                        await sync_to_async(runtime_task.refresh_from_db)(
+                            fields=["facts", "budget", "status", "current_stage", "auth_scope"]
+                        )
+                        if readonly_list_unfinished(runtime_task):
+                            def _invoke_readonly_list_tool(sk: str, cmd: str) -> str:
+                                for _t in tools or []:
+                                    if getattr(_t, "name", "") != "execute_skill_script":
+                                        continue
+                                    try:
+                                        return _t.invoke(
+                                            {
+                                                "skill_name": sk,
+                                                "command": cmd,
+                                                "user_confirmed": False,
+                                            }
+                                        )
+                                    except TypeError:
+                                        return _t.invoke(
+                                            {"skill_name": sk, "command": cmd}
+                                        )
+                                    except Exception as _inv_err:
+                                        return f"status=error message={_inv_err}"
+                                return ""
+
+                            _listed = await sync_to_async(
+                                try_server_readonly_case_list
+                            )(
+                                runtime_task,
+                                invoke_tool=_invoke_readonly_list_tool,
+                            )
+                            await sync_to_async(runtime_task.refresh_from_db)(
+                                fields=[
+                                    "facts",
+                                    "budget",
+                                    "status",
+                                    "current_stage",
+                                    "public_task_id",
+                                ]
+                            )
+                            if _listed.get("ok"):
+                                deferred_execution_recovered = True
+                                checkpoint_continue_attempted = True
+                                final_ai_text = format_readonly_list_reply(
+                                    runtime_task
+                                )
+                                logger.info(
+                                    "AgentLoopStreamAPI: server readonly list ok "
+                                    "public_task_id=%s module_id=%s",
+                                    getattr(runtime_task, "public_task_id", ""),
+                                    _listed.get("module_id"),
+                                )
+                            else:
+                                logger.info(
+                                    "AgentLoopStreamAPI: server readonly list skipped "
+                                    "public_task_id=%s reason=%s",
+                                    getattr(runtime_task, "public_task_id", ""),
+                                    _listed.get("reason") or "",
+                                )
+                    except Exception as _ro_list_err:
+                        logger.warning(
+                            "AgentLoopStreamAPI: server readonly list failed session=%s: %s",
+                            session_id,
+                            _ro_list_err,
+                            exc_info=True,
+                        )
+
                 final_response_corrected = False
                 _preserve_kb_answer = False
                 original_final_ai_text = final_ai_text

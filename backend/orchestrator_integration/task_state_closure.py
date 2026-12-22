@@ -473,7 +473,18 @@ def public_progress_view(task) -> Dict[str, Any]:
         case_coverage = assess_module_case_coverage(facts)
         listed_n = int(case_coverage.get("listed") or 0)
         executed_n = int(case_coverage.get("executed") or 0)
-        if listed_n >= 2:
+        readonly_progress = False
+        try:
+            from orchestrator_integration.readonly_list_continue import (
+                readonly_query_forbids_execute,
+            )
+
+            readonly_progress = readonly_query_forbids_execute(facts)
+        except Exception:
+            readonly_progress = bool(
+                facts.get("readonly_verify") or facts.get("forbid_case_execution")
+            )
+        if listed_n >= 2 and not readonly_progress:
             biz_done = executed_n
             biz_exp = listed_n
             progress_source = "module_case_coverage"

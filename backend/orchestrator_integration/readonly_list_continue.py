@@ -1,0 +1,267 @@
+"""只读用例列表：模型停在 Skill 说明后，由服务端继续查出列表或总数。"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+from typing import Any, Callable, Dict, Optional
+
+logger = logging.getLogger(__name__)
+
+InvokeTool = Callable[[str, str], str]
+
+
+def _as_dict(value: Any) -> Dict[str, Any]:
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def readonly_query_forbids_execute(
+    facts: Optional[Dict[str, Any]] = None,
+    *,
+    auth_scope: Optional[Dict[str, Any]] = None,
+    stage: str = "",
+) -> bool:
+    blob = _as_dict(facts)
+    goal = _as_dict(blob.get("task_goal"))
+    if not goal:
+        goal = _as_dict(_as_dict(blob.get("task_plan")).get("task_goal"))
+    auth = _as_dict(auth_scope) or _as_dict(blob.get("auth_scope"))
+    if blob.get("forbid_case_execution") or blob.get("readonly_verify"):
+        return True
+    if auth.get("forbid_case_execution") or auth.get("readonly_verify"):
+        return True
+    if "execute_testcase" in set(auth.get("deny_actions") or []):
+        return True
+    if goal.get("do_not_execute") or str(goal.get("path") or "") == "readonly":
+        return True
+    _ = stage
+    return False
+
+
+def readonly_list_unfinished(task) -> bool:
+    if task is None:
+        return False
+    facts = _as_dict(getattr(task, "facts", None))
+    stage = str(getattr(task, "current_stage", "") or "")
+    goal = _as_dict(facts.get("task_goal"))
+    scope = str(goal.get("readonly_scope") or "")
+    wants_list = stage in {"query_case_list", "query_cases"} or scope in {
+        "list",
+        "list_detail",
+    }
+    if not wants_list:
+        return False
+    if not readonly_query_forbids_execute(
+        facts,
+        auth_scope=_as_dict(getattr(task, "auth_scope", None)),
+        stage=stage,
+    ):
+        return False
+    disc = _as_dict(facts.get("discovery_evidence"))
+    if disc.get("list_query_ok") and (
+        disc.get("list_case_ids") or disc.get("list_case_count_parsed") is not None
+    ):
+        return False
+    return True
+
+
+def _project_id(task, facts: Dict[str, Any]) -> Optional[int]:
+    for raw in (
+        getattr(task, "project_id", None),
+        _as_dict(facts.get("query_context")).get("project_id"),
+        _as_dict(facts.get("plan_inputs")).get("project_id"),
+    ):
+        if raw in (None, "", 0, "0"):
+            continue
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _module_id(facts: Dict[str, Any]) -> Optional[int]:
+    ctx = _as_dict(facts.get("query_context"))
+    pinned = _as_dict(_as_dict(facts.get("plan_inputs")).get("target_module"))
+    disc = _as_dict(facts.get("discovery_evidence"))
+    for raw in (
+        ctx.get("frozen_module_id"),
+        ctx.get("module_id"),
+        pinned.get("module_id"),
+        disc.get("list_module_id"),
+        _as_dict(facts.get("target_module_resolution")).get("module_id"),
+    ):
+        if raw in (None, ""):
+            continue
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _module_name(facts: Dict[str, Any]) -> str:
+    pinned = _as_dict(_as_dict(facts.get("plan_inputs")).get("target_module"))
+    resolution = _as_dict(facts.get("target_module_resolution"))
+    goal = _as_dict(facts.get("task_goal"))
+    for raw in (
+        pinned.get("module_name"),
+        resolution.get("module_name"),
+        resolution.get("requested_module_name"),
+        goal.get("module_name"),
+    ):
+        text = str(raw or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _parse_modules(text: str) -> list:
+    blob = text or ""
+    try:
+        payload = json.loads(blob)
+    except Exception:
+        match = re.search(r"\{.*\}", blob, re.S)
+        if not match:
+            return []
+        try:
+            payload = json.loads(match.group(0))
+        except Exception:
+            return []
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+    if not isinstance(payload, dict):
+        return []
+    for key in ("modules", "data", "items", "list"):
+        rows = payload.get(key)
+        if isinstance(rows, list):
+            return [row for row in rows if isinstance(row, dict)]
+    return []
+
+
+def _match_module_id(rows: list, name: str) -> Optional[int]:
+    want = (name or "").strip()
+    if not want:
+        return None
+    hits = []
+    for row in rows:
+        label = str(row.get("name") or row.get("title") or row.get("module_name") or "")
+        if label.strip() != want:
+            continue
+        raw = row.get("id") or row.get("module_id")
+        try:
+            hits.append(int(raw))
+        except (TypeError, ValueError):
+            continue
+    if len(hits) == 1:
+        return hits[0]
+    return None
+
+
+def _list_ready(task) -> bool:
+    try:
+        task.refresh_from_db(fields=["facts", "budget", "status", "current_stage"])
+    except Exception:
+        pass
+    facts = _as_dict(getattr(task, "facts", None))
+    disc = _as_dict(facts.get("discovery_evidence"))
+    if disc.get("list_query_ok") and (
+        disc.get("list_case_ids") or disc.get("list_case_count_parsed") is not None
+    ):
+        return True
+    budget = _as_dict(getattr(task, "budget", None))
+    expected = int(budget.get("expected_business_steps") or 0)
+    completed = int(budget.get("completed_business_steps") or 0)
+    return expected > 0 and completed >= expected
+
+
+def format_readonly_list_reply(task) -> str:
+    facts = _as_dict(getattr(task, "facts", None))
+    disc = _as_dict(facts.get("discovery_evidence"))
+    ids = list(disc.get("list_case_ids") or [])
+    count = disc.get("list_case_count_parsed")
+    if count is None:
+        count = disc.get("list_case_count_platform")
+    if count is None:
+        count = len(ids)
+    try:
+        count_i = int(count)
+    except (TypeError, ValueError):
+        count_i = len(ids)
+    module = _module_name(facts)
+    prefix = f"模块「{module}」" if module else "当前模块"
+    if ids:
+        shown = "、".join(str(x) for x in ids[:20])
+        extra = "…" if len(ids) > 20 else ""
+        return f"{prefix}用例共 {count_i} 条。列表：{shown}{extra}。"
+    return f"{prefix}用例共 {count_i} 条。"
+
+
+def try_server_readonly_case_list(
+    task,
+    *,
+    invoke_tool: Optional[InvokeTool] = None,
+) -> Dict[str, Any]:
+    """列表检查点未齐时，服务端直调 get_modules / get_testcases。"""
+    if not readonly_list_unfinished(task):
+        return {"ok": False, "skipped": True, "reason": "not_pending"}
+    if invoke_tool is None:
+        return {"ok": False, "skipped": True, "reason": "tool_not_bound"}
+
+    facts = _as_dict(getattr(task, "facts", None))
+    project_id = _project_id(task, facts)
+    if project_id is None:
+        return {"ok": False, "skipped": True, "reason": "no_project"}
+
+    module_id = _module_id(facts)
+    module_name = _module_name(facts)
+    outputs = []
+    if module_id is None:
+        cmd = (
+            "python loca_stude_tools.py --action get_modules "
+            f"--project_id {project_id}"
+        )
+        try:
+            raw = invoke_tool("loca-stude", cmd)
+        except Exception as exc:
+            logger.warning("readonly list get_modules failed: %s", exc, exc_info=True)
+            return {"ok": False, "reason": "get_modules_failed", "error": str(exc)[:400]}
+        text = raw if isinstance(raw, str) else str(raw)
+        outputs.append(text[:500])
+        try:
+            task.refresh_from_db(fields=["facts"])
+        except Exception:
+            pass
+        facts = _as_dict(getattr(task, "facts", None))
+        module_id = _module_id(facts) or _match_module_id(_parse_modules(text), module_name)
+        if module_id is None:
+            return {
+                "ok": False,
+                "reason": "module_unresolved",
+                "module_name": module_name,
+            }
+
+    cmd = (
+        "python loca_stude_tools.py --action get_testcases "
+        f"--project_id {project_id} --module_id {module_id}"
+    )
+    try:
+        raw = invoke_tool("loca-stude", cmd)
+    except Exception as exc:
+        logger.warning("readonly list get_testcases failed: %s", exc, exc_info=True)
+        return {"ok": False, "reason": "get_testcases_failed", "error": str(exc)[:400]}
+    outputs.append((raw if isinstance(raw, str) else str(raw))[:500])
+    ok = _list_ready(task)
+    if ok:
+        logger.info(
+            "server_readonly_case_list ok task=%s module_id=%s",
+            getattr(task, "public_task_id", "") or getattr(task, "pk", ""),
+            module_id,
+        )
+    return {
+        "ok": bool(ok),
+        "module_id": module_id,
+        "project_id": project_id,
+        "command": cmd,
+        "output": "\n".join(outputs)[:800],
+    }
