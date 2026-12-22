@@ -15,7 +15,15 @@ from orchestrator_integration.intent_router import (
     is_testcase_execute_intent,
     looks_like_testcase_execute_keywords,
 )
-from orchestrator_integration.skill_zones import ZONE_EXECUTE, ZONE_KB_QA, resolve_skill_zone
+from orchestrator_integration.playbooks import resolve_playbook
+from orchestrator_integration.skill_zones import (
+    ZONE_BROWSER,
+    ZONE_EXECUTE,
+    ZONE_KB_QA,
+    ZONE_PLATFORM,
+    ZONE_TICKET_KB,
+    resolve_skill_zone,
+)
 from orchestrator_integration.stage_plan import infer_auth_scope
 from orchestrator_integration.goal_artifacts import is_product_frontend_lookup_goal
 from orchestrator_integration.task_goal import (
@@ -329,3 +337,71 @@ class PersistedTaskGoalDownstreamTests(SimpleTestCase):
                 "执行该模块用例", session=object(), project_id=1
             )
         self.assertEqual(res["module_id"], 35)
+
+    def test_zone_routing_keeps_stored_goal_against_keywords(self):
+        cases = (
+            (
+                parse_task_goal("只查钉钉文档，执行用例的流程是什么"),
+                "打开浏览器加购下单 https://callie-us-test.example.callie.cc",
+                ZONE_KB_QA,
+            ),
+            (
+                parse_task_goal(
+                    "打开 https://callie-us-test.example.callie.cc 加购，不要支付"
+                ),
+                "查询模块2的用例列表",
+                ZONE_BROWSER,
+            ),
+            (
+                parse_task_goal("查询模块2的用例列表"),
+                "用 playwright 打开站点截图并加购",
+                ZONE_PLATFORM,
+            ),
+            (
+                parse_task_goal("把上面用例保存入库"),
+                "读取 https://example.com/docs 的内容",
+                ZONE_PLATFORM,
+            ),
+            (
+                parse_task_goal(
+                    "https://www.teambition.com/task/6ad57ab55690775793262052查看下这个钉钉工单"
+                ),
+                "读取 https://example.com/docs 的内容",
+                ZONE_TICKET_KB,
+            ),
+        )
+        for stored, conflict, zone_id in cases:
+            with self.subTest(path=stored.path, conflict=conflict):
+                decision = classify_user_intent(conflict, task_goal=stored)
+                kb = decide_kb_access_policy(
+                    conflict, decision, task_goal=stored
+                )
+                zone = resolve_skill_zone(
+                    conflict, decision, kb, task_goal=stored
+                )
+                self.assertEqual(zone.zone_id, zone_id, (stored.path, zone, decision))
+                playbook = resolve_playbook(
+                    conflict, zone, decision, kb, task_goal=stored
+                )
+                if zone_id == ZONE_BROWSER:
+                    self.assertEqual(playbook.playbook_id, "browser_act")
+                if zone_id == ZONE_TICKET_KB:
+                    self.assertEqual(playbook.playbook_id, "ticket_kb_upsert")
+                if zone_id == ZONE_KB_QA:
+                    self.assertTrue(decision.pure_kb_qa, decision)
+
+    def test_old_task_continue_falls_back_to_facts_goal(self):
+        goal, is_new = select_shared_task_goal(
+            "继续",
+            prior_facts={"goal": "打开 https://callie-us-test.example.callie.cc 加购，不要支付"},
+            prior_goal_text="打开 https://callie-us-test.example.callie.cc 加购，不要支付",
+            turn_relation="continue",
+            preserve_exec=True,
+            control_reply=True,
+        )
+        self.assertFalse(is_new)
+        self.assertEqual(goal.path, "browser")
+        decision = classify_user_intent("继续", task_goal=goal)
+        kb = decide_kb_access_policy("继续", decision, task_goal=goal)
+        zone = resolve_skill_zone("继续", decision, kb, task_goal=goal)
+        self.assertEqual(zone.zone_id, ZONE_BROWSER)

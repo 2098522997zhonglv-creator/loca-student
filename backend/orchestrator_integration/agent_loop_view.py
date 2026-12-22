@@ -2846,6 +2846,7 @@ class AgentLoopStreamAPIView(View):
                 prefetch_query=_prefetch_for_policy,
                 skill_zone=skill_zone,
                 keep_execute_for_open_task=_keep_execute_open,
+                task_goal=_shared_task_goal,
             )
             # 跨轮执行保留：强制确保 execute + 元工具纠正通道存在
             if (_preserve_exec or _keep_execute_open) and mount_execute:

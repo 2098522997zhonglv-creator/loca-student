@@ -325,6 +325,13 @@ class TaskGoal:
     wants_persist: bool = False
     wants_execute_stage: bool = False
     composite_marker_hits: int = 0
+    ticket_workorder: bool = False
+    ticket_upsert: bool = False
+    chitchat: bool = False
+    meta_question: bool = False
+    force_kb_search: bool = False
+    defer_write: bool = False
+    platform_record: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -364,6 +371,13 @@ class TaskGoal:
             "wants_persist": self.wants_persist,
             "wants_execute_stage": self.wants_execute_stage,
             "composite_marker_hits": self.composite_marker_hits,
+            "ticket_workorder": self.ticket_workorder,
+            "ticket_upsert": self.ticket_upsert,
+            "chitchat": self.chitchat,
+            "meta_question": self.meta_question,
+            "force_kb_search": self.force_kb_search,
+            "defer_write": self.defer_write,
+            "platform_record": self.platform_record,
         }
 
     @classmethod
@@ -420,11 +434,20 @@ class TaskGoal:
             wants_persist=bool(data.get("wants_persist")),
             wants_execute_stage=bool(data.get("wants_execute_stage")),
             composite_marker_hits=int(data.get("composite_marker_hits") or 0),
+            ticket_workorder=bool(data.get("ticket_workorder")),
+            ticket_upsert=bool(data.get("ticket_upsert")),
+            chitchat=bool(data.get("chitchat")),
+            meta_question=bool(data.get("meta_question")),
+            force_kb_search=bool(data.get("force_kb_search")),
+            defer_write=bool(data.get("defer_write")),
+            platform_record=bool(data.get("platform_record")),
         )
         if (
             "allow_actions" not in data
             or "lookup_storefront" not in data
             or "needs_kb_research" not in data
+            or "ticket_workorder" not in data
+            or "platform_record" not in data
         ):
             _finalize_parsed_goal(goal)
         return goal
@@ -1008,6 +1031,135 @@ def _fill_auth_actions(goal: TaskGoal) -> None:
     )
 
 
+_ROUTE_TICKET_RE = re.compile(
+    r"teambition\.com/(?:task|project|sprint)/"
+    r"|TEAMBITION_SESSIONID|TB_ACCESS_TOKEN|teambition\.com"
+    r"|更换\s*cookie|更新\s*cookie|换\s*cookie|cookie\s*更换"
+    r"|登录钉钉|钉钉账号|钉钉扫码|钉钉登录"
+    r"|只读采集.{0,12}(?:工单|Teambition|teambition)"
+    r"|(?:浏览器|playwright).{0,16}(?:工单|Teambition|teambition)"
+    r"|(查看|打开|读|看|打开下|看下|查看下).{0,8}工单"
+    r"|这个工单|该工单|工单链接|钉钉工单|teambition\s*工单"
+    r"|工单采集|工单需求|workorder-knowledge|知识沉淀|沉淀到知识库|upsert_knowledge",
+    re.IGNORECASE,
+)
+_ROUTE_TICKET_UPSERT = (
+    "沉淀到知识库",
+    "写入知识库",
+    "知识沉淀",
+    "同步到知识库",
+    "upsert_knowledge",
+)
+_ROUTE_SPA_RE = re.compile(
+    r"(?i)https?://[^\s]*(?:callie\.cc|bomiv\.com|teambition\.com|dingtalk\.com)\b"
+)
+_ROUTE_STATIC_READ = ("读网页", "读取网页", "url-reader", "抓取正文", "看源码", "只要 html")
+_ROUTE_INTERACTIVE = (
+    "加购", "加入购物车", "购物车", "下单", "下一单", "传图", "上传图片",
+    "所见即所得", "所见所得", "提交订单", "结算", "填表", "扫码登录",
+)
+_ROUTE_ACTION = (
+    "帮我", "给我", "去下单", "去加购", "订单号", "不要支付", "不需要支付",
+    "不支付", "打开浏览器", "用浏览器", "用 playwright", "执行 skill",
+)
+_ROUTE_BROWSER_HINTS = (
+    "浏览器", "playwright", "点击按钮", "页面登录", "截图验证", "打开浏览器", "用浏览器",
+)
+_ROUTE_BROWSER_SESSION_RE = re.compile(
+    r"(?i)(?:session_id\s*=|PERSISTENT_SESSION|继续用上一会话|复用.*会话|"
+    r"callie_wysiwyg|上一轮的浏览器会话)"
+)
+_ROUTE_CHITCHAT_RE = re.compile(
+    r"^(你好|您好|嗨|哈喽|hi|hello|hey|在吗|在不在|谢谢|感谢|多谢|好的|嗯|哦|ok|okay|收到|明白了|知道了|没事了)[\s!！。.~～？?]*$",
+    re.IGNORECASE,
+)
+_ROUTE_META = (
+    "为什么你", "你刚才", "你之前", "你怎么没", "你为什么", "刚才为什么",
+    "再说详细", "展开说说", "换个说法", "用更简单", "总结一下刚才", "你说的意思",
+)
+_PLATFORM_READ_VERB_RE = re.compile(
+    r"查看|查询|查一下|查下|查查|看看|看下|看一下|列出|列一下|有哪些|已有|现有|多少|统计|详情|打开"
+)
+_PLATFORM_ENTITY_RE = re.compile(
+    r"用例|模块|项目|需求|套件|执行记录|执行历史|测试结果|评审|缺陷|页面步骤|元素|ui自动化|UI自动化|截图|附件|文件"
+)
+_ROUTE_FORCE_KB = (
+    "再查一下", "再查下", "重新查", "重新检索", "查知识库", "问知识库", "搜知识库",
+    "再搜", "搜索知识库", "知识库搜", "检索一下", "换个答案", "不是这个",
+)
+
+
+def _browser_route(text: str) -> bool:
+    if _ROUTE_SPA_RE.search(text) and not any(h in text for h in _ROUTE_STATIC_READ):
+        return True
+    if _ROUTE_BROWSER_SESSION_RE.search(text):
+        return True
+    if any(h in text.lower() for h in ("playwright",)) or any(
+        h in text for h in _ROUTE_BROWSER_HINTS
+    ):
+        return True
+    interactive = any(h in text for h in _ROUTE_INTERACTIVE)
+    action = any(c in text for c in _ROUTE_ACTION) or bool(re.search(r"https?://", text))
+    if interactive and action:
+        return True
+    return bool(_BROWSER_RE.search(text))
+
+
+def _fill_route_fields(goal: TaskGoal) -> None:
+    """分区所需的浏览器/写入/网页/工单标记，只在解析目标时提取一次。"""
+    text = goal.raw or ""
+    goal.chitchat = bool(_ROUTE_CHITCHAT_RE.match(text.strip()))
+    goal.meta_question = any(h in text for h in _ROUTE_META)
+    goal.ticket_workorder = bool(_ROUTE_TICKET_RE.search(text)) or (
+        "workorder-knowledge" in text or "upsert_knowledge" in text
+    )
+    goal.ticket_upsert = any(h in text for h in _ROUTE_TICKET_UPSERT) or (
+        "upsert_knowledge" in text
+    )
+    goal.platform_record = bool(
+        _PLATFORM_READ_VERB_RE.search(text)
+        and _PLATFORM_ENTITY_RE.search(text)
+        and not _is_requirement_content_query(text)
+        and not goal.ticket_workorder
+    )
+    correction = False
+    try:
+        from orchestrator_integration.behavior_memory import looks_like_user_correction
+
+        correction = bool(looks_like_user_correction(text))
+    except Exception:
+        correction = False
+    goal.force_kb_search = (
+        any(h in text for h in _ROUTE_FORCE_KB)
+        or bool(goal.retrieve_docs)
+        or correction
+    )
+    goal.defer_write = bool(
+        re.search(r"https?://|读网页|读取网页", text)
+        and re.search(r"是否保存|问我是否|总结后.*问|先总结|问我要不要", text)
+    )
+    if goal.chitchat or goal.meta_question:
+        return
+    if goal.path in {PATH_READONLY, PATH_EXECUTE} or goal.explain_only:
+        return
+    if goal.ticket_workorder:
+        goal.path = PATH_WRITE if goal.ticket_upsert else PATH_BROWSER
+        goal.actions = [
+            GoalAction(
+                action=ACTION_WRITE if goal.ticket_upsert else ACTION_BROWSE,
+                object="ticket",
+            )
+        ]
+        return
+    if goal.defer_write:
+        goal.path = PATH_WEB
+        goal.actions = [GoalAction(action=ACTION_RETRIEVE, object="web")]
+        return
+    if _browser_route(text) and goal.path != PATH_WRITE:
+        goal.path = PATH_BROWSER
+        goal.actions = [GoalAction(action=ACTION_BROWSE, object="site")]
+
+
 def _finalize_parsed_goal(goal: TaskGoal) -> TaskGoal:
     text = goal.raw or ""
     goal.lookup_storefront = bool(_LOOKUP_GOAL_RE.search(text))
@@ -1042,6 +1194,7 @@ def _finalize_parsed_goal(goal: TaskGoal) -> TaskGoal:
         )
         if m in text
     )
+    _fill_route_fields(goal)
     _fill_auth_actions(goal)
     return goal
 
@@ -1096,7 +1249,13 @@ def resolve_task_goal(
     if stored is not None:
         return stored
     if parse_if_missing:
-        return parse_task_goal(message or "")
+        text = (message or "").strip()
+        if not text:
+            blob = facts if isinstance(facts, dict) else {}
+            text = str(blob.get("goal") or blob.get("raw_goal") or "").strip()
+            if not text and isinstance(plan, dict):
+                text = str(plan.get("goal") or "").strip()
+        return parse_task_goal(text)
     return TaskGoal(raw=(message or "").strip())
 
 
@@ -1122,6 +1281,17 @@ def select_shared_task_goal(
         return stored, False
     if stored is not None and (control_reply or relation == "continue"):
         return stored, False
+    # 旧任务没有落盘目标：续跑/确认回退 facts.goal 或 task.goal，不按当前短回复重判。
+    if stored is None and relation not in {"new_question", "correct"}:
+        facts = prior_facts if isinstance(prior_facts, dict) else {}
+        fallback = str(facts.get("goal") or facts.get("raw_goal") or "").strip()
+        fallback = fallback or (prior_goal_text or "").strip()
+        if fallback and (
+            control_reply
+            or preserve_exec
+            or relation in {"continue", "supplement"}
+        ):
+            return parse_task_goal(fallback), False
     text = (current_message or "").strip() or (prior_goal_text or "").strip()
     return parse_task_goal(text), True
 

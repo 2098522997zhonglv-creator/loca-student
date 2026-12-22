@@ -12,6 +12,7 @@ from orchestrator_integration.task_goal import (
     PATH_EXECUTE,
     PATH_QA,
     PATH_READONLY,
+    PATH_OTHER,
     PATH_WEB,
     PATH_WRITE,
     TaskGoal,
@@ -379,9 +380,9 @@ def _intent_decision(found: Set[str], *, web_write: bool = False) -> IntentDecis
 def classify_user_intent(
     message: str, *, task_goal: Optional[TaskGoal] = None
 ) -> IntentDecision:
-    """先读取同一份已解析目标，再补本轮确认信号；已知路径不再用关键词推翻。"""
+    """分区只读同一份已解析/已落盘目标；本轮短回复只补写入或执行确认。"""
     text = (message or "").strip()
-    if not text:
+    if not text and task_goal is None:
         return IntentDecision(intents={INTENT_QA}, primary=INTENT_QA, reason="empty")
     goal = resolve_task_goal(text, task_goal=task_goal)
 
@@ -389,146 +390,45 @@ def classify_user_intent(
         detect_user_write_approval,
     )
 
-    write_approved = detect_user_write_approval(text)
+    # 确认门只看当前短回复，不据此重判任务目标。
+    write_approved = bool(text) and len(text) <= 24 and detect_user_write_approval(text)
 
     found: Set[str] = set()
-    lower = text.lower()
-
-    if any(h in text for h in _WRITE_HINTS) or any(
-        h in lower for h in ("add_testcase", "add_module", "delete_")
+    if goal.chitchat and goal.path in {PATH_QA, PATH_OTHER, ""}:
+        found.add(INTENT_CHITCHAT)
+    elif goal.meta_question and goal.path in {PATH_QA, PATH_OTHER, ""}:
+        found.add(INTENT_META)
+    elif goal.ticket_workorder:
+        found.update({INTENT_PLATFORM, INTENT_QA})
+        if goal.ticket_upsert:
+            found.add(INTENT_WRITE)
+        else:
+            found.add(INTENT_BROWSER)
+    elif goal.path == PATH_WRITE:
+        found.update({INTENT_WRITE, INTENT_QA})
+    elif goal.path == PATH_BROWSER:
+        found.update({INTENT_BROWSER, INTENT_QA})
+    elif goal.path == PATH_WEB:
+        found.update({INTENT_WEB, INTENT_QA})
+    elif (
+        goal.platform_record
+        or goal.path in {PATH_READONLY, PATH_EXECUTE}
+        or task_goal_is_execute(goal)
     ):
-        found.add(INTENT_WRITE)
+        found.update({INTENT_PLATFORM, INTENT_QA})
+    else:
+        found.add(INTENT_QA)
+        if goal.force_kb_search and not goal.retrieve_docs:
+            found.add(INTENT_SEARCH)
 
     if write_approved:
         found.add(INTENT_WRITE)
-
-    if any(h in text for h in _SKILL_EXECUTE_HINTS) or "execute_skill" in lower:
-        # 用户点名要跑脚本：至少挂上执行工具（写入仍走确认门）
-        found.add(INTENT_PLATFORM)
-
-    if (
-        _PLATFORM_READ_VERB_RE.search(text)
-        and _PLATFORM_ENTITY_RE.search(text)
-        and not _is_requirement_content_query(text)
-    ):
-        found.add(INTENT_PLATFORM)
-
-    if _PLATFORM_RUN_RE.search(text):
-        found.add(INTENT_PLATFORM)
-        # 含 UI/浏览器语义时同时标 browser，便于挂 playwright 类工具
-        if any(h in text for h in ("自动化", "浏览器", "playwright", "ui", "UI", "e2e")):
-            found.add(INTENT_BROWSER)
-
-    if any(h in text for h in _WEB_HINTS) or _URL_RE.search(text):
-        found.add(INTENT_WEB)
-
-    # 工单链接是登录态 SPA：标 platform，并去掉误判的 web（避免 url-reader）
-    if is_ticket_workorder_intent(text):
-        found.add(INTENT_PLATFORM)
-        found.discard(INTENT_WEB)
-        # 采集/登录/cookie 跟进强制 browser；纯沉淀写入不强制
-        upsert_hints = (
-            "沉淀到知识库",
-            "写入知识库",
-            "知识沉淀",
-            "upsert_knowledge",
-        )
-        if _TICKET_AUTH_FOLLOWUP_RE.search(text):
-            found.add(INTENT_BROWSER)
-        elif _TEAMBITION_TASK_RE.search(text) or _TICKET_VIEW_RE.search(text):
-            if not any(h in text for h in upsert_hints):
-                found.add(INTENT_BROWSER)
-
-    if any(h in text for h in _BROWSER_HINTS) or "playwright" in lower:
-        found.add(INTENT_BROWSER)
-
-    # 交互站点操作（加购/下单/传图等）：升 browser，并去掉 web，避免 url-reader 短路
-    interactive = any(h in text for h in _INTERACTIVE_SITE_HINTS)
-    action_cue = (
-        any(c in text for c in _SITE_ACTION_CUES)
-        or bool(_URL_RE.search(text))
-        or bool(_BROWSER_ACTION_RE.search(text))
-    )
-    if interactive and action_cue:
-        found.add(INTENT_BROWSER)
-        found.discard(INTENT_WEB)
-    elif _BROWSER_ACTION_RE.search(text):
-        found.add(INTENT_BROWSER)
-        found.discard(INTENT_WEB)
-
-    # callie/bomiv 等 SPA：除非明确只要静态正文，否则强制 browser
-    if _INTERACTIVE_SPA_HOST_RE.search(text) and not any(
-        h in text for h in _PURE_STATIC_READ_HINTS
-    ):
-        found.add(INTENT_BROWSER)
-        found.discard(INTENT_WEB)
-
-    # 持久浏览器会话跟进 / 复用 session：保持 browser
-    if _BROWSER_SESSION_FOLLOWUP_RE.search(text):
-        found.add(INTENT_BROWSER)
-        found.discard(INTENT_WEB)
+        found.add(INTENT_QA)
         found.discard(INTENT_CHITCHAT)
-
-    if any(h in text for h in _SEARCH_HINTS) or any(
-        h in text for h in _FORCE_KB_HINTS
-    ):
-        found.add(INTENT_SEARCH)
-
-    # 寒暄 / 对上一轮回答的元问题（默认不查库）
-    if _CHITCHAT_RE.match(text) and not (
-        found & {INTENT_WRITE, INTENT_WEB, INTENT_BROWSER, INTENT_PLATFORM, INTENT_SEARCH}
-    ):
-        found.add(INTENT_CHITCHAT)
-    elif any(h in text for h in _META_HINTS) and not (
-        found & {INTENT_WRITE, INTENT_WEB, INTENT_BROWSER, INTENT_PLATFORM, INTENT_SEARCH}
-    ):
-        found.add(INTENT_META)
+        found.discard(INTENT_META)
 
     if not found:
         found.add(INTENT_QA)
-
-    # 回归任务标题不得落成纯问答：只认同一份已解析目标
-    if task_goal_is_execute(goal):
-        found.add(INTENT_PLATFORM)
-        found.discard(INTENT_CHITCHAT)
-        found.discard(INTENT_META)
-
-    # 「先读网页，总结后再问是否保存」——本轮主路径是读，不要当成立即落库
-    if INTENT_WEB in found and INTENT_WRITE in found:
-        if re.search(r"是否保存|问我是否|总结后.*问|先总结|问我要不要", text):
-            found.discard(INTENT_WRITE)
-
-    # 有副作用意图时仍保留 qa，便于「查完再写」
-    if found & {INTENT_WRITE, INTENT_WEB, INTENT_BROWSER, INTENT_PLATFORM}:
-        found.add(INTENT_QA)
-
-    # 问答 / 只读 / 执行三条路径以已解析目标为准，关键词不能推翻。
-    if (
-        (goal.path == PATH_QA or goal.explain_only)
-        and INTENT_WRITE not in found
-        and INTENT_WEB not in found
-        and INTENT_BROWSER not in found
-        and not decision_keep_meta_or_chitchat(found)
-    ):
-        found = {INTENT_QA}
-        if goal.retrieve_docs:
-            found.add(INTENT_SEARCH)
-        if write_approved:
-            found.add(INTENT_WRITE)
-            found.add(INTENT_QA)
-    elif goal.path == PATH_READONLY or (
-        goal.do_not_execute
-        and goal.path not in {PATH_EXECUTE, PATH_BROWSER, PATH_WRITE, PATH_WEB}
-    ):
-        found.add(INTENT_PLATFORM)
-        found.add(INTENT_QA)
-        found.discard(INTENT_CHITCHAT)
-        found.discard(INTENT_META)
-    elif goal.path == PATH_EXECUTE:
-        found.add(INTENT_PLATFORM)
-        found.add(INTENT_QA)
-        found.discard(INTENT_CHITCHAT)
-        found.discard(INTENT_META)
 
     return _intent_decision(
         found, web_write=INTENT_WEB in found and INTENT_WRITE in found
@@ -545,32 +445,12 @@ _TICKET_AUTH_FOLLOWUP_RE = re.compile(
 )
 
 
-def is_ticket_workorder_intent(message: str) -> bool:
-    """Teambition/钉钉工单查看或沉淀（非静态网页）。"""
-    text = (message or "").strip()
-    if not text:
-        return False
-    if _TEAMBITION_TASK_RE.search(text):
-        return True
-    if _TICKET_VIEW_RE.search(text):
-        return True
-    # 同会话跟进：补 cookie / 钉钉登录 / 只读采集，仍走 ticket_kb 而非 kb_qa
-    if _TICKET_AUTH_FOLLOWUP_RE.search(text):
-        return True
-    if any(
-        h in text
-        for h in (
-            "钉钉工单",
-            "工单采集",
-            "工单需求",
-            "workorder-knowledge",
-            "知识沉淀",
-            "沉淀到知识库",
-            "upsert_knowledge",
-        )
-    ):
-        return True
-    return False
+def is_ticket_workorder_intent(
+    message: str, *, task_goal: Optional[TaskGoal] = None
+) -> bool:
+    """Teambition/钉钉工单查看或沉淀：只读同一份已解析目标。"""
+    goal = resolve_task_goal(message or "", task_goal=task_goal)
+    return bool(goal.ticket_workorder)
 
 
 def looks_like_execution_diagnosis_ask(message: str) -> bool:
@@ -677,9 +557,7 @@ def decide_kb_access_policy(
         )
 
     # 查看/采集工单：先读工单本身，不要用工单 URL 去知识库瞎检索
-    if is_ticket_workorder_intent(text) and not any(
-        h in text for h in _FORCE_KB_HINTS
-    ):
+    if goal.ticket_workorder and not goal.force_kb_search:
         return KbAccessPolicy(
             skip_prefetch=True,
             force_kb=False,
@@ -688,19 +566,11 @@ def decide_kb_access_policy(
             try_answer_cache=False,
         )
 
-    from orchestrator_integration.behavior_memory import looks_like_user_correction
-
     force = False
     force_reason = ""
-    if looks_like_user_correction(text):
-        force = True
-        force_reason = "user_correction"
-    elif INTENT_SEARCH in decision.intents or any(h in text for h in _FORCE_KB_HINTS):
+    if goal.force_kb_search or INTENT_SEARCH in decision.intents:
         force = True
         force_reason = "force_or_search"
-    elif any(h in text for h in _SEARCH_HINTS):
-        force = True
-        force_reason = "search_hint"
 
     if force:
         return KbAccessPolicy(
@@ -711,7 +581,7 @@ def decide_kb_access_policy(
             try_answer_cache=False,
         )
 
-    # 短续写
+    # 短续写：只识别本轮续跑口令，不重判任务目标
     if len(text) <= 16 and any(k in text for k in _CONTINUE_HINTS):
         return KbAccessPolicy(
             skip_prefetch=True,
@@ -721,7 +591,7 @@ def decide_kb_access_policy(
             try_answer_cache=False,
         )
 
-    if INTENT_CHITCHAT in decision.intents or _CHITCHAT_RE.match(text):
+    if INTENT_CHITCHAT in decision.intents or goal.chitchat:
         return KbAccessPolicy(
             skip_prefetch=True,
             force_kb=False,
@@ -979,14 +849,17 @@ def apply_intent_routing(
     prefetch_query: str = "",
     skill_zone: Any = None,
     keep_execute_for_open_task: bool = False,
+    *,
+    task_goal: Optional[TaskGoal] = None,
 ) -> tuple[IntentDecision, List[Any], str, KbAccessPolicy]:
     """一站式：分类 → 知识库策略 → Skill 分区 → 裁工具 → 提示词。
 
     skill_zone 可预先由调用方按分区挂载工具后传入；未传则在此解析。
+    已落盘目标必须传入，禁止按本轮或续跑拼接话术重判分区。
     """
     from orchestrator_integration.skill_zones import resolve_skill_zone, zone_hint
 
-    goal = resolve_task_goal(message)
+    goal = resolve_task_goal(message, task_goal=task_goal)
     decision = classify_user_intent(message, task_goal=goal)
     kb_policy = decide_kb_access_policy(
         message, decision, prefetch_query=prefetch_query, task_goal=goal
