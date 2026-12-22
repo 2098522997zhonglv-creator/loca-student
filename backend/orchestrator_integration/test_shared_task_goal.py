@@ -17,11 +17,14 @@ from orchestrator_integration.intent_router import (
 )
 from orchestrator_integration.skill_zones import ZONE_EXECUTE, ZONE_KB_QA, resolve_skill_zone
 from orchestrator_integration.stage_plan import infer_auth_scope
+from orchestrator_integration.goal_artifacts import is_product_frontend_lookup_goal
 from orchestrator_integration.task_goal import (
     parse_task_goal,
     persist_task_goal_into_facts,
     resolve_task_goal,
+    select_shared_task_goal,
 )
+from orchestrator_integration.turn_context import is_turn_control_reply
 from orchestrator_integration.task_orchestrator.plan import (
     build_task_plan,
     classify_readonly_query_scope,
@@ -225,3 +228,81 @@ class PersistedTaskGoalDownstreamTests(SimpleTestCase):
             classify_readonly_query_scope(facts=facts),
             stored.readonly_scope,
         )
+
+    def test_lookup_acceptance_reads_persisted_goal(self):
+        stored = parse_task_goal(
+            "根据商品 URL key=summer-ring-01 和分支，找到该商品的前台地址"
+        )
+        self.assertTrue(stored.lookup_storefront)
+        self.assertEqual(stored.url_key, "summer-ring-01")
+        facts = persist_task_goal_into_facts(
+            {"goal": "执行模块 27 的全部用例"},
+            stored,
+        )
+        self.assertTrue(is_product_frontend_lookup_goal("", facts))
+        self.assertTrue(
+            is_product_frontend_lookup_goal("执行模块 27 的全部用例", facts)
+        )
+
+    def test_api_prepare_plan_reads_persisted_goal(self):
+        stored = parse_task_goal("执行接口用例并准备数据")
+        self.assertTrue(stored.api_execute)
+        self.assertTrue(stored.need_prepare)
+        plan = build_task_plan(
+            "查询模块2的用例列表",
+            classify_user_intent("查询模块2的用例列表", task_goal=stored),
+            task_goal=stored,
+        )
+        ids = [n.node_id for n in plan.nodes]
+        self.assertIn("query_cases", ids)
+        self.assertIn("prepare_data", ids)
+        self.assertNotEqual(ids, ["query_case_list"])
+
+    def test_auth_cart_order_pay_reads_persisted_goal(self):
+        stored = parse_task_goal("只加购，不要支付，不要下单")
+        self.assertIn("add_to_cart", stored.allow_actions)
+        self.assertIn("pay", stored.deny_actions)
+        self.assertIn("submit_order", stored.deny_actions)
+        scope = infer_auth_scope("提交订单并支付", task_goal=stored)
+        self.assertIn("add_to_cart", scope["allow_actions"])
+        self.assertNotIn("pay", scope["allow_actions"])
+        self.assertNotIn("submit_order", scope["allow_actions"])
+        self.assertIn("pay", scope["deny_actions"])
+        self.assertIn("submit_order", scope["deny_actions"])
+
+    def test_continue_and_confirm_reuse_stored_goal(self):
+        stored = parse_task_goal("列前 20 条，读前 3 条详情")
+        facts = persist_task_goal_into_facts({"goal": stored.raw}, stored)
+        self.assertTrue(is_turn_control_reply("继续"))
+        self.assertTrue(is_turn_control_reply("确认写入"))
+        reused, is_new = select_shared_task_goal(
+            "继续",
+            prior_facts=facts,
+            turn_relation="continue",
+            preserve_exec=True,
+            control_reply=True,
+        )
+        self.assertFalse(is_new)
+        self.assertEqual(reused.list_count, 20)
+        self.assertEqual(reused.detail_count, 3)
+        confirmed, confirm_new = select_shared_task_goal(
+            "确认写入",
+            prior_facts=facts,
+            turn_relation="supplement",
+            preserve_exec=True,
+            control_reply=True,
+        )
+        self.assertFalse(confirm_new)
+        self.assertEqual(confirmed.detail_count, 3)
+
+    def test_new_requirement_reparses_once_and_updates_goal(self):
+        stored = parse_task_goal("查询模块2的用例列表")
+        facts = persist_task_goal_into_facts({"goal": stored.raw}, stored)
+        updated, is_new = select_shared_task_goal(
+            "执行模块 27 的全部用例",
+            prior_facts=facts,
+            turn_relation="new_question",
+        )
+        self.assertTrue(is_new)
+        self.assertEqual(updated.path, "execute")
+        self.assertEqual(updated.module_id, 27)

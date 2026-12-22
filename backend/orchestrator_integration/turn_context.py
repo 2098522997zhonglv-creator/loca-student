@@ -774,6 +774,32 @@ def classify_turn_relation(
     return TURN_SUPPLEMENT
 
 
+def is_turn_control_reply(text: str) -> bool:
+    """本轮短回复只用于确认/拒绝/续跑/验证码，不改写任务目标。"""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if is_bare_continue_phrase(t) or looks_like_captcha_reply(t):
+        return True
+    if len(t) > 24:
+        return False
+    try:
+        from orchestrator_integration.builtin_tools.skill_tools import (
+            detect_user_write_approval,
+        )
+        from orchestrator_integration.intent_router import _EXECUTE_APPROVAL_RE
+        from orchestrator_integration.builtin_tools.skill_tools import _WRITE_REJECT_RE
+    except Exception:
+        return False
+    if detect_user_write_approval(t):
+        return True
+    if _WRITE_REJECT_RE.search(t):
+        return True
+    if _EXECUTE_APPROVAL_RE.search(t):
+        return True
+    return False
+
+
 def should_preserve_execution(
     prior: Optional[PriorTaskContext], relation: str
 ) -> bool:

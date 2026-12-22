@@ -1231,9 +1231,8 @@ def apply_acceptance(task, acceptance: Dict[str, Any]) -> Dict[str, Any]:
                 is_product_frontend_lookup_goal,
             )
 
-            goal = str(facts.get("goal") or getattr(task, "goal", "") or "")
-            if is_product_frontend_lookup_goal(goal, facts):
-                arts = evaluate_lookup_artifacts(goal=goal, facts=facts)
+            if is_product_frontend_lookup_goal("", facts):
+                arts = evaluate_lookup_artifacts(goal="", facts=facts)
                 if not arts.get("complete"):
                     acceptance = dict(acceptance)
                     acceptance["ok"] = False

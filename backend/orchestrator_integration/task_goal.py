@@ -306,6 +306,25 @@ class TaskGoal:
     list_count: Optional[int] = None
     detail_count: Optional[int] = None
     execute_all: bool = False
+    lookup_storefront: bool = False
+    url_key: str = ""
+    branch_token: str = ""
+    api_execute: bool = False
+    explicit_api_execution: bool = False
+    need_prepare: bool = False
+    api_run_intent: bool = False
+    wants_order: bool = False
+    allow_actions: List[str] = field(default_factory=list)
+    deny_actions: List[str] = field(default_factory=list)
+    deliver_identifiers: List[str] = field(default_factory=list)
+    upload_method_requirement: str = ""
+    requires_wysiwyg_upload: bool = False
+    readonly_verify: bool = False
+    needs_kb_research: bool = False
+    wants_generate_draft: bool = False
+    wants_persist: bool = False
+    wants_execute_stage: bool = False
+    composite_marker_hits: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -326,6 +345,25 @@ class TaskGoal:
             "list_count": self.list_count,
             "detail_count": self.detail_count,
             "execute_all": self.execute_all,
+            "lookup_storefront": self.lookup_storefront,
+            "url_key": self.url_key,
+            "branch_token": self.branch_token,
+            "api_execute": self.api_execute,
+            "explicit_api_execution": self.explicit_api_execution,
+            "need_prepare": self.need_prepare,
+            "api_run_intent": self.api_run_intent,
+            "wants_order": self.wants_order,
+            "allow_actions": list(self.allow_actions),
+            "deny_actions": list(self.deny_actions),
+            "deliver_identifiers": list(self.deliver_identifiers),
+            "upload_method_requirement": self.upload_method_requirement,
+            "requires_wysiwyg_upload": self.requires_wysiwyg_upload,
+            "readonly_verify": self.readonly_verify,
+            "needs_kb_research": self.needs_kb_research,
+            "wants_generate_draft": self.wants_generate_draft,
+            "wants_persist": self.wants_persist,
+            "wants_execute_stage": self.wants_execute_stage,
+            "composite_marker_hits": self.composite_marker_hits,
         }
 
     @classmethod
@@ -345,7 +383,7 @@ class TaskGoal:
                     count_all=bool(raw.get("count_all")),
                 )
             )
-        return cls(
+        goal = cls(
             raw=str(data.get("raw") or ""),
             path=str(data.get("path") or PATH_OTHER),
             actions=actions,
@@ -363,7 +401,33 @@ class TaskGoal:
             list_count=data.get("list_count"),
             detail_count=data.get("detail_count"),
             execute_all=bool(data.get("execute_all")),
+            lookup_storefront=bool(data.get("lookup_storefront")),
+            url_key=str(data.get("url_key") or ""),
+            branch_token=str(data.get("branch_token") or ""),
+            api_execute=bool(data.get("api_execute")),
+            explicit_api_execution=bool(data.get("explicit_api_execution")),
+            need_prepare=bool(data.get("need_prepare")),
+            api_run_intent=bool(data.get("api_run_intent")),
+            wants_order=bool(data.get("wants_order")),
+            allow_actions=list(data.get("allow_actions") or []),
+            deny_actions=list(data.get("deny_actions") or []),
+            deliver_identifiers=list(data.get("deliver_identifiers") or []),
+            upload_method_requirement=str(data.get("upload_method_requirement") or ""),
+            requires_wysiwyg_upload=bool(data.get("requires_wysiwyg_upload")),
+            readonly_verify=bool(data.get("readonly_verify")),
+            needs_kb_research=bool(data.get("needs_kb_research")),
+            wants_generate_draft=bool(data.get("wants_generate_draft")),
+            wants_persist=bool(data.get("wants_persist")),
+            wants_execute_stage=bool(data.get("wants_execute_stage")),
+            composite_marker_hits=int(data.get("composite_marker_hits") or 0),
         )
+        if (
+            "allow_actions" not in data
+            or "lookup_storefront" not in data
+            or "needs_kb_research" not in data
+        ):
+            _finalize_parsed_goal(goal)
+        return goal
 
 
 def _collect_filters(text: str) -> Dict[str, Any]:
@@ -433,7 +497,7 @@ def _looks_like_execute(text: str) -> bool:
     return False
 
 
-def _parse_task_goal_uncached(message: str) -> TaskGoal:
+def _parse_task_goal_body(message: str) -> TaskGoal:
     text = (message or "").strip()
     goal = TaskGoal(raw=text)
     if not text:
@@ -576,17 +640,22 @@ def _parse_task_goal_uncached(message: str) -> TaskGoal:
         return goal
 
     # 浏览器/写入/网页任务优先于只读查询，避免「详情页」被当成用例详情。
-    if _BROWSER_RE.search(text) or (
-        _WEB_RE.search(text) and re.search(r"加购|加入购物车|传图|下单|详情页|购物车", text)
+    # 「禁止打开浏览器」属于只读禁止项，不得把已判定的只读目标改写成浏览器路径。
+    if goal.path != PATH_READONLY and (
+        _BROWSER_RE.search(text)
+        or (
+            _WEB_RE.search(text)
+            and re.search(r"加购|加入购物车|传图|下单|详情页|购物车", text)
+        )
     ):
         goal.path = PATH_BROWSER
         goal.actions = [GoalAction(action=ACTION_BROWSE, object="site", filters=action_filters)]
         return goal
-    if _WRITE_RE.search(text):
+    if goal.path != PATH_READONLY and _WRITE_RE.search(text):
         goal.path = PATH_WRITE
         goal.actions = [GoalAction(action=ACTION_WRITE, object="testcase", filters=action_filters)]
         return goal
-    if _WEB_RE.search(text):
+    if goal.path != PATH_READONLY and _WEB_RE.search(text):
         goal.path = PATH_WEB
         goal.actions = [GoalAction(action=ACTION_RETRIEVE, object="web", filters=action_filters)]
         return goal
@@ -673,6 +742,314 @@ def _parse_task_goal_uncached(message: str) -> TaskGoal:
     return goal
 
 
+_LOOKUP_GOAL_RE = re.compile(
+    r"(前[台站](?:地址|链接|url)|商品前台|商品前站|storefront|pdp[_\s-]?url|"
+    r"url[_\s-]?key|商品.?url.?key|根据.{0,12}url.?key|"
+    r"找到该商品的前[台站]|前[台站]访问地址)",
+    re.I,
+)
+_BRANCH_HOST_RE = re.compile(
+    r"(?i)\b((?:[a-z0-9-]+-)?(?:test|dev|staging)[-a-z0-9]*\d*)\.(?:local\.)?bomiv\.com\b"
+)
+_URL_KEY_RE = re.compile(
+    r"(?i)(?:url[_\s-]?key|商品[_\s-]?key|key)\s*[=:：]\s*([A-Za-z0-9_\-./]+)"
+)
+_URL_KEY_BARE_RE = re.compile(
+    r"(?i)url[_\s-]?key\s*[「\"']?([A-Za-z0-9_\-./]{3,})",
+)
+_URL_KEY_SPOKEN_RE = re.compile(
+    r"(?i)([A-Za-z0-9][A-Za-z0-9_\-]{8,})\s*(?:这是|即为|就是).{0,24}url[_\s-]?key"
+)
+
+_API_MARKERS = (
+    "接口",
+    "api",
+    "API",
+    "场景用例",
+    "task_suite",
+    "套件",
+    "run_interface",
+)
+_EXPLICIT_API_MARKERS = (
+    "执行接口",
+    "接口用例",
+    "接口场景",
+    "场景用例",
+    "接口测试",
+    "API测试",
+    "API 测试",
+    "run_interface",
+    "task_suite",
+    "套件",
+)
+_PREPARE_MARKERS = (
+    "准备数据",
+    "数据准备",
+    "前置",
+    "造数",
+    "清理",
+    "参数化",
+    "前后置",
+    "prepare",
+    "cleanup",
+    "复杂用例",
+    "复杂测试",
+)
+_API_RUN_MARKERS = ("执行", "跑", "断言", "回归")
+
+
+def _extract_url_key_from_text(text: str) -> str:
+    m = (
+        _URL_KEY_RE.search(text or "")
+        or _URL_KEY_BARE_RE.search(text or "")
+        or _URL_KEY_SPOKEN_RE.search(text or "")
+    )
+    return m.group(1).strip() if m else ""
+
+
+def _extract_branch_token_from_text(text: str) -> str:
+    m = _BRANCH_HOST_RE.search(text or "")
+    if not m:
+        return ""
+    host = m.group(1)
+    parts = host.split("-")
+    for i, p in enumerate(parts):
+        if p in {"test", "dev", "staging"} or re.match(r"test\d*$", p):
+            return "-".join(parts[i:])
+        if "test" in p and any(ch.isdigit() for ch in host):
+            return "-".join(parts[i:])
+    return host
+
+
+def _action_locally_denied(text: str, action_terms: Tuple[str, ...]) -> bool:
+    for term in action_terms:
+        for neg in ("不要", "禁止", "勿", "别", "不需要", "无需", "不"):
+            if f"{neg}{term}" in text or f"{neg} {term}" in text:
+                return True
+    return False
+
+
+def _fill_auth_actions(goal: TaskGoal) -> None:
+    """授权细项只在解析目标时从原话提取一次。"""
+    text = goal.raw or ""
+    allow: List[str] = []
+    deny: List[str] = []
+    shared_readonly = bool(
+        goal.path == PATH_READONLY
+        or (
+            (goal.do_not_execute or goal.explain_only)
+            and goal.path != PATH_BROWSER
+        )
+    )
+    if "add_to_cart" in (goal.prohibitions or []):
+        deny.append("add_to_cart")
+    if shared_readonly:
+        allow.append("navigate")
+        for d in (
+            "login",
+            "add_to_cart",
+            "submit_order",
+            "pay",
+            "upload",
+            "save",
+            "edit",
+            "publish",
+            "delete",
+            "execute_testcase",
+            "run_testcase",
+            "batch_run",
+        ):
+            deny.append(d)
+    deny_cart = any(
+        k in text
+        for k in (
+            "不要加购",
+            "禁止加购",
+            "勿加购",
+            "别加购",
+            "不需要加购",
+            "不加购",
+            "不要加入购物车",
+            "禁止加入购物车",
+            "勿加入购物车",
+            "不要加购物车",
+            "禁止加购物车",
+        )
+    )
+    if any(
+        k in text
+        for k in (
+            "加购",
+            "加入购物车",
+            "放进购物车",
+            "加入购车",
+            "Add To Cart",
+            "add to cart",
+            "add_to_cart",
+        )
+    ) and not deny_cart:
+        allow.append("add_to_cart")
+    if any(k in text for k in ("上传", "传图", "Upload Photo", "upload")) and not any(
+        k in text for k in ("禁止上传", "不要上传", "勿上传")
+    ):
+        allow.append("upload")
+    requires_wysiwyg = any(
+        k in text
+        for k in (
+            "所见即所得",
+            "所见所得",
+            "传图",
+            "Upload Photo",
+            "wysiwyg",
+            "WYSIWYG",
+            "上传照片",
+            "上传图片",
+        )
+    )
+    if requires_wysiwyg and "upload" not in allow:
+        allow.append("upload")
+    deny_order = any(
+        k in text
+        for k in (
+            "不要下单",
+            "不要提交订单",
+            "不提交订单",
+            "不提交测试订单",
+            "禁止下单",
+            "不下单",
+            "不要结算",
+            "不结算",
+            "勿下单",
+            "勿提交订单",
+            "禁止提交订单",
+            "不要提交",
+        )
+    )
+    deny_pay = any(
+        k in text
+        for k in (
+            "不要支付",
+            "不需要支付",
+            "不支付",
+            "禁止支付",
+            "勿支付",
+            "不付款",
+            "不要付款",
+            "禁止付款",
+            "勿付款",
+        )
+    )
+    deny_login = any(
+        k in text
+        for k in ("不要登录", "禁止登录", "不登录", "勿登录", "无需登录", "只读")
+    )
+    if deny_cart:
+        deny.append("add_to_cart")
+    if deny_order:
+        deny.append("submit_order")
+    if deny_pay:
+        deny.append("pay")
+    if deny_login:
+        deny.append("login")
+    if any(k in text for k in ("禁止保存", "不要保存", "勿保存")):
+        deny.append("save")
+    if any(k in text for k in ("禁止发布", "不要发布", "勿发布")):
+        deny.append("publish")
+    if any(k in text for k in ("禁止删除", "不要删除", "勿删除")):
+        deny.append("delete")
+    if any(k in text for k in ("禁止编辑", "不要编辑", "勿编辑", "禁止编辑提交")):
+        deny.append("edit")
+    if (
+        not deny_order
+        and any(
+            k in text
+            for k in (
+                "提交订单",
+                "提交测试订单",
+                "下单",
+                "结算",
+                "拿 order_sn",
+                "order_sn",
+                "给我订单号",
+            )
+        )
+        and not _action_locally_denied(text, ("提交订单", "提交测试订单", "下单", "结算"))
+    ):
+        allow.append("submit_order")
+    if (
+        not deny_pay
+        and any(k in text for k in ("支付", "付款"))
+        and not _action_locally_denied(text, ("支付", "付款"))
+    ):
+        allow.append("pay")
+    if "add_to_cart" in allow and "submit_order" not in allow:
+        deny.append("submit_order")
+    allow = [a for a in allow if a not in deny]
+    deliver: List[str] = []
+    if any(k in text for k in ("订单号", "order_sn", "oid")):
+        deliver.append("order_sn")
+    if (
+        any(k in text for k in ("购物车", "cart", "加购", "加入购物车"))
+        and not deny_cart
+        and "add_to_cart" in allow
+    ):
+        deliver.append("cart_id")
+    method = ""
+    if any(k in text for k in ("真实文件选择", "原生", "filechooser", "文件选择器")):
+        method = "native_or_filechooser"
+    goal.allow_actions = sorted(set(allow))
+    goal.deny_actions = sorted(set(deny))
+    goal.deliver_identifiers = sorted(set(deliver))
+    goal.upload_method_requirement = method
+    goal.requires_wysiwyg_upload = requires_wysiwyg
+    goal.readonly_verify = shared_readonly
+    goal.wants_order = bool(
+        any(k in text for k in ("下单", "提交订单", "订单号")) and not deny_order
+    )
+
+
+def _finalize_parsed_goal(goal: TaskGoal) -> TaskGoal:
+    text = goal.raw or ""
+    goal.lookup_storefront = bool(_LOOKUP_GOAL_RE.search(text))
+    goal.url_key = _extract_url_key_from_text(text)
+    goal.branch_token = _extract_branch_token_from_text(text)
+    goal.api_execute = any(k in text for k in _API_MARKERS)
+    goal.explicit_api_execution = any(k in text for k in _EXPLICIT_API_MARKERS)
+    goal.need_prepare = any(k in text for k in _PREPARE_MARKERS)
+    goal.api_run_intent = any(k in text for k in _API_RUN_MARKERS)
+    goal.needs_kb_research = any(
+        k in text
+        for k in ("知识库", "查规则", "根据文档", "检索", "分支", "tip-", "CALLIE", "callie")
+    )
+    goal.wants_generate_draft = any(k in text for k in ("生成", "草稿", "用例"))
+    goal.wants_persist = any(k in text for k in ("保存", "落库", "写入", "创建"))
+    goal.wants_execute_stage = any(
+        k in text for k in ("执行用例", "执行测试", "跑一遍", "执行")
+    )
+    goal.composite_marker_hits = sum(
+        1
+        for m in (
+            "生成用例",
+            "保存",
+            "落库",
+            "执行用例",
+            "执行测试",
+            "再汇总",
+            "然后执行",
+            "保存后执行",
+            "查规则",
+            "根据知识库",
+        )
+        if m in text
+    )
+    _fill_auth_actions(goal)
+    return goal
+
+
+def _parse_task_goal_uncached(message: str) -> TaskGoal:
+    return _finalize_parsed_goal(_parse_task_goal_body(message))
+
+
 @lru_cache(maxsize=256)
 def parse_task_goal(message: str) -> TaskGoal:
     """同一句用户原话只解析一次，返回可共享的结构化目标。"""
@@ -721,6 +1098,32 @@ def resolve_task_goal(
     if parse_if_missing:
         return parse_task_goal(message or "")
     return TaskGoal(raw=(message or "").strip())
+
+
+def select_shared_task_goal(
+    current_message: str = "",
+    *,
+    prior_facts: Optional[Dict[str, Any]] = None,
+    prior_goal_text: str = "",
+    turn_relation: str = "",
+    preserve_exec: bool = False,
+    control_reply: bool = False,
+) -> Tuple[TaskGoal, bool]:
+    """续跑复用已落盘目标；新的用户要求只解析当前话术一次。
+
+    返回 (goal, is_new_requirement)。确认/拒绝短回复不得重判目标。
+    """
+    stored = stored_task_goal(prior_facts)
+    relation = str(turn_relation or "")
+    new_requirement = stored is None or relation in {"new_question", "correct"}
+    if stored is not None and not new_requirement and (
+        control_reply or relation == "continue" or preserve_exec
+    ):
+        return stored, False
+    if stored is not None and (control_reply or relation == "continue"):
+        return stored, False
+    text = (current_message or "").strip() or (prior_goal_text or "").strip()
+    return parse_task_goal(text), True
 
 
 def persist_task_goal_into_facts(

@@ -677,21 +677,10 @@ def _build_nodes(
     searchish = INTENT_SEARCH in decision.intents or bool(goal_struct.retrieve_docs)
     platform_write = INTENT_WRITE in decision.intents and INTENT_PLATFORM in decision.intents
 
-    apiish = any(
-        k in text
-        for k in (
-            "接口",
-            "api",
-            "API",
-            "场景用例",
-            "task_suite",
-            "套件",
-            "run_interface",
-        )
-    )
+    apiish = bool(goal_struct.api_execute)
 
     # 只读核验：按同一份已解析目标生成 1～3 个匹配检查点
-    readonly_scope = classify_readonly_query_scope(text, task_goal=goal_struct)
+    readonly_scope = classify_readonly_query_scope("", task_goal=goal_struct)
     readonly_verify = (
         goal_struct.path == PATH_READONLY
         or goal_struct.do_not_execute
@@ -709,32 +698,13 @@ def _build_nodes(
     # 用例执行路径优先：即使话术带「浏览器实测」，也走执行计划（浏览器在二层备用）
     # P1/R12：prepare → 标识登记 → run → assert → cleanup（主流程失败仍清理）
     # 浏览器任务也会要求核对「接口返回字段」；这不是执行平台接口用例。
-    explicit_api_execution = any(
-        k in text
-        for k in ("执行接口", "接口用例", "接口场景", "场景用例", "接口测试",
-                  "API测试", "API 测试", "run_interface", "task_suite", "套件")
-    )
+    explicit_api_execution = bool(goal_struct.explicit_api_execution)
     if executeish or (
         apiish
         and (not browserish or explicit_api_execution)
-        and any(k in text for k in ("执行", "跑", "断言", "回归"))
+        and bool(goal_struct.api_run_intent)
     ):
-        need_prepare = any(
-            k in text
-            for k in (
-                "准备数据",
-                "数据准备",
-                "前置",
-                "造数",
-                "清理",
-                "参数化",
-                "前后置",
-                "prepare",
-                "cleanup",
-                "复杂用例",
-                "复杂测试",
-            )
-        )
+        need_prepare = bool(goal_struct.need_prepare)
         nodes: List[PlanNode] = [
             PlanNode(
                 node_id="query_cases",
@@ -917,9 +887,7 @@ def _build_nodes(
                 completion_checks=["页面可访问；目标商品可定位"],
             )
         )
-        if "upload" in allow or any(
-            k in text for k in ("上传", "传图", "所见即所得", "所见所得")
-        ):
+        if "upload" in allow or bool(goal_struct.requires_wysiwyg_upload):
             nodes.append(
                 PlanNode(
                     node_id="customize_upload",
@@ -938,21 +906,7 @@ def _build_nodes(
 
         # 禁止动作优先：不要加购 → 不得因「加购」子串生成加购节点
         if "add_to_cart" not in deny and (
-            "add_to_cart" in allow
-            or (
-                any(k in text for k in ("加购", "加入购物车", "购物车", "下单", "订单"))
-                and not any(
-                    k in text
-                    for k in (
-                        "不要加购",
-                        "禁止加购",
-                        "勿加购",
-                        "别加购",
-                        "不需要加购",
-                        "不加购",
-                    )
-                )
-            )
+            "add_to_cart" in allow or "submit_order" in allow or bool(goal_struct.wants_order)
         ):
             nodes.append(
                 PlanNode(
@@ -982,9 +936,7 @@ def _build_nodes(
                 )
             )
             deliver_dep = ["submit_order"]
-        elif "submit_order" not in deny and any(
-            k in text for k in ("下单", "提交订单", "订单号")
-        ):
+        elif "submit_order" not in deny and bool(goal_struct.wants_order):
             # 用户口头要订单但授权推断未放行 → 三层待授权
             nodes.append(
                 PlanNode(
@@ -1022,7 +974,9 @@ def _build_nodes(
                 goal="只读确认后准备平台写入草稿",
                 primary_candidates=["loca-stude", "execute_skill_script", "read_skill_content"],
                 fallback_candidates=["knowledge_search"],
-                pending_auth_actions=["platform_write"] if "确认" not in text else [],
+                pending_auth_actions=["platform_write"]
+                if "platform_write" not in allow
+                else [],
                 output_keys=["draft"],
                 completion_checks=["写入前已确认或等待批准"],
             )

@@ -695,16 +695,13 @@ def get_meta_tools() -> list:
                     )
 
                     _fx_lu = dict(getattr(_tro, "facts", None) or {})
-                    _goal_lu = str(
-                        _fx_lu.get("goal") or getattr(_tro, "goal", "") or ""
-                    )
-                    if is_product_frontend_lookup_goal(_goal_lu, _fx_lu):
+                    if is_product_frontend_lookup_goal("", _fx_lu):
                         _arts_lu = evaluate_lookup_artifacts(
-                            goal=_goal_lu, facts=_fx_lu
+                            goal="", facts=_fx_lu
                         )
                         _url_lu = str(
                             _arts_lu.get("frontend_url")
-                            or propose_storefront_candidate(_goal_lu, _fx_lu)
+                            or propose_storefront_candidate("", _fx_lu)
                             or ""
                         ).strip()
                         if _arts_lu.get("complete") or (

@@ -4830,8 +4830,7 @@ def absorb_discovery_into_facts(
                 return False
             return True
 
-        goal_text = str(out.get("goal") or "")
-        if is_product_frontend_lookup_goal(goal_text, out):
+        if is_product_frontend_lookup_goal("", out):
             cand_urls: List[str] = []
             if page_url:
                 cand_urls.append(page_url)
@@ -4845,7 +4844,7 @@ def absorb_discovery_into_facts(
             # PROBE RESULTS 行内 FINAL_URL=
             for m in re.finditer(r"(?i)FINAL_URL=(\S+)", blob):
                 cand_urls.append(m.group(1).rstrip(".,;）)'\""))
-            target_key = extract_target_url_key(goal_text, out)
+            target_key = extract_target_url_key("", out)
             picked = ""
             for u in cand_urls:
                 if not _lookup_url_ok(u):
@@ -4927,7 +4926,7 @@ def absorb_discovery_into_facts(
                 if target_key and target_key.lower() in picked.lower():
                     matched["url_key"] = target_key
                 arts = evaluate_lookup_artifacts(
-                    goal=goal_text,
+                    goal="",
                     facts={**out, "frontend_url": picked, "discovery_evidence": disc},
                     ids={"frontend_url": picked, "url_key": target_key},
                 )
@@ -4969,7 +4968,7 @@ def absorb_discovery_into_facts(
             # 确保已有 frontend_url 时同步 business_artifacts
             elif pick_frontend_url({}, {**out, "discovery_evidence": disc}):
                 arts = evaluate_lookup_artifacts(
-                    goal=goal_text,
+                    goal="",
                     facts={**out, "discovery_evidence": disc},
                 )
                 out["business_artifacts"] = {

@@ -41,21 +41,25 @@ class StageSpec:
         return asdict(self)
 
 
-def is_composite_request(message: str, decision: Optional[IntentDecision] = None) -> bool:
-    text = message or ""
-    hits = sum(1 for m in _COMPOSITE_MARKERS if m in text)
-    if hits >= 2:
+def is_composite_request(
+    message: str,
+    decision: Optional[IntentDecision] = None,
+    *,
+    task_goal: Any = None,
+) -> bool:
+    from orchestrator_integration.task_goal import resolve_task_goal
+
+    shared = resolve_task_goal(message or "", task_goal=task_goal)
+    if int(shared.composite_marker_hits or 0) >= 2:
         return True
     if decision and INTENT_WRITE in decision.intents and INTENT_SEARCH in decision.intents:
         return True
-    if decision and INTENT_WRITE in decision.intents and "执行" in text:
+    if decision and INTENT_WRITE in decision.intents and shared.wants_execute_stage:
         return True
     # 浏览器任务依赖知识库事实时按复合主链：先取证再交互
     if decision and INTENT_BROWSER in decision.intents and INTENT_SEARCH in decision.intents:
         return True
-    if decision and INTENT_BROWSER in decision.intents and any(
-        k in text for k in ("知识库", "根据文档", "分支", "tip-", "CALLIE", "callie")
-    ):
+    if decision and INTENT_BROWSER in decision.intents and shared.needs_kb_research:
         return True
     return False
 
@@ -65,13 +69,17 @@ def build_stage_plan(
     decision: IntentDecision,
     *,
     playbook_id: str = "",
+    task_goal: Any = None,
 ) -> List[StageSpec]:
     """生成有序阶段；单阶段请求返回单元素计划。
 
     复合任务不得被 actual_route 剧本压成单阶段（FR08）。
     """
-    text = message or ""
-    composite = is_composite_request(text, decision)
+    from orchestrator_integration.task_goal import resolve_task_goal
+
+    shared = resolve_task_goal(message or "", task_goal=task_goal)
+    text = shared.raw or (message or "")
+    composite = is_composite_request(text, decision, task_goal=shared)
     if not composite:
         if playbook_id == "browser_act" or INTENT_BROWSER in decision.intents:
             # 单阶段：允许一次知识取证；复合任务则拆到 kb_research，浏览器阶段不再挂 KB
@@ -114,7 +122,7 @@ def build_stage_plan(
 
     stages: List[StageSpec] = []
     if (
-        any(k in text for k in ("知识库", "查规则", "根据文档", "检索", "分支", "tip-"))
+        shared.needs_kb_research
         or INTENT_SEARCH in decision.intents
         or INTENT_BROWSER in decision.intents
     ):
@@ -127,7 +135,7 @@ def build_stage_plan(
                 auth_actions=["knowledge_search"],
             )
         )
-    if any(k in text for k in ("生成", "草稿", "用例")):
+    if shared.wants_generate_draft:
         stages.append(
             StageSpec(
                 stage_id="generate_draft",
@@ -138,7 +146,7 @@ def build_stage_plan(
                 auth_actions=["generate"],
             )
         )
-    if any(k in text for k in ("保存", "落库", "写入", "创建")) or INTENT_WRITE in decision.intents:
+    if shared.wants_persist or INTENT_WRITE in decision.intents:
         stages.append(
             StageSpec(
                 stage_id="persist",
@@ -149,7 +157,7 @@ def build_stage_plan(
                 auth_actions=["write"],
             )
         )
-    if any(k in text for k in ("执行用例", "执行测试", "跑一遍", "执行")) and (
+    if shared.wants_execute_stage and (
         INTENT_BROWSER not in decision.intents
     ):
         stages.append(
@@ -341,204 +349,25 @@ def advance_stage(
     return current_stage_id
 
 
-def infer_auth_scope(message: str, *, task_goal: Any = None) -> Dict[str, Any]:
-    """从同一份已解析任务目标推断授权/禁止动作（FR05.5）。"""
-    text = message or ""
-    allow = []
-    deny = []
-    shared_readonly = False
-    try:
-        from orchestrator_integration.task_goal import (
-            PATH_BROWSER,
-            PATH_READONLY,
-            resolve_task_goal,
-        )
+def infer_auth_scope(
+    message: str,
+    *,
+    task_goal: Any = None,
+    facts: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """从同一份已解析/已落盘任务目标读取授权与禁止动作。"""
+    from orchestrator_integration.task_goal import resolve_task_goal
 
-        shared = resolve_task_goal(text, task_goal=task_goal)
-        shared_readonly = bool(
-            shared.path == PATH_READONLY
-            or (
-                (shared.do_not_execute or shared.explain_only)
-                and shared.path != PATH_BROWSER
-            )
-        )
-        if "add_to_cart" in (shared.prohibitions or []):
-            deny.append("add_to_cart")
-    except Exception:
-        shared_readonly = False
-        shared = None
-    # 只读以已解析目标为准；浏览器细项授权仍看本轮动作词
-    readonly_goal = shared_readonly
-    if readonly_goal:
-        allow.append("navigate")
-        for d in (
-            "login",
-            "add_to_cart",
-            "submit_order",
-            "pay",
-            "upload",
-            "save",
-            "edit",
-            "publish",
-            "delete",
-            "execute_testcase",
-            "run_testcase",
-            "batch_run",
-        ):
-            deny.append(d)
-        # 标记：验收条件不得强制执行用例/浏览器实测
-        scope_flags = {"readonly_verify": True, "forbid_case_execution": True}
-    else:
-        scope_flags = {}
-    # 否定优先：不要加购 / 不要下单 / 不要支付 —— 先解析禁止，再谈允许
-    deny_cart = any(
-        k in text
-        for k in (
-            "不要加购",
-            "禁止加购",
-            "勿加购",
-            "别加购",
-            "不需要加购",
-            "不加购",
-            "不要加入购物车",
-            "禁止加入购物车",
-            "勿加入购物车",
-            "不要加购物车",
-            "禁止加购物车",
-        )
-    )
-    if any(
-        k in text
-        for k in (
-            "加购",
-            "加入购物车",
-            "放进购物车",
-            "加入购车",
-            "Add To Cart",
-            "add to cart",
-            "add_to_cart",
-        )
-    ) and not deny_cart:
-        allow.append("add_to_cart")
-    if any(k in text for k in ("上传", "传图", "Upload Photo", "upload")) and not any(
-        k in text for k in ("禁止上传", "不要上传", "勿上传")
-    ):
-        allow.append("upload")
-    requires_wysiwyg = any(
-        k in text
-        for k in (
-            "所见即所得",
-            "所见所得",
-            "传图",
-            "Upload Photo",
-            "wysiwyg",
-            "WYSIWYG",
-            "上传照片",
-            "上传图片",
-        )
-    )
-    if requires_wysiwyg and "upload" not in allow:
-        allow.append("upload")
-
-    # 否定优先：不要下单/不要支付 不得因子串「下单」「支付」被误授权
-    deny_order = any(
-        k in text
-        for k in (
-            "不要下单",
-            "不要提交订单",
-            "不提交订单",
-            "不提交测试订单",
-            "禁止下单",
-            "不下单",
-            "不要结算",
-            "不结算",
-            "勿下单",
-            "勿提交订单",
-            "禁止提交订单",
-            "不要提交",
-        )
-    )
-    deny_pay = any(
-        k in text for k in ("不要支付", "不需要支付", "不支付", "禁止支付", "勿支付",
-                            "不付款", "不要付款", "禁止付款", "勿付款")
-    )
-    deny_login = any(
-        k in text
-        for k in ("不要登录", "禁止登录", "不登录", "勿登录", "无需登录", "只读")
-    )
-    if deny_cart:
-        deny.append("add_to_cart")
-    if deny_order:
-        deny.append("submit_order")
-    if deny_pay:
-        deny.append("pay")
-    if deny_login:
-        deny.append("login")
-    if any(k in text for k in ("禁止保存", "不要保存", "勿保存")):
-        deny.append("save")
-    if any(k in text for k in ("禁止发布", "不要发布", "勿发布")):
-        deny.append("publish")
-    if any(k in text for k in ("禁止删除", "不要删除", "勿删除")):
-        deny.append("delete")
-    if any(k in text for k in ("禁止编辑", "不要编辑", "勿编辑", "禁止编辑提交")):
-        deny.append("edit")
-    # R06：按动作局部语义；「不要支付」不得吞掉明确「提交订单」授权
-    def _action_locally_denied(action_terms: tuple[str, ...]) -> bool:
-        for term in action_terms:
-            for neg in ("不要", "禁止", "勿", "别", "不需要", "无需", "不"):
-                if f"{neg}{term}" in text or f"{neg} {term}" in text:
-                    return True
-        return False
-
-    if (
-        not deny_order
-        and any(
-            k in text
-            for k in (
-                "提交订单",
-                "提交测试订单",
-                "下单",
-                "结算",
-                "拿 order_sn",
-                "order_sn",
-                "给我订单号",
-            )
-        )
-        and not _action_locally_denied(("提交订单", "提交测试订单", "下单", "结算"))
-    ):
-        allow.append("submit_order")
-    if (
-        not deny_pay
-        and any(k in text for k in ("支付", "付款"))
-        and not _action_locally_denied(("支付", "付款"))
-        and not deny_pay
-    ):
-        allow.append("pay")
-    # 只说加购/不要支付 → 默认不授权 submit_order
-    if "add_to_cart" in allow and "submit_order" not in allow:
-        deny.append("submit_order")
-    # deny 覆盖 allow
-    allow = [a for a in allow if a not in deny]
-    deliver = []
-    if any(k in text for k in ("订单号", "order_sn", "oid")):
-        deliver.append("order_sn")
-    # 「不要加购」含「加购」子串：不得因否定短语误加入 cart 交付物
-    if (
-        any(k in text for k in ("购物车", "cart", "加购", "加入购物车"))
-        and not deny_cart
-        and "add_to_cart" in allow
-    ):
-        deliver.append("cart_id")
-    method = ""
-    if any(k in text for k in ("真实文件选择", "原生", "filechooser", "文件选择器")):
-        method = "native_or_filechooser"
+    shared = resolve_task_goal(message or "", task_goal=task_goal, facts=facts)
     out = {
-        "allow_actions": sorted(set(allow)),
-        "deny_actions": sorted(set(deny)),
-        "deliver_identifiers": sorted(set(deliver)),
-        "upload_method_requirement": method,
-        "requires_wysiwyg_upload": requires_wysiwyg,
-        "raw_goal": text[:2000],
+        "allow_actions": sorted(set(shared.allow_actions or [])),
+        "deny_actions": sorted(set(shared.deny_actions or [])),
+        "deliver_identifiers": sorted(set(shared.deliver_identifiers or [])),
+        "upload_method_requirement": shared.upload_method_requirement or "",
+        "requires_wysiwyg_upload": bool(shared.requires_wysiwyg_upload),
+        "raw_goal": (shared.raw or "")[:2000],
     }
-    out.update(scope_flags if isinstance(scope_flags, dict) else {})
+    if shared.readonly_verify:
+        out["readonly_verify"] = True
+        out["forbid_case_execution"] = True
     return out

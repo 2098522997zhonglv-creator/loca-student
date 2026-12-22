@@ -1396,12 +1396,7 @@ def evaluate_post_condition(
             )
 
             fx_b = dict(facts or {})
-            goal_b = str(
-                fx_b.get("goal")
-                or ((fx_b.get("task_plan") or {}).get("goal") if isinstance(fx_b.get("task_plan"), dict) else "")
-                or ""
-            )
-            if is_product_frontend_lookup_goal(goal_b, fx_b):
+            if is_product_frontend_lookup_goal("", fx_b):
                 lookup_handled = True
                 # 从本轮工具输出补入 frontend_url（若 facts 尚未吸收）
                 try:
@@ -1419,7 +1414,7 @@ def evaluate_post_condition(
                 except Exception:
                     pass
                 arts = evaluate_lookup_artifacts(
-                    goal=goal_b, facts=fx_b, ids=dict(fx_b.get("execution_ids") or {})
+                    goal="", facts=fx_b, ids=dict(fx_b.get("execution_ids") or {})
                 )
                 extra["lookup_artifacts"] = {
                     "frontend_url": arts.get("frontend_url") or "",

@@ -2088,25 +2088,24 @@ class AgentLoopStreamAPIView(View):
                 user_message, keep_hosts=False
             )
             from orchestrator_integration.task_goal import (
-                parse_task_goal,
-                resolve_task_goal,
+                select_shared_task_goal,
                 task_goal_is_execute,
             )
+            from orchestrator_integration.turn_context import is_turn_control_reply
 
-            if _preserve_exec and _prior_task is not None:
-                _prior_goal_facts = dict(getattr(_prior_task, "facts", None) or {})
-                _shared_task_goal = resolve_task_goal(
-                    str(getattr(_prior_task, "goal", "") or _routing_message or ""),
-                    facts=_prior_goal_facts,
-                )
-            elif (
-                "_turn_task_goal" in locals()
-                and _turn_task_goal is not None
-                and (_routing_message or "") == (user_message or "")
-            ):
-                _shared_task_goal = _turn_task_goal
-            else:
-                _shared_task_goal = parse_task_goal(_routing_message)
+            _prior_goal_facts = (
+                dict(getattr(_prior_task, "facts", None) or {})
+                if _prior_task is not None
+                else {}
+            )
+            _shared_task_goal, _new_user_requirement = select_shared_task_goal(
+                user_message or "",
+                prior_facts=_prior_goal_facts,
+                prior_goal_text=str(getattr(_prior_task, "goal", "") or ""),
+                turn_relation=_turn_relation,
+                preserve_exec=bool(_preserve_exec),
+                control_reply=is_turn_control_reply(user_message or ""),
+            )
             _early_decision = classify_user_intent(
                 _routing_message, task_goal=_shared_task_goal
             )
@@ -2515,6 +2514,7 @@ class AgentLoopStreamAPIView(View):
                     _routing_message,
                     _early_decision,
                     playbook_id=active_playbook.playbook_id if active_playbook else "",
+                    task_goal=_shared_task_goal,
                 )
                 # 补充/继续：沿用持久化阶段，避免 QA 立项覆盖浏览器验收口径
                 if _preserve_exec and _prior_task is not None:
@@ -3381,7 +3381,7 @@ class AgentLoopStreamAPIView(View):
                             runtime_task, agent_runtime.lease_owner
                         ):
                             _fx_goal = dict(runtime_task.facts or {})
-                            if stored_task_goal(_fx_goal) is None or not _preserve_exec:
+                            if stored_task_goal(_fx_goal) is None or _new_user_requirement:
                                 _fx_goal = persist_task_goal_into_facts(
                                     _fx_goal, _shared_task_goal
                                 )

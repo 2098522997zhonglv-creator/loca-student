@@ -38,37 +38,33 @@ _URL_KEY_SPOKEN_RE = re.compile(
 )
 
 
-def is_product_frontend_lookup_goal(goal: str = "", facts: Optional[Dict[str, Any]] = None) -> bool:
-    text = str(goal or "")
-    facts = dict(facts or {})
+def _resolved_task_goal(goal: str = "", facts: Optional[Dict[str, Any]] = None):
+    """优先已落盘目标；仅在缺失时解析调用方传入的目标文本。"""
+    from orchestrator_integration.task_goal import parse_task_goal, stored_task_goal
+
+    facts = facts if isinstance(facts, dict) else {}
+    stored = stored_task_goal(facts)
+    if stored is not None:
+        return stored
+    text = str(goal or "").strip()
     if not text:
-        text = str(facts.get("goal") or "")
-    plan = facts.get("task_plan") if isinstance(facts.get("task_plan"), dict) else {}
-    if plan.get("goal"):
-        text = f"{text}\n{plan.get('goal')}"
-    deliverables = plan.get("deliverables") or facts.get("deliverables") or []
-    if isinstance(deliverables, (list, tuple)):
-        text = f"{text}\n" + "\n".join(str(x) for x in deliverables)
-    return bool(_LOOKUP_GOAL_RE.search(text or ""))
+        text = str(facts.get("goal") or "").strip()
+    return parse_task_goal(text)
+
+
+def is_product_frontend_lookup_goal(goal: str = "", facts: Optional[Dict[str, Any]] = None) -> bool:
+    return bool(_resolved_task_goal(goal, facts).lookup_storefront)
 
 
 def extract_target_url_key(goal: str = "", facts: Optional[Dict[str, Any]] = None) -> str:
-    text = str(goal or "")
     facts = dict(facts or {})
-    if facts.get("goal"):
-        text = f"{text}\n{facts.get('goal')}"
     ids = facts.get("execution_ids") if isinstance(facts.get("execution_ids"), dict) else {}
     for key in ("url_key", "target_url_key", "product_url_key"):
         if ids.get(key):
             return str(ids.get(key)).strip()
         if facts.get(key):
             return str(facts.get(key)).strip()
-    m = (
-        _URL_KEY_RE.search(text or "")
-        or _URL_KEY_BARE_RE.search(text or "")
-        or _URL_KEY_SPOKEN_RE.search(text or "")
-    )
-    return (m.group(1).strip() if m else "")
+    return str(_resolved_task_goal(goal, facts).url_key or "").strip()
 
 
 def is_admin_url(url: str = "") -> bool:
@@ -76,15 +72,15 @@ def is_admin_url(url: str = "") -> bool:
 
 
 def extract_branch_token(goal: str = "", facts: Optional[Dict[str, Any]] = None) -> str:
-    """从目标/facts 提取分支主机片段，如 mc-test-svg-cut-1110。"""
-    text = str(goal or "")
+    """从已解析目标与运行证据提取分支主机片段，如 mc-test-svg-cut-1110。"""
     facts = dict(facts or {})
-    if facts.get("goal"):
-        text = f"{text}\n{facts.get('goal')}"
+    resolved = _resolved_task_goal(goal, facts)
+    if resolved.branch_token:
+        return str(resolved.branch_token)
     disc = facts.get("discovery_evidence") if isinstance(facts.get("discovery_evidence"), dict) else {}
     blob = "\n".join(
         [
-            text,
+            str(resolved.raw or ""),
             str(facts.get("entry_url") or ""),
             str(facts.get("env_base_url") or ""),
             str(disc.get("last_page_url") or ""),
@@ -617,8 +613,7 @@ def propose_storefront_candidate(
     disc = facts.get("discovery_evidence") if isinstance(facts.get("discovery_evidence"), dict) else {}
     bag = "\n".join(
         [
-            str(goal or ""),
-            str(facts.get("goal") or ""),
+            str(_resolved_task_goal(goal, facts).raw or ""),
             str(facts.get("entry_url") or ""),
             str(disc.get("last_page_url") or ""),
             " ".join(str(u) for u in (disc.get("urls") or [])[:20]),
@@ -967,7 +962,7 @@ def force_complete_lookup_delivery(task, frontend_url: str = "") -> Dict[str, An
     if task is None:
         return {"ok": False, "reason": "no_task"}
     facts = dict(getattr(task, "facts", None) or {})
-    goal = str(facts.get("goal") or getattr(task, "goal", "") or "")
+    goal = str(_resolved_task_goal("", facts).raw or "")
     url = str(frontend_url or "").strip()
     if not url.startswith("http"):
         arts0 = evaluate_lookup_artifacts(goal=goal, facts=facts)
