@@ -322,6 +322,9 @@ class TaskStore:
                 "module_case_coverage_incomplete",
                 # 无执行器误标 / 旧断言粘滞：续跑须清，否则一步 KB 后硬停
                 "assertion_failed",
+                # 助手甩执行 / 预算耗尽：用户「继续」必须清粘滞，不能 keep_blocked
+                "assistant_deferred_executor_mount",
+                "execution_budget_exhausted_no_progress",
             }
             _tools_since = int(facts.get("tools_since_business_progress") or 0)
             _stage_since = int(facts.get("tools_since_stage_progress") or 0)

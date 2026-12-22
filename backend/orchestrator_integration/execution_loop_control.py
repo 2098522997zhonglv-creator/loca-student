@@ -4388,6 +4388,8 @@ def attempt_blocker_recovery(
     - fetch_conditions_stall：有证据且授权齐全 → 真正推进到 check_executable
     - no_business_progress（非 fetch）：清粘滞计数 + 强制补登，可顺带推进 query_cases
     - waiting_skill_authorization：保持 blocked，说明缺哪个 Skill
+    - assistant_deferred_executor_mount / execution_budget_exhausted_no_progress：
+      清 halt 后续跑；预算加额后不得再短路
     - 恢复成功才清 unique_blocker，并返回 advanced/stage 事实
     """
     if task is None:
@@ -4441,6 +4443,17 @@ def attempt_blocker_recovery(
     # 模块覆盖未完成：续跑清粘滞，继续跑剩余用例
     if code == "module_case_coverage_incomplete":
         return _clear_identical_failure_cap_on_resume(
+            task, stage=stage, code=code
+        )
+
+    # 助手把执行甩给用户（要求再发「继续」/重挂工具），或上轮预算耗尽后的粘滞。
+    # 终答纠偏会把任务标成 blocked；用户再说「继续」必须清 halt 续跑。
+    # 否则 keep_blocked 短路，模型进不去，预算加额也用不上。
+    if code in {
+        "assistant_deferred_executor_mount",
+        "execution_budget_exhausted_no_progress",
+    }:
+        return _clear_no_progress_stall_on_resume(
             task, stage=stage, code=code
         )
 
