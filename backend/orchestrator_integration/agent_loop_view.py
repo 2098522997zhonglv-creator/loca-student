@@ -3724,31 +3724,38 @@ class AgentLoopStreamAPIView(View):
                             _probe_project_id = int(project_id) if project_id else None
                         except (TypeError, ValueError):
                             _probe_project_id = getattr(runtime_task, "project_id", None)
-                        _avail = resolve_available_skill_names(
-                            auth_scope=auth_scope,
-                            mounted_tool_names=[
-                                getattr(t, "name", "") for t in (tools or [])
-                            ],
-                            project_id=_probe_project_id,
-                            task=runtime_task,
-                        )
-                        _probe = probe_required_capabilities(
-                            required_skills=_need_skills,
-                            optional_skills=_optional_skills,
-                            mount_execute=bool(mount_execute),
-                            executor_mounted=bool(
-                                any(
-                                    getattr(t, "name", "") == "execute_skill_script"
-                                    for t in (tools or [])
-                                )
-                            ),
-                            skill_names_available=sorted(_avail),
-                            browser_required=_browser_needed,
-                            browser_alive=None,  # 未探测时不因浏览器误杀
-                            project_id=_probe_project_id,
-                            task=runtime_task,
-                            auth_scope=auth_scope,
-                        )
+                        def _run_env_capability_probe():
+                            _avail_local = resolve_available_skill_names(
+                                auth_scope=auth_scope,
+                                mounted_tool_names=[
+                                    getattr(t, "name", "") for t in (tools or [])
+                                ],
+                                project_id=_probe_project_id,
+                                task=runtime_task,
+                            )
+                            return probe_required_capabilities(
+                                required_skills=_need_skills,
+                                optional_skills=_optional_skills,
+                                mount_execute=bool(mount_execute),
+                                executor_mounted=bool(
+                                    any(
+                                        getattr(t, "name", "")
+                                        == "execute_skill_script"
+                                        for t in (tools or [])
+                                    )
+                                ),
+                                skill_names_available=sorted(_avail_local),
+                                browser_required=_browser_needed,
+                                browser_alive=None,  # 未探测时不因浏览器误杀
+                                project_id=_probe_project_id,
+                                task=runtime_task,
+                                auth_scope=auth_scope,
+                            )
+
+                        # 探测要读 Skills 表；异步流里直接 ORM 会失败并把平台 Skill 判成缺失。
+                        _probe = await sync_to_async(
+                            _run_env_capability_probe, thread_sensitive=False
+                        )()
                         if not _probe.get("ok"):
                             _blk = await sync_to_async(block_task_for_missing_env)(
                                 runtime_task, _probe

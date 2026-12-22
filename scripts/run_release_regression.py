@@ -19,6 +19,7 @@ RELEASE_TEST_LABELS = [
     "orchestrator_integration.test_batch_object_acceptance",
     "orchestrator_integration.test_auth_vs_callable_tools",
     "orchestrator_integration.test_project_skill_runtime_registry",
+    "orchestrator_integration.test_readonly_list_env_probe",
     "orchestrator_integration.test_long_task_independent_run",
     "orchestrator_integration.test_latency_attribution",
     "orchestrator_integration.test_knowledge_trust_boundary",

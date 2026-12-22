@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 
 from django.conf import settings
@@ -10,8 +11,13 @@ from django.test import TestCase
 
 from orchestrator_integration.builtin_tools.skill_tools import get_skill_tools
 from orchestrator_integration.project_tool_record import (
+    installed_enabled_skill_names,
     list_visible_project_skill_names,
     lookup_project_skill,
+)
+from orchestrator_integration.task_orchestrator.env_readiness import (
+    probe_required_capabilities,
+    resolve_available_skill_names,
 )
 from orchestrator_integration.task_goal import parse_task_goal
 from orchestrator_integration.task_orchestrator.plan import (
@@ -166,3 +172,46 @@ class ProjectSkillRuntimeRegistryTests(TestCase):
         text = tools["read_skill_content"].invoke({"skill_name": PLATFORM_SKILL})
         self.assertIn("loca_stude", text.lower().replace("-", "_"))
         self.assertNotIn("未找到", text)
+
+    def test_async_env_probe_keeps_platform_skills_visible(self):
+        """直播异步流里环境探测不得把已授权的平台 Skill 判成缺失。"""
+        self._install(
+            self.project_a,
+            PLATFORM_SKILL,
+            content=_skill_md(PLATFORM_SKILL, "platform-home-copy"),
+        )
+        self._install(
+            self.project_a,
+            "ui-automation",
+            content=_skill_md("ui-automation", "ui-home-copy"),
+        )
+
+        async def _probe_from_async_stream():
+            visible = list_visible_project_skill_names(self.project_b.id)
+            installed = installed_enabled_skill_names(project_id=self.project_b.id)
+            available = resolve_available_skill_names(
+                project_id=self.project_b.id,
+                mounted_tool_names=[
+                    "execute_skill_script",
+                    "read_skill_content",
+                ],
+            )
+            found = lookup_project_skill(PLATFORM_SKILL, self.project_b.id)
+            probe = probe_required_capabilities(
+                required_skills=[PLATFORM_SKILL, "ui-automation"],
+                mount_execute=True,
+                executor_mounted=True,
+                skill_names_available=sorted(available),
+                project_id=self.project_b.id,
+            )
+            return visible, installed, available, found, probe
+
+        visible, installed, available, found, probe = asyncio.run(
+            _probe_from_async_stream()
+        )
+        self.assertIn(PLATFORM_SKILL, visible)
+        self.assertIn("ui-automation", visible)
+        self.assertIn(PLATFORM_SKILL, installed)
+        self.assertIn(PLATFORM_SKILL, available)
+        self.assertIsNotNone(found)
+        self.assertTrue(probe.get("ok"), probe)

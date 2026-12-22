@@ -263,6 +263,14 @@ def resolve_available_skill_names(
             available |= set(qs.values_list("name", flat=True))
         except Exception:
             pass
+        try:
+            from orchestrator_integration.project_tool_record import (
+                list_bundled_skill_names,
+            )
+
+            available |= set(list_bundled_skill_names())
+        except Exception:
+            pass
 
     # 挂载的是执行器/内置工具名，不是 Skill 安装证明；仅保留非授权语义的工具名
     _ = auth_scope
