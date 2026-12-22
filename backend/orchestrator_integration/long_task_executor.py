@@ -103,6 +103,11 @@ def _default_runner(task, turn: Dict[str, Any], owner: str) -> None:
     view = AgentLoopStreamAPIView()
 
     async def drain() -> None:
+        from asgiref.sync import sync_to_async
+
+        # drain 跑在 asyncio 循环里。persist_chat_sse 会同步查事件数并写库，
+        # 直接调用会在第一次模型调用前触发 SynchronousOnlyOperation。
+        persist = sync_to_async(persist_chat_sse)
         async for chunk in view._create_stream_generator(
             request,
             message,
@@ -127,7 +132,7 @@ def _default_runner(task, turn: Dict[str, Any], owner: str) -> None:
 
             payload = parse_sse_payload(chunk)
             if payload:
-                persist_chat_sse(task, payload)
+                await persist(task, payload)
 
     asyncio.run(drain())
 

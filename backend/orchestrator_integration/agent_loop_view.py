@@ -8148,7 +8148,7 @@ class AgentLoopStreamAPIView(View):
                 chat_for_route = await sync_to_async(
                     ChatSession.objects.filter(session_id=session_id).first
                 )()
-                independent = should_accept_independently(
+                independent = await sync_to_async(should_accept_independently)(
                     user_message,
                     chat_for_route,
                     resume_task_id=resume_task_id,
