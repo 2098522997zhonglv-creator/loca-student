@@ -306,3 +306,26 @@ class PersistedTaskGoalDownstreamTests(SimpleTestCase):
         self.assertTrue(is_new)
         self.assertEqual(updated.path, "execute")
         self.assertEqual(updated.module_id, 27)
+
+    def test_prior_module_lock_reads_persisted_goal(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from orchestrator_integration import target_module_resolution as tmr
+        from orchestrator_integration.task_goal import persist_task_goal_into_facts
+
+        stored = parse_task_goal("查询模块35的用例列表")
+        prior = SimpleNamespace(
+            public_task_id="t-prior",
+            project_id=1,
+            goal="执行模块 2 的全部用例",
+            facts=persist_task_goal_into_facts({}, stored),
+        )
+        mod = SimpleNamespace(pk=35, name="m35", project_id=1)
+        with patch.object(tmr, "_recent_session_tasks", return_value=[prior]), patch.object(
+            tmr, "_lookup_module_by_id", side_effect=lambda mid, p: mod if mid == 35 else None
+        ):
+            res = tmr.resolve_target_module(
+                "执行该模块用例", session=object(), project_id=1
+            )
+        self.assertEqual(res["module_id"], 35)
