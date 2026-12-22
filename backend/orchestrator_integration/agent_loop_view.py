@@ -1421,6 +1421,7 @@ class AgentLoopStreamAPIView(View):
         """未取得执行权的连接只订阅事件，不写计划、不收尾、不改审批。"""
         from orchestrator_integration.runtime.execution_ownership import (
             OPEN_SUBSCRIBE_STATUSES,
+            drain_events_after,
             events_after,
         )
 
@@ -1469,7 +1470,32 @@ class AgentLoopStreamAPIView(View):
                         "status": status_now,
                     }
                 )
+            if len(evs) >= 100:
+                idle_rounds = 0
+                continue
             if status_now not in OPEN_SUBSCRIBE_STATUSES:
+                def _drain_tail():
+                    runtime_task.refresh_from_db()
+                    return drain_events_after(runtime_task, last_seq)
+
+                try:
+                    tail = await sync_to_async(_drain_tail, thread_sensitive=False)()
+                except Exception:
+                    tail = []
+                if tail:
+                    for ev in tail:
+                        last_seq = int(ev.get("sequence") or last_seq)
+                        yield create_sse_data(
+                            {
+                                "type": "task_event",
+                                "task_id": runtime_task.public_task_id
+                                or str(runtime_task.id),
+                                "event": ev,
+                                "status": status_now,
+                            }
+                        )
+                    idle_rounds = 0
+                    continue
                 yield create_sse_data(
                     {
                         "type": "complete",
@@ -1584,7 +1610,26 @@ class AgentLoopStreamAPIView(View):
             for payload in events:
                 last_seq = int(payload.get("sequence") or last_seq)
                 yield create_sse_data(payload)
+            if len(events) >= 200:
+                idle_rounds = 0
+                continue
             if status_now not in SUBSCRIBE_OPEN_STATUSES:
+                from orchestrator_integration.long_task_runtime import drain_chat_sse
+
+                def _drain_rest():
+                    task.refresh_from_db()
+                    return drain_chat_sse(task, last_seq)
+
+                try:
+                    rest = await sync_to_async(_drain_rest, thread_sensitive=False)()
+                except Exception:
+                    rest = []
+                if rest:
+                    for payload in rest:
+                        last_seq = int(payload.get("sequence") or last_seq)
+                        yield create_sse_data(payload)
+                    idle_rounds = 0
+                    continue
                 yield create_sse_data(
                     {
                         "type": "complete",

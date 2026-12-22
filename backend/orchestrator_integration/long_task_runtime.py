@@ -164,6 +164,9 @@ def persist_chat_sse(task, payload: Dict[str, Any]) -> Dict[str, Any]:
     return body
 
 
+CHAT_SSE_PAGE = 200
+
+
 def chat_sse_after(task, after_sequence: int = 0, limit: int = 200) -> List[Dict[str, Any]]:
     from orchestrator_integration.models import TaskEvent
 
@@ -173,7 +176,7 @@ def chat_sse_after(task, after_sequence: int = 0, limit: int = 200) -> List[Dict
         task=task,
         event_type=SSE_EVENT_TYPE,
         sequence__gt=int(after_sequence or 0),
-    ).order_by("sequence")[: max(1, int(limit))]
+    ).order_by("sequence", "id")[: max(1, int(limit))]
     out = []
     for row in rows:
         payload = dict(row.payload or {})
@@ -185,6 +188,25 @@ def chat_sse_after(task, after_sequence: int = 0, limit: int = 200) -> List[Dict
         )
         out.append(payload)
     return out
+
+
+def drain_chat_sse(task, after_sequence: int = 0, *, limit: int = CHAT_SSE_PAGE) -> List[Dict[str, Any]]:
+    """把 after_sequence 之后已落库的聊天事件全部读完，不因单页上限提前结束。"""
+    cursor = int(after_sequence or 0)
+    drained: List[Dict[str, Any]] = []
+    page_size = max(1, int(limit or CHAT_SSE_PAGE))
+    while True:
+        page = chat_sse_after(task, cursor, limit=page_size)
+        if not page:
+            break
+        drained.extend(page)
+        next_cursor = int(page[-1].get("sequence") or cursor)
+        if next_cursor <= cursor:
+            break
+        cursor = next_cursor
+        if len(page) < page_size:
+            break
+    return drained
 
 
 def last_event_sequence(task) -> int:

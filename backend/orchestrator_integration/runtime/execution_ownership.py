@@ -172,7 +172,7 @@ def events_after(task, after_sequence: int = 0, limit: int = 100) -> Iterable[Di
     if task is None:
         return []
     rows = TaskEvent.objects.filter(task=task, sequence__gt=int(after_sequence or 0)).order_by(
-        "sequence"
+        "sequence", "id"
     )[:limit]
     out = []
     for row in rows:
@@ -187,3 +187,24 @@ def events_after(task, after_sequence: int = 0, limit: int = 100) -> Iterable[Di
             }
         )
     return out
+
+
+def drain_events_after(
+    task, after_sequence: int = 0, limit: int = 100
+) -> list:
+    """把 after_sequence 之后已落库的任务事件全部读完。"""
+    cursor = int(after_sequence or 0)
+    page_size = max(1, int(limit or 100))
+    drained = []
+    while True:
+        page = list(events_after(task, cursor, limit=page_size))
+        if not page:
+            break
+        drained.extend(page)
+        next_cursor = int(page[-1].get("sequence") or cursor)
+        if next_cursor <= cursor:
+            break
+        cursor = next_cursor
+        if len(page) < page_size:
+            break
+    return drained

@@ -490,6 +490,12 @@ class TaskEvent(models.Model):
             models.Index(fields=['task', 'sequence']),
             models.Index(fields=['event_type', '-created_at']),
         ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['task', 'sequence'],
+                name='uniq_task_event_sequence',
+            ),
+        ]
 
     def __str__(self):
         return f"{self.event_type}:{self.event_id}"
