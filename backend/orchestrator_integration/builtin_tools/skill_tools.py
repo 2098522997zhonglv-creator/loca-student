@@ -2199,7 +2199,13 @@ def _finalize_skill_result(
                         )
                         if tr.status == "succeeded":
                             clear_timeout_reconcile_if_inspect(
-                                _tloop, command=command or ""
+                                _tloop,
+                                command=command or "",
+                                summary=str(
+                                    getattr(tr, "summary", "")
+                                    or getattr(tr, "raw_text", "")
+                                    or ""
+                                )[:2000],
                             )
                             if (skill_name or "").strip() in {
                                 "playwright-skill",

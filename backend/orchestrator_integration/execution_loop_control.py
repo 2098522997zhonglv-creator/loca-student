@@ -1502,7 +1502,9 @@ def note_tool_outcome(
         facts["last_evidence_progress_at"] = timezone.now().isoformat()
         facts["same_call_no_evidence"] = {}
         facts = reset_case_tool_counters(facts)
-        facts.pop("pending_timeout_reconcile", None)
+        _clear_pending_timeout_if_matched(
+            facts, command=command or "", summary=summary or ""
+        )
         facts = snapshot_progress_window(task, facts)
         _save_facts(task, facts)
         return {"ok": True, "cleared": True, "category": category}
@@ -1674,12 +1676,16 @@ def note_tool_outcome(
             side_effect = is_side_effect_command(skill_name or "", command or "")
             wrote = _timeout_may_have_written(command or "")
             if wrote:
+                object_ids, hosts = _reconcile_identity(command or "")
                 facts["pending_timeout_reconcile"] = {
                     "skill_name": skill_name,
                     "fingerprint": fp,
                     "result_status": "unknown",
                     "side_effect_unknown": bool(side_effect),
                     "command_preview": (command or "")[:240],
+                    "object_id": next(iter(object_ids), ""),
+                    "url": next(iter(hosts), ""),
+                    "operation_id": (operation_id or "")[:64],
                     "updated_at": timezone.now().isoformat(),
                     "hint": browser_timeout_reconcile_hint(skill_name)
                     or "超时结果先核对，禁止盲目重放副作用动作。",
@@ -1777,7 +1783,9 @@ def note_tool_outcome(
             except Exception:
                 pass
         if st in {"succeeded", "skipped"}:
-            facts.pop("pending_timeout_reconcile", None)
+            _clear_pending_timeout_if_matched(
+                facts, command=command or "", summary=summary or ""
+            )
         if st == "succeeded" and (
             category == "business" and _PLATFORM_WRITE_CALL_RE.search(command or "")
         ):
@@ -2186,6 +2194,69 @@ def note_tool_outcome(
     return {"ok": True, "tools_since_business_progress": tools_since, "fingerprint": fp}
 
 
+_RECONCILE_OBJECT_RE = re.compile(
+    r"(?:testcase_id|case_id|goods_id|product_id|--testcase_id|--case_id|--goods_id)"
+    r"\s*[=: ]\s*(\d{2,8})"
+    r"|CASE[_-]?(\d{2,8})"
+    r"|/(?:goods-preview|goods|products?|preview|cases?)/(\d{2,8})",
+    re.I,
+)
+_RECONCILE_HOST_RE = re.compile(r"https?://([^/\s\"']+)", re.I)
+
+
+def _reconcile_identity(text: str = "") -> tuple:
+    ids = set()
+    for match in _RECONCILE_OBJECT_RE.finditer(text or ""):
+        token = next((g for g in match.groups() if g), "")
+        if token:
+            ids.add(token)
+    hosts = {m.group(1).lower() for m in _RECONCILE_HOST_RE.finditer(text or "")}
+    return ids, hosts
+
+
+def reconcile_matches_pending(
+    pending: Optional[Dict[str, Any]],
+    *,
+    command: str = "",
+    summary: str = "",
+) -> bool:
+    """只有与原超时操作、对象匹配的只读核对才能清除未知标记。"""
+    if not isinstance(pending, dict) or not pending:
+        return True
+    if not _is_timeout_reconcile_read(command or ""):
+        return False
+    want_ids, want_hosts = _reconcile_identity(
+        " ".join(
+            str(pending.get(key) or "")
+            for key in ("command_preview", "object_id", "url", "hint")
+        )
+    )
+    if pending.get("object_id"):
+        want_ids.add(str(pending.get("object_id")))
+    got_ids, got_hosts = _reconcile_identity(f"{command or ''}\n{summary or ''}")
+    if want_ids and not (want_ids & got_ids):
+        return False
+    if want_hosts and not (want_hosts & got_hosts):
+        return False
+    return True
+
+
+def _clear_pending_timeout_if_matched(
+    facts: Dict[str, Any],
+    *,
+    command: str = "",
+    summary: str = "",
+) -> bool:
+    pending = facts.get("pending_timeout_reconcile")
+    if not isinstance(pending, dict) or not pending:
+        facts.pop("pending_timeout_reconcile", None)
+        return True
+    if reconcile_matches_pending(pending, command=command, summary=summary):
+        facts.pop("pending_timeout_reconcile", None)
+        return True
+    return False
+
+
 def _is_timeout_reconcile_read(command: str = "") -> bool:
     """超时后仅允许这些只读核对；page.goto / inspect_form 导航不算核对完成。"""
     blob = (command or "").lower()
@@ -2310,14 +2381,18 @@ def preflight_side_effect_after_timeout(
     }
 
 
-def clear_timeout_reconcile_if_inspect(task, *, command: str = "") -> None:
-    """只读核对命令成功后可清除 pending（由调用方在 succeeded 时调用）。"""
+def clear_timeout_reconcile_if_inspect(
+    task, *, command: str = "", summary: str = ""
+) -> None:
+    """只读核对命令成功且对象匹配后，才清除 pending。"""
     if task is None:
         return
     if not _is_timeout_reconcile_read(command or ""):
         return
     facts = _facts(task)
-    if facts.pop("pending_timeout_reconcile", None) is not None:
+    if _clear_pending_timeout_if_matched(
+        facts, command=command or "", summary=summary or ""
+    ):
         _save_facts(task, facts)
 
 

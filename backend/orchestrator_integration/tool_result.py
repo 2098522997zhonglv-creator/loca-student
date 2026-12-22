@@ -22,6 +22,26 @@ _FINISHED_BROWSER_OBS_RE = re.compile(
     r"CASE[_-]?\d+[_-]?RESULT\b|\"browser_plan\"\s*:",
     re.I,
 )
+
+
+def _timeout_after_finished_observation(raw: str) -> bool:
+    """结果行内已捕获的超时仍算观察；结果行之后另起的未捕获超时保持未知。"""
+    lines = (raw or "").splitlines()
+    last_obs = -1
+    for idx, line in enumerate(lines):
+        if _FINISHED_BROWSER_OBS_RE.search(line):
+            last_obs = idx
+    if last_obs < 0:
+        return False
+    tail = "\n".join(lines[last_obs + 1 :])
+    if not tail.strip():
+        return False
+    return bool(
+        _TIMEOUT_RE.search(tail)
+        and re.search(r"TimeoutError|错误|uncaught|Timeout", tail, re.I)
+    )
+
+
 _FILECHOOSER_RE = re.compile(r"filechooser|waiting for event\s*[\"']filechooser", re.I)
 _SET_INPUT_RE = re.compile(r"setInputFiles|input\[type\s*=\s*[\"']file[\"']\]", re.I)
 
@@ -666,6 +686,26 @@ def classify_skill_output(
         if isinstance(document.get("browser_plan"), dict):
             structured_data["browser_plan"] = document["browser_plan"]
             break
+    browser_plan = structured_data.get("browser_plan")
+    if (
+        isinstance(browser_plan, dict)
+        and str(browser_plan.get("status") or "").strip().lower() == "needs_relocate"
+    ):
+        return ToolResult(
+            status="unknown",
+            operation_id=op_id,
+            data=structured_data,
+            error_code="needs_relocate",
+            retryable=True,
+            evidence=evidence,
+            duration_ms=duration_ms,
+            exit_code=code,
+            execution_method=method,
+            summary=str(
+                browser_plan.get("message") or "目标页面未确认，需要重新定位"
+            )[:500],
+            observed_at=observed,
+        )
 
     def _with_meta(tr: ToolResult) -> ToolResult:
         if primary_type:
@@ -828,7 +868,10 @@ def classify_skill_output(
     )
     process_timeout = bool(_PROCESS_TIMEOUT_RE.search(raw))
     finished_observation = bool(_FINISHED_BROWSER_OBS_RE.search(raw))
-    if timeout_hit and (process_timeout or not finished_observation):
+    timeout_after_observation = _timeout_after_finished_observation(raw)
+    if timeout_hit and (
+        process_timeout or not finished_observation or timeout_after_observation
+    ):
         return _with_meta(
             ToolResult(
                 status="unknown",

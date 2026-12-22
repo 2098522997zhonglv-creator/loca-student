@@ -51,6 +51,38 @@ class PreviewTimeoutClassifyTests(SimpleTestCase):
         self.assertEqual(tr.status, "unknown")
         self.assertEqual(tr.error_code, "timeout_unknown")
 
+    def test_page_info_needs_relocate_is_not_success(self):
+        from orchestrator_integration.tool_result import classify_skill_output
+
+        text = (
+            '{"browser_plan":{"action":"page_info","status":"needs_relocate",'
+            '"message":"指定页面不存在，需要重新定位"}}'
+        )
+        tr = classify_skill_output(
+            text=text,
+            exit_code=0,
+            skill_name="playwright-skill",
+            command="browser_plan page_info",
+        )
+        self.assertEqual(tr.status, "unknown")
+        self.assertEqual(tr.error_code, "needs_relocate")
+
+    def test_timeout_after_result_line_stays_unknown(self):
+        from orchestrator_integration.tool_result import classify_skill_output
+
+        text = (
+            "CASE_609_RESULT {\"CASE_ID\":609,\"status\":\"success\"}\n"
+            "TimeoutError: page.waitForEvent: Timeout 15000ms exceeded\n"
+        )
+        tr = classify_skill_output(
+            text=text,
+            exit_code=0,
+            skill_name="playwright-skill",
+            command="await page.waitForEvent('popup')",
+        )
+        self.assertEqual(tr.status, "unknown")
+        self.assertEqual(tr.error_code, "timeout_unknown")
+
     def test_uncaught_timeout_without_observation_stays_unknown(self):
         from orchestrator_integration.tool_result import classify_skill_output
 
@@ -80,3 +112,22 @@ class BrowserPlanPageInfoSourceTests(SimpleTestCase):
         unsupported_idx = src.index("不支持的执行计划动作")
         self.assertLess(page_info_idx, inspect_idx)
         self.assertLess(inspect_idx, unsupported_idx)
+        self.assertIn("selectExactPage", src)
+        self.assertIn("needs_relocate", src)
+
+    def test_page_info_requires_exact_target_page(self):
+        import subprocess
+        from pathlib import Path
+
+        script = (
+            Path(__file__).resolve().parent
+            / "builtin_tools"
+            / "test_page_info_identity.js"
+        )
+        proc = subprocess.run(
+            ["node", str(script)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
