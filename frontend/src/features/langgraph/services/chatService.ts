@@ -49,6 +49,10 @@ function applyBusinessTaskStatus(
     }
     return;
   }
+  // 已阻塞/完成/失败后，结束事件里的 waiting_approval 不得盖掉业务终态
+  if (HARD_TASK_STATUSES.has(cur) && next !== cur) {
+    return;
+  }
   stream.taskStatus = next;
 }
 

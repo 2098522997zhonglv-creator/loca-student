@@ -413,6 +413,15 @@ def classify_tool_call(
             )
         ):
             return "business"
+        # 注释里写了用例号，但脚本只 evaluate/querySelectorAll，仍是探针
+        if (
+            browserish
+            and _UI_PROBE_DUMP_RE.search(cmd)
+            and not _command_has_ui_actuation(cmd)
+            and not _LOGIN_HINT_RE.search(cmd)
+            and not re.search(r"(?i)page\.goto|page\.request", cmd)
+        ):
+            return "probe"
         if _command_has_case_binding(cmd) or _LOGIN_HINT_RE.search(cmd):
             if browserish or _RUN_RE.search(cmd):
                 return "business"

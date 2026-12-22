@@ -24,6 +24,8 @@ RELEASE_TEST_LABELS = [
     "orchestrator_integration.test_long_task_independent_run",
     "orchestrator_integration.test_valid_lease_recover",
     "orchestrator_integration.test_event_seq_replay",
+    "orchestrator_integration.test_pending_probe_stall",
+    "orchestrator_integration.test_probe_cap_ui_actuation",
     "orchestrator_integration.test_latency_attribution",
     "orchestrator_integration.test_knowledge_trust_boundary",
     "orchestrator_integration.test_stability_metrics",
