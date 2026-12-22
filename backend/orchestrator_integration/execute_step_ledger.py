@@ -233,15 +233,36 @@ def _pending_from_facts(facts: Dict[str, Any]) -> List[Any]:
     }
     # detail_reads 只表示读过详情，不代表用例已跑完；勿从 pending 剔除
     pending: List[Any] = []
-    source = list(ledger.get("pending_case_ids") or []) or list(
-        disc.get("list_case_ids") or disc.get("case_ids") or []
-    )
+    listed = list(disc.get("list_case_ids") or disc.get("case_ids") or [])
+    source = listed or list(ledger.get("pending_case_ids") or [])
+    try:
+        from orchestrator_integration.execute_flow_guard import plan_query_targets
+
+        targets = plan_query_targets(facts)
+        explicit = [
+            x for x in (targets.get("explicit_case_ids") or []) if x not in (None, "")
+        ]
+        if explicit:
+            source = explicit
+        elif targets.get("list_count") not in (None, "") and not targets.get("count_all"):
+            source = listed[: int(targets.get("list_count"))]
+        elif targets.get("count_all"):
+            source = listed
+        goal = facts.get("task_goal") if isinstance(facts.get("task_goal"), dict) else {}
+        for action in goal.get("actions") or []:
+            if not isinstance(action, dict) or action.get("action") != "execute":
+                continue
+            if action.get("count_all"):
+                source = listed
+            elif action.get("count") not in (None, ""):
+                source = (explicit or listed)[: int(action.get("count"))]
+            break
+    except Exception:
+        pass
     for item in source:
         if item is None or str(item) in done:
             continue
         pending.append(item)
-        if len(pending) >= 50:
-            break
     return pending
 
 
@@ -1153,6 +1174,8 @@ def format_execute_ledger_hint(facts: Optional[Dict[str, Any]]) -> str:
     elif step == STEP_LIST_CASES:
         lines.append(
             "- 本步只允许 get_testcases --module_id <冻结或选定模块>；禁止无 module_id。"
+            "只要前 N 条时带 --limit，只要某等级时带 --level，明确全部时带 --all。"
+            "20 只是默认页大小，不能当成查询总数或执行范围。"
         )
     elif step == STEP_LOGIN_READY:
         lines.append(

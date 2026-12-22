@@ -1,0 +1,459 @@
+"""查询范围：总数、前 N 条、筛选、指定 ID、父子模块分别记账。"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from django.test import SimpleTestCase
+
+
+def _load_tools():
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "bundled_skills"
+        / "loca_stude_skills"
+        / "loca_stude_tools.py"
+    )
+    spec = importlib.util.spec_from_file_location("loca_stude_tools_scope", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class GetTestcasesScopeTests(SimpleTestCase):
+    def _payload(self, ids, total, level="P1"):
+        return {
+            "data": {
+                "count": total,
+                "results": [
+                    {
+                        "id": cid,
+                        "name": f"case-{cid}",
+                        "module_id": 2,
+                        "level": level,
+                        "review_status": "pending_review",
+                    }
+                    for cid in ids
+                ],
+            }
+        }
+
+    def test_keeps_platform_count_and_honors_limit(self):
+        tools = _load_tools()
+
+        resp = MagicMock()
+        resp.json.return_value = self._payload(list(range(1, 3)), 8)
+        resp.raise_for_status.return_value = None
+        with patch.object(tools.requests, "get", return_value=resp) as mocked:
+            out = tools.get_testcases(1, 2, limit=2)
+        self.assertEqual(out["total"], 8)
+        self.assertEqual(out["returned_ids"], [1, 2])
+        self.assertEqual(len(out["cases"]), 2)
+        url = mocked.call_args[0][0]
+        self.assertIn("page_size=2", url)
+        self.assertIn("module_id=2", url)
+
+    def test_level_filter_is_sent_before_page(self):
+        tools = _load_tools()
+
+        resp = MagicMock()
+        resp.json.return_value = self._payload([3], 1, level="P0")
+        resp.raise_for_status.return_value = None
+        with patch.object(tools.requests, "get", return_value=resp) as mocked:
+            out = tools.get_testcases(1, 2, level="P0")
+        self.assertEqual(out["total"], 1)
+        self.assertEqual(out["returned_ids"], [3])
+        self.assertIn("level=P0", mocked.call_args[0][0])
+
+    def test_default_page_does_not_use_page_length_as_total(self):
+        tools = _load_tools()
+
+        resp = MagicMock()
+        resp.json.return_value = self._payload(list(range(1, 21)), 257)
+        resp.raise_for_status.return_value = None
+        with patch.object(tools.requests, "get", return_value=resp):
+            out = tools.get_testcases(1, 2)
+        self.assertEqual(out["total"], 257)
+        self.assertEqual(len(out["cases"]), 20)
+        self.assertTrue(out["truncated"])
+
+    def test_fetch_all_pages_until_platform_total(self):
+        tools = _load_tools()
+        page1 = MagicMock()
+        page1.json.return_value = self._payload(list(range(1, 201)), 257)
+        page1.raise_for_status.return_value = None
+        page2 = MagicMock()
+        page2.json.return_value = self._payload(list(range(201, 258)), 257)
+        page2.raise_for_status.return_value = None
+        with patch.object(tools.requests, "get", side_effect=[page1, page2]) as mocked:
+            out = tools.get_testcases(1, 2, fetch_all=True)
+        self.assertEqual(out["total"], 257)
+        self.assertEqual(len(out["returned_ids"]), 257)
+        self.assertFalse(out["truncated"])
+        self.assertEqual(mocked.call_count, 2)
+
+
+class GoalScopeTests(SimpleTestCase):
+    def test_first_two_and_p0_and_explicit_id(self):
+        from orchestrator_integration.task_goal import parse_task_goal
+
+        first = parse_task_goal("列出模块2用例，只列前 2 条和总数")
+        self.assertEqual(first.list_count, 2)
+        p0 = parse_task_goal("列出模块2中仅 P0 的用例")
+        self.assertEqual(p0.filters.get("level"), "P0")
+        one = parse_task_goal("指定查 ID 18 的用例详情")
+        self.assertEqual(one.filters.get("case_ids"), [18])
+        project = parse_task_goal("查询项目 ID 1 模块 2 的用例列表")
+        self.assertNotIn(1, project.filters.get("case_ids") or [])
+
+    def test_execute_scope_is_not_implied_by_module_id(self):
+        from orchestrator_integration.execute_step_ledger import _pending_from_facts
+        from orchestrator_integration.task_goal import parse_task_goal
+
+        only = parse_task_goal("只执行用例 18")
+        self.assertEqual(only.path, "execute")
+        self.assertFalse(only.actions[0].count_all)
+        self.assertEqual(only.filters.get("case_ids"), [18])
+
+        first = parse_task_goal("执行前 3 条用例")
+        self.assertEqual(first.actions[0].count, 3)
+        self.assertFalse(first.actions[0].count_all)
+
+        all_cases = parse_task_goal("执行模块 27 的全部用例")
+        self.assertTrue(all_cases.actions[0].count_all)
+
+        facts = {
+            "task_goal": only.to_dict(),
+            "discovery_evidence": {"list_case_ids": list(range(1, 21))},
+        }
+        self.assertEqual(_pending_from_facts(facts), [18])
+
+        facts_first = {
+            "task_goal": first.to_dict(),
+            "discovery_evidence": {"list_case_ids": list(range(1, 21))},
+        }
+        self.assertEqual(_pending_from_facts(facts_first), [1, 2, 3])
+
+    def test_twenty_one_details_are_not_capped_at_twenty(self):
+        from orchestrator_integration.execute_flow_guard import (
+            required_detail_count_from_goal,
+        )
+
+        self.assertEqual(required_detail_count_from_goal("读取 21 条详情"), 21)
+
+    def test_continue_command_keeps_scope_flags(self):
+        from types import SimpleNamespace
+
+        from orchestrator_integration.readonly_list_continue import (
+            try_server_readonly_case_list,
+        )
+
+        seen = []
+
+        def invoke(_skill, command):
+            seen.append(command)
+            return json.dumps(
+                {
+                    "total": 8,
+                    "cases": [{"case_id": 1, "module_id": 2}, {"case_id": 2, "module_id": 2}],
+                }
+            )
+
+        task = SimpleNamespace(
+            facts={
+                "readonly_verify": True,
+                "task_goal": {
+                    "path": "readonly",
+                    "readonly_scope": "list",
+                    "list_count": 2,
+                    "filters": {"level": "P0"},
+                    "module_id": 2,
+                },
+                "query_context": {"project_id": 1, "module_id": 2},
+            },
+            current_stage="query_case_list",
+            project_id=1,
+            auth_scope={"readonly_verify": True},
+            budget={},
+            refresh_from_db=lambda fields=None: None,
+        )
+        try_server_readonly_case_list(task, invoke_tool=invoke)
+        self.assertTrue(seen)
+        self.assertIn("--limit 2", seen[0])
+        self.assertIn("--level P0", seen[0])
+
+
+class AbsorbScopeTests(SimpleTestCase):
+    def test_platform_total_survives_first_page(self):
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+            sync_structured_results,
+        )
+        from orchestrator_integration.task_goal import (
+            parse_task_goal,
+            persist_task_goal_into_facts,
+        )
+
+        msg = "查询模块2用例列表和总数"
+        facts = persist_task_goal_into_facts(
+            {
+                "readonly_verify": True,
+                "task_plan": {"nodes": [{"node_id": "query_case_list"}]},
+            },
+            parse_task_goal(msg),
+        )
+        blob = json.dumps(
+            {
+                "module_id": 2,
+                "total": 257,
+                "cases": [{"case_id": i, "module_id": 2} for i in range(1, 21)],
+                "truncated": True,
+            }
+        )
+        facts = absorb_discovery_into_facts(
+            facts,
+            blob,
+            command="python loca_stude_tools.py --action get_testcases --project_id 1 --module_id 2",
+            tool_succeeded=True,
+            operation_id="op-list",
+            stage_id="query_case_list",
+        )
+        facts = sync_structured_results(facts)
+        disc = facts.get("discovery_evidence") or {}
+        struct = facts.get("structured_results") or {}
+        self.assertEqual(disc.get("list_case_count_platform"), 257)
+        self.assertFalse(disc.get("list_echo_truncated"))
+        self.assertEqual(struct.get("case_count"), 257)
+        ckpt = (facts.get("checkpoint_evidence") or {}).get("query_case_list") or {}
+        self.assertEqual(ckpt.get("status"), "passed")
+
+    def test_child_success_does_not_clear_parent_failure(self):
+        from orchestrator_integration.execute_flow_guard import absorb_discovery_into_facts
+        from orchestrator_integration.task_orchestrator.node_runtime import (
+            orch_node_acceptance,
+        )
+
+        facts = {
+            "readonly_verify": True,
+            "task_plan": {"nodes": [{"node_id": "query_case_list"}]},
+            "query_context": {"project_id": 1, "module_id": 2},
+        }
+        facts = absorb_discovery_into_facts(
+            facts,
+            json.dumps({"success": False, "error": "parent failed", "status": "failed"}),
+            command="python loca_stude_tools.py --action get_testcases --project_id 1 --module_id 2",
+            tool_succeeded=False,
+            operation_id="op-parent",
+            stage_id="query_case_list",
+        )
+        self.assertTrue((facts.get("discovery_evidence") or {}).get("list_query_failed"))
+        facts = absorb_discovery_into_facts(
+            facts,
+            json.dumps(
+                {
+                    "module_id": 9,
+                    "total": 2,
+                    "cases": [
+                        {"case_id": 91, "module_id": 9},
+                        {"case_id": 92, "module_id": 9},
+                    ],
+                }
+            ),
+            command="python loca_stude_tools.py --action get_testcases --project_id 1 --module_id 9",
+            tool_succeeded=True,
+            operation_id="op-child",
+            stage_id="query_case_list",
+        )
+        disc = facts.get("discovery_evidence") or {}
+        self.assertTrue(disc.get("list_query_failed"))
+        self.assertFalse(disc.get("list_query_ok"))
+        self.assertTrue(disc.get("list_scope_records"))
+        verdict = orch_node_acceptance("query_case_list", ["ok"], facts=facts)
+        self.assertFalse(verdict.get("ok"), msg=verdict)
+
+    def test_child_empty_success_does_not_clear_parent_failure(self):
+        from orchestrator_integration.execute_flow_guard import absorb_discovery_into_facts
+
+        facts = {
+            "readonly_verify": True,
+            "task_plan": {"nodes": [{"node_id": "query_case_list"}]},
+            "query_context": {"project_id": 1, "module_id": 2},
+        }
+        facts = absorb_discovery_into_facts(
+            facts,
+            json.dumps({"success": False, "error": "parent failed", "status": "failed"}),
+            command="python loca_stude_tools.py --action get_testcases --project_id 1 --module_id 2",
+            tool_succeeded=False,
+            operation_id="op-parent",
+            stage_id="query_case_list",
+        )
+        facts = absorb_discovery_into_facts(
+            facts,
+            json.dumps({"module_id": 9, "total": 0, "cases": []}),
+            command="python loca_stude_tools.py --action get_testcases --project_id 1 --module_id 9",
+            tool_succeeded=True,
+            operation_id="op-child-empty",
+            stage_id="query_case_list",
+        )
+        disc = facts.get("discovery_evidence") or {}
+        self.assertTrue(disc.get("list_query_failed"))
+        self.assertFalse(disc.get("list_query_ok"))
+        self.assertTrue(disc.get("list_scope_records"))
+
+    def test_platform_totals_zero_two_twenty_one_one_twelve(self):
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+            sync_structured_results,
+        )
+        from orchestrator_integration.task_goal import (
+            parse_task_goal,
+            persist_task_goal_into_facts,
+        )
+
+        for total in (0, 2, 20, 21, 112):
+            ids = list(range(1, min(total, 20) + 1)) if total else []
+            facts = persist_task_goal_into_facts(
+                {
+                    "readonly_verify": True,
+                    "task_plan": {"nodes": [{"node_id": "query_case_list"}]},
+                },
+                parse_task_goal("查询模块2用例列表和总数"),
+            )
+            facts = absorb_discovery_into_facts(
+                facts,
+                json.dumps(
+                    {
+                        "module_id": 2,
+                        "total": total,
+                        "cases": [{"case_id": i, "module_id": 2} for i in ids],
+                    }
+                ),
+                command="python loca_stude_tools.py --action get_testcases --project_id 1 --module_id 2",
+                tool_succeeded=True,
+                operation_id=f"op-{total}",
+                stage_id="query_case_list",
+            )
+            facts = sync_structured_results(facts)
+            struct = facts.get("structured_results") or {}
+            disc = facts.get("discovery_evidence") or {}
+            self.assertEqual(struct.get("case_count"), total, msg=total)
+            if total:
+                self.assertEqual(disc.get("list_case_count_platform"), total)
+
+    def test_twenty_details_do_not_satisfy_twenty_one(self):
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+            sync_structured_results,
+        )
+        from orchestrator_integration.task_goal import (
+            parse_task_goal,
+            persist_task_goal_into_facts,
+        )
+
+        facts = persist_task_goal_into_facts(
+            {
+                "readonly_verify": True,
+                "task_plan": {
+                    "nodes": [
+                        {"node_id": "query_case_list"},
+                        {"node_id": "query_case_detail"},
+                    ]
+                },
+            },
+            parse_task_goal("读取 21 条详情"),
+        )
+        facts = absorb_discovery_into_facts(
+            facts,
+            json.dumps(
+                {
+                    "total": 21,
+                    "cases": [{"case_id": i, "module_id": 2} for i in range(1, 22)],
+                }
+            ),
+            command="--action get_testcases --module_id 2 --limit 21",
+            tool_succeeded=True,
+            operation_id="op-list-21",
+            stage_id="query_case_list",
+        )
+        for cid in range(1, 21):
+            facts = absorb_discovery_into_facts(
+                facts,
+                json.dumps(
+                    {
+                        "case_id": cid,
+                        "module_id": 2,
+                        "project_id": 1,
+                        "steps": [{"n": 1, "action": "打开"}],
+                        "expected_result": "可见",
+                    }
+                ),
+                command=f"--action get_testcase_detail --case_id {cid}",
+                tool_succeeded=True,
+                operation_id=f"op-detail-{cid}",
+                stage_id="query_case_detail",
+            )
+        facts = sync_structured_results(facts)
+        struct = facts.get("structured_results") or {}
+        self.assertIn("query_case_detail", struct.get("checkpoint_missing_evidence") or [])
+
+    def test_wrong_detail_id_does_not_pass(self):
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+            sync_structured_results,
+        )
+        from orchestrator_integration.task_goal import (
+            parse_task_goal,
+            persist_task_goal_into_facts,
+        )
+
+        msg = "指定查 ID 18 的用例详情"
+        facts = persist_task_goal_into_facts(
+            {
+                "readonly_verify": True,
+                "task_plan": {
+                    "nodes": [
+                        {"node_id": "query_case_list"},
+                        {"node_id": "query_case_detail"},
+                    ]
+                },
+            },
+            parse_task_goal(msg),
+        )
+        facts = absorb_discovery_into_facts(
+            facts,
+            json.dumps(
+                {
+                    "total": 2,
+                    "cases": [
+                        {"case_id": 18, "module_id": 2},
+                        {"case_id": 20, "module_id": 2},
+                    ],
+                }
+            ),
+            command="--action get_testcases --module_id 2",
+            tool_succeeded=True,
+            operation_id="op-list",
+            stage_id="query_case_list",
+        )
+        facts = absorb_discovery_into_facts(
+            facts,
+            json.dumps(
+                {
+                    "case_id": 20,
+                    "module_id": 2,
+                    "project_id": 1,
+                    "steps": [{"n": 1, "action": "打开"}],
+                    "expected_result": "可见",
+                }
+            ),
+            command="--action get_testcase_detail --case_id 20",
+            tool_succeeded=True,
+            operation_id="op-detail-20",
+            stage_id="query_case_detail",
+        )
+        facts = sync_structured_results(facts)
+        struct = facts.get("structured_results") or {}
+        self.assertIn("query_case_detail", struct.get("checkpoint_missing_evidence") or [])

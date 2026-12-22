@@ -195,21 +195,28 @@ def _list_ready(task) -> bool:
 def format_readonly_list_reply(task) -> str:
     facts = _as_dict(getattr(task, "facts", None))
     disc = _as_dict(facts.get("discovery_evidence"))
+    goal = _as_dict(facts.get("task_goal"))
     ids = list(disc.get("list_case_ids") or [])
-    count = disc.get("list_case_count_parsed")
+    count = disc.get("list_case_count_platform")
     if count is None:
-        count = disc.get("list_case_count_platform")
+        count = disc.get("list_case_count_parsed")
     if count is None:
         count = len(ids)
     try:
         count_i = int(count)
     except (TypeError, ValueError):
         count_i = len(ids)
+    list_count = goal.get("list_count")
+    try:
+        show_n = int(list_count) if list_count is not None else 20
+    except (TypeError, ValueError):
+        show_n = 20
     module = _module_name(facts)
     prefix = f"模块「{module}」" if module else "当前模块"
     if ids:
-        shown = "、".join(str(x) for x in ids[:20])
-        extra = "…" if len(ids) > 20 else ""
+        shown_ids = ids[: max(1, show_n)]
+        shown = "、".join(str(x) for x in shown_ids)
+        extra = "…" if len(ids) > len(shown_ids) else ""
         return f"{prefix}用例共 {count_i} 条。列表：{shown}{extra}。"
     return f"{prefix}用例共 {count_i} 条。"
 
@@ -258,10 +265,23 @@ def try_server_readonly_case_list(
                 "module_name": module_name,
             }
 
+    goal = _as_dict(facts.get("task_goal"))
+    filters = _as_dict(goal.get("filters"))
     cmd = (
         "python loca_stude_tools.py --action get_testcases "
         f"--project_id {project_id} --module_id {module_id}"
     )
+    detail_count = goal.get("detail_count")
+    list_count = goal.get("list_count")
+    if goal.get("execute_all") or goal.get("counts", {}).get("list") == "all":
+        cmd += " --all"
+    elif list_count not in (None, ""):
+        cmd += f" --limit {int(list_count)}"
+    elif detail_count not in (None, "") and int(detail_count) > 20:
+        cmd += f" --limit {int(detail_count)}"
+    level = filters.get("level") or goal.get("level")
+    if level:
+        cmd += f" --level {level}"
     try:
         raw = invoke_tool("loca-stude", cmd)
     except Exception as exc:

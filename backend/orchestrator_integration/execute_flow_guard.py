@@ -987,7 +987,88 @@ def _extract_cmd_context(command: str = "") -> Dict[str, Any]:
     p = _PROJECT_ID_RE.search(cmd)
     if p:
         out["project_id"] = int(next(g for g in p.groups() if g))
+    lv = re.search(r"(?i)--level\s+([Pp][0-3])", cmd)
+    if lv:
+        out["level"] = lv.group(1).upper()
+    pg = re.search(r"(?i)--page\s+(\d+)", cmd)
+    if pg:
+        out["page"] = int(pg.group(1))
+    lim = re.search(r"(?i)--(?:limit|page_size)\s+(\d+)", cmd)
+    if lim:
+        out["limit"] = int(lim.group(1))
+    od = re.search(r"(?i)--ordering\s+(\S+)", cmd)
+    if od:
+        out["ordering"] = od.group(1)
+    if re.search(r"(?i)(?:^|\s)--all(?:\s|$)", cmd):
+        out["fetch_all"] = True
     return out
+
+
+def list_query_scope_from_command(
+    command: str = "",
+    *,
+    cmd_ctx: Optional[Dict[str, Any]] = None,
+    blob: str = "",
+) -> Dict[str, Any]:
+    """列表查询范围：项目、模块、筛选、排序、页码。子模块不能冒充父模块。"""
+    ctx = dict(cmd_ctx or _extract_cmd_context(command))
+    scope = {
+        "project_id": ctx.get("project_id"),
+        "module_id": ctx.get("module_id"),
+        "level": ctx.get("level") or "",
+        "page": int(ctx.get("page") or 1),
+        "limit": ctx.get("limit"),
+        "ordering": ctx.get("ordering") or "",
+        "fetch_all": bool(ctx.get("fetch_all")),
+        "scope_includes_descendants": True,
+    }
+    if scope["module_id"] is None:
+        m = _MODULE_ID_RE.search(blob or "")
+        if m:
+            try:
+                scope["module_id"] = int(next(g for g in m.groups() if g))
+            except (TypeError, ValueError, StopIteration):
+                pass
+    return scope
+
+
+def list_query_scopes_match(left: Any, right: Any) -> bool:
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    keys = (
+        "project_id",
+        "module_id",
+        "level",
+        "page",
+        "limit",
+        "ordering",
+        "fetch_all",
+        "scope_includes_descendants",
+    )
+    for key in keys:
+        lv = left.get(key)
+        rv = right.get(key)
+        if lv in (None, "") and rv in (None, ""):
+            continue
+        if str(lv) != str(rv):
+            return False
+    return True
+
+
+def list_query_scope_key(scope: Optional[Dict[str, Any]]) -> str:
+    scope = dict(scope or {})
+    return "|".join(
+        str(scope.get(key) if scope.get(key) not in (None, "") else "-")
+        for key in (
+            "project_id",
+            "module_id",
+            "level",
+            "page",
+            "limit",
+            "ordering",
+            "fetch_all",
+        )
+    )
 
 
 def _parse_case_module_pairs(blob: str) -> Dict[str, int]:
@@ -1761,12 +1842,18 @@ def update_checkpoint_evidence(
     )
     disc_now = out.get("discovery_evidence") if isinstance(out.get("discovery_evidence"), dict) else {}
     # 后续真正成功的列表查询可以覆盖先前失败；详情/旁路步骤仍不得把失败列表改回通过。
+    failed_scope = disc_now.get("list_failed_scope")
+    current_scope = disc_now.get("list_query_scope")
+    same_scope = (not failed_scope) or list_query_scopes_match(
+        failed_scope, current_scope
+    )
     list_recovered = bool(
         status == "passed"
         and str(sid) == "query_case_list"
         and disc_now.get("list_query_ok")
         and not disc_now.get("list_query_failed")
         and disc_now.get("list_operation_id")
+        and same_scope
         and (
             disc_now.get("list_case_ids")
             or disc_now.get("list_empty_confirmed")
@@ -2168,7 +2255,13 @@ def next_detail_batch(
     size = int(batch_size or targets.get("batch_size") or DEFAULT_DETAIL_BATCH_SIZE)
     required_n = int(targets.get("required_detail_count") or 1)
     listed = [x for x in (disc.get("list_case_ids") or []) if str(x) != "browser_fallback"]
-    target_ids = listed[:required_n] if listed else []
+    explicit_ids = [
+        x for x in (targets.get("explicit_case_ids") or []) if x not in (None, "")
+    ]
+    if explicit_ids:
+        target_ids = explicit_ids
+    else:
+        target_ids = listed[:required_n] if listed else []
     done = {str(x) for x in (disc.get("detail_reads") or [])}
     records = disc.get("detail_records") if isinstance(disc.get("detail_records"), dict) else {}
     unread = []
@@ -2361,13 +2454,21 @@ def sync_structured_results(
         if list_empty_confirmed and not d.get("list_case_ids"):
             list_case_count = 0
         else:
-            list_case_count = int(
+            parsed_count = int(
                 d.get("list_case_count_parsed")
                 or len(
                     [c for c in case_ids_now if str(c) != "browser_fallback"]
                 )
                 or 0
             )
+            platform_count = d.get("list_case_count_platform")
+            if (
+                platform_count is not None
+                and not d.get("list_case_count_platform_unverified")
+            ):
+                list_case_count = int(platform_count)
+            else:
+                list_case_count = parsed_count
     detail_agg = aggregate_detail_object_results(target)
     detail_fields_now = dict(d.get("detail_fields") or {})
     if d.get("detail_records") or d.get("detail_reads"):
@@ -2383,11 +2484,21 @@ def sync_structured_results(
         }
     detail_ops_now = list(d.get("detail_operation_ids") or [])
     required_details = required_detail_count_from_facts(target)
+    explicit_detail_ids = [
+        x
+        for x in (plan_query_targets(target).get("explicit_case_ids") or [])
+        if x not in (None, "")
+    ]
+    read_set = {str(x) for x in detail_reads_now}
+    explicit_ok = (not explicit_detail_ids) or all(
+        str(x) in read_set for x in explicit_detail_ids
+    )
     detail_ok = (
         bool(detail_reads_now)
         and bool(detail_ops_now)
         and len(detail_reads_now) >= required_details
         and len(detail_ops_now) >= min(required_details, len(detail_reads_now))
+        and explicit_ok
         and not (target.get("detail_read_failed") and not detail_reads_now)
         and detail_fields_now.get("complete", True) is not False
         and not target.get("no_matching_objects")
@@ -2981,9 +3092,18 @@ def plan_query_targets(facts: Optional[Dict[str, Any]] = None, goal: str = "") -
     scope = str(parsed.readonly_scope or "")
     module_id = parsed.module_id
     required_details = 1
-    if detail_count is not None:
+    explicit_ids = []
+    filters = parsed.filters if isinstance(parsed.filters, dict) else {}
+    for raw_id in filters.get("case_ids") or []:
         try:
-            required_details = max(1, min(20, int(detail_count)))
+            explicit_ids.append(int(raw_id))
+        except (TypeError, ValueError):
+            continue
+    if explicit_ids:
+        required_details = max(1, len(explicit_ids))
+    elif detail_count is not None:
+        try:
+            required_details = max(1, int(detail_count))
         except (TypeError, ValueError):
             required_details = 1
     elif list_count is not None:
@@ -3007,6 +3127,9 @@ def plan_query_targets(facts: Optional[Dict[str, Any]] = None, goal: str = "") -
         "list_count": list_count,
         "detail_count": required_details,
         "required_detail_count": required_details,
+        "explicit_case_ids": explicit_ids,
+        "count_all": bool(parsed.execute_all),
+        "level": (filters.get("level") or ""),
         "batch_size": DEFAULT_DETAIL_BATCH_SIZE,
         "readonly_scope": scope or "none",
         "module_id": module_id,
@@ -3935,6 +4058,28 @@ def absorb_discovery_into_facts(
         out["discovery_evidence"] = disc
         changed = True
 
+    # 父范围失败后，子模块或其它筛选的结果单独记账，不清父错误，也不改冻结目标。
+    if is_list_cases and disc.get("list_query_failed") and disc.get("list_failed_scope"):
+        current_scope = list_query_scope_from_command(
+            command, cmd_ctx=cmd_ctx, blob=blob
+        )
+        if not list_query_scopes_match(disc.get("list_failed_scope"), current_scope):
+            child_cases = _uniq_ints(
+                [g for m in _CASE_ID_RE.finditer(blob) for g in m.groups() if g],
+                limit=500,
+            )
+            records = dict(disc.get("list_scope_records") or {})
+            records[list_query_scope_key(current_scope)] = {
+                "scope": current_scope,
+                "operation_id": op_id,
+                "case_ids": list(child_cases)[:500],
+                "status": "failed" if biz_failed else "succeeded",
+                "at": _utcnow_iso(),
+            }
+            disc["list_scope_records"] = records
+            out["discovery_evidence"] = disc
+            return sync_structured_results(out, op_kind=op_kind)
+
     if is_list_cases or is_list_modules:
         # 冻结已确认的 project/module：禁止后续工具静默改目标（2→16 漂移）
         frozen_module = ctx.get("frozen_module_id")
@@ -4221,7 +4366,8 @@ def absorb_discovery_into_facts(
                 changed = True
 
         list_cases = _uniq_ints(
-            [g for m in _CASE_ID_RE.finditer(blob) for g in m.groups() if g]
+            [g for m in _CASE_ID_RE.finditer(blob) for g in m.groups() if g],
+            limit=500,
         )
         pairs = _parse_case_module_pairs(blob)
         mid = ctx.get("module_id")
@@ -4287,6 +4433,9 @@ def absorb_discovery_into_facts(
                 else:
                     disc["list_query_failed"] = True
                     disc["list_query_ok"] = False
+                    disc["list_failed_scope"] = list_query_scope_from_command(
+                        command, cmd_ctx=cmd_ctx, blob=blob
+                    )
                     if op_id:
                         disc["list_failed_operation_id"] = op_id
                     fails = list(disc.get("list_query_failures") or [])
@@ -4321,182 +4470,244 @@ def absorb_discovery_into_facts(
                     )
                     changed = True
         elif is_list_cases and not biz_failed and list_cases:
-            # 列表证据冻结：已成功入账后，非主列表调用不得改写 list_operation_id / 首条 ID
-            primary_list_cmd = bool(
-                re.search(r"(?i)--action\s+get_testcases\b|list_testcases", command or "")
-            ) and not re.search(
-                r"(?i)get_testcase_detail|get_case_detail|"
-                r"(?:--action\s+)?get_testcase(?:\s|$)",
-                command or "",
+            current_scope = list_query_scope_from_command(
+                command, cmd_ctx=cmd_ctx, blob=blob
             )
-            list_frozen = bool(
-                disc.get("list_query_ok") and disc.get("list_operation_id")
-            )
-            if list_frozen and not primary_list_cmd:
-                # 仅允许补充 module map，禁止改写列表台账
-                cmap = dict(ctx.get("case_module_map") or {})
-                for cid in list_cases:
-                    key = str(cid)
-                    if key in pairs:
-                        cmap[key] = int(pairs[key])
-                    elif mid is not None and key not in cmap:
-                        cmap[key] = int(mid)
-                ctx["case_module_map"] = cmap
-                disc["list_rewrite_rejected"] = {
-                    "attempted_operation_id": op_id,
-                    "kept_list_operation_id": disc.get("list_operation_id"),
-                    "kept_first_case_id": disc.get("first_case_id"),
-                    "reason": "detail_or_mixed_must_not_rewrite_list",
+            failed_scope = disc.get("list_failed_scope")
+            if (
+                disc.get("list_query_failed")
+                and failed_scope
+                and not list_query_scopes_match(failed_scope, current_scope)
+            ):
+                records = dict(disc.get("list_scope_records") or {})
+                records[list_query_scope_key(current_scope)] = {
+                    "scope": current_scope,
+                    "operation_id": op_id,
+                    "case_ids": list(list_cases)[:50],
+                    "status": "succeeded",
                     "at": _utcnow_iso(),
                 }
+                disc["list_scope_records"] = records
                 out["discovery_evidence"] = disc
-                out["query_context"] = ctx
                 changed = True
             else:
-                cmap = dict(ctx.get("case_module_map") or {})
-                inferred = dict(ctx.get("case_module_inferred") or {})
-                descendant_hits = 0
-                for cid in list_cases:
-                    key = str(cid)
-                    if key in pairs:
-                        cmap[key] = int(pairs[key])
-                        inferred.pop(key, None)  # 载荷显式声明优先
-                        if mid is not None and int(pairs[key]) != int(mid):
-                            descendant_hits += 1
-                    elif mid is not None and key not in cmap:
-                        # 仅记录查询范围推断，不得当作列表权威声明
-                        inferred[key] = int(mid)
-                        cmap[key] = int(mid)
-                ctx["case_module_map"] = cmap
-                ctx["case_module_inferred"] = inferred
-                if descendant_hits or inferred:
-                    ctx["scope_includes_descendants"] = True
-                    disc["scope_includes_descendants"] = True
-                    if descendant_hits:
-                        disc["descendant_case_count"] = descendant_hits
-                first = list_cases[0]
-                disc["list_case_ids"] = list_cases[:50]
-                disc["first_case_id"] = first
-                ctx["first_case_id"] = first
-                disc["case_ids"] = list_cases[:50]
-                disc["list_query_ok"] = True
-                disc["list_query_failed"] = False
-                # 平台 total（若有）与本轮解析条数分开；截断回显不得冒充精确复核
-                platform_total = None
-                tm = re.search(
-                    r'(?i)"(?:total|count|total_count|case_count)"\s*:\s*(\d+)',
-                    blob,
+                # 列表证据冻结：已成功入账后，非主列表调用不得改写 list_operation_id / 首条 ID
+                primary_list_cmd = bool(
+                    re.search(r"(?i)--action\s+get_testcases\b|list_testcases", command or "")
+                ) and not re.search(
+                    r"(?i)get_testcase_detail|get_case_detail|"
+                    r"(?:--action\s+)?get_testcase(?:\s|$)",
+                    command or "",
                 )
-                if tm:
-                    try:
-                        platform_total = int(tm.group(1))
-                    except (TypeError, ValueError):
-                        platform_total = None
-                parsed_n = len(list_cases)
-                disc["list_case_count_parsed"] = parsed_n
-                if platform_total is not None:
-                    disc["list_case_count_platform"] = platform_total
-                truncated_list = _looks_like_truncated_json(blob) or (
-                    platform_total is not None and parsed_n < int(platform_total)
+                list_frozen = bool(
+                    disc.get("list_query_ok") and disc.get("list_operation_id")
                 )
-                disc["list_echo_truncated"] = bool(truncated_list)
-                # 未复核总数不得作为卡片主口径：只用已解析条数
-                disc["list_case_count_source"] = "parsed_ids"
-                if platform_total is not None:
-                    disc["list_case_count_platform"] = platform_total
-                    disc["list_case_count_platform_unverified"] = True
-                if op_id:
-                    disc["list_operation_id"] = op_id
-                if mid is not None:
-                    disc["list_module_id"] = mid
-                if ctx.get("project_id") is not None:
-                    disc["list_project_id"] = ctx.get("project_id")
-                count_for_card = parsed_n
-                list_status = (
-                    "passed"
-                    if op_id and not truncated_list
-                    else ("pending" if op_id else "pending")
-                )
-                list_ev = {
-                    "op_kind": "list_cases",
-                    "operation_id": op_id,
-                    "list_operation_id": op_id,
-                    "object_id": str(first),
-                    "ids": list_cases[:20],
-                    "case_count": count_for_card,
-                    "case_count_parsed": parsed_n,
-                    "case_count_platform": platform_total,
-                    "case_count_source": "parsed_ids",
-                    "echo_truncated": bool(truncated_list),
-                    "module_id": mid,
-                    "project_id": ctx.get("project_id"),
-                    "first_case_id": first,
-                    "summary": (
-                        f"用例列表成功，回显解析 {parsed_n} 条，首条={first}"
-                        + (
-                            f"；平台声明 {platform_total} 条未复核"
-                            if platform_total is not None and truncated_list
-                            else ""
-                        )
-                        + (
-                            "；回显截断，总数待补证"
-                            if truncated_list and platform_total is None
-                            else ""
-                        )
-                        + (f"（op={op_id}）" if op_id else "（缺 list_operation_id）")
-                    ),
-                }
-                out["discovery_evidence"] = disc
-                out = update_checkpoint_evidence(
-                    out,
-                    stage_id=stage_id or "query_case_list",
-                    status=list_status,
-                    evidence=list_ev,
-                    reason=(
-                        "list_query_ok"
-                        if list_status == "passed"
-                        else (
-                            "list_echo_truncated"
-                            if truncated_list
-                            else "list_missing_operation_id"
-                        )
-                    ),
-                )
-                # 旧合并节点兼容：只读列表后仍待详情；执行计划有用例即可过 query_cases
-                if stage_id == "query_cases" or "query_cases" in (
-                    out.get("checkpoint_evidence") or {}
-                ):
-                    if plan_is_execute_query(out) and list_cases:
-                        out = update_checkpoint_evidence(
-                            out,
-                            stage_id="query_cases",
-                            status="passed",
-                            evidence={
-                                **list_ev,
-                                "summary": f"执行计划已入账用例，首条={first}",
-                            },
-                            reason="execute_case_bound",
-                        )
+                if list_frozen and not primary_list_cmd:
+                    # 仅允许补充 module map，禁止改写列表台账
+                    cmap = dict(ctx.get("case_module_map") or {})
+                    for cid in list_cases:
+                        key = str(cid)
+                        if key in pairs:
+                            cmap[key] = int(pairs[key])
+                        elif mid is not None and key not in cmap:
+                            cmap[key] = int(mid)
+                    ctx["case_module_map"] = cmap
+                    disc["list_rewrite_rejected"] = {
+                        "attempted_operation_id": op_id,
+                        "kept_list_operation_id": disc.get("list_operation_id"),
+                        "kept_first_case_id": disc.get("first_case_id"),
+                        "reason": "detail_or_mixed_must_not_rewrite_list",
+                        "at": _utcnow_iso(),
+                    }
+                    out["discovery_evidence"] = disc
+                    out["query_context"] = ctx
+                    changed = True
+                else:
+                    cmap = dict(ctx.get("case_module_map") or {})
+                    inferred = dict(ctx.get("case_module_inferred") or {})
+                    descendant_hits = 0
+                    for cid in list_cases:
+                        key = str(cid)
+                        if key in pairs:
+                            cmap[key] = int(pairs[key])
+                            inferred.pop(key, None)  # 载荷显式声明优先
+                            if mid is not None and int(pairs[key]) != int(mid):
+                                descendant_hits += 1
+                        elif mid is not None and key not in cmap:
+                            # 仅记录查询范围推断，不得当作列表权威声明
+                            inferred[key] = int(mid)
+                            cmap[key] = int(mid)
+                    ctx["case_module_map"] = cmap
+                    ctx["case_module_inferred"] = inferred
+                    if descendant_hits or inferred:
+                        ctx["scope_includes_descendants"] = True
+                        disc["scope_includes_descendants"] = True
+                        if descendant_hits:
+                            disc["descendant_case_count"] = descendant_hits
+                    first = list_cases[0]
+                    disc["list_case_ids"] = list_cases[:500]
+                    disc["first_case_id"] = first
+                    ctx["first_case_id"] = first
+                    disc["case_ids"] = list_cases[:500]
+                    disc["list_query_ok"] = True
+                    disc["list_query_failed"] = False
+                    disc["list_query_scope"] = current_scope
+                    if list_query_scopes_match(
+                        disc.get("list_failed_scope"), current_scope
+                    ):
+                        disc.pop("list_failed_scope", None)
+                    # 平台 total 与本轮返回条数分开。只要前 N 条时，页长短于总数不算缺总数。
+                    platform_total = None
+                    tm = re.search(
+                        r'(?i)"(?:total|count|total_count|case_count)"\s*:\s*(\d+)',
+                        blob,
+                    )
+                    if tm:
+                        try:
+                            platform_total = int(tm.group(1))
+                        except (TypeError, ValueError):
+                            platform_total = None
+                    parsed_n = len(list_cases)
+                    disc["list_case_count_parsed"] = parsed_n
+                    targets_now = plan_query_targets(out)
+                    list_count_now = targets_now.get("list_count")
+                    count_all_now = bool(
+                        targets_now.get("count_all") or current_scope.get("fetch_all")
+                    )
+                    truncated_list = bool(_looks_like_truncated_json(blob))
+                    if count_all_now and (
+                        platform_total is None or parsed_n < int(platform_total)
+                    ):
+                        truncated_list = True
+                    elif list_count_now is not None:
+                        need_n = int(list_count_now)
+                        if platform_total is not None:
+                            need_n = min(need_n, int(platform_total))
+                        if parsed_n < need_n:
+                            truncated_list = True
+                    disc["list_echo_truncated"] = bool(truncated_list)
+                    if platform_total is not None:
+                        disc["list_case_count_platform"] = platform_total
+                        disc["list_case_count_platform_unverified"] = False
+                        disc["list_case_count_source"] = "platform_count"
                     else:
-                        out = update_checkpoint_evidence(
-                            out,
-                            stage_id="query_cases",
-                            status="pending",
-                            evidence={**list_ev, "summary": "列表已入账，详情待核验"},
-                            reason="readonly_detail_required",
-                        )
-                out["discovery_evidence"] = disc
-                out = refresh_detail_cursor(out)
-                disc = dict(out.get("discovery_evidence") or disc)
-                changed = True
+                        disc["list_case_count_source"] = "parsed_ids"
+                    if op_id:
+                        disc["list_operation_id"] = op_id
+                    if mid is not None:
+                        disc["list_module_id"] = mid
+                    elif current_scope.get("module_id") is not None:
+                        disc["list_module_id"] = current_scope.get("module_id")
+                    if ctx.get("project_id") is not None:
+                        disc["list_project_id"] = ctx.get("project_id")
+                    count_for_card = (
+                        int(platform_total)
+                        if platform_total is not None
+                        else parsed_n
+                    )
+                    list_status = (
+                        "passed"
+                        if op_id and not truncated_list
+                        else ("pending" if op_id else "pending")
+                    )
+                    list_ev = {
+                        "op_kind": "list_cases",
+                        "operation_id": op_id,
+                        "list_operation_id": op_id,
+                        "object_id": str(first),
+                        "ids": list_cases[:20],
+                        "case_count": count_for_card,
+                        "case_count_parsed": parsed_n,
+                        "case_count_platform": platform_total,
+                        "case_count_source": disc.get("list_case_count_source"),
+                        "echo_truncated": bool(truncated_list),
+                        "module_id": mid,
+                        "project_id": ctx.get("project_id"),
+                        "first_case_id": first,
+                        "scope": current_scope,
+                        "summary": (
+                            f"用例列表成功，共 {count_for_card} 条，本页 {parsed_n} 条，首条={first}"
+                            + (
+                                "；回显截断，总数待补证"
+                                if truncated_list and platform_total is None
+                                else ""
+                            )
+                            + (f"（op={op_id}）" if op_id else "（缺 list_operation_id）")
+                        ),
+                    }
+                    out["discovery_evidence"] = disc
+                    out = update_checkpoint_evidence(
+                        out,
+                        stage_id=stage_id or "query_case_list",
+                        status=list_status,
+                        evidence=list_ev,
+                        reason=(
+                            "list_query_ok"
+                            if list_status == "passed"
+                            else (
+                                "list_echo_truncated"
+                                if truncated_list
+                                else "list_missing_operation_id"
+                            )
+                        ),
+                    )
+                    # 旧合并节点兼容：只读列表后仍待详情；执行计划有用例即可过 query_cases
+                    if stage_id == "query_cases" or "query_cases" in (
+                        out.get("checkpoint_evidence") or {}
+                    ):
+                        if plan_is_execute_query(out) and list_cases:
+                            out = update_checkpoint_evidence(
+                                out,
+                                stage_id="query_cases",
+                                status="passed",
+                                evidence={
+                                    **list_ev,
+                                    "summary": f"执行计划已入账用例，首条={first}",
+                                },
+                                reason="execute_case_bound",
+                            )
+                        else:
+                            out = update_checkpoint_evidence(
+                                out,
+                                stage_id="query_cases",
+                                status="pending",
+                                evidence={**list_ev, "summary": "列表已入账，详情待核验"},
+                                reason="readonly_detail_required",
+                            )
+                    out["discovery_evidence"] = disc
+                    out = refresh_detail_cursor(out)
+                    disc = dict(out.get("discovery_evidence") or disc)
+                    changed = True
         elif is_list_cases and not biz_failed and not list_cases:
-            empty_payload = bool(
-                re.search(
-                    r'(?i)"(?:cases|testcases|items)"\s*:\s*\[\s*\]|'
-                    r'"(?:total|count|total_count|case_count)"\s*:\s*0\b',
-                    blob or "",
-                )
+            current_scope = list_query_scope_from_command(
+                command, cmd_ctx=cmd_ctx, blob=blob
             )
+            failed_scope = disc.get("list_failed_scope")
+            if (
+                disc.get("list_query_failed")
+                and failed_scope
+                and not list_query_scopes_match(failed_scope, current_scope)
+            ):
+                records = dict(disc.get("list_scope_records") or {})
+                records[list_query_scope_key(current_scope)] = {
+                    "scope": current_scope,
+                    "operation_id": op_id,
+                    "case_ids": [],
+                    "status": "succeeded",
+                    "at": _utcnow_iso(),
+                }
+                disc["list_scope_records"] = records
+                out["discovery_evidence"] = disc
+                changed = True
+                empty_payload = False
+            else:
+                empty_payload = bool(
+                    re.search(
+                        r'(?i)"(?:cases|testcases|items)"\s*:\s*\[\s*\]|'
+                        r'"(?:total|count|total_count|case_count)"\s*:\s*0\b',
+                        blob or "",
+                    )
+                )
             if empty_payload:
                 targets = plan_query_targets(out)
                 scope_ok = bool(
