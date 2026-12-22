@@ -199,10 +199,13 @@ def topup_budget_for_user_continuation(
         or saved_preset.get("plan_kind")
         or ""
     )
+    _facts_for_goal = dict(getattr(task, "facts", None) or {})
     plan_kind = infer_plan_kind(
         node_ids=node_ids,
         playbook_id=persisted_kind or playbook_id,
         message=str(task_scope.get("raw_goal") or getattr(task, "goal", "") or ""),
+        task_goal=_facts_for_goal.get("task_goal")
+        or ((_facts_for_goal.get("task_plan") or {}).get("task_goal") if isinstance(_facts_for_goal.get("task_plan"), dict) else None),
     )
     preset = build_layer_budget_preset(
         plan_kind=plan_kind,

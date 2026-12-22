@@ -341,8 +341,8 @@ def advance_stage(
     return current_stage_id
 
 
-def infer_auth_scope(message: str) -> Dict[str, Any]:
-    """从用户原话推断授权/禁止动作（FR05.5）。"""
+def infer_auth_scope(message: str, *, task_goal: Any = None) -> Dict[str, Any]:
+    """从同一份已解析任务目标推断授权/禁止动作（FR05.5）。"""
     text = message or ""
     allow = []
     deny = []
@@ -351,10 +351,10 @@ def infer_auth_scope(message: str) -> Dict[str, Any]:
         from orchestrator_integration.task_goal import (
             PATH_BROWSER,
             PATH_READONLY,
-            parse_task_goal,
+            resolve_task_goal,
         )
 
-        shared = parse_task_goal(text)
+        shared = resolve_task_goal(text, task_goal=task_goal)
         shared_readonly = bool(
             shared.path == PATH_READONLY
             or (
@@ -362,55 +362,13 @@ def infer_auth_scope(message: str) -> Dict[str, Any]:
                 and shared.path != PATH_BROWSER
             )
         )
+        if "add_to_cart" in (shared.prohibitions or []):
+            deny.append("add_to_cart")
     except Exception:
         shared_readonly = False
-    # 只读验收 / 禁止写入：明确 allow navigate，deny 登录与写操作
-    readonly_goal = shared_readonly or any(
-        k in text
-        for k in (
-            "只读",
-            "禁止保存",
-            "禁止编辑",
-            "禁止发布",
-            "禁止删除",
-            "禁止加购",
-            "不要加购",
-            "勿加购",
-            "别加购",
-            "不需要加购",
-            "禁止下单",
-            "禁止支付",
-            "不要登录",
-            "禁止登录",
-            "不登录",
-            "勿登录",
-            "抽样验收",
-            "页面核验",
-            "只读浏览器",
-            "禁止运行用例",
-            "禁止执行用例",
-            "不要执行用例",
-            "不执行用例",
-            "勿执行用例",
-            "禁止打开浏览器",
-            "不要打开浏览器",
-            "只读查询",
-            "只读验收",
-            "只核对",
-            "只核验",
-            "仅查询",
-            "只要查询",
-            "查询模块",
-            "查询用例",
-            "用例列表",
-            "用例详情",
-            "知识库规则",
-            "三个检查点",
-            "业务检查点",
-            "不要跑用例",
-            "不跑用例",
-        )
-    )
+        shared = None
+    # 只读以已解析目标为准；浏览器细项授权仍看本轮动作词
+    readonly_goal = shared_readonly
     if readonly_goal:
         allow.append("navigate")
         for d in (

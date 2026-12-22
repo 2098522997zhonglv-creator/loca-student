@@ -8,11 +8,15 @@ from dataclasses import dataclass, field
 from typing import Any, List, Optional, Sequence, Set
 
 from orchestrator_integration.task_goal import (
+    PATH_BROWSER,
     PATH_EXECUTE,
     PATH_QA,
     PATH_READONLY,
+    PATH_WEB,
+    PATH_WRITE,
     TaskGoal,
-    parse_task_goal,
+    resolve_task_goal,
+    task_goal_is_execute,
 )
 
 logger = logging.getLogger(__name__)
@@ -345,14 +349,47 @@ def decision_keep_meta_or_chitchat(found: Set[str]) -> bool:
     )
 
 
+def _intent_decision(found: Set[str], *, web_write: bool = False) -> IntentDecision:
+    if web_write or (INTENT_WEB in found and INTENT_WRITE in found):
+        priority = (
+            INTENT_WEB,
+            INTENT_WRITE,
+            INTENT_BROWSER,
+            INTENT_PLATFORM,
+            INTENT_SEARCH,
+            INTENT_QA,
+            INTENT_META,
+            INTENT_CHITCHAT,
+        )
+    else:
+        priority = (
+            INTENT_WRITE,
+            INTENT_BROWSER,
+            INTENT_WEB,
+            INTENT_PLATFORM,
+            INTENT_SEARCH,
+            INTENT_QA,
+            INTENT_META,
+            INTENT_CHITCHAT,
+        )
+    primary = next((p for p in priority if p in found), INTENT_QA)
+    return IntentDecision(intents=found, primary=primary, reason=",".join(sorted(found)))
+
+
 def classify_user_intent(
     message: str, *, task_goal: Optional[TaskGoal] = None
 ) -> IntentDecision:
-    """基于关键词的多标签意图识别（无 LLM，低延迟）。"""
+    """先读取同一份已解析目标，再补本轮确认信号；已知路径不再用关键词推翻。"""
     text = (message or "").strip()
     if not text:
         return IntentDecision(intents={INTENT_QA}, primary=INTENT_QA, reason="empty")
-    goal = task_goal or parse_task_goal(text)
+    goal = resolve_task_goal(text, task_goal=task_goal)
+
+    from orchestrator_integration.builtin_tools.skill_tools import (
+        detect_user_write_approval,
+    )
+
+    write_approved = detect_user_write_approval(text)
 
     found: Set[str] = set()
     lower = text.lower()
@@ -362,12 +399,7 @@ def classify_user_intent(
     ):
         found.add(INTENT_WRITE)
 
-    # 对上一轮「是否确认写入？」的同意回复，必须保留执行工具
-    from orchestrator_integration.builtin_tools.skill_tools import (
-        detect_user_write_approval,
-    )
-
-    if detect_user_write_approval(text):
+    if write_approved:
         found.add(INTENT_WRITE)
 
     if any(h in text for h in _SKILL_EXECUTE_HINTS) or "execute_skill" in lower:
@@ -455,8 +487,8 @@ def classify_user_intent(
     if not found:
         found.add(INTENT_QA)
 
-    # 回归任务标题（如「常规品分支全量回归」）不得落成纯问答：挂执行意图
-    if looks_like_testcase_execute_keywords(text):
+    # 回归任务标题不得落成纯问答：只认同一份已解析目标
+    if task_goal_is_execute(goal):
         found.add(INTENT_PLATFORM)
         found.discard(INTENT_CHITCHAT)
         found.discard(INTENT_META)
@@ -470,32 +502,9 @@ def classify_user_intent(
     if found & {INTENT_WRITE, INTENT_WEB, INTENT_BROWSER, INTENT_PLATFORM}:
         found.add(INTENT_QA)
 
-    # 同时有 web+write 时，优先 web（先读再写）
-    if INTENT_WEB in found and INTENT_WRITE in found:
-        priority = (
-            INTENT_WEB,
-            INTENT_WRITE,
-            INTENT_BROWSER,
-            INTENT_PLATFORM,
-            INTENT_SEARCH,
-            INTENT_QA,
-            INTENT_META,
-            INTENT_CHITCHAT,
-        )
-    else:
-        priority = (
-            INTENT_WRITE,
-            INTENT_BROWSER,
-            INTENT_WEB,
-            INTENT_PLATFORM,
-            INTENT_SEARCH,
-            INTENT_QA,
-            INTENT_META,
-            INTENT_CHITCHAT,
-        )
-    # 与计划构建共用同一份结构化目标，避免「流程是什么」被执行子串抢走。
+    # 问答 / 只读 / 执行三条路径以已解析目标为准，关键词不能推翻。
     if (
-        goal.path == PATH_QA
+        (goal.path == PATH_QA or goal.explain_only)
         and INTENT_WRITE not in found
         and INTENT_WEB not in found
         and INTENT_BROWSER not in found
@@ -504,18 +513,26 @@ def classify_user_intent(
         found = {INTENT_QA}
         if goal.retrieve_docs:
             found.add(INTENT_SEARCH)
-    elif goal.path == PATH_READONLY and INTENT_BROWSER not in found:
+        if write_approved:
+            found.add(INTENT_WRITE)
+            found.add(INTENT_QA)
+    elif goal.path == PATH_READONLY or (
+        goal.do_not_execute
+        and goal.path not in {PATH_EXECUTE, PATH_BROWSER, PATH_WRITE, PATH_WEB}
+    ):
         found.add(INTENT_PLATFORM)
         found.add(INTENT_QA)
+        found.discard(INTENT_CHITCHAT)
+        found.discard(INTENT_META)
     elif goal.path == PATH_EXECUTE:
         found.add(INTENT_PLATFORM)
         found.add(INTENT_QA)
         found.discard(INTENT_CHITCHAT)
         found.discard(INTENT_META)
 
-    primary = next((p for p in priority if p in found), INTENT_QA)
-    reason = ",".join(sorted(found))
-    return IntentDecision(intents=found, primary=primary, reason=reason)
+    return _intent_decision(
+        found, web_write=INTENT_WEB in found and INTENT_WRITE in found
+    )
 
 
 _TICKET_AUTH_FOLLOWUP_RE = re.compile(
@@ -584,68 +601,17 @@ def looks_like_execution_diagnosis_ask(message: str) -> bool:
     return False
 
 
-def looks_like_testcase_execute_keywords(message: str) -> bool:
-    """仅关键字判定（不调用 classify，可供写入确认门安全使用）。"""
+def looks_like_testcase_execute_keywords(
+    message: str, *, task_goal: Optional[TaskGoal] = None
+) -> bool:
+    """执行路径只认已解析目标；本轮「确认执行」仍按当前话术识别。"""
     text = (message or "").strip()
     if not text:
         return False
-    # 诊断追问优先：避免「用例没有运行」被第二段 PLATFORM_RUN 误伤成新执行
     if looks_like_execution_diagnosis_ask(text):
         return False
-    goal = parse_task_goal(text)
-    if goal.explain_only or goal.do_not_execute or goal.path == PATH_QA:
-        return False
-    if goal.path == PATH_READONLY:
-        return False
-    if goal.path == PATH_EXECUTE:
-        return True
-    if _PLATFORM_RUN_RE.search(text):
-        return True
-    # Regression requests often name the product/type and say "功能回归" without
-    # spelling out "执行用例". Route those through the testcase long-flow planner.
-    # Titles like「常规品分支全量回归」are imperative task names, not KB questions.
-    _regression_ask = bool(
-        re.search(
-            r"有哪些|是什么|什么标准|怎么写|如何写|如何定义|文档在哪|标准是",
-            text,
-        )
-    )
-    if (
-        "回归" in text
-        and not _regression_ask
-        and any(
-            cue in text
-            for cue in (
-                "测试",
-                "功能",
-                "用例",
-                "常规品",
-                "模块",
-                "商品",
-                "检查点",
-                "截图",
-                "商品中心",
-                "分支",
-                "全量",
-            )
-        )
-        and (
-            re.search(
-                r"执行|开始|运行|跑|验证|复测|开展|帮我|请你|恢复执行|待办",
-                text,
-            )
-            or re.search(
-                r"全量回归|功能回归|分支\s*回归|模块回归|做\s*回归|开展回归",
-                text,
-            )
-        )
-    ):
-        return True
-    # 商品中心检查清单：即使未写「回归」也按可执行业务流路由，避免落成 single
-    if any(
-        k in text
-        for k in ("商品中心", "goods-list", "编辑展示", "定制设置", "定制价格")
-    ) and re.search(r"检查点|截图|复测|验证|商品ID|商品\s*id", text, re.I):
+    goal = resolve_task_goal(text, task_goal=task_goal)
+    if task_goal_is_execute(goal):
         return True
     if _EXECUTE_APPROVAL_RE.search(text) and (
         "用例" in text or "自动化" in text or "套件" in text or "testcase" in text.lower()
@@ -655,16 +621,20 @@ def looks_like_testcase_execute_keywords(message: str) -> bool:
 
 
 def is_testcase_execute_intent(
-    message: str, decision: Optional[IntentDecision] = None
+    message: str,
+    decision: Optional[IntentDecision] = None,
+    *,
+    task_goal: Optional[TaskGoal] = None,
 ) -> bool:
     """用户明确要跑/确认执行平台用例或自动化（与知识库问答解耦）。"""
     text = (message or "").strip()
     if not text:
         return False
-    if looks_like_testcase_execute_keywords(text):
+    goal = resolve_task_goal(text, task_goal=task_goal)
+    if looks_like_testcase_execute_keywords(text, task_goal=goal):
         return True
-    decision = decision or classify_user_intent(text)
-    # 短确认「确认执行」且本轮已标 platform/browser（由上轮上下文话术带入时仍靠关键字）
+    decision = decision or classify_user_intent(text, task_goal=goal)
+    # 短确认「确认执行」且本轮已标 platform/browser
     if _EXECUTE_APPROVAL_RE.search(text) and decision.intents & {
         INTENT_PLATFORM,
         INTENT_BROWSER,
@@ -678,12 +648,13 @@ def decide_kb_access_policy(
     decision: Optional[IntentDecision] = None,
     *,
     prefetch_query: str = "",
+    task_goal: Optional[TaskGoal] = None,
 ) -> KbAccessPolicy:
     """决定本轮是否跳过预检索 / 强制查库。"""
     text = (message or "").strip()
-    decision = decision or classify_user_intent(text)
+    goal = resolve_task_goal(text, task_goal=task_goal)
+    decision = decision or classify_user_intent(text, task_goal=goal)
     pq = (prefetch_query or "").strip()
-    goal = parse_task_goal(text)
 
     # 只查文档 / 只解释：直接检索，不走执行预检。
     if goal.path == PATH_QA and goal.retrieve_docs:
@@ -696,7 +667,7 @@ def decide_kb_access_policy(
         )
 
     # 确认/执行用例：跳过预检索/精排，但保留 knowledge_search 供 UI 空时查入口 URL
-    if is_testcase_execute_intent(text, decision):
+    if is_testcase_execute_intent(text, decision, task_goal=goal):
         return KbAccessPolicy(
             skip_prefetch=True,
             force_kb=False,
@@ -1015,12 +986,14 @@ def apply_intent_routing(
     """
     from orchestrator_integration.skill_zones import resolve_skill_zone, zone_hint
 
-    goal = parse_task_goal(message)
+    goal = resolve_task_goal(message)
     decision = classify_user_intent(message, task_goal=goal)
     kb_policy = decide_kb_access_policy(
-        message, decision, prefetch_query=prefetch_query
+        message, decision, prefetch_query=prefetch_query, task_goal=goal
     )
-    zone = skill_zone or resolve_skill_zone(message, decision, kb_policy)
+    zone = skill_zone or resolve_skill_zone(
+        message, decision, kb_policy, task_goal=goal
+    )
     filtered = filter_tools_by_intent(
         list(tools or []),
         decision,

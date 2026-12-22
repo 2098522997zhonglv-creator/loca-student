@@ -2802,53 +2802,21 @@ def reconcile_platform_write_progress(facts: Optional[Dict[str, Any]] = None) ->
     return out
 
 
-_CN_NUM = {
-    "一": 1,
-    "二": 2,
-    "两": 2,
-    "三": 3,
-    "四": 4,
-    "五": 5,
-    "六": 6,
-    "七": 7,
-    "八": 8,
-    "九": 9,
-    "十": 10,
-}
-
-
 DEFAULT_DETAIL_BATCH_SIZE = 3
 
 
 def plan_query_targets(facts: Optional[Dict[str, Any]] = None, goal: str = "") -> Dict[str, Any]:
-    """详情上限与数量解析共用同一份计划目标。"""
+    """详情上限与数量解析共用同一份已落盘计划目标。"""
     facts = dict(facts or {})
     plan = facts.get("task_plan") if isinstance(facts.get("task_plan"), dict) else {}
-    stored = plan.get("task_goal") if isinstance(plan.get("task_goal"), dict) else {}
-    if not stored and isinstance(facts.get("task_goal"), dict):
-        stored = dict(facts.get("task_goal") or {})
     text = (goal or _goal_text_from_facts(facts) or "").strip()
-    list_count = stored.get("list_count")
-    detail_count = stored.get("detail_count")
-    scope = str(stored.get("readonly_scope") or "")
-    module_id = stored.get("module_id")
-    parsed = None
-    if text:
-        try:
-            from orchestrator_integration.task_goal import parse_task_goal
+    from orchestrator_integration.task_goal import resolve_task_goal
 
-            parsed = parse_task_goal(text)
-        except Exception:
-            parsed = None
-    if parsed is not None:
-        if detail_count is None:
-            detail_count = parsed.detail_count
-        if list_count is None:
-            list_count = parsed.list_count
-        if not scope or scope == "none":
-            scope = parsed.readonly_scope or scope
-        if module_id is None:
-            module_id = parsed.module_id
+    parsed = resolve_task_goal(text, facts=facts, plan=plan)
+    list_count = parsed.list_count
+    detail_count = parsed.detail_count
+    scope = str(parsed.readonly_scope or "")
+    module_id = parsed.module_id
     required_details = 1
     if detail_count is not None:
         try:
@@ -2857,33 +2825,22 @@ def plan_query_targets(facts: Optional[Dict[str, Any]] = None, goal: str = "") -
             required_details = 1
     elif list_count is not None:
         required_details = 1
-    elif text:
-        m = re.search(r"前\s*([一二两三四五六七八九十]|\d+)\s*条", text)
-        if m:
-            tok = m.group(1)
-            required_details = (
-                max(1, min(20, int(tok)))
-                if tok.isdigit()
-                else max(1, min(20, int(_CN_NUM.get(tok, 1))))
-            )
-        elif any(k in text for k in ("核对前", "核验前", "前三条", "前三详")):
-            required_details = 3
+    actions = {getattr(a, "action", "") for a in (parsed.actions or [])}
     if scope == "detail" or (
-        detail_count is not None and "详情" in text and scope not in {"list", "modules"}
+        "read_detail" in actions
+        and scope not in {"list", "modules", "list_detail", "three_step"}
     ):
         purpose = "detail"
     elif scope in {"list", "modules"} or (
-        (list_count is not None or "多少" in text or "数量" in text)
-        and detail_count is None
-        and "详情" not in text
+        list_count is not None and detail_count is None and "read_detail" not in actions
     ):
         purpose = "quantity"
     elif scope in {"list_detail", "three_step"}:
-        purpose = "detail" if "详情" in text else "quantity"
+        purpose = "detail" if detail_count is not None or "read_detail" in actions else "quantity"
     else:
         purpose = "query"
     return {
-        "goal": text,
+        "goal": parsed.raw or text,
         "list_count": list_count,
         "detail_count": required_details,
         "required_detail_count": required_details,
@@ -2891,11 +2848,12 @@ def plan_query_targets(facts: Optional[Dict[str, Any]] = None, goal: str = "") -
         "readonly_scope": scope or "none",
         "module_id": module_id,
         "purpose": purpose,
+        "task_goal": parsed.to_dict(),
     }
 
 
 def required_detail_count_from_goal(goal: str = "") -> int:
-    """从目标解析需核验的详情条数；默认 1（首条），「前三条」→ 3。
+    """从同一份已解析目标读取需核验的详情条数；默认 1。
 
     列表数量与详情数量分开记录：「列前 20 条，读前 3 条详情」只要 3 条详情。
     数量与详情上限都走 plan_query_targets。
@@ -2975,14 +2933,13 @@ def resolve_single_step_checkpoint(facts: Optional[Dict[str, Any]]) -> str:
     """单步只读应使用的唯一检查点；多步验收返回空串。"""
     facts = dict(facts or {})
     pinned = str(facts.get("single_step_checkpoint") or "").strip()
-    goal = _goal_text_from_facts(facts)
     scope = "none"
     try:
         from orchestrator_integration.task_orchestrator.plan import (
             classify_readonly_query_scope,
         )
 
-        scope = classify_readonly_query_scope(goal) or "none"
+        scope = classify_readonly_query_scope(facts=facts) or "none"
     except Exception:
         scope = "none"
     # 已按单步目标钉住，且目标仍是单步：保持

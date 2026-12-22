@@ -81,9 +81,12 @@ def demand_needs_mcp_tools(
     if resume_task is not None:
         goal = str(getattr(resume_task, "goal", "") or "")
         try:
-            from orchestrator_integration.task_goal import PATH_QA, parse_task_goal
+            from orchestrator_integration.task_goal import PATH_QA, resolve_task_goal
 
-            if parse_task_goal(goal).path == PATH_QA and not allow_execute:
+            stored = resolve_task_goal(
+                goal, facts=dict(getattr(resume_task, "facts", None) or {})
+            )
+            if stored.path == PATH_QA and not allow_execute:
                 return False
         except Exception:
             pass

@@ -1004,12 +1004,12 @@ def evaluate_post_condition(
                 )
             try:
                 from orchestrator_integration.execute_flow_guard import (
-                    required_detail_count_from_goal as _req_detail_n,
+                    required_detail_count_from_facts as _req_detail_n,
                 )
 
                 req_details = int(
                     struct.get("required_detail_count")
-                    or _req_detail_n(str(fx.get("goal") or ""))
+                    or _req_detail_n(fx)
                     or 1
                 )
             except Exception:
@@ -1193,7 +1193,7 @@ def evaluate_post_condition(
             # 这里直接调用只读同款检查
             from orchestrator_integration.execute_flow_guard import (
                 business_checkpoint_ids_from_facts,
-                required_detail_count_from_goal,
+                required_detail_count_from_facts,
                 sync_structured_results,
             )
 
@@ -1246,9 +1246,7 @@ def evaluate_post_condition(
             )
             req_details = int(
                 struct.get("required_detail_count")
-                or required_detail_count_from_goal(
-                    str(fx.get("goal") or plan_w.get("goal") or "")
-                )
+                or required_detail_count_from_facts(fx)
                 or 1
             )
             if need_modules and not modules_op:

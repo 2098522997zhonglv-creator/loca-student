@@ -44,6 +44,8 @@ def resolve_playbook(
     zone: SkillZone,
     decision: IntentDecision,
     kb_policy: Optional[KbAccessPolicy] = None,
+    *,
+    task_goal: Any = None,
 ) -> Optional[Playbook]:
     text = (message or "").strip()
 
@@ -93,7 +95,7 @@ def resolve_playbook(
 
     if zone.zone_id == ZONE_EXECUTE or (
         kb_policy and kb_policy.reason == "testcase_execute"
-    ) or is_testcase_execute_intent(text, decision):
+    ) or is_testcase_execute_intent(text, decision, task_goal=task_goal):
         return Playbook(
             PLAYBOOK_TESTCASE_EXECUTE,
             "执行测试用例/自动化",

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 PATH_QA = "qa"
 PATH_READONLY = "readonly"
@@ -679,12 +679,77 @@ def parse_task_goal(message: str) -> TaskGoal:
     return _parse_task_goal_uncached(message or "")
 
 
-def task_goal_from_mapping(data: Any, fallback_text: str = "") -> TaskGoal:
+def coerce_task_goal(data: Any) -> Optional[TaskGoal]:
     if isinstance(data, TaskGoal):
         return data
-    parsed = TaskGoal.from_dict(data if isinstance(data, dict) else None)
-    if parsed is not None:
-        return parsed
+    return TaskGoal.from_dict(data if isinstance(data, dict) else None)
+
+
+def stored_task_goal(
+    facts: Optional[Dict[str, Any]] = None,
+    plan: Optional[Dict[str, Any]] = None,
+) -> Optional[TaskGoal]:
+    """读取已落盘目标：facts.task_goal，其次 task_plan.task_goal。"""
+    facts = facts if isinstance(facts, dict) else {}
+    stored = coerce_task_goal(facts.get("task_goal"))
+    if stored is not None:
+        return stored
+    nested = facts.get("task_plan") if isinstance(facts.get("task_plan"), dict) else {}
+    stored = coerce_task_goal(nested.get("task_goal"))
+    if stored is not None:
+        return stored
+    if isinstance(plan, dict):
+        return coerce_task_goal(plan.get("task_goal"))
+    return None
+
+
+def resolve_task_goal(
+    message: str = "",
+    *,
+    task_goal: Any = None,
+    facts: Optional[Dict[str, Any]] = None,
+    plan: Optional[Dict[str, Any]] = None,
+    parse_if_missing: bool = True,
+) -> TaskGoal:
+    """优先返回已解析/已落盘目标；仅在缺失时才解析原话。"""
+    coerced = coerce_task_goal(task_goal)
+    if coerced is not None:
+        return coerced
+    stored = stored_task_goal(facts, plan)
+    if stored is not None:
+        return stored
+    if parse_if_missing:
+        return parse_task_goal(message or "")
+    return TaskGoal(raw=(message or "").strip())
+
+
+def persist_task_goal_into_facts(
+    facts: Optional[Dict[str, Any]], goal: TaskGoal
+) -> Dict[str, Any]:
+    """把同一份已解析目标写入 facts 与 task_plan。"""
+    out = dict(facts or {})
+    payload = goal.to_dict()
+    out["task_goal"] = payload
+    plan = out.get("task_plan")
+    if isinstance(plan, dict):
+        plan = dict(plan)
+        plan["task_goal"] = payload
+        out["task_plan"] = plan
+    return out
+
+
+def task_goal_is_execute(goal: TaskGoal) -> bool:
+    return bool(
+        goal.path == PATH_EXECUTE
+        and not goal.explain_only
+        and not goal.do_not_execute
+    )
+
+
+def task_goal_from_mapping(data: Any, fallback_text: str = "") -> TaskGoal:
+    coerced = coerce_task_goal(data)
+    if coerced is not None:
+        return coerced
     return parse_task_goal(fallback_text)
 
 

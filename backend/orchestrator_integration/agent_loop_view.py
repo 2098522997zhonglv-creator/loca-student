@@ -1984,13 +1984,15 @@ class AgentLoopStreamAPIView(View):
                 _prior_task = _exec_open[0]
             # 完整「执行…用例」：丢掉不可执行 prior，避免 turn=continue 绑到 fetch_conditions
             try:
-                from orchestrator_integration.intent_router import (
-                    looks_like_testcase_execute_keywords as _exec_kw,
+                from orchestrator_integration.task_goal import (
+                    parse_task_goal as _parse_turn_goal,
+                    task_goal_is_execute as _turn_is_execute,
                 )
 
+                _turn_task_goal = _parse_turn_goal(user_message or "")
                 if (
                     not resume_task_id
-                    and _exec_kw(user_message or "")
+                    and _turn_is_execute(_turn_task_goal)
                     and (
                         _prior_task is None
                         or not getattr(_prior_task, "is_executable_stage", False)
@@ -1998,6 +2000,7 @@ class AgentLoopStreamAPIView(View):
                 ):
                     _prior_task = None
             except Exception:
+                _turn_task_goal = None
                 pass
             _turn_relation = classify_turn_relation(
                 user_message,
@@ -2084,9 +2087,26 @@ class AgentLoopStreamAPIView(View):
             _prefetch_for_policy = sanitize_prefetch_query(
                 user_message, keep_hosts=False
             )
-            from orchestrator_integration.task_goal import parse_task_goal
+            from orchestrator_integration.task_goal import (
+                parse_task_goal,
+                resolve_task_goal,
+                task_goal_is_execute,
+            )
 
-            _shared_task_goal = parse_task_goal(_routing_message)
+            if _preserve_exec and _prior_task is not None:
+                _prior_goal_facts = dict(getattr(_prior_task, "facts", None) or {})
+                _shared_task_goal = resolve_task_goal(
+                    str(getattr(_prior_task, "goal", "") or _routing_message or ""),
+                    facts=_prior_goal_facts,
+                )
+            elif (
+                "_turn_task_goal" in locals()
+                and _turn_task_goal is not None
+                and (_routing_message or "") == (user_message or "")
+            ):
+                _shared_task_goal = _turn_task_goal
+            else:
+                _shared_task_goal = parse_task_goal(_routing_message)
             _early_decision = classify_user_intent(
                 _routing_message, task_goal=_shared_task_goal
             )
@@ -2094,6 +2114,7 @@ class AgentLoopStreamAPIView(View):
                 _routing_message,
                 _early_decision,
                 prefetch_query=_prefetch_for_policy,
+                task_goal=_shared_task_goal,
             )
             skill_zone = resolve_skill_zone(
                 _routing_message,
@@ -2102,6 +2123,7 @@ class AgentLoopStreamAPIView(View):
                 prior_stage=getattr(_prior_task, "current_stage", "") or "",
                 prior_auth=getattr(_prior_task, "auth_scope", None) or {},
                 turn_relation=_turn_relation,
+                task_goal=_shared_task_goal,
             )
             from orchestrator_integration.domain_specialists import run_specialist_prep
             from orchestrator_integration.playbooks import (
@@ -2119,7 +2141,11 @@ class AgentLoopStreamAPIView(View):
 
             # 剧本前置：先命中高频路径，再立项主/辅授权（未命中才走更宽动态面）
             active_playbook = resolve_playbook(
-                _routing_message, skill_zone, _early_decision, _early_kb_policy
+                _routing_message,
+                skill_zone,
+                _early_decision,
+                _early_kb_policy,
+                task_goal=_shared_task_goal,
             )
             # pending 未空：拒新 discovery/KB 剧本，强制续跑执行
             _prior_facts_early = (
@@ -2268,7 +2294,9 @@ class AgentLoopStreamAPIView(View):
 
             if _orch_enabled:
                 # 新编排：结构化计划 + 三层选择；禁止旧分区/specialist/阶段二次裁剪
-                _auth_scope0 = infer_auth_scope(_routing_message)
+                _auth_scope0 = infer_auth_scope(
+                    _routing_message, task_goal=_shared_task_goal
+                )
                 if _preserve_exec and isinstance(
                     getattr(_prior_task, "auth_scope", None), dict
                 ):
@@ -2461,11 +2489,7 @@ class AgentLoopStreamAPIView(View):
                     pass
                 # 执行用例话术：禁止主类为空 / 卸掉 execute（防标题过长未命中旧正则）
                 try:
-                    from orchestrator_integration.intent_router import (
-                        is_testcase_execute_intent as _is_tc_exec,
-                    )
-
-                    if _is_tc_exec(_routing_message, _early_decision):
+                    if task_goal_is_execute(_shared_task_goal):
                         from orchestrator_integration.skill_zones import (
                             ZONE_EXECUTE as _ZX,
                         )
@@ -2545,11 +2569,7 @@ class AgentLoopStreamAPIView(View):
                         )
                 # 执行用例话术兜底（非编排路径）
                 try:
-                    from orchestrator_integration.intent_router import (
-                        is_testcase_execute_intent as _is_tc_exec2,
-                    )
-
-                    if _is_tc_exec2(_routing_message, _early_decision):
+                    if task_goal_is_execute(_shared_task_goal):
                         from orchestrator_integration.skill_zones import (
                             ZONE_EXECUTE as _ZX2,
                         )
@@ -3277,7 +3297,9 @@ class AgentLoopStreamAPIView(View):
                 auth_scope = (
                     dict(getattr(_prior_task, "auth_scope", None) or {})
                     if _preserve_exec and _prior_task is not None
-                    else infer_auth_scope(user_message)
+                    else infer_auth_scope(
+                        user_message, task_goal=_shared_task_goal
+                    )
                 )
                 if _preserve_exec and _prior_task is not None:
                     # 阶段3：补充话术不得静默扩大 allow
@@ -3285,7 +3307,9 @@ class AgentLoopStreamAPIView(View):
                         merge_auth_scope_for_continue,
                     )
 
-                    patch_auth = infer_auth_scope(_routing_message)
+                    patch_auth = infer_auth_scope(
+                        _routing_message, task_goal=_shared_task_goal
+                    )
                     auth_scope = merge_auth_scope_for_continue(
                         auth_scope,
                         patch_auth,
@@ -3342,6 +3366,32 @@ class AgentLoopStreamAPIView(View):
                     config_overrides=config_overrides,
                     resume_task_id=resume_task_id,
                 )
+                if runtime_task is not None and "_shared_task_goal" in locals():
+                    try:
+                        from orchestrator_integration.task_goal import (
+                            persist_task_goal_into_facts,
+                            stored_task_goal,
+                        )
+
+                        from orchestrator_integration.runtime.execution_ownership import (
+                            holds_execution,
+                        )
+
+                        if holds_execution(
+                            runtime_task, agent_runtime.lease_owner
+                        ):
+                            _fx_goal = dict(runtime_task.facts or {})
+                            if stored_task_goal(_fx_goal) is None or not _preserve_exec:
+                                _fx_goal = persist_task_goal_into_facts(
+                                    _fx_goal, _shared_task_goal
+                                )
+                                if _fx_goal != dict(runtime_task.facts or {}):
+                                    runtime_task.facts = _fx_goal
+                                    await sync_to_async(runtime_task.save)(
+                                        update_fields=["facts", "updated_at"]
+                                    )
+                    except Exception:
+                        pass
                 if runtime_task is not None and (
                     _preserve_exec if "_preserve_exec" in locals() else False
                 ):
@@ -3921,6 +3971,13 @@ class AgentLoopStreamAPIView(View):
                                 enabled=True,
                             )
                             facts["task_plan"] = _orch_plan.to_dict()
+                            from orchestrator_integration.task_goal import (
+                                persist_task_goal_into_facts,
+                            )
+
+                            facts = persist_task_goal_into_facts(
+                                facts, _shared_task_goal
+                            )
                             # 固化剧本 id，供写入验收 / 落库台账收敛使用
                             _pb_id = str(
                                 getattr(task_commission, "playbook_id", "")

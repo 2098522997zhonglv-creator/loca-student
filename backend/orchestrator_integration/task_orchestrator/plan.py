@@ -26,12 +26,14 @@ from orchestrator_integration.task_orchestrator.capability_catalog import (
 )
 from orchestrator_integration.task_orchestrator.flag import STRATEGY_VERSION
 from orchestrator_integration.task_goal import (
+    PATH_BROWSER,
     PATH_EXECUTE,
     PATH_QA,
     PATH_READONLY,
     TaskGoal,
-    parse_task_goal,
     readonly_scope_from_goal,
+    resolve_task_goal,
+    task_goal_is_execute,
 )
 
 NODE_PENDING = "pending"
@@ -260,9 +262,9 @@ def build_task_plan(
 ) -> TaskPlan:
     """生成可推进的结构化计划；简单任务单节点。"""
     text = (message or "").strip()
-    goal_struct = task_goal or parse_task_goal(text)
+    goal_struct = resolve_task_goal(text, task_goal=task_goal, facts=prior_facts)
     tid = (task_id or "").strip() or f"orch-{uuid.uuid4().hex[:12]}"
-    scope = dict(auth_scope or infer_auth_scope(text))
+    scope = dict(auth_scope or infer_auth_scope(text, task_goal=goal_struct))
     allow = set(scope.get("allow_actions") or [])
     deny = set(scope.get("deny_actions") or [])
     deliver = list(scope.get("deliver_identifiers") or [])
@@ -326,6 +328,7 @@ def build_task_plan(
     plan_kind = infer_plan_kind(
         node_ids=[n.node_id for n in nodes],
         message=text,
+        task_goal=goal_struct,
     )
     budget = build_layer_budget_preset(
         plan_kind=plan_kind,
@@ -356,22 +359,41 @@ def build_task_plan(
     )
 
 
-def classify_readonly_query_scope(text: str) -> str:
+def classify_readonly_query_scope(
+    text: str = "",
+    *,
+    task_goal: Optional[TaskGoal] = None,
+    facts: Optional[Dict[str, Any]] = None,
+) -> str:
     """按用户目标判定只读查询范围：none / modules / list / detail / three_step。
 
     单步「查询模块」不得升格为三检查点；仅明确多步/验收口径才返回 three_step。
     执行路径与知识问答不占用只读范围；模块号只作为过滤条件。
+    已解析或已落盘目标优先，不再用关键词推翻。
     """
+    facts = facts if isinstance(facts, dict) else None
     t = (text or "").strip()
-    if not t:
+    if not t and facts:
+        plan = facts.get("task_plan") if isinstance(facts.get("task_plan"), dict) else {}
+        t = str(
+            facts.get("goal")
+            or facts.get("raw_goal")
+            or plan.get("goal")
+            or ""
+        ).strip()
+    shared = resolve_task_goal(
+        t, task_goal=task_goal, facts=facts, parse_if_missing=bool(t or task_goal)
+    )
+    if not t and task_goal is None and not facts:
         return "none"
-    shared = parse_task_goal(t)
     if shared.path in {PATH_EXECUTE, PATH_QA}:
         return "none"
     if shared.path == PATH_READONLY:
-        scope = readonly_scope_from_goal(shared)
-        if scope and scope != "none":
-            return scope
+        return readonly_scope_from_goal(shared) or shared.readonly_scope or "none"
+    if task_goal is not None or facts:
+        return "none"
+    if not t:
+        return "none"
 
     three_explicit = any(
         k in t
@@ -633,7 +655,7 @@ def _build_nodes(
     facts: Dict[str, PlanFact],
     task_goal: Optional[TaskGoal] = None,
 ) -> List[PlanNode]:
-    goal_struct = task_goal or parse_task_goal(text)
+    goal_struct = resolve_task_goal(text, task_goal=task_goal)
     if goal_struct.path == PATH_QA:
         return [
             PlanNode(
@@ -648,74 +670,11 @@ def _build_nodes(
         scope = readonly_scope_from_goal(goal_struct)
         if scope and scope != "none":
             return build_readonly_query_nodes(scope)
-    browserish = INTENT_BROWSER in decision.intents or any(
-        k in text
-        for k in (
-            "浏览器",
-            "加购",
-            "上传",
-            "下单",
-            "所见即所得",
-            "所见所得",
-            "callie",
-            "playwright",
-            "购物车",
-            # 商品中心 / UI 回归检查清单（不得落成无业务检查点的 single）
-            "回归",
-            "检查点",
-            "截图",
-            "复测",
-            "goods-list",
-            "商品中心",
-            "商品ID",
-            "商品 id",
-            "编辑展示",
-            "定制设置",
-            "定制价格",
-        )
+    browserish = (
+        goal_struct.path == PATH_BROWSER or INTENT_BROWSER in decision.intents
     )
-    # 与 intent_router 对齐：允许「执行…模块N…全部用例」中间夹需求标题
-    try:
-        from orchestrator_integration.intent_router import (
-            looks_like_testcase_execute_keywords,
-        )
-
-        executeish = (
-            goal_struct.path == PATH_EXECUTE
-            or looks_like_testcase_execute_keywords(text)
-            or any(
-                k in text
-                for k in (
-                    "执行用例",
-                    "执行测试",
-                    "执行分支",
-                    "跑用例",
-                    "testcase",
-                    "自动化执行",
-                    "用例执行",
-                )
-            )
-        )
-    except Exception:
-        executeish = goal_struct.path == PATH_EXECUTE or any(
-            k in text
-            for k in (
-                "执行用例",
-                "执行测试",
-                "执行分支",
-                "跑用例",
-                "testcase",
-                "自动化执行",
-                "用例执行",
-            )
-        )
-    if goal_struct.path == PATH_EXECUTE:
-        executeish = True
-    elif goal_struct.path in {PATH_QA, PATH_READONLY}:
-        executeish = False
-    searchish = INTENT_SEARCH in decision.intents or any(
-        k in text for k in ("知识库", "查规则", "入口", "分支", "tip-")
-    )
+    executeish = task_goal_is_execute(goal_struct)
+    searchish = INTENT_SEARCH in decision.intents or bool(goal_struct.retrieve_docs)
     platform_write = INTENT_WRITE in decision.intents and INTENT_PLATFORM in decision.intents
 
     apiish = any(
@@ -731,57 +690,19 @@ def _build_nodes(
         )
     )
 
-    # 只读核验：按实际目标生成 1～3 个匹配检查点，禁止单步查询套三检查点
-    readonly_scope = classify_readonly_query_scope(text)
+    # 只读核验：按同一份已解析目标生成 1～3 个匹配检查点
+    readonly_scope = classify_readonly_query_scope(text, task_goal=goal_struct)
     readonly_verify = (
-        readonly_scope != "none"
+        goal_struct.path == PATH_READONLY
+        or goal_struct.do_not_execute
+        or readonly_scope != "none"
         or "execute_testcase" in deny
         or "run_testcase" in deny
-        or any(
-            k in text
-            for k in (
-                "禁止运行用例",
-                "禁止执行用例",
-                "不要执行用例",
-                "不执行用例",
-                "勿执行用例",
-                "不要跑用例",
-                "不跑用例",
-                "只读验收",
-                "只读查询",
-                "只核对",
-                "只核验",
-                "仅查询",
-                "只要查询",
-                "知识库规则",
-            )
-        )
     )
     if goal_struct.path != PATH_EXECUTE and (readonly_verify or readonly_scope != "none"):
         scope = readonly_scope if readonly_scope != "none" else (
-            "three_step"
-            if any(k in text for k in ("只读验收", "三个检查点", "业务检查点"))
-            else "modules"
-            if any(k in text for k in ("模块", "get_modules"))
-            else "list"
-            if any(k in text for k in ("用例", "get_testcase", "testcase"))
-            else "three_step"
+            goal_struct.readonly_scope if goal_struct.readonly_scope != "none" else "none"
         )
-        # deny-only 且无查询对象：不强制三检查点，落到后面的简单单节点
-        if readonly_scope == "none" and scope == "three_step" and not any(
-            k in text
-            for k in (
-                "只读验收",
-                "三个检查点",
-                "业务检查点",
-                "模块",
-                "用例",
-                "只读查询",
-                "仅查询",
-                "只要查询",
-            )
-        ):
-            scope = "none"
         if scope != "none":
             return build_readonly_query_nodes(scope)
 

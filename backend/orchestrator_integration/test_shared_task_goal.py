@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from django.test import SimpleTestCase
 
-from orchestrator_integration.execute_flow_guard import required_detail_count_from_goal
+from orchestrator_integration.execute_flow_guard import (
+    plan_query_targets,
+    required_detail_count_from_goal,
+    resolve_single_step_checkpoint,
+)
 from orchestrator_integration.intent_router import (
     classify_user_intent,
     decide_kb_access_policy,
@@ -13,7 +17,11 @@ from orchestrator_integration.intent_router import (
 )
 from orchestrator_integration.skill_zones import ZONE_EXECUTE, ZONE_KB_QA, resolve_skill_zone
 from orchestrator_integration.stage_plan import infer_auth_scope
-from orchestrator_integration.task_goal import parse_task_goal
+from orchestrator_integration.task_goal import (
+    parse_task_goal,
+    persist_task_goal_into_facts,
+    resolve_task_goal,
+)
 from orchestrator_integration.task_orchestrator.plan import (
     build_task_plan,
     classify_readonly_query_scope,
@@ -156,3 +164,64 @@ class SharedTaskGoalParseTests(SimpleTestCase):
         self.assertIn("query_cases", [n.node_id for n in exec_plan.nodes])
         self.assertIn("run_or_browser", [n.node_id for n in exec_plan.nodes])
         self.assertEqual(required_detail_count_from_goal("核对前三条详情"), 3)
+
+
+class PersistedTaskGoalDownstreamTests(SimpleTestCase):
+    def test_intent_reads_shared_goal_before_keywords(self):
+        stored = parse_task_goal("只查钉钉文档，执行用例的流程是什么")
+        self.assertEqual(stored.path, "qa")
+        decision = classify_user_intent(
+            "执行模块 27 的全部用例",
+            task_goal=stored,
+        )
+        self.assertTrue(decision.pure_kb_qa, decision)
+        self.assertFalse(
+            is_testcase_execute_intent(
+                "执行模块 27 的全部用例", decision, task_goal=stored
+            )
+        )
+
+    def test_plan_and_auth_keep_stored_readonly_goal(self):
+        stored = parse_task_goal("查询模块2的用例列表")
+        plan = build_task_plan(
+            "执行模块 27 的全部用例",
+            classify_user_intent("查询模块2的用例列表", task_goal=stored),
+            auth_scope=infer_auth_scope(
+                "执行模块 27 的全部用例", task_goal=stored
+            ),
+            task_goal=stored,
+        )
+        self.assertEqual([n.node_id for n in plan.nodes], ["query_case_list"])
+        self.assertEqual((plan.task_goal or {}).get("path"), "readonly")
+        self.assertTrue(
+            infer_auth_scope("执行模块 27 的全部用例", task_goal=stored).get(
+                "readonly_verify"
+            )
+        )
+
+    def test_execution_and_acceptance_read_persisted_goal(self):
+        stored = parse_task_goal("核验 4 条详情")
+        facts = persist_task_goal_into_facts(
+            {
+                "goal": "列前 20 条",
+                "task_plan": {"nodes": [{"node_id": "query_case_detail"}]},
+            },
+            stored,
+        )
+        targets = plan_query_targets(facts)
+        self.assertEqual(targets["required_detail_count"], 4)
+        self.assertEqual(targets["readonly_scope"], stored.readonly_scope)
+        self.assertEqual(resolve_single_step_checkpoint(facts), "query_case_detail")
+        self.assertEqual(
+            resolve_task_goal("列前 20 条", facts=facts).detail_count, 4
+        )
+
+    def test_continue_reuses_stored_goal_instead_of_reparsing_text(self):
+        stored = parse_task_goal("列前 20 条，读前 3 条详情")
+        facts = persist_task_goal_into_facts({"goal": "继续"}, stored)
+        self.assertEqual(plan_query_targets(facts)["list_count"], 20)
+        self.assertEqual(plan_query_targets(facts)["required_detail_count"], 3)
+        self.assertEqual(
+            classify_readonly_query_scope(facts=facts),
+            stored.readonly_scope,
+        )

@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import FrozenSet, Optional, Set
+from typing import Any, FrozenSet, Optional, Set
 
 from orchestrator_integration.intent_router import (
     INTENT_BROWSER,
@@ -250,6 +250,7 @@ def resolve_skill_zone(
     prior_stage: str = "",
     prior_auth: Optional[dict] = None,
     turn_relation: str = "",
+    task_goal: Any = None,
 ) -> SkillZone:
     text = (message or "").strip()
     zone: SkillZone
@@ -265,7 +266,7 @@ def resolve_skill_zone(
             allow_execute=True,
             reason="testcase_execute",
         )
-    elif is_testcase_execute_intent(text, decision):
+    elif is_testcase_execute_intent(text, decision, task_goal=task_goal):
         from orchestrator_integration.skill_governance import (
             filter_skills_for_execute_zone,
         )

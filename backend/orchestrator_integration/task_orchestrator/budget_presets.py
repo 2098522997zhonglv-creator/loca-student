@@ -134,45 +134,39 @@ def infer_plan_kind(
     node_ids: Sequence[str] = (),
     playbook_id: str = "",
     message: str = "",
+    task_goal: Any = None,
 ) -> str:
     ids = set(node_ids or [])
     pb = (playbook_id or "").strip()
     text = message or ""
     shared_path = ""
-    if text:
-        try:
-            from orchestrator_integration.task_goal import (
-                PATH_EXECUTE,
-                PATH_QA,
-                PATH_READONLY,
-                parse_task_goal,
-            )
+    try:
+        from orchestrator_integration.task_goal import (
+            PATH_BROWSER,
+            PATH_EXECUTE,
+            PATH_QA,
+            PATH_READONLY,
+            resolve_task_goal,
+        )
 
-            shared_path = parse_task_goal(text).path
-            if shared_path in {PATH_QA, PATH_READONLY} and not (
-                "query_cases" in ids or "run_or_browser" in ids
-            ):
-                if pb == PLAN_KIND_BROWSER or "add_to_cart" in ids or "check_executable" in ids:
-                    return PLAN_KIND_BROWSER
-                return PLAN_KIND_SIMPLE
-            if shared_path == PATH_EXECUTE:
-                return PLAN_KIND_TESTCASE
-        except Exception:
-            shared_path = ""
+        shared = resolve_task_goal(text, task_goal=task_goal, parse_if_missing=bool(text or task_goal))
+        shared_path = shared.path
+        if shared_path in {PATH_QA, PATH_READONLY} and not (
+            "query_cases" in ids or "run_or_browser" in ids
+        ):
+            if pb == PLAN_KIND_BROWSER or "add_to_cart" in ids or "check_executable" in ids:
+                return PLAN_KIND_BROWSER
+            return PLAN_KIND_SIMPLE
+        if shared_path == PATH_EXECUTE:
+            return PLAN_KIND_TESTCASE
+        if shared_path == PATH_BROWSER:
+            return PLAN_KIND_BROWSER
+    except Exception:
+        shared_path = ""
     if (
         pb == PLAN_KIND_TESTCASE
         or "query_cases" in ids
         or "run_or_browser" in ids
-        or any(k in text for k in ("执行用例", "执行测试", "跑用例", "testcase"))
-        or (
-            "回归" in text
-            and any(cue in text for cue in ("测试", "功能", "用例", "常规品", "模块", "商品"))
-            and re.search(r"执行|开始|运行|跑|验证|复测|开展|帮我|请你", text)
-        )
-        or (
-            ("执行" in text or "运行" in text or "跑" in text)
-            and ("用例" in text or "模块" in text)
-        )
     ):
         return PLAN_KIND_TESTCASE
     if (
