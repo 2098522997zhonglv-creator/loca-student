@@ -58,8 +58,17 @@ def readonly_list_unfinished(task) -> bool:
     ):
         return False
     disc = _as_dict(facts.get("discovery_evidence"))
-    if disc.get("list_query_ok") and (
-        disc.get("list_case_ids") or disc.get("list_case_count_parsed") is not None
+    ckpt = _as_dict(_as_dict(facts.get("checkpoint_evidence")).get("query_case_list"))
+    list_passed = str(ckpt.get("status") or "") == "passed"
+    if (
+        list_passed
+        and disc.get("list_query_ok")
+        and not disc.get("list_query_failed")
+        and (
+            disc.get("list_case_ids")
+            or disc.get("list_empty_confirmed")
+            or disc.get("list_case_count_parsed") is not None
+        )
     ):
         return False
     return True
@@ -165,8 +174,16 @@ def _list_ready(task) -> bool:
         pass
     facts = _as_dict(getattr(task, "facts", None))
     disc = _as_dict(facts.get("discovery_evidence"))
-    if disc.get("list_query_ok") and (
-        disc.get("list_case_ids") or disc.get("list_case_count_parsed") is not None
+    ckpt = _as_dict(_as_dict(facts.get("checkpoint_evidence")).get("query_case_list"))
+    if (
+        str(ckpt.get("status") or "") == "passed"
+        and disc.get("list_query_ok")
+        and not disc.get("list_query_failed")
+        and (
+            disc.get("list_case_ids")
+            or disc.get("list_empty_confirmed")
+            or disc.get("list_case_count_parsed") is not None
+        )
     ):
         return True
     budget = _as_dict(getattr(task, "budget", None))

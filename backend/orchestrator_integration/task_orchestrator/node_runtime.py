@@ -629,14 +629,21 @@ def orch_node_acceptance(
             (
                 isinstance(disc, dict)
                 and disc.get("list_query_ok")
-                and disc.get("list_case_ids")
                 and disc.get("list_operation_id")
+                and not disc.get("list_query_failed")
+                and (
+                    disc.get("list_case_ids")
+                    or disc.get("list_empty_confirmed")
+                )
             )
             or (
                 isinstance(struct, dict)
                 and struct.get("list_query_ok")
-                and struct.get("case_ids")
                 and struct.get("list_operation_id")
+                and (
+                    struct.get("case_ids")
+                    or struct.get("list_empty_confirmed")
+                )
             )
         )
         if list_ok:
