@@ -242,3 +242,89 @@ class ClearNoProgressStallOnResumeTests(TestCase):
         facts = dict(task.facts or {})
         self.assertEqual(int(facts.get("tools_since_business_progress", -1)), 0)
         self.assertEqual(int(facts.get("tools_since_stage_progress", -1)), 0)
+
+    def _deferred_mount_task(self, code: str):
+        return self._task(
+            status="blocked",
+            current_stage="run_or_browser",
+            facts={
+                "playbook_id": "testcase_execute",
+                "executor_mounted": True,
+                "tools_since_business_progress": 12,
+                "tools_since_stage_progress": 12,
+                "unique_blocker": {
+                    "blocker_code": code,
+                    "wait_kind": code,
+                    "reasons": [
+                        "执行能力未就绪，本轮未完成业务执行；任务保持未完成，由服务端恢复执行。"
+                    ],
+                },
+                "halt_agent_loop": True,
+                "halt_agent_loop_reason": code,
+                "discovery_evidence": {
+                    "list_query_ok": True,
+                    "list_case_ids": [686, 685, 684],
+                    "list_module_id": 42,
+                },
+                "query_context": {"frozen_module_id": 42, "module_id": 42},
+            },
+            budget={
+                "max_tool_actions": 144,
+                "used_tool_actions": 73,
+                "expected_business_steps": 2,
+                "completed_business_steps": 1,
+            },
+        )
+
+    def test_continue_clears_assistant_deferred_executor_mount(self):
+        """d3d1c7f：上轮甩给用户「继续」后，再说继续不得 keep_blocked 短路。"""
+        from orchestrator_integration.execution_loop_control import (
+            attempt_blocker_recovery,
+        )
+
+        task = self._deferred_mount_task("assistant_deferred_executor_mount")
+        out = attempt_blocker_recovery(task)
+        task.refresh_from_db()
+        facts = dict(task.facts or {})
+        self.assertTrue(out.get("ok"), out)
+        self.assertEqual(out.get("action"), "cleared_stall")
+        self.assertEqual(task.status, "running")
+        self.assertFalse(facts.get("unique_blocker"))
+        self.assertFalse(facts.get("halt_agent_loop"))
+        self.assertEqual(int(facts.get("tools_since_business_progress", -1)), 0)
+
+    def test_continue_clears_budget_exhausted_after_deferral(self):
+        from orchestrator_integration.execution_loop_control import (
+            attempt_blocker_recovery,
+        )
+
+        task = self._deferred_mount_task(
+            "execution_budget_exhausted_no_progress"
+        )
+        out = attempt_blocker_recovery(task)
+        task.refresh_from_db()
+        self.assertTrue(out.get("ok"), out)
+        self.assertEqual(out.get("action"), "cleared_stall")
+        self.assertEqual(task.status, "running")
+        self.assertFalse((task.facts or {}).get("unique_blocker"))
+
+    def test_apply_resume_scope_continue_after_deferred_mount(self):
+        from orchestrator_integration.runtime.task_store import TaskStore
+
+        task = self._deferred_mount_task("assistant_deferred_executor_mount")
+        store = TaskStore()
+        out = store.apply_resume_scope(
+            task,
+            goal="继续",
+            relation="continue",
+            continue_like=True,
+            auth_scope=None,
+            commission=None,
+        )
+        out.refresh_from_db()
+        facts = dict(out.facts or {})
+        recovery = dict(facts.get("last_blocker_recovery") or {})
+        self.assertEqual(out.status, "running")
+        self.assertFalse(facts.get("unique_blocker"))
+        self.assertNotEqual(recovery.get("action"), "keep_blocked")
+        self.assertIn(recovery.get("action"), {"cleared_stall", "advanced"})
