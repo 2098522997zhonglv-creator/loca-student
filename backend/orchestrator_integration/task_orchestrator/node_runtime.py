@@ -1887,7 +1887,13 @@ def advance_orchestrator_on_task(
 
     new_version = int(task.plan_version or 1) + 1
     budget = dict(task.budget or {})
-    if plan.status == TASK_RUNNING and plan.current_node != from_id:
+    plan_just_done = bool(
+        plan.status == "done"
+        and from_id
+        and (verdict.get("ok") or force)
+        and not failed
+    )
+    if (plan.status == TASK_RUNNING and plan.current_node != from_id) or plan_just_done:
         # 查询前台地址：未拿到匹配商品+前台 URL 时禁止灌业务进度
         allow_biz = True
         try:
@@ -1949,9 +1955,9 @@ def advance_orchestrator_on_task(
         budget=budget,
         facts=facts,
         auth_scope=auth,
-        status="failed"
-        if plan.status == TASK_FAILED
-        else ("completed" if plan.status == "done" else task.status),
+        # 节点只记录计划进度。completed/failed 由 apply_acceptance 在步骤落库后提交。
+        # 计划 done 时若先写成 completed，后续步骤和验收会被当成迟到回包丢掉。
+        status=task.status,
         updated_at=timezone.now(),
     )
     task.current_stage = nxt or from_id
