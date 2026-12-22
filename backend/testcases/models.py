@@ -96,6 +96,14 @@ class TestCase(models.Model):
         default='functional',
         blank=True,
     )
+    idempotency_key = models.CharField(
+        _('幂等键'),
+        max_length=128,
+        blank=True,
+        null=True,
+        unique=True,
+        help_text=_('写入请求携带的 Idempotency-Key，重复提交返回原记录'),
+    )
 
     class Meta:
         verbose_name = _('用例')

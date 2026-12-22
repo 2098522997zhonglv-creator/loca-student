@@ -9126,6 +9126,30 @@ class AgentLoopResumeAPIView(View):
                     )
         except Exception as lease_err:
             logger.warning("AgentLoopResumeAPI: lease/preflight failed: %s", lease_err)
+            if write_confirm_resume:
+                try:
+                    from orchestrator_integration.runtime.lease_service import (
+                        release_lease,
+                    )
+
+                    if runtime_task is not None:
+                        await sync_to_async(release_lease)(
+                            runtime_task,
+                            getattr(agent_runtime, "lease_owner", "") or "",
+                        )
+                except Exception:
+                    pass
+                yield create_sse_data(
+                    {
+                        "type": "error",
+                        "error_code": "lease_claim_failed",
+                        "message": "租约认领失败，未派发已批准写入",
+                    }
+                )
+                yield create_sse_data(
+                    {"type": "complete", "status": "blocked"}
+                )
+                return
 
         # 写库确认按钮：非 LangGraph HITL checkpoint，走新一轮带批准消息的 astream
         write_confirm_pending = None
@@ -9194,6 +9218,18 @@ class AgentLoopResumeAPIView(View):
                         except Exception:
                             consumed_recovery = False
                     if not consumed.get("ok") and not consumed_recovery:
+                        try:
+                            from orchestrator_integration.runtime.lease_service import (
+                                release_lease,
+                            )
+
+                            if runtime_task is not None:
+                                await sync_to_async(release_lease)(
+                                    runtime_task,
+                                    getattr(agent_runtime, "lease_owner", "") or "",
+                                )
+                        except Exception:
+                            pass
                         yield create_sse_data(
                             {
                                 "type": "error",
@@ -9201,11 +9237,35 @@ class AgentLoopResumeAPIView(View):
                                 "message": f"审批无法消费: {consumed.get('error_code')}",
                             }
                         )
+                        yield create_sse_data(
+                            {"type": "complete", "status": "blocked"}
+                        )
                         return
             except Exception as consume_err:
                 logger.warning(
                     "AgentLoopResumeAPI: consume_approval failed: %s", consume_err
                 )
+                try:
+                    from orchestrator_integration.runtime.lease_service import (
+                        release_lease,
+                    )
+
+                    if runtime_task is not None:
+                        await sync_to_async(release_lease)(
+                            runtime_task,
+                            getattr(agent_runtime, "lease_owner", "") or "",
+                        )
+                except Exception:
+                    pass
+                yield create_sse_data(
+                    {
+                        "type": "error",
+                        "error_code": "approval_persist_failed",
+                        "message": "审批记录写入失败，未派发已批准写入",
+                    }
+                )
+                yield create_sse_data({"type": "complete", "status": "blocked"})
+                return
 
             write_confirm_pending = get_write_confirm_store().pop(interrupt_id)
             if write_confirm_pending is None and consumed.get("ok") and consumed.get(
@@ -9307,27 +9367,6 @@ class AgentLoopResumeAPIView(View):
                     chat_session_id=session_id or "",
                     task=runtime_task,
                 )
-                for item in server_executed.get("results") or []:
-                    out_text = ""
-                    if isinstance(item, dict):
-                        out_text = str(
-                            item.get("output") or item.get("error") or ""
-                        )
-                    if out_text:
-                        yield create_sse_data(
-                            {
-                                "type": "tool_result",
-                                "tool_name": "execute_skill_script",
-                                "tool_output": out_text,
-                                "summary": (
-                                    "已批准写入回执已核对"
-                                    if server_executed.get("ok")
-                                    else "已批准写入未全部成功"
-                                )[:200],
-                                "step": 0,
-                                "approval_executed": True,
-                            }
-                        )
                 logger.info(
                     "AgentLoopResumeAPI: server executed approved pending ok=%s err=%s",
                     server_executed.get("ok"),
@@ -9377,7 +9416,7 @@ class AgentLoopResumeAPIView(View):
                         {"type": "complete", "status": "blocked"}
                     )
                     return
-                # 提交本地事务后再推送
+                # 回执先落库，再推送首次输出
                 transition = await sync_to_async(apply_action_receipts)(
                     runtime_task,
                     items,
@@ -9390,6 +9429,27 @@ class AgentLoopResumeAPIView(View):
                 )
                 if agent_runtime is not None:
                     agent_runtime.task = runtime_task
+                for item in server_executed.get("results") or []:
+                    out_text = ""
+                    if isinstance(item, dict):
+                        out_text = str(
+                            item.get("output") or item.get("error") or ""
+                        )
+                    if out_text:
+                        yield create_sse_data(
+                            {
+                                "type": "tool_result",
+                                "tool_name": "execute_skill_script",
+                                "tool_output": out_text,
+                                "summary": (
+                                    "已批准写入回执已核对"
+                                    if server_executed.get("ok")
+                                    else "已批准写入未全部成功"
+                                )[:200],
+                                "step": 0,
+                                "approval_executed": True,
+                            }
+                        )
                 for evt in sse_events_for_transition(transition):
                     yield create_sse_data(evt)
                 return

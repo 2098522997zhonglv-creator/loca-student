@@ -7,9 +7,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Dict, Optional
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Dict, Iterator, Optional
 
 from orchestrator_integration.skill_catalog import load_skill_catalog
+
+_IDEMPOTENCY_OVERRIDE: ContextVar[str] = ContextVar("loca_idempotency_override", default="")
 
 
 def build_idempotency_key(
@@ -34,6 +38,19 @@ def build_idempotency_key(
         sort_keys=True,
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def current_idempotency_override() -> str:
+    return str(_IDEMPOTENCY_OVERRIDE.get() or "").strip()
+
+
+@contextmanager
+def idempotency_override(key: str) -> Iterator[None]:
+    token = _IDEMPOTENCY_OVERRIDE.set(str(key or "").strip())
+    try:
+        yield
+    finally:
+        _IDEMPOTENCY_OVERRIDE.reset(token)
 
 
 def should_inject_idempotency(skill_name: str, command: str = "") -> bool:
@@ -69,9 +86,10 @@ def idempotency_env(
     command: str = "",
     step_id: str = "",
 ) -> Dict[str, str]:
-    if not should_inject_idempotency(skill_name, command):
+    override = current_idempotency_override()
+    if not override and not should_inject_idempotency(skill_name, command):
         return {}
-    key = build_idempotency_key(
+    key = override or build_idempotency_key(
         task_id=task_id,
         skill_name=skill_name,
         command=command,
