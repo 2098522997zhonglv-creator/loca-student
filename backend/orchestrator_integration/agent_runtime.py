@@ -1259,6 +1259,13 @@ def apply_acceptance(task, acceptance: Dict[str, Any]) -> Dict[str, Any]:
         except Exception as biz_gate_err:
             logger.debug("biz complete gate skipped: %s", biz_gate_err)
 
+    try:
+        from orchestrator_integration.release_evidence import stamp_acceptance_release
+
+        acceptance = stamp_acceptance_release(task, acceptance)
+    except Exception as release_err:
+        logger.debug("release evidence skipped: %s", release_err)
+
     ok = bool(acceptance.get("ok"))
     status = "completed" if ok else "blocked"
     terminal = ("completed", "failed", "cancelled")
@@ -1573,6 +1580,10 @@ def task_snapshot(
         },
         "pending_approval": pending_approval,
         "deploy": runtime_deploy_info(),
+        "release": (
+            (acceptance.get("release") if isinstance(acceptance.get("release"), dict) else None)
+            or runtime_deploy_info()
+        ),
     }
 
 
@@ -2614,12 +2625,30 @@ def runtime_deploy_info() -> Dict[str, Any]:
             )
         except Exception:
             git_sha = "unknown"
-    return {
+    info = {
         "git_sha": git_sha,
         "config_schema_version": SCHEMA_VERSION,
         "event_schema_version": 1,
         "service": "orchestrator_agent_loop",
     }
+    try:
+        from orchestrator_integration.release_evidence import collect_release_evidence
+
+        evidence = collect_release_evidence()
+        info.update(
+            {
+                "frontend_build_id": evidence.get("frontend_build_id"),
+                "backend_commit": evidence.get("backend_commit"),
+                "executor_version": evidence.get("executor_version"),
+                "model_version": evidence.get("model_version"),
+                "strategy_version": evidence.get("strategy_version"),
+            }
+        )
+        if evidence.get("git_sha") and (not git_sha or git_sha == "unknown"):
+            info["git_sha"] = evidence.get("git_sha")
+    except Exception as release_err:
+        logger.debug("runtime deploy evidence skipped: %s", release_err)
+    return info
 
 
 def quality_metrics(*, user_id: Optional[int] = None, limit: int = 200) -> Dict[str, Any]:

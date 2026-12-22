@@ -38,7 +38,7 @@ conda activate local-knowledge-center
 
 ## 4. Windows 自动拉取更新（方案 A）
 
-推送到 GitHub `main` 后，由物理机计划任务自动 `git pull`、按需构建并重启服务。详见 [WINDOWS_AUTO_UPDATE.md](./WINDOWS_AUTO_UPDATE.md)。
+推送到 GitHub `main` 后，由物理机计划任务自动快进、先跑回归、按需构建，并在新版本就绪后再切换服务。详见 [WINDOWS_AUTO_UPDATE.md](./WINDOWS_AUTO_UPDATE.md) 与 [RELEASE.md](./RELEASE.md)。GitHub Actions 只跑回归，不 SSH 部署。
 
 ## 5. 运行日志
 

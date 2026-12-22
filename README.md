@@ -35,7 +35,7 @@ cp .env.example .env
 ./scripts/setup.sh
 ```
 
-`setup.sh` 会构建前端，之后只启动 Django 即可由同一进程提供前端和 API：
+发布路径、回归和验收版本记录见 [docs/RELEASE.md](docs/RELEASE.md)。`setup.sh` 会构建前端，之后只启动 Django 即可由同一进程提供前端和 API：
 
 ```bash
 ./scripts/start_backend.sh

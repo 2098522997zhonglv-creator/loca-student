@@ -62,6 +62,7 @@ $script:OutLog = Join-Path $script:LogDir "django.out.log"
 $script:ErrLog = Join-Path $script:LogDir "django.err.log"
 $script:UpdateLog = Join-Path $script:LogDir "auto_update.log"
 $script:RunningCommitFile = Join-Path $script:LogDir "running.commit"
+$script:ReleaseRecordFile = Join-Path $script:LogDir "release.json"
 $script:WorkerPidFile = Join-Path $script:LogDir "celery.pid"
 $script:WorkerOutLog = Join-Path $script:LogDir "celery.out.log"
 $script:WorkerErrLog = Join-Path $script:LogDir "celery.err.log"
@@ -549,4 +550,61 @@ function Invoke-FrontendBuild {
     } finally {
         Pop-Location
     }
+}
+
+function Invoke-ReleaseRegression {
+    # 发布前回归。失败时不要停当前健康服务。
+    Write-UpdateLog "Running release regression before switching services..."
+    $scriptPath = Join-Path $script:RepoRoot "scripts\run_release_regression.py"
+    if (-not (Test-Path $scriptPath)) {
+        throw "Missing release regression script: $scriptPath"
+    }
+    & $script:PythonExe $scriptPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "release regression failed (exit=$LASTEXITCODE); keeping current services"
+    }
+    Write-UpdateLog "Release regression passed"
+}
+
+function Wait-ServiceReady {
+    param(
+        [string]$ExpectedCommit = "",
+        [int]$TimeoutSec = 60
+    )
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $url = "http://127.0.0.1:$($script:Port)/api/health/"
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $payload = Invoke-RestMethod -Uri $url -TimeoutSec 3
+            if ($payload.status -eq "ok") {
+                $running = [string]$payload.backend_commit
+                if (-not $ExpectedCommit -or ($running -and $running -ne "unknown" -and ($running.StartsWith($ExpectedCommit) -or $ExpectedCommit.StartsWith($running)))) {
+                    Write-UpdateLog "Service ready commit=$running frontend=$($payload.frontend_build_id) executor=$($payload.executor_version) model=$($payload.model_version) strategy=$($payload.strategy_version)"
+                    return $payload
+                }
+                Write-UpdateLog "Health commit=$running waiting for $ExpectedCommit"
+            }
+        } catch {
+            Write-UpdateLog "Waiting for health: $($_.Exception.Message)"
+        }
+        Start-Sleep -Seconds 2
+    }
+    Write-UpdateLog "Service not ready after ${TimeoutSec}s"
+    return $null
+}
+
+function Write-ReleaseRecord {
+    param($Payload)
+    Ensure-LogDir
+    if (-not $Payload) { return }
+    $record = [ordered]@{
+        frontend_build_id = [string]$Payload.frontend_build_id
+        backend_commit    = [string]$Payload.backend_commit
+        executor_version  = [string]$Payload.executor_version
+        model_version     = [string]$Payload.model_version
+        strategy_version  = [string]$Payload.strategy_version
+        recorded_at       = (Get-Date).ToString("o")
+    }
+    ($record | ConvertTo-Json) | Set-Content -Path $script:ReleaseRecordFile -Encoding UTF8
+    Write-UpdateLog "Wrote release record $($script:ReleaseRecordFile)"
 }

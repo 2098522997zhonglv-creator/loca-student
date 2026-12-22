@@ -85,7 +85,19 @@ if (-not $changed -and $serviceUp -and -not $needFrontendBuild -and -not $needPi
     exit 0
 }
 
+# 有代码或运行提交变化时，先回归。失败则保留当前健康服务，不切换。
+if ($changed) {
+    try {
+        Invoke-ReleaseRegression
+    } catch {
+        Write-UpdateLog "Release regression failed; keeping current services: $($_.Exception.Message)"
+        Write-UpdateLog "==== auto-update aborted ===="
+        throw
+    }
+}
+
 # 只有迁移文件变化，或运行中的提交未知时才 migrate。
+# migrate / 前端构建都在旧进程仍监听时完成。
 if ($needMigrate -or $runningUnknown) {
     Write-UpdateLog "Running Django migrations..."
     Push-Location (Join-Path $script:RepoRoot "backend")
@@ -100,13 +112,18 @@ if ($needMigrate -or $runningUnknown) {
 }
 
 if ($needFrontendBuild) {
-    Invoke-FrontendBuild
+    try {
+        Invoke-FrontendBuild
+    } catch {
+        Write-UpdateLog "Frontend build failed; keeping current services: $($_.Exception.Message)"
+        throw
+    }
 }
 
 Sync-BundledSkills
 
 if ($changed) {
-    Write-UpdateLog "Code changed, restarting Django, worker and beat..."
+    Write-UpdateLog "Code changed and new version artifacts are ready; restarting Django, worker and beat..."
     $chatIdle = Wait-ChatIdleBeforeRestart -IdleSec 12 -MaxWaitSec 90
     if (-not $chatIdle) {
         Write-UpdateLog "Active chat detected; keeping current services alive and deferring restart"
@@ -119,11 +136,18 @@ if ($changed) {
     Start-KnowledgeCenter
     Start-ReviewWorker
     Start-CeleryBeat
+    $ready = Wait-ServiceReady -ExpectedCommit $after -TimeoutSec 60
+    if (-not $ready) {
+        throw "New version did not become healthy; check django logs"
+    }
+    Write-ReleaseRecord -Payload $ready
 } else {
     $listening = Get-ListenPids -Port $script:Port
     if ($listening.Count -eq 0) {
         Write-UpdateLog "No update, but service down — starting Django..."
         Start-KnowledgeCenter
+        $ready = Wait-ServiceReady -ExpectedCommit $after -TimeoutSec 60
+        if ($ready) { Write-ReleaseRecord -Payload $ready }
     } else {
         Write-UpdateLog "No update, service already running"
     }
