@@ -44,6 +44,7 @@ class SharedTaskGoalParseTests(SimpleTestCase):
         for msg in (
             "素材库的文件排序方式是什么",
             "查看需求 V2.13 内容",
+            "查看需求 V2.3.2 内容，有哪些主要改动，请列出两项",
             "只查钉钉文档，执行用例的流程是什么",
         ):
             with self.subTest(msg=msg):
