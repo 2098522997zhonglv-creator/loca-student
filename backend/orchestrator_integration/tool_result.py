@@ -13,6 +13,15 @@ from typing import Any, Dict, List, Optional
 
 _EXIT_CODE_RE = re.compile(r"退出码[：:\s]*(-?\d+)|exit(?:\s*code)?[：:=\s]*(-?\d+)", re.I)
 _TIMEOUT_RE = re.compile(r"timeout|timed out|超时", re.I)
+_PROCESS_TIMEOUT_RE = re.compile(
+    r"命令执行超时|execution_deadline|persistent process is not running|"
+    r"process exited|结果未知",
+    re.I,
+)
+_FINISHED_BROWSER_OBS_RE = re.compile(
+    r"CASE[_-]?\d+[_-]?RESULT\b|\"browser_plan\"\s*:",
+    re.I,
+)
 _FILECHOOSER_RE = re.compile(r"filechooser|waiting for event\s*[\"']filechooser", re.I)
 _SET_INPUT_RE = re.compile(r"setInputFiles|input\[type\s*=\s*[\"']file[\"']\]", re.I)
 
@@ -810,9 +819,16 @@ def classify_skill_output(
         )
 
     # Skill 说明/知识库原文中的 timeout 示例不能作为本次调用超时的证据。
-    if not reference_text and _TIMEOUT_RE.search(raw) and (
-        "错误" in raw or "Timeout" in raw or "timeout" in raw.lower()
-    ):
+    # 脚本已打印 CASE_*_RESULT 或 browser_plan 时，捕获到的 locator Timeout
+    # 只是观察结果，不能把整次调用抬成 timeout_unknown。
+    timeout_hit = bool(
+        not reference_text
+        and _TIMEOUT_RE.search(raw)
+        and ("错误" in raw or "Timeout" in raw or "timeout" in raw.lower())
+    )
+    process_timeout = bool(_PROCESS_TIMEOUT_RE.search(raw))
+    finished_observation = bool(_FINISHED_BROWSER_OBS_RE.search(raw))
+    if timeout_hit and (process_timeout or not finished_observation):
         return _with_meta(
             ToolResult(
                 status="unknown",

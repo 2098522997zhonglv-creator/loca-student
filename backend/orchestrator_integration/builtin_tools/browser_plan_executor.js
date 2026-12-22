@@ -159,6 +159,36 @@ async function execute(page, plan) {
       result.status = 'completed';
       return result;
     }
+    if (plan.action === 'page_info') {
+      const pages = (page.context() && page.context().pages()) || [page];
+      const want = String(plan.url || '');
+      let active = page;
+      if (want) {
+        const hash = want.includes('#') ? want.slice(want.indexOf('#')) : '';
+        const hashPath = hash ? hash.split('?')[0] : '';
+        const hit = pages.find((p) => {
+          try {
+            const href = String(p.url() || '');
+            return href === want
+              || href.includes(want)
+              || (hash && href.includes(hash))
+              || (hashPath && href.includes(hashPath));
+          } catch (_) {
+            return false;
+          }
+        });
+        if (hit) active = hit;
+      }
+      try { await active.bringToFront(); } catch (_) {}
+      result.url = typeof active.url === 'function' ? active.url() : '';
+      result.title = await active.title().catch(() => '');
+      result.page_count = pages.length;
+      result.snapshot = await discover(active).catch(() => null);
+      result.text = await active.evaluate(() => ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim().slice(0, 800)).catch(() => '');
+      if (plan.screenshots) await screenshot(active, plan, 'page_info');
+      result.status = 'completed';
+      return result;
+    }
     if (plan.action === 'inspect_form') {
       const targetUrl = String(plan.url || page.url() || '');
       if (/\/login(?:\/|$|\?|#)|#\/login/i.test(targetUrl)) {
@@ -184,8 +214,18 @@ async function execute(page, plan) {
         result.message = '当前为登录页/列表页，请先完成登录并进入商品详情页再调用 inspect_form';
         return result;
       }
-      await page.waitForFunction(() => [...document.querySelectorAll('input,textarea')].some(el => el.getClientRects().length && !el.readOnly && /text|textarea/.test(el.type || el.tagName.toLowerCase()))
-        && [...document.querySelectorAll('button,a,div,span')].some(el => /^(add\s+to\s+(cart|bag)|加入购物车)$/i.test((el.innerText || '').trim())), null,{timeout:20000});
+      const previewPage = /goods-preview/i.test(String(page.url() || targetUrl));
+      try {
+        if (previewPage) {
+          // 后台预览页通常没有「加入购物车」。只等可见文本框，超时后仍返回 snapshot。
+          await page.waitForFunction(() => [...document.querySelectorAll('input,textarea')].some(el => el.getClientRects().length && !el.readOnly && /text|textarea/.test(el.type || el.tagName.toLowerCase())), null, {timeout: 8000});
+        } else {
+          await page.waitForFunction(() => [...document.querySelectorAll('input,textarea')].some(el => el.getClientRects().length && !el.readOnly && /text|textarea/.test(el.type || el.tagName.toLowerCase()))
+            && [...document.querySelectorAll('button,a,div,span')].some(el => /^(add\s+to\s+(cart|bag)|加入购物车)$/i.test((el.innerText || '').trim())), null,{timeout:20000});
+        }
+      } catch (waitErr) {
+        result.message = String((waitErr && waitErr.message) || waitErr);
+      }
       result.bindings = await discover(page);
       await screenshot(page,plan,'01_plan_page');
       result.status = result.bindings.text && result.bindings.submit && (result.bindings.cart_url || result.bindings.cart_control) ? 'ready' : 'needs_binding';
