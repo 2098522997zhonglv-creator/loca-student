@@ -602,6 +602,10 @@ def _persist_finished_step(
             "tool_name": name,
             "operation_id": step.operation_id,
             "stage": task.current_stage,
+            "reason": (result or {}).get("reason") or "",
+            "idempotency_key": (evidence or {}).get("idempotency_key")
+            or (result or {}).get("idempotency_key")
+            or "",
         },
     )
     if loop_guard_blocked:
