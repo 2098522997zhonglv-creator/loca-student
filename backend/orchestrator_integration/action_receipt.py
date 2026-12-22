@@ -671,8 +671,11 @@ def apply_action_receipts(
     调用方必须在本方法返回（事务已提交）之后再推送 SSE。
     远端写入不得放进本方法。
     """
-    from orchestrator_integration.agent_runtime import _redact, task_snapshot
-    from orchestrator_integration.models import AgentStep, AgentTask, TaskEvent
+    from orchestrator_integration.agent_runtime import (
+        create_task_event,
+        task_snapshot,
+    )
+    from orchestrator_integration.models import AgentStep, AgentTask
 
     if task is None:
         return {"ok": False, "error_code": "task_missing"}
@@ -1013,26 +1016,21 @@ def apply_action_receipts(
             }
 
         def _append(event_type: str, status: str, payload: Dict[str, Any], step_id: str = ""):
-            seq = TaskEvent.objects.filter(task=row).count() + 1
-            event_id = f"{row.public_task_id or row.id}-{seq}-{uuid.uuid4().hex[:6]}"
-            safe = _redact(payload or {})
-            ev = TaskEvent.objects.create(
-                task=row,
-                event_id=event_id,
-                sequence=seq,
-                step_id=step_id or "",
-                event_type=event_type,
+            ev = create_task_event(
+                row,
+                event_type,
                 status=status or "",
-                payload=safe,
+                step_id=step_id or "",
+                payload=payload or {},
             )
             events_out.append(
                 {
-                    "event_id": event_id,
-                    "sequence": seq,
+                    "event_id": ev.event_id,
+                    "sequence": ev.sequence,
                     "event_type": event_type,
                     "status": status,
                     "step_id": step_id,
-                    "payload": safe,
+                    "payload": dict(ev.payload or {}),
                     "created_at": ev.created_at.isoformat() if ev.created_at else None,
                 }
             )

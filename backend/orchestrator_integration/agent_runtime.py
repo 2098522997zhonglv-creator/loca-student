@@ -756,6 +756,61 @@ def finalize_cancel(task, *, force: bool = False) -> Dict[str, Any]:
     }
 
 
+def create_task_event(
+    task,
+    event_type: str,
+    *,
+    status: str = "",
+    step_id: str = "",
+    payload: Optional[Dict[str, Any]] = None,
+):
+    """在任务行锁内分配序号并写入事件。并发插入不会拿到同一个序号。"""
+    import time
+
+    from django.db import IntegrityError, OperationalError
+    from django.db.models import F, Max
+
+    from orchestrator_integration.models import AgentTask, TaskEvent
+
+    safe_payload = _redact(payload or {})
+    last_error = None
+    for attempt in range(32):
+        try:
+            with transaction.atomic():
+                locked = (
+                    AgentTask.objects.select_for_update().filter(pk=task.pk).first()
+                )
+                if locked is None:
+                    raise RuntimeError("task_missing")
+                # SQLite 忽略行锁。先写任务行，让本事务拿到写锁后再读最大序号。
+                AgentTask.objects.filter(pk=task.pk).update(
+                    lease_owner=F("lease_owner")
+                )
+                current = (
+                    TaskEvent.objects.filter(task_id=task.pk).aggregate(
+                        top=Max("sequence")
+                    )["top"]
+                    or 0
+                )
+                seq = int(current) + 1
+                event_id = (
+                    f"{task.public_task_id or task.id}-{seq}-{uuid.uuid4().hex[:6]}"
+                )
+                return TaskEvent.objects.create(
+                    task_id=task.pk,
+                    event_id=event_id,
+                    sequence=seq,
+                    step_id=step_id or "",
+                    event_type=event_type,
+                    status=status or "",
+                    payload=safe_payload,
+                )
+        except (IntegrityError, OperationalError) as exc:
+            last_error = exc
+            time.sleep(min(0.02 * (attempt + 1), 0.25))
+    raise last_error
+
+
 def append_event(
     task,
     event_type: str,
@@ -766,21 +821,16 @@ def append_event(
 ) -> Dict[str, Any]:
     from django.utils import timezone
 
-    from orchestrator_integration.models import TaskEvent
-
-    seq = TaskEvent.objects.filter(task=task).count() + 1
-    event_id = f"{task.public_task_id or task.id}-{seq}-{uuid.uuid4().hex[:6]}"
-    # 脱敏：去掉疑似密钥
-    safe_payload = _redact(payload or {})
-    row = TaskEvent.objects.create(
-        task=task,
-        event_id=event_id,
-        sequence=seq,
-        step_id=step_id or "",
-        event_type=event_type,
-        status=status or "",
-        payload=safe_payload,
+    row = create_task_event(
+        task,
+        event_type,
+        status=status,
+        step_id=step_id,
+        payload=payload,
     )
+    seq = int(row.sequence)
+    event_id = row.event_id
+    safe_payload = dict(row.payload or {})
     # D11/FR10.1：普通 append_event 返回必须含时间与配置版本字段
     occurred = row.created_at or timezone.now()
     occurred_iso = occurred.isoformat()
@@ -1480,7 +1530,7 @@ def task_snapshot(
                     }
                 ],
             }
-    event_qs = TaskEvent.objects.filter(task=task).order_by("sequence")
+    event_qs = TaskEvent.objects.filter(task=task).order_by("sequence", "id")
     after_seq = int(after_sequence or 0)
     if after_seq > 0:
         event_qs = event_qs.filter(sequence__gt=after_seq)
