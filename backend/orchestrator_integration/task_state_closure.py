@@ -971,12 +971,29 @@ def close_task_after_stream(
         pass
 
     st = str(getattr(task, "status", "") or "")
-    if st in TERMINAL_STATUSES:
+    acceptance_now = getattr(task, "acceptance", None) or {}
+    incomplete_terminal = (
+        st == "completed"
+        and not (isinstance(acceptance_now, dict) and acceptance_now.get("ok"))
+        and not getattr(task, "completed_at", None)
+    )
+    if st in TERMINAL_STATUSES and not incomplete_terminal:
         return {
             "action": "already_terminal",
             "status": normalize_status(st),
-            "acceptance": getattr(task, "acceptance", None) or acceptance,
+            "acceptance": acceptance_now or acceptance,
         }
+    if incomplete_terminal:
+        # 计划推进曾提前写成 completed，验收字段尚未提交。退回 running 再收口。
+        try:
+            type(task).objects.filter(pk=task.pk, status="completed").update(
+                status="running",
+                updated_at=timezone.now(),
+            )
+            task.status = "running"
+            st = "running"
+        except Exception:
+            pass
 
     facts_now = dict(getattr(task, "facts", None) or {})
     blocker_now = dict(facts_now.get("unique_blocker") or {})

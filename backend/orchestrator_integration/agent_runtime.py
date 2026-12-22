@@ -828,8 +828,14 @@ def record_step_result(
         connection.ensure_connection()
     from orchestrator_integration.models import AgentStep, AgentTask
 
-    # RC08/RC10：终态任务拒绝迟到步骤写入（不复活）
-    if str(getattr(task, "status", "") or "") in {
+    # RC08/RC10：终态任务拒绝迟到步骤写入（不复活）。以库内状态为准。
+    db_status = (
+        AgentTask.objects.filter(pk=getattr(task, "pk", None))
+        .values_list("status", flat=True)
+        .first()
+    )
+    live_status = str(db_status or getattr(task, "status", "") or "")
+    if live_status in {
         "completed",
         "failed",
         "cancelled",
@@ -837,7 +843,7 @@ def record_step_result(
         append_event(
             task,
             "late_step_ignored",
-            status=task.status,
+            status=live_status,
             payload={
                 "tool_name": tool_name,
                 "reason": "task_already_terminal",
@@ -1330,27 +1336,58 @@ def apply_acceptance(task, acceptance: Dict[str, Any]) -> Dict[str, Any]:
                 }
                 facts_row["halt_agent_loop"] = True
                 facts_row["halt_agent_loop_reason"] = code
-        AgentTask.objects.filter(pk=row.pk).exclude(status__in=terminal).update(
-            acceptance=acceptance or {},
-            facts=facts_row,
-            status=status,
-            completed_at=timezone.now() if ok else None,
-            error_message=""
-            if ok
-            else "; ".join(acceptance.get("reasons") or [])[:2000],
-            updated_at=timezone.now(),
-            lease_owner="",
-            lease_expires_at=None,
+        final_text = str(
+            (acceptance or {}).get("final_report")
+            or (acceptance or {}).get("summary")
+            or getattr(task, "final_response", "")
+            or ""
+        )[:20000]
+        update_fields = {
+            "acceptance": acceptance or {},
+            "facts": facts_row,
+            "status": status,
+            "completed_at": timezone.now() if ok else None,
+            "error_message": (
+                ""
+                if ok
+                else "; ".join(acceptance.get("reasons") or [])[:2000]
+            ),
+            "updated_at": timezone.now(),
+            "lease_owner": "",
+            "lease_expires_at": None,
+        }
+        if final_text:
+            update_fields["final_response"] = final_text
+        updated = (
+            AgentTask.objects.filter(pk=row.pk)
+            .exclude(status__in=terminal)
+            .update(**update_fields)
         )
+        if not updated:
+            return {
+                "type": "task_status",
+                "status": row.status,
+                "task_id": row.public_task_id or str(row.id),
+                "ignored": True,
+                "error_code": "already_terminal",
+            }
         task.status = status
         task.acceptance = acceptance or {}
         task.facts = facts_row
-    evt = append_event(
-        task,
-        "task_completed" if ok else "task_blocked",
-        status=status,
-        payload={"acceptance": acceptance},
-    )
+        if final_text:
+            task.final_response = final_text
+        row.status = status
+        row.acceptance = acceptance or {}
+        row.facts = facts_row
+        if final_text:
+            row.final_response = final_text
+        # 终态、完成时间、最终报告和终态事件同一事务提交；提交后再发完成消息。
+        evt = append_event(
+            row,
+            "task_completed" if ok else "task_blocked",
+            status=status,
+            payload={"acceptance": acceptance},
+        )
     # 阶段5：状态迁移 + 最终交付审计
     try:
         from orchestrator_integration.production_observability import (

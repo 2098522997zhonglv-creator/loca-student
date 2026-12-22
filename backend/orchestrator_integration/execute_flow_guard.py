@@ -272,6 +272,21 @@ def is_platform_execute_command(command: str = "") -> bool:
     return bool(_EXECUTE_CASE_ACTION_RE.search(command or ""))
 
 
+def command_counts_as_case_execution(command: str = "") -> bool:
+    """只有真实执行回执才能记已执行。只读查询标题里的 case-21 不算。"""
+    cmd = command or ""
+    if not cmd.strip():
+        return False
+    if is_platform_execute_command(cmd) or _RUN_RE.search(cmd):
+        return True
+    return bool(
+        re.search(
+            r"(?i)playwright|page\.|screenshot|browser_plan|run_cases|跑用例",
+            cmd,
+        )
+    )
+
+
 def reject_platform_execute_if_unavailable(
     facts: Optional[Dict[str, Any]] = None,
     *,
@@ -535,6 +550,8 @@ def absorb_executed_case_ids(
     )
     if not tool_succeeded:
         return out
+    if not command_counts_as_case_execution(command):
+        return out
     disc = dict(out.get("discovery_evidence") or {})
     listed = list(disc.get("list_case_ids") or [])
     ids = extract_executed_case_ids(
@@ -590,9 +607,12 @@ def backfill_executed_case_ids_from_ledger(
         st = str(row.get("status") or "").lower()
         if st and st not in {"succeeded", "ok", "passed", "skipped"}:
             continue
+        command = str(row.get("command") or "")
+        if not command_counts_as_case_execution(command):
+            continue
         extra.extend(
             extract_executed_case_ids(
-                str(row.get("command") or ""),
+                command,
                 str(row.get("summary") or ""),
                 allow_ids=listed or None,
             )
@@ -630,10 +650,14 @@ def _executed_ids_for_coverage(facts: Dict[str, Any]) -> List[Any]:
         st = str(row.get("status") or "").lower()
         if st and st not in {"succeeded", "ok", "passed", "skipped"}:
             continue
+        command = str(row.get("command") or "")
+        # 只读查询标题里的 case-21 不能算已执行；只消费真实执行回执
+        if not command_counts_as_case_execution(command):
+            continue
         ids = _merge_executed_case_ids(
             ids,
             extract_executed_case_ids(
-                str(row.get("command") or ""),
+                command,
                 str(row.get("summary") or ""),
                 allow_ids=listed or None,
             ),

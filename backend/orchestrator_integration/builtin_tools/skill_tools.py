@@ -2013,6 +2013,43 @@ def _finalize_skill_result(
 
                                         _adv_t0 = time.perf_counter()
                                         ensure_sqlite_connection_for_write()
+                                        # 先落步骤，再推进计划。计划完成不得先写任务终态。
+                                        pending_now = getattr(
+                                            tr, "_pending_step_record", None
+                                        )
+                                        if (
+                                            isinstance(pending_now, dict)
+                                            and pending_now.get("task_pk")
+                                            and not pending_now.get("recorded")
+                                        ):
+                                            try:
+                                                recorded_step = record_step_result(
+                                                    task,
+                                                    tool_name=skill_name
+                                                    or "execute_skill_script",
+                                                    tool_input={
+                                                        "command": (command or "")[
+                                                            :500
+                                                        ]
+                                                    },
+                                                    structured=tr.to_dict(),
+                                                    summary=str(
+                                                        pending_now.get("summary")
+                                                        or ""
+                                                    )[:500],
+                                                    stage_id=str(
+                                                        pending_now.get("stage_id")
+                                                        or ""
+                                                    ),
+                                                )
+                                                if recorded_step is not None:
+                                                    pending_now["recorded"] = True
+                                                    tr._pending_step_record = pending_now
+                                            except Exception as early_step_err:
+                                                logger.debug(
+                                                    "pre-advance step record failed: %s",
+                                                    early_step_err,
+                                                )
                                         # 不再包长 atomic：advance 内部自行短写；
                                         # 外层 atomic 曾把库锁住数分钟
                                         orch = advance_orchestrator_on_task(
@@ -2736,6 +2773,7 @@ def _finalize_skill_result(
                 if (
                     isinstance(pending, dict)
                     and pending.get("task_pk")
+                    and not pending.get("recorded")
                     and not getattr(_ctx_f, "active_tool_call_id", None)
                 ):
                     from orchestrator_integration.agent_runtime import (

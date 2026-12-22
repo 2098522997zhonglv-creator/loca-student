@@ -265,6 +265,10 @@ def finalize_task_acceptance(
         "acceptance": acceptance,
     }
 
+    if session.final_response and not (acceptance or {}).get("final_report"):
+        acceptance = dict(acceptance or {})
+        acceptance["final_report"] = str(session.final_response)[:8000]
+
     if session.runtime.task is not None:
         persisted = session.runtime.accept(acceptance)
         if persisted.get("deferred_completion"):
