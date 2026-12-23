@@ -1489,17 +1489,177 @@ def goals_share_query_records(
     return goal_record_identity(left) == goal_record_identity(right)
 
 
+def _goal_case_ids(goal: Optional[TaskGoal]) -> Tuple[int, ...]:
+    if goal is None:
+        return ()
+    return tuple(
+        int(x)
+        for x in ((goal.filters or {}).get("case_ids") or [])
+        if str(x).isdigit() or isinstance(x, int)
+    )
+
+
+def _goal_ordering(goal: Optional[TaskGoal]) -> str:
+    if goal is None:
+        return ""
+    return str((goal.filters or {}).get("ordering") or "")
+
+
+def _goal_level(goal: Optional[TaskGoal]) -> str:
+    if goal is None:
+        return ""
+    filters = dict(goal.filters or {})
+    return str(filters.get("level") or filters.get("priority") or "")
+
+
+def _same_query_object(left: TaskGoal, right: TaskGoal) -> bool:
+    return (
+        str(left.path or "") == str(right.path or "")
+        and left.module_id == right.module_id
+        and left.project_id == right.project_id
+    )
+
+
+def _listed_ids(disc: Dict[str, Any]) -> List[int]:
+    out: List[int] = []
+    for item in disc.get("list_case_ids") or []:
+        try:
+            out.append(int(item))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _detail_read_ids(disc: Dict[str, Any]) -> List[int]:
+    out: List[int] = []
+    for row in disc.get("detail_reads") or []:
+        if not isinstance(row, dict):
+            continue
+        raw = row.get("case_id")
+        try:
+            out.append(int(raw))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _list_still_covers(stored: TaskGoal, goal: TaskGoal, disc: Dict[str, Any]) -> bool:
+    if not disc.get("list_query_ok"):
+        return False
+    if _goal_ordering(stored) != _goal_ordering(goal):
+        return False
+    if _goal_level(stored) != _goal_level(goal):
+        return False
+    if _goal_case_ids(stored) != _goal_case_ids(goal):
+        return False
+    listed = _listed_ids(disc)
+    need = goal.list_count
+    if need is None:
+        return True
+    if len(listed) >= int(need):
+        return True
+    total = disc.get("list_case_count_platform")
+    try:
+        total_n = int(total)
+    except (TypeError, ValueError):
+        total_n = None
+    return total_n is not None and total_n <= len(listed) and total_n <= int(need)
+
+
+def _required_detail_ids(goal: TaskGoal, disc: Dict[str, Any]) -> List[int]:
+    explicit = list(_goal_case_ids(goal))
+    if explicit:
+        return explicit
+    listed = _listed_ids(disc)
+    need = int(goal.detail_count or 0)
+    if need <= 0:
+        return []
+    return listed[:need]
+
+
+def retain_overlapping_goal_records(
+    facts: Optional[Dict[str, Any]], stored: TaskGoal, goal: TaskGoal
+) -> Dict[str, Any]:
+    """范围变化后，只留下新旧目标都仍然适用的查询证据。"""
+    out = dict(facts or {})
+    if not _same_query_object(stored, goal):
+        for key in _GOAL_RECORD_KEYS:
+            out.pop(key, None)
+        return out
+
+    disc = dict(out.get("discovery_evidence") or {})
+    ckpt = dict(out.get("checkpoint_evidence") or {})
+    keep_list = _list_still_covers(stored, goal, disc)
+    if not keep_list:
+        for key in (
+            "list_case_ids",
+            "list_query_ok",
+            "list_operation_id",
+            "list_case_count_platform",
+            "list_truncated",
+        ):
+            disc.pop(key, None)
+        ckpt.pop("query_case_list", None)
+        ckpt.pop("query_cases", None)
+
+    required = set(_required_detail_ids(goal, disc if keep_list else {}))
+    kept_reads = []
+    for row in disc.get("detail_reads") or []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            case_id = int(row.get("case_id"))
+        except (TypeError, ValueError):
+            continue
+        if case_id in required:
+            kept_reads.append(row)
+    if kept_reads:
+        disc["detail_reads"] = kept_reads
+        kept_ops = [
+            str(row.get("operation_id") or "")
+            for row in kept_reads
+            if row.get("operation_id")
+        ]
+        if kept_ops:
+            disc["detail_operation_ids"] = kept_ops
+        else:
+            disc.pop("detail_operation_ids", None)
+    else:
+        disc.pop("detail_reads", None)
+        disc.pop("detail_operation_ids", None)
+        ckpt.pop("query_case_detail", None)
+
+    if required and set(_detail_read_ids({"detail_reads": kept_reads})) >= required:
+        prev = dict(ckpt.get("query_case_detail") or {})
+        if str(prev.get("status") or "") == "passed":
+            ckpt["query_case_detail"] = prev
+    elif "query_case_detail" in ckpt and required:
+        ckpt.pop("query_case_detail", None)
+
+    if disc:
+        out["discovery_evidence"] = disc
+    else:
+        out.pop("discovery_evidence", None)
+    if ckpt:
+        out["checkpoint_evidence"] = ckpt
+    else:
+        out.pop("checkpoint_evidence", None)
+    out.pop("structured_results", None)
+    out.pop("readonly_query_scope", None)
+    out.pop("claimed_checkpoint", None)
+    out.pop("independent_recovery", None)
+    return out
+
+
 def isolate_conflicting_goal_records(
     facts: Optional[Dict[str, Any]], goal: TaskGoal
 ) -> Dict[str, Any]:
-    """新目标与已落盘目标范围不一致时，丢掉上一目标留下的查询记录。"""
+    """新目标与已落盘目标范围不一致时，只复用仍然适用的查询记录。"""
     out = dict(facts or {})
     stored = stored_task_goal(out)
     if stored is None or goals_share_query_records(stored, goal):
         return out
-    for key in _GOAL_RECORD_KEYS:
-        out.pop(key, None)
-    return out
+    return retain_overlapping_goal_records(out, stored, goal)
 
 
 def persist_task_goal_into_facts(

@@ -166,3 +166,70 @@ class ValidLeaseRecoverTests(TestCase):
         self.assertNotIn("discovery_evidence", updated)
         same = persist_task_goal_into_facts(facts, parse_task_goal(GOAL_M2))
         self.assertIn("checkpoint_evidence", same)
+
+    def test_same_module_scope_expand_keeps_list_evidence(self):
+        facts = persist_task_goal_into_facts(
+            {}, parse_task_goal("查询模块2的用例列表")
+        )
+        facts["checkpoint_evidence"] = {
+            "query_modules": {"status": "passed"},
+            "query_case_list": {
+                "status": "passed",
+                "evidence": {"operation_id": "list-2"},
+            },
+        }
+        facts["discovery_evidence"] = {
+            "module_id": 2,
+            "list_query_ok": True,
+            "list_operation_id": "list-2",
+            "list_case_ids": [11, 12, 13, 14],
+            "list_case_count_platform": 4,
+        }
+        facts["structured_results"] = {"case_count": 4}
+        updated = persist_task_goal_into_facts(
+            facts, parse_task_goal("查询模块2的用例列表并读取前3条详情")
+        )
+        self.assertEqual(updated["task_goal"]["readonly_scope"], "list_detail")
+        self.assertEqual(updated["task_goal"]["detail_count"], 3)
+        self.assertEqual(
+            (updated.get("checkpoint_evidence") or {}).get("query_case_list", {}).get(
+                "status"
+            ),
+            "passed",
+        )
+        self.assertEqual(
+            (updated.get("discovery_evidence") or {}).get("list_case_ids"),
+            [11, 12, 13, 14],
+        )
+        self.assertNotIn("query_case_detail", updated.get("checkpoint_evidence") or {})
+        self.assertNotIn("structured_results", updated)
+        self.assertEqual((updated.get("plan_scope_change") or {}).get("operator"), "")
+
+    def test_larger_list_request_drops_short_list_evidence(self):
+        facts = persist_task_goal_into_facts(
+            {}, parse_task_goal("列前 20 条，读前 3 条详情")
+        )
+        facts["checkpoint_evidence"] = {
+            "query_case_list": {"status": "passed"},
+            "query_case_detail": {"status": "passed"},
+        }
+        facts["discovery_evidence"] = {
+            "list_query_ok": True,
+            "list_case_ids": list(range(1, 21)),
+            "list_case_count_platform": 32,
+            "detail_reads": [
+                {"case_id": 1, "operation_id": "d1"},
+                {"case_id": 2, "operation_id": "d2"},
+                {"case_id": 3, "operation_id": "d3"},
+            ],
+        }
+        updated = persist_task_goal_into_facts(
+            facts, parse_task_goal("列前 25 条，读前 3 条详情")
+        )
+        self.assertNotIn(
+            "query_case_list", updated.get("checkpoint_evidence") or {}
+        )
+        self.assertFalse((updated.get("discovery_evidence") or {}).get("list_query_ok"))
+        self.assertNotIn(
+            "query_case_detail", updated.get("checkpoint_evidence") or {}
+        )
