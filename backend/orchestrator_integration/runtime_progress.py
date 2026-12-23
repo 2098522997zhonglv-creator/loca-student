@@ -670,6 +670,8 @@ def _persist_finished_step(
             finalize=False,
             persist_steps=False,
             emit_events=False,
+            lease_owner=str(getattr(task, "lease_owner", "") or ""),
+            lease_generation=getattr(task, "lease_generation", None),
         )
         task.refresh_from_db()
     except Exception:

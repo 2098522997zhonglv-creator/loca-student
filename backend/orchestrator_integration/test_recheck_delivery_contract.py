@@ -183,10 +183,69 @@ class AbsorbReplayTests(SimpleTestCase):
 
 class GoalAndDeliveryTests(SimpleTestCase):
     def test_ascending_sort_parsed(self):
-        for msg in ("按ID升序列前三条用例", "把用例按从小到大列出前3条"):
+        for msg in (
+            "按ID升序列前三条用例",
+            "把用例按从小到大列出前3条",
+            "升序前三条",
+            "从小到大",
+        ):
             goal = parse_task_goal(msg)
             self.assertEqual((goal.filters or {}).get("ordering"), "id", msg)
-            self.assertEqual(goal.list_count, 3)
+            self.assertEqual(goal.list_count, 3, msg)
+            self.assertIsNone(goal.detail_count, msg)
+            self.assertEqual(goal.readonly_scope, "list", msg)
+
+    def test_history_plan_queries_records(self):
+        from orchestrator_integration.intent_router import classify_user_intent
+        from orchestrator_integration.task_orchestrator.plan import build_task_plan
+
+        msg = "查询用例18的执行历史"
+        goal = parse_task_goal(msg)
+        self.assertEqual(goal.readonly_scope, "history")
+        plan = build_task_plan(
+            msg, classify_user_intent(msg, task_goal=goal), task_goal=goal
+        )
+        self.assertEqual(
+            [n.node_id for n in plan.nodes], ["query_execution_history"]
+        )
+
+    def test_execute_and_history_plan_keeps_both_steps(self):
+        from orchestrator_integration.intent_router import classify_user_intent
+        from orchestrator_integration.task_orchestrator.plan import build_task_plan
+
+        msg = "执行用例18并返回历史"
+        goal = parse_task_goal(msg)
+        plan = build_task_plan(
+            msg, classify_user_intent(msg, task_goal=goal), task_goal=goal
+        )
+        ids = [n.node_id for n in plan.nodes]
+        self.assertIn("run_or_browser", ids)
+        self.assertEqual(ids[-1], "query_execution_history")
+
+    def test_list_command_gets_goal_ordering_and_limit(self):
+        from orchestrator_integration.query_contract import apply_goal_query_contract
+
+        facts = {
+            "task_goal": parse_task_goal("升序前三条").to_dict(),
+        }
+        cmd = apply_goal_query_contract(
+            "python loca_stude_tools.py --action get_testcases --module_id 2",
+            facts,
+        )
+        self.assertIn("--ordering id", cmd)
+        self.assertIn("--limit 3", cmd)
+
+    def test_history_command_rewrites_execute(self):
+        from orchestrator_integration.query_contract import apply_goal_query_contract
+
+        facts = {"task_goal": parse_task_goal("查询用例18的执行历史").to_dict()}
+        cmd = apply_goal_query_contract(
+            "python ui_automation_tools.py --action execute_testcase --testcase_id 18",
+            facts,
+        )
+        self.assertIn("get_execution_records", cmd)
+        self.assertIn("--testcase_id 18", cmd)
+        self.assertNotIn("execute_testcase", cmd)
 
     def test_history_query_is_not_execute(self):
         goal = parse_task_goal("查询用例18的执行历史")

@@ -38,6 +38,114 @@ def readonly_query_forbids_execute(
     return False
 
 
+def readonly_continue_env_ok(task, skill_name: str) -> bool:
+    """续跑前重新确认只读 Skill 仍可调用。"""
+    if task is None:
+        return False
+    status = str(getattr(task, "status", "") or "")
+    if status in {"cancelled", "cancelling", "awaiting_approval", "waiting_approval"}:
+        return False
+    try:
+        from orchestrator_integration.task_orchestrator.env_readiness import (
+            probe_required_capabilities,
+        )
+
+        probe = probe_required_capabilities(
+            required_skills=[skill_name],
+            project_id=getattr(task, "project_id", None),
+            task=task,
+            auth_scope=dict(getattr(task, "auth_scope", None) or {}),
+            mount_execute=True,
+            executor_mounted=True,
+        )
+        if probe.get("ok"):
+            return True
+        reasons = {
+            str(item.get("reason") or "")
+            for item in (probe.get("missing") or [])
+            if isinstance(item, dict)
+        }
+        return not bool(
+            reasons
+            & {
+                "skill_dir_missing",
+                "skill_inactive",
+                "executor_not_mounted",
+                "skill_missing",
+            }
+        )
+    except Exception:
+        logger.debug("readonly continue env recheck skipped", exc_info=True)
+        return True
+
+
+def readonly_history_unfinished(task) -> bool:
+    if task is None:
+        return False
+    facts = _as_dict(getattr(task, "facts", None))
+    goal = _as_dict(facts.get("task_goal"))
+    actions = [
+        str(a.get("action") or "")
+        for a in (goal.get("actions") or [])
+        if isinstance(a, dict)
+    ]
+    if "query_history" not in actions:
+        return False
+    ckpt = _as_dict(_as_dict(facts.get("checkpoint_evidence")).get("query_execution_history"))
+    if str(ckpt.get("status") or "") == "passed":
+        return False
+    if str(goal.get("path") or "") == "execute":
+        disc = _as_dict(facts.get("discovery_evidence"))
+        executed = bool(
+            disc.get("execution_id")
+            or facts.get("execution_id")
+            or str(_as_dict(_as_dict(facts.get("checkpoint_evidence")).get("run_or_browser")).get("status") or "")
+            == "passed"
+        )
+        if not executed:
+            return False
+    return True
+
+
+def try_server_readonly_history(
+    task,
+    *,
+    invoke_tool: Optional[InvokeTool] = None,
+) -> Dict[str, Any]:
+    if not readonly_history_unfinished(task):
+        return {"ok": False, "skipped": True, "reason": "not_pending"}
+    if invoke_tool is None:
+        return {"ok": False, "skipped": True, "reason": "tool_not_bound"}
+    if not readonly_continue_env_ok(task, "ui-automation"):
+        return {"ok": False, "reason": "env_not_ready"}
+    facts = _as_dict(getattr(task, "facts", None))
+    goal = _as_dict(facts.get("task_goal"))
+    filters = _as_dict(goal.get("filters"))
+    case_ids = list(filters.get("case_ids") or [])
+    limit = goal.get("list_count") or 20
+    cmd = (
+        "python ui_automation_tools.py --action get_execution_records "
+        f"--limit {int(limit)}"
+    )
+    if case_ids:
+        cmd += f" --testcase_id {int(case_ids[0])}"
+    try:
+        raw = invoke_tool("ui-automation", cmd)
+    except Exception as exc:
+        logger.warning("readonly history failed: %s", exc, exc_info=True)
+        return {"ok": False, "reason": "get_execution_records_failed", "error": str(exc)[:400]}
+    try:
+        task.refresh_from_db(fields=["facts"])
+    except Exception:
+        pass
+    ok = not readonly_history_unfinished(task)
+    return {
+        "ok": bool(ok),
+        "command": cmd,
+        "output": (raw if isinstance(raw, str) else str(raw))[:800],
+    }
+
+
 def readonly_list_unfinished(task) -> bool:
     if task is None:
         return False
@@ -245,6 +353,8 @@ def try_server_readonly_case_list(
         return {"ok": False, "skipped": True, "reason": "not_pending"}
     if invoke_tool is None:
         return {"ok": False, "skipped": True, "reason": "tool_not_bound"}
+    if not readonly_continue_env_ok(task, "loca-stude"):
+        return {"ok": False, "reason": "env_not_ready"}
 
     facts = _as_dict(getattr(task, "facts", None))
     project_id = _project_id(task, facts)
@@ -368,6 +478,8 @@ def try_server_readonly_case_details(
         return {"ok": False, "skipped": True, "reason": "not_pending"}
     if invoke_tool is None:
         return {"ok": False, "skipped": True, "reason": "tool_not_bound"}
+    if not readonly_continue_env_ok(task, "loca-stude"):
+        return {"ok": False, "reason": "env_not_ready"}
     facts = _as_dict(getattr(task, "facts", None))
     project_id = _project_id(task, facts)
     if project_id is None:

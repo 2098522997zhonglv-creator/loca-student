@@ -145,7 +145,7 @@ _ANSWER_ITEM_COUNT_RE = re.compile(
 )
 _LIST_VERB_RE = re.compile(r"列出|列一下|列前|列\s*前|用例列表|查询用例|查用例|拉取用例|get_testcases|list_testcases")
 _DETAIL_VERB_RE = re.compile(
-    r"用例详情|读取首条|读取详情|查详情|读前|读\s*前|核对前|核验前|前三条|前三详|"
+    r"用例详情|读取首条|读取详情|查详情|读前|读\s*前|核对前|核验前|前三详|"
     r"get_testcase_detail|(?<!页)详情(?!页)"
 )
 _MODULE_QUERY_RE = re.compile(
@@ -190,8 +190,23 @@ def _assign_action_counts(text: str) -> Tuple[Optional[int], Optional[int], bool
             tok = next((g for g in m_detail.groups() if g), "")
             if tok:
                 detail_count = _parse_count_token(tok)
-    if detail_count is None and any(k in text for k in ("核对前", "核验前", "前三条", "前三详")):
+    if detail_count is None and any(k in text for k in ("核对前", "核验前", "前三详")):
         detail_count = 3
+    if (
+        list_count is None
+        and detail_count is None
+        and re.search(r"前\s*(?:三|3)\s*条", text)
+        and "详情" not in text
+    ):
+        list_count = 3
+    if (
+        list_count is None
+        and detail_count is None
+        and _parse_ordering(text)
+        and "详情" not in text
+        and re.fullmatch(r".{0,12}(?:从小到大|从大到小|升序|降序).{0,8}", text.strip())
+    ):
+        list_count = 3
     recent = re.search(r"最近\s*([一二两三四五六七八九十]|\d+)\s*条", text)
     if recent and list_count is None:
         list_count = _parse_count_token(recent.group(1))
@@ -264,6 +279,13 @@ def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
         wants_modules = True
     wants_list = bool(_LIST_VERB_RE.search(text) or list_with_module_filter)
     if re.search(r"列\s*前\s*(?:[一二两三四五六七八九十]|\d+)\s*条", text):
+        wants_list = True
+    if (_SORT_ASC_RE.search(text) or _SORT_DESC_RE.search(text)) and (
+        "用例" in text
+        or "列表" in text
+        or "条" in text
+        or text.strip() in {"从小到大", "从大到小", "升序", "降序"}
+    ):
         wants_list = True
     wants_detail = bool(
         _DETAIL_VERB_RE.search(text)
@@ -802,7 +824,7 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
 
     if _HISTORY_QUERY_RE.search(text) and not _looks_like_execute(text):
         goal.path = PATH_READONLY
-        goal.readonly_scope = "list"
+        goal.readonly_scope = "history"
         goal.do_not_execute = True
         if "do_not_execute" not in goal.prohibitions:
             goal.prohibitions.append("do_not_execute")
@@ -1481,7 +1503,7 @@ def isolate_conflicting_goal_records(
 
 
 def persist_task_goal_into_facts(
-    facts: Optional[Dict[str, Any]], goal: TaskGoal
+    facts: Optional[Dict[str, Any]], goal: TaskGoal, *, operator: str = ""
 ) -> Dict[str, Any]:
     """把同一份已解析目标写入 facts 与 task_plan。
 
@@ -1495,6 +1517,7 @@ def persist_task_goal_into_facts(
             "from": stored.to_dict(),
             "to": goal.to_dict(),
             "plan_version": out["plan_version"],
+            "operator": str(operator or ""),
         }
     payload = goal.to_dict()
     out["task_goal"] = payload
@@ -1524,7 +1547,10 @@ def task_goal_from_mapping(data: Any, fallback_text: str = "") -> TaskGoal:
 def readonly_scope_from_goal(goal: TaskGoal) -> str:
     if goal.path != PATH_READONLY:
         return "none"
-    return goal.readonly_scope or "none"
+    scope = goal.readonly_scope or "none"
+    if scope == "history":
+        return "history"
+    return scope
 
 
 def detail_count_from_goal(goal: TaskGoal, *, default: int = 1, cap: int = 0) -> int:

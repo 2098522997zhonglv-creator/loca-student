@@ -3456,7 +3456,9 @@ class AgentLoopStreamAPIView(View):
                             _fx_goal = dict(runtime_task.facts or {})
                             if stored_task_goal(_fx_goal) is None or _new_user_requirement:
                                 _fx_goal = persist_task_goal_into_facts(
-                                    _fx_goal, _shared_task_goal
+                                    _fx_goal,
+                                    _shared_task_goal,
+                                    operator=str(getattr(request.user, "id", "") or ""),
                                 )
                                 if _fx_goal != dict(runtime_task.facts or {}):
                                     runtime_task.facts = _fx_goal
@@ -4056,7 +4058,9 @@ class AgentLoopStreamAPIView(View):
                             )
 
                             facts = persist_task_goal_into_facts(
-                                facts, _shared_task_goal
+                                facts,
+                                _shared_task_goal,
+                                operator=str(getattr(request.user, "id", "") or ""),
                             )
                             # 固化剧本 id，供写入验收 / 落库台账收敛使用
                             _pb_id = str(
@@ -6765,8 +6769,10 @@ class AgentLoopStreamAPIView(View):
                             format_readonly_list_reply,
                             readonly_detail_unfinished,
                             readonly_list_unfinished,
+                            readonly_history_unfinished,
                             try_server_readonly_case_details,
                             try_server_readonly_case_list,
+                            try_server_readonly_history,
                         )
 
                         await sync_to_async(runtime_task.refresh_from_db)(
@@ -6792,6 +6798,32 @@ class AgentLoopStreamAPIView(View):
                                     return f"status=error message={_inv_err}"
                             return ""
 
+                        if readonly_history_unfinished(runtime_task):
+                            _hist = await sync_to_async(
+                                try_server_readonly_history
+                            )(
+                                runtime_task,
+                                invoke_tool=_invoke_readonly_list_tool,
+                            )
+                            await sync_to_async(runtime_task.refresh_from_db)(
+                                fields=[
+                                    "facts",
+                                    "budget",
+                                    "status",
+                                    "current_stage",
+                                    "public_task_id",
+                                ]
+                            )
+                            if _hist.get("ok"):
+                                deferred_execution_recovered = True
+                                checkpoint_continue_attempted = True
+                            else:
+                                logger.info(
+                                    "AgentLoopStreamAPI: server readonly history skipped "
+                                    "public_task_id=%s reason=%s",
+                                    getattr(runtime_task, "public_task_id", ""),
+                                    _hist.get("reason") or "",
+                                )
                         if readonly_list_unfinished(runtime_task):
                             _listed = await sync_to_async(
                                 try_server_readonly_case_list
