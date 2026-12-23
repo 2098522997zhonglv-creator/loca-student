@@ -210,7 +210,7 @@ python ui_automation_tools.py --action update_element --element_id <id> --locato
 
 | Action | 描述 | 必填参数 | 可选参数 |
 |--------|------|----------|----------|
-| `get_testcases` | 获取用例列表（精简版） | `--project_id` | `--module_id`, `--level`, `--limit` (默认50) |
+| `get_testcases` | 获取用例列表（精简版，按页取满请求条数） | `--project_id` | `--module_id`, `--level`, `--limit`, `--all`, `--ordering` |
 | `get_testcase` | 获取用例详情 | `--testcase_id` | - |
 | `create_testcase` | 创建测试用例 | `--project_id`, `--module_id`, `--name` | `--description`, `--level`, `--front_custom`, `--front_sql`, `--posterior_sql`, `--parametrize` |
 | `update_testcase` | 更新测试用例 | `--testcase_id` | `--name`, `--description`, `--level`, 同上前后置/参数化 |

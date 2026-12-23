@@ -107,11 +107,6 @@ def apply_goal_query_contract(command: str, facts: Optional[Dict[str, Any]] = No
 
     if not re.search(r"(?i)get_testcases|list_testcases", cmd):
         return cmd
-    # ui-automation 的 get_testcases 没有排序和全量参数，只改 loca-stude 命令。
-    if re.search(r"(?i)ui_automation_tools\.py", cmd) and not re.search(
-        r"(?i)loca_stude_tools\.py", cmd
-    ):
-        return cmd
 
     ordering = str(filters.get("ordering") or goal.get("ordering") or "").strip()
     if ordering:
