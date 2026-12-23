@@ -193,8 +193,12 @@ def try_server_readonly_history(
     ]
     deliver_all = bool(
         "list" not in actions
-        and (goal.get("execute_all") or filters.get("deliver_all"))
         and goal.get("list_count") in (None, "")
+        and (
+            goal.get("execute_all")
+            or filters.get("deliver_all")
+            or str(goal.get("path") or "") == "readonly"
+        )
     )
     try:
         from orchestrator_integration.query_contract import history_list_command

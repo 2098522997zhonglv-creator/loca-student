@@ -1025,10 +1025,13 @@ class AbsorbScopeTests(SimpleTestCase):
         with patch.object(tools, "_request", side_effect=_request) as mocked:
             full = tools.get_execution_records(limit=257)
             all_rows = tools.get_execution_records(fetch_all=True)
+            default_rows = tools.get_execution_records()
         self.assertEqual(full["returned_count"], 257)
         self.assertEqual(full["total"], 257)
         self.assertFalse(full["truncated"])
         self.assertEqual(all_rows["returned_count"], 257)
+        self.assertEqual(default_rows["returned_count"], 257)
+        self.assertFalse(default_rows["truncated"])
         self.assertGreaterEqual(mocked.call_count, 2)
 
         goal = parse_task_goal("查询最近25条执行记录")
@@ -1565,10 +1568,13 @@ class AbsorbScopeTests(SimpleTestCase):
         with patch.object(tools, "_request", side_effect=_request):
             full = tools.get_batch_records(limit=257)
             all_rows = tools.get_batch_records(fetch_all=True)
+            default_rows = tools.get_batch_records()
         self.assertEqual(full["returned_count"], 257)
         self.assertEqual(full["total"], 257)
         self.assertFalse(full["truncated"])
         self.assertEqual(all_rows["returned_count"], 257)
+        self.assertEqual(default_rows["returned_count"], 257)
+        self.assertFalse(default_rows["truncated"])
 
         goal = parse_task_goal("查询最近25条批量执行记录")
         self.assertEqual(goal.readonly_scope, "history")
@@ -2222,4 +2228,114 @@ class AbsorbScopeTests(SimpleTestCase):
         self.assertIn("已交付 32 条", reply)
         self.assertNotIn("…", reply)
         self.assertIn("32", reply)
+
+    def test_unspecified_history_requires_full_delivery(self):
+        from types import SimpleNamespace
+
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_execution_history,
+            sync_structured_results,
+        )
+        from orchestrator_integration.query_contract import apply_goal_query_contract
+        from orchestrator_integration.readonly_list_continue import (
+            format_readonly_history_reply,
+            readonly_history_unfinished,
+        )
+        from orchestrator_integration.task_goal import (
+            parse_task_goal,
+            persist_task_goal_into_facts,
+        )
+        from orchestrator_integration.task_state_closure import public_progress_view
+
+        for msg, action in (
+            ("查询执行记录", "get_execution_records"),
+            ("查询批量执行记录", "get_batch_records"),
+        ):
+            goal = parse_task_goal(msg)
+            self.assertEqual(goal.readonly_scope, "history", msg)
+            self.assertTrue(goal.filters.get("deliver_all"), msg)
+            self.assertEqual((goal.counts or {}).get("list"), "all", msg)
+            cmd = apply_goal_query_contract(
+                f"python ui_automation_tools.py --action {action}",
+                {"task_goal": goal.to_dict()},
+            )
+            self.assertIn("--all", cmd, msg)
+            self.assertNotIn("--limit", cmd, msg)
+
+            recent = parse_task_goal("查询最近25条执行记录")
+            recent_cmd = apply_goal_query_contract(
+                "python ui_automation_tools.py --action get_execution_records",
+                {"task_goal": recent.to_dict()},
+            )
+            self.assertIn("--limit 25", recent_cmd)
+            self.assertNotIn("--all", recent_cmd)
+
+            facts = persist_task_goal_into_facts(
+                {
+                    "readonly_verify": True,
+                    "task_plan": {"nodes": [{"node_id": "query_execution_history"}]},
+                },
+                goal,
+            )
+            short = absorb_execution_history(
+                facts,
+                json.dumps(
+                    {
+                        "total": 32,
+                        "returned_count": 20,
+                        "results": [{"id": i} for i in range(32, 12, -1)],
+                    }
+                ),
+                command=f"python ui_automation_tools.py --action {action}",
+                operation_id=f"op-{action}-20",
+                tool_succeeded=True,
+            )
+            short = sync_structured_results(short)
+            self.assertIn(
+                "query_execution_history",
+                (short.get("structured_results") or {}).get(
+                    "checkpoint_missing_evidence"
+                )
+                or [],
+            )
+            short_task = SimpleNamespace(
+                facts=short,
+                status="blocked",
+                current_stage="query_execution_history",
+                budget={},
+                auth_scope={"readonly_verify": True},
+            )
+            self.assertTrue(readonly_history_unfinished(short_task), msg)
+            self.assertTrue(public_progress_view(short_task).get("incomplete"), msg)
+            self.assertIn("还缺 12 条", format_readonly_history_reply(short_task), msg)
+
+            full = absorb_execution_history(
+                facts,
+                json.dumps(
+                    {
+                        "total": 32,
+                        "returned_count": 32,
+                        "results": [{"id": i} for i in range(32, 0, -1)],
+                    }
+                ),
+                command=f"python ui_automation_tools.py --action {action} --all",
+                operation_id=f"op-{action}-32",
+                tool_succeeded=True,
+            )
+            full = sync_structured_results(full)
+            ckpt = (full.get("checkpoint_evidence") or {}).get(
+                "query_execution_history"
+            ) or {}
+            self.assertEqual(ckpt.get("status"), "passed", msg)
+            full_task = SimpleNamespace(
+                facts=full,
+                status="running",
+                current_stage="query_execution_history",
+                budget={},
+                auth_scope={"readonly_verify": True},
+            )
+            reply = format_readonly_history_reply(full_task)
+            self.assertIn("已交付 32 条", reply, msg)
+            self.assertNotIn("…", reply, msg)
+            self.assertFalse(readonly_history_unfinished(full_task), msg)
 
