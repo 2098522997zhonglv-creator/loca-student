@@ -712,6 +712,10 @@ class AbsorbScopeTests(SimpleTestCase):
         full_ckpt = (full.get("checkpoint_evidence") or {}).get("query_case_list") or {}
         self.assertEqual(full_ckpt.get("status"), "passed")
         self.assertEqual(len((full_ckpt.get("evidence") or {}).get("ids") or []), 257)
+        self.assertEqual(
+            len((full.get("structured_results") or {}).get("case_ids") or []),
+            257,
+        )
         full_task = SimpleNamespace(
             facts=full,
             status="running",
@@ -719,7 +723,12 @@ class AbsorbScopeTests(SimpleTestCase):
             budget={},
             auth_scope={"readonly_verify": True},
         )
-        self.assertFalse(public_progress_view(full_task).get("incomplete"))
+        full_view = public_progress_view(full_task)
+        self.assertFalse(full_view.get("incomplete"))
+        self.assertEqual(
+            len((full_view.get("evidence_summary") or {}).get("case_ids") or []),
+            257,
+        )
         full_reply = format_readonly_list_reply(full_task)
         self.assertIn("已交付 257 条", full_reply)
         self.assertNotIn("…", full_reply)
