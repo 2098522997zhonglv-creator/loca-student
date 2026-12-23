@@ -18,12 +18,14 @@ description: loca_stude 接口自动化管理工具。用于按真实后端接�
 - **同步只支持场景步骤**：`ApiSyncConfig.step` 绑定的是 `ApiTestCaseStep`，不是 `ApiInterfaceCaseStep`。
 - **复杂 JSON 用文件**：`--payload "@payload.json"` 和 `--params "@params.json"` 都支持从文件读取 JSON。PowerShell 下必须给 `@文件` 加引号，否则会被当作 splatting 语法。
 - **所有动作返回 JSON**：成功通常是 `{"status":"success","data":...}`；失败是 `{"status":"error",...}`。
+- **列表默认翻页取全量**：`list_*` 以及分页列表动作默认按页取回全部行，并保留平台 `count`/`total`。需要单页时传 `--params '{"page":1,"page_size":50}'`；只要前 N 条用 `--limit`；显式全量用 `--all`。
 
 ## CLI 用法
 
 ```bash
 python api_automation_tools.py --action <action_name> --project_id <project_id>
 python api_automation_tools.py --action create_interface --project_id 1 --payload "@interface.json"
+python api_automation_tools.py --action list_interfaces --project_id 1
 python api_automation_tools.py --action list_interfaces --project_id 1 --params '{"page":1,"page_size":50}'
 ```
 

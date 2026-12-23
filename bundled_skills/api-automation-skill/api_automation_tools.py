@@ -213,8 +213,160 @@ def _require_case_type(value):
     return value
 
 
+def _list_rows(data):
+    if isinstance(data, list):
+        return [row for row in data if isinstance(row, dict)], len(
+            [row for row in data if isinstance(row, dict)]
+        )
+    if not isinstance(data, dict):
+        return [], None
+    rows = []
+    for key in ('results', 'items', 'list', 'data'):
+        value = data.get(key)
+        if isinstance(value, list):
+            rows = [row for row in value if isinstance(row, dict)]
+            break
+    total = data.get('count', data.get('total', data.get('total_count')))
+    return rows, total
+
+
+def _looks_paginated(data):
+    if isinstance(data, list):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if any(data.get(key) is not None for key in ('count', 'total', 'total_count')):
+        return True
+    return any(isinstance(data.get(key), list) for key in ('results', 'items', 'list'))
+
+
+def _paging_flags(args):
+    params = dict(getattr(args, 'params_obj', None) or {})
+    limit = getattr(args, 'limit', None)
+    fetch_all = getattr(args, 'fetch_all', None)
+    if getattr(args, 'all', False):
+        fetch_all = True
+        limit = None
+    if fetch_all is None:
+        fetch_all = 'page' not in params
+    if limit not in (None, ''):
+        try:
+            limit = max(1, int(limit))
+        except (TypeError, ValueError):
+            limit = None
+        if limit:
+            fetch_all = False
+    else:
+        limit = None
+    return params, limit, bool(fetch_all)
+
+
+def _collect_pages(url, params=None, *, limit=None, fetch_all=True):
+    params = dict(params or {})
+    try:
+        page = max(1, int(params.get('page') or 1))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        page_size = int(params.get('page_size') or (200 if fetch_all or limit else 20))
+    except (TypeError, ValueError):
+        page_size = 200 if fetch_all or limit else 20
+    page_size = max(1, min(page_size, 200))
+    if fetch_all:
+        page = 1
+        page_size = 200
+        limit = None
+
+    collected = []
+    seen = set()
+    total = None
+    page_no = page
+    size = page_size if (fetch_all or not limit or limit > page_size) else min(page_size, limit)
+    first_result = None
+    while True:
+        query = dict(params)
+        query['page'] = page_no
+        query['page_size'] = size
+        result = _request('GET', url, params=query)
+        if first_result is None:
+            first_result = result
+        if isinstance(result, dict) and result.get('status') == 'error':
+            return result
+        data = result.get('data', result) if isinstance(result, dict) else result
+        if page_no == page and not _looks_paginated(data):
+            return first_result
+        rows, page_total = _list_rows(data)
+        if total is None:
+            try:
+                total = int(page_total) if page_total is not None else None
+            except (TypeError, ValueError):
+                total = None
+        if not rows:
+            break
+        for row in rows:
+            rid = row.get('id')
+            key = rid if rid not in (None, '') else id(row)
+            if key in seen:
+                continue
+            seen.add(key)
+            collected.append(row)
+            if limit and len(collected) >= limit:
+                break
+        if limit and len(collected) >= limit:
+            break
+        if not fetch_all and not limit:
+            break
+        if total is not None and len(collected) >= int(total):
+            break
+        if len(rows) < size:
+            break
+        page_no += 1
+        if page_no > 50:
+            break
+    if limit:
+        collected = collected[:limit]
+    total_n = int(total) if total is not None else len(collected)
+    if limit:
+        need = min(limit, total_n)
+        covered = len(collected)
+    elif fetch_all:
+        need = total_n
+        covered = len(collected)
+    else:
+        need = total_n
+        covered = (page - 1) * size + len(collected)
+    payload = {
+        'count': total_n,
+        'total': total_n,
+        'results': collected,
+        'returned_count': len(collected),
+        'truncated': covered < need,
+        'page': page,
+        'page_size': size,
+    }
+    if isinstance(first_result, dict) and first_result.get('status'):
+        return {'status': first_result.get('status'), 'data': payload}
+    return {'status': 'success', 'data': payload}
+
+
 def _list_resource(args, base_path):
-    return _request('GET', _project_url(args.project_id, f'{base_path}/'), params=args.params_obj)
+    params, limit, fetch_all = _paging_flags(args)
+    return _collect_pages(
+        _project_url(args.project_id, f'{base_path}/'),
+        params,
+        limit=limit,
+        fetch_all=fetch_all,
+    )
+
+
+def _get_paged_action(args, path):
+    params, limit, fetch_all = _paging_flags(args)
+    return _collect_pages(
+        _project_url(args.project_id, path),
+        params,
+        limit=limit,
+        fetch_all=fetch_all,
+    )
 
 
 def _get_resource(args, base_path, id_arg):
@@ -268,7 +420,7 @@ def _build_actions():
     actions.update(
         {
             'get_module_tree': lambda args: _get_action(args, 'api-modules/tree/'),
-            'search_modules': lambda args: _get_action(args, 'api-modules/search/'),
+            'search_modules': lambda args: _get_paged_action(args, 'api-modules/search/'),
             'move_module': lambda args: _post_action(
                 args, f'api-modules/{_require(args.module_id, "module_id")}/move/'
             ),
@@ -296,11 +448,11 @@ def _build_actions():
             'quick_debug_interface': lambda args: _post_action(args, 'api-interfaces/quick_debug/'),
             'get_tag_statistics': lambda args: _get_action(args, 'api-testcase-tags/statistics/'),
             'get_testcase_group_tree': lambda args: _get_action(args, 'api-testcase-groups/tree/'),
-            'get_group_testcases': lambda args: _get_action(
+            'get_group_testcases': lambda args: _get_paged_action(
                 args, f'api-testcase-groups/{_require(args.group_id, "group_id")}/testcases/'
             ),
-            'get_available_interfaces': lambda args: _get_action(args, 'api-testcases/available_interfaces/'),
-            'get_referenced_interfaces': lambda args: _get_action(
+            'get_available_interfaces': lambda args: _get_paged_action(args, 'api-testcases/available_interfaces/'),
+            'get_referenced_interfaces': lambda args: _get_paged_action(
                 args, f'api-testcases/{_require(args.testcase_id, "testcase_id")}/referenced_interfaces/'
             ),
             'copy_testcase': lambda args: _post_action(
@@ -321,7 +473,7 @@ def _build_actions():
             'reorder_testcase_steps': lambda args: _post_action(
                 args, f'api-testcases/{_require(args.testcase_id, "testcase_id")}/reorder_steps/'
             ),
-            'get_history_reports': lambda args: _get_action(
+            'get_history_reports': lambda args: _get_paged_action(
                 args, f'api-testcases/{_require(args.testcase_id, "testcase_id")}/history_reports/'
             ),
             'copy_interface_case': lambda args: _post_action(
@@ -330,7 +482,7 @@ def _build_actions():
             'run_interface_case': lambda args: _post_action(
                 args, f'api-interface-cases/{_require(args.interface_case_id, "interface_case_id")}/run/'
             ),
-            'get_interface_case_history_reports': lambda args: _get_action(
+            'get_interface_case_history_reports': lambda args: _get_paged_action(
                 args,
                 f'api-interface-cases/{_require(args.interface_case_id, "interface_case_id")}/history_reports/',
             ),
@@ -365,7 +517,7 @@ def _build_actions():
                 f'{_require_case_type(args.case_type)}/{_require(args.case_id, "case_id")}/',
             ),
             'execute_task_suite': lambda args: _post_action(args, 'api-task-executions/'),
-            'get_task_case_results': lambda args: _get_action(
+            'get_task_case_results': lambda args: _get_paged_action(
                 args, f'api-task-executions/{_require(args.task_execution_id, "task_execution_id")}/case-results/'
             ),
             'cancel_task_execution': lambda args: _post_action(
@@ -387,6 +539,8 @@ def main():
     parser.add_argument('--api_key', default=API_KEY, help='接口认证 API Key')
     parser.add_argument('--payload', help='请求体 JSON，支持 @文件路径')
     parser.add_argument('--params', help='查询参数 JSON，支持 @文件路径')
+    parser.add_argument('--limit', type=int, help='只返回前 N 条；与分页参数分开，便于同时保留总数')
+    parser.add_argument('--all', action='store_true', help='翻页取回当前筛选下的全部行')
 
     for arg_name, help_text in ID_ARGUMENTS:
         parser.add_argument(f'--{arg_name}', type=int, help=help_text)
@@ -398,6 +552,7 @@ def main():
         _configure_request_settings(args.base_url, args.api_key)
         args.payload_obj = _load_json(args.payload, {})
         args.params_obj = _load_json(args.params, {})
+        args.fetch_all = True if args.all else None
         result = ACTIONS[args.action](args)
     except ValueError as exc:
         result = _error(str(exc))
