@@ -281,29 +281,74 @@ def render_knowledge_extract(product_line: str, requirement_name: str, payload: 
 """
 
 
+def _list_rows(data: Any) -> list:
+    if isinstance(data, dict) and "results" in data:
+        return [row for row in (data.get("results") or []) if isinstance(row, dict)]
+    if isinstance(data, list):
+        return [row for row in data if isinstance(row, dict)]
+    return []
+
+
+def _collect_pages(path: str, params: dict) -> Any:
+    collected = []
+    seen = set()
+    total = None
+    page = 1
+    size = 200
+    while True:
+        query = dict(params or {})
+        query["page"] = page
+        query["page_size"] = size
+        data = _request("GET", path, params=query)
+        if isinstance(data, dict) and data.get("error"):
+            return data
+        rows = _list_rows(data)
+        if isinstance(data, dict) and data.get("count") is not None:
+            try:
+                total = int(data.get("count"))
+            except (TypeError, ValueError):
+                pass
+        if not rows:
+            break
+        for row in rows:
+            rid = row.get("id")
+            key = rid if rid not in (None, "") else id(row)
+            if key in seen:
+                continue
+            seen.add(key)
+            collected.append(row)
+        if total is not None and len(collected) >= total:
+            break
+        if len(rows) < size:
+            break
+        page += 1
+        if page > 50:
+            break
+    total_n = int(total) if total is not None else len(collected)
+    return {
+        "count": total_n,
+        "total": total_n,
+        "results": collected,
+        "returned_count": len(collected),
+        "truncated": len(collected) < total_n,
+    }
+
+
 def list_knowledge_bases(project_id: int):
-    return _request(
-        "GET",
+    return _collect_pages(
         "knowledge/knowledge-bases/",
-        params={"project": project_id, "is_active": "true"},
+        {"project": project_id, "is_active": "true"},
     )
 
 
 def _find_document_by_title(knowledge_base_id: str, title: str) -> Optional[dict]:
-    result = _request(
-        "GET",
+    result = _collect_pages(
         "knowledge/documents/",
-        params={
-            "knowledge_base": knowledge_base_id,
-            "search": title,
-            "page_size": 50,
-        },
+        {"knowledge_base": knowledge_base_id, "search": title},
     )
     if isinstance(result, dict) and result.get("error"):
         return None
-    items = result
-    if isinstance(result, dict):
-        items = result.get("results") or result.get("documents") or result.get("data") or []
+    items = result.get("results") if isinstance(result, dict) else []
     if not isinstance(items, list):
         return None
     for doc in items:
