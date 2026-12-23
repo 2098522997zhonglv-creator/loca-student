@@ -114,13 +114,6 @@ def readonly_history_unfinished(task) -> bool:
     ckpt = _as_dict(_as_dict(facts.get("checkpoint_evidence")).get("query_execution_history"))
     if str(ckpt.get("status") or "") == "passed":
         disc = _as_dict(facts.get("discovery_evidence"))
-        need = goal.get("list_count")
-        if need in (None, ""):
-            return False
-        try:
-            need_n = int(need)
-        except (TypeError, ValueError):
-            return False
         ids = []
         for item in disc.get("history_record_ids") or []:
             try:
@@ -137,6 +130,30 @@ def readonly_history_unfinished(task) -> bool:
             total_n = int(total) if total is not None else None
         except (TypeError, ValueError):
             total_n = None
+        filters = _as_dict(goal.get("filters"))
+        actions = [
+            str(a.get("action") or "")
+            for a in (goal.get("actions") or [])
+            if isinstance(a, dict)
+        ]
+        deliver_all = bool(
+            "list" not in actions
+            and (
+                goal.get("execute_all")
+                or filters.get("deliver_all")
+            )
+        )
+        if deliver_all:
+            if total_n is None:
+                return False
+            return returned_n < max(total_n, 0)
+        need = goal.get("list_count")
+        if need in (None, ""):
+            return False
+        try:
+            need_n = int(need)
+        except (TypeError, ValueError):
+            return False
         target_n = need_n if total_n is None else min(need_n, max(total_n, 0))
         return returned_n < target_n
     if str(goal.get("path") or "") == "execute":
@@ -167,13 +184,32 @@ def try_server_readonly_history(
     goal = _as_dict(facts.get("task_goal"))
     filters = _as_dict(goal.get("filters"))
     case_ids = list(filters.get("case_ids") or [])
-    limit = goal.get("list_count") or 20
-    cmd = (
-        "python ui_automation_tools.py --action get_execution_records "
-        f"--limit {int(limit)}"
+    actions = [
+        str(a.get("action") or "")
+        for a in (goal.get("actions") or [])
+        if isinstance(a, dict)
+    ]
+    deliver_all = bool(
+        "list" not in actions
+        and (goal.get("execute_all") or filters.get("deliver_all"))
+        and goal.get("list_count") in (None, "")
     )
+    if deliver_all:
+        cmd = "python ui_automation_tools.py --action get_execution_records --all"
+    else:
+        limit = goal.get("list_count") or 20
+        cmd = (
+            "python ui_automation_tools.py --action get_execution_records "
+            f"--limit {int(limit)}"
+        )
     if case_ids:
         cmd += f" --testcase_id {int(case_ids[0])}"
+    try:
+        from orchestrator_integration.query_contract import apply_goal_query_contract
+
+        cmd = apply_goal_query_contract(cmd, facts)
+    except Exception:
+        pass
     try:
         raw = invoke_tool("ui-automation", cmd)
     except Exception as exc:
@@ -560,26 +596,61 @@ def format_readonly_history_reply(task) -> str:
             ids.append(int(item))
         except (TypeError, ValueError):
             continue
-    count = disc.get("history_returned_count")
-    if count is None:
-        count = len(ids)
+    fetched = disc.get("history_returned_count")
+    if fetched is None:
+        fetched = len(ids)
     try:
-        count_i = int(count)
+        fetched_i = int(fetched)
     except (TypeError, ValueError):
-        count_i = len(ids)
+        fetched_i = len(ids)
+    total = disc.get("history_total")
+    try:
+        total_i = int(total) if total is not None else fetched_i
+    except (TypeError, ValueError):
+        total_i = fetched_i
     need = goal.get("list_count")
+    filters = _as_dict(goal.get("filters"))
+    actions = [
+        str(a.get("action") or "")
+        for a in (goal.get("actions") or [])
+        if isinstance(a, dict)
+    ]
+    deliver_all = bool(
+        "list" not in actions
+        and (goal.get("execute_all") or filters.get("deliver_all"))
+        and need in (None, "")
+    )
     try:
-        show_n = int(need) if need not in (None, "") else (len(ids) or count_i)
+        if deliver_all:
+            show_n = len(ids) or fetched_i
+        elif need not in (None, ""):
+            show_n = int(need)
+        else:
+            show_n = len(ids) or fetched_i
     except (TypeError, ValueError):
-        show_n = len(ids) or count_i
+        show_n = len(ids) or fetched_i
     if ids:
         shown_ids = ids[: max(1, show_n)]
         shown = "、".join(str(x) for x in shown_ids)
         extra = "…" if len(ids) > len(shown_ids) else ""
-        return f"执行记录共 {count_i} 条，已交付 {len(shown_ids)} 条。记录：{shown}{extra}。"
-    if count_i == 0:
+        delivered = len(shown_ids)
+        missing = ""
+        need_n = total_i if deliver_all else (
+            min(int(need), total_i) if need not in (None, "") else delivered
+        )
+        try:
+            need_n = int(need_n)
+        except (TypeError, ValueError):
+            need_n = delivered
+        if delivered < need_n:
+            missing = f"还缺 {need_n - delivered} 条。"
+        return (
+            f"执行记录共 {total_i} 条，已取 {fetched_i} 条，已交付 {delivered} 条。"
+            f"{missing}记录：{shown}{extra}。"
+        )
+    if total_i == 0 and fetched_i == 0:
         return "未查到执行记录。"
-    return f"执行记录共 {count_i} 条。"
+    return f"执行记录共 {total_i} 条，已取 {fetched_i} 条。"
 
 
 def format_readonly_modules_list_reply(task) -> str:

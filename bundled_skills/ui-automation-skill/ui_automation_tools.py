@@ -712,32 +712,106 @@ def _execution_record_sort_key(row):
     )
 
 
-def get_execution_records(testcase_id: int = None, status: int = None, limit: int = 20):
-    """获取执行记录列表（过滤图片数据）。分页对象按最近优先裁剪到 limit。"""
-    params = {}
-    if testcase_id:
-        params["test_case"] = testcase_id
-    if status is not None:
-        params["status"] = status
+def get_execution_records(
+    testcase_id: int = None,
+    status: int = None,
+    limit: int = 20,
+    fetch_all: bool = False,
+    page_size: int = 200,
+):
+    """获取执行记录。保留平台总数，按页取满请求条数或全量。"""
+    try:
+        page_size = int(page_size or 200)
+    except (TypeError, ValueError):
+        page_size = 200
+    page_size = max(1, min(page_size, 200))
+    if limit not in (None, ""):
+        try:
+            limit = max(1, int(limit))
+        except (TypeError, ValueError):
+            limit = 20
+    else:
+        limit = None
+    if fetch_all:
+        limit = None
+
+    def _fetch(page_no, size):
+        params = {"page": page_no, "page_size": size}
+        if testcase_id:
+            params["test_case"] = testcase_id
+        if status is not None:
+            params["status"] = status
+        result = _request("GET", "execution-records/", params=params)
+        if not isinstance(result, dict):
+            return [], None, result
+        if str(result.get("status") or "").lower() in {"error", "failed", "rejected"}:
+            return [], None, result
+        data = result.get("data", result)
+        rows, total = _execution_record_rows(data)
+        if total is None and isinstance(data, dict):
+            total = data.get("count", data.get("total"))
+        return rows, total, result
+
+    collected = []
+    seen = set()
+    total = None
+    page_no = 1
+    size = page_size if (fetch_all or (limit and limit > page_size)) else (
+        min(page_size, limit) if limit else page_size
+    )
+    last_error = None
+    while True:
+        rows, page_total, raw = _fetch(page_no, size)
+        if isinstance(raw, dict) and str(raw.get("status") or "").lower() in {
+            "error",
+            "failed",
+            "rejected",
+        }:
+            last_error = raw
+            break
+        if page_total is not None and str(page_total).isdigit():
+            total = int(page_total)
+        if not rows:
+            break
+        for row in rows:
+            rid = row.get("id", row.get("record_id"))
+            key = rid if rid not in (None, "") else id(row)
+            if key in seen:
+                continue
+            seen.add(key)
+            collected.append(row)
+            if limit and len(collected) >= limit:
+                break
+        if limit and len(collected) >= limit:
+            break
+        if total is not None and len(collected) >= total:
+            break
+        if len(rows) < size:
+            break
+        page_no += 1
+        if page_no > 50:
+            break
+    if last_error and not collected:
+        return last_error
+    collected = sorted(collected, key=_execution_record_sort_key, reverse=True)
     if limit:
-        params["page_size"] = max(int(limit), 1)
-    result = _request("GET", "execution-records/", params=params)
-    data = result.get("data", result)
-    rows, total = _execution_record_rows(data)
-    if rows:
-        rows = sorted(rows, key=_execution_record_sort_key, reverse=True)
-        if limit:
-            rows = rows[: max(1, int(limit))]
-        payload = {
-            "results": rows,
-            "returned_count": len(rows),
-            "total": int(total) if str(total or "").isdigit() else len(rows),
-            "limit": int(limit or 0),
-        }
-        return _filter_images(payload)
-    if isinstance(data, list):
-        data = data[:limit]
-    return _filter_images(data)
+        collected = collected[:limit]
+    total_n = int(total) if total is not None else len(collected)
+    need = total_n if fetch_all or limit is None else min(limit, total_n)
+    payload = {
+        "results": collected,
+        "returned_ids": [
+            row.get("id", row.get("record_id"))
+            for row in collected
+            if row.get("id", row.get("record_id")) not in (None, "")
+        ],
+        "returned_count": len(collected),
+        "total": total_n,
+        "limit": int(limit or 0),
+        "fetch_all": bool(fetch_all),
+        "truncated": len(collected) < need,
+    }
+    return _filter_images(payload)
 
 
 def get_execution_record(record_id: int):
@@ -1306,6 +1380,11 @@ def main():
     parser.add_argument("--config_id", type=int, help="环境配置 ID")
     parser.add_argument("--status", type=int, help="状态")
     parser.add_argument("--limit", type=int, default=20, help="限制返回数量")
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="翻页取回全部执行记录",
+    )
     parser.add_argument("--refresh", action="store_true", help="强制刷新")
     
     # 环境配置参数
@@ -1406,7 +1485,12 @@ def main():
         "update_public_data": lambda: update_public_data(args.data_id, key=args.key, value=args.value, is_enabled=args.is_enabled),
         "delete_public_data": lambda: delete_public_data(args.data_id),
         # 执行记录
-        "get_execution_records": lambda: get_execution_records(args.testcase_id, args.status, args.limit),
+        "get_execution_records": lambda: get_execution_records(
+            args.testcase_id,
+            args.status,
+            None if getattr(args, "all", False) else args.limit,
+            fetch_all=bool(getattr(args, "all", False)),
+        ),
         "get_execution_record": lambda: get_execution_record(args.record_id),
         "get_execution_trace": lambda: get_execution_trace(args.record_id, args.refresh),
         "delete_execution_record": lambda: delete_execution_record(args.record_id),

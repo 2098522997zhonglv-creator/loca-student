@@ -439,9 +439,14 @@ class GoalAndDeliveryTests(SimpleTestCase):
         )
         task = SimpleNamespace(facts=facts, status="running")
         self.assertTrue(readonly_history_unfinished(task))
-        facts["discovery_evidence"]["history_record_ids"] = [9]
-        facts["discovery_evidence"]["history_returned_count"] = 1
-        facts["discovery_evidence"]["history_total"] = 1
+        facts = absorb_execution_history(
+            {"task_goal": goal.to_dict(), "readonly_verify": True},
+            '{"results":[{"id":9}],"returned_count":1,"total":1}',
+            command="python ui_automation_tools.py --action get_execution_records --limit 2",
+            operation_id="op-h-full",
+            tool_succeeded=True,
+        )
+        task = SimpleNamespace(facts=facts, status="running")
         self.assertFalse(readonly_history_unfinished(task))
 
     def test_history_plan_queries_records(self):

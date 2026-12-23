@@ -949,7 +949,10 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
         and (
             wants_detail
             or wants_modules
-            or bool(re.search(r"列表|列出|列前|列\s*前", text))
+            or (
+                bool(re.search(r"列表|列出|列前|列\s*前", text))
+                and ("用例" in text or "模块" in text or "用例列表" in text)
+            )
         )
     )
     if history_query and not mixed_history:
