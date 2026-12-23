@@ -969,11 +969,11 @@ def _execution_record_sort_key(row):
 def get_execution_records(
     testcase_id: int = None,
     status: int = None,
-    limit: int = 20,
-    fetch_all: bool = False,
+    limit: int = None,
+    fetch_all: bool = True,
     page_size: int = 200,
 ):
-    """获取执行记录。保留平台总数，按页取满请求条数或全量。"""
+    """获取执行记录。默认翻页取全量，并保留平台总数。"""
     try:
         page_size = int(page_size or 200)
     except (TypeError, ValueError):
@@ -983,10 +983,12 @@ def get_execution_records(
         try:
             limit = max(1, int(limit))
         except (TypeError, ValueError):
-            limit = 20
-    else:
+            limit = None
+    if limit:
+        fetch_all = False
+    elif fetch_all:
         limit = None
-    if fetch_all:
+    else:
         limit = None
 
     def _fetch(page_no, size):
@@ -1092,23 +1094,25 @@ def delete_execution_record(record_id: int):
 
 def get_batch_records(
     status: int = None,
-    limit: int = 20,
-    fetch_all: bool = False,
+    limit: int = None,
+    fetch_all: bool = True,
     page_size: int = 200,
 ):
-    """获取批量执行记录。保留平台总数，按页取满请求条数或全量。"""
+    """获取批量执行记录。默认翻页取全量，并保留平台总数。"""
     try:
         page_size = int(page_size or 200)
     except (TypeError, ValueError):
         page_size = 200
     page_size = max(1, min(page_size, 200))
-    if fetch_all:
-        limit = None
-    elif limit not in (None, ""):
+    if limit not in (None, ""):
         try:
             limit = max(1, int(limit))
         except (TypeError, ValueError):
-            limit = 20
+            limit = None
+    if limit:
+        fetch_all = False
+    elif fetch_all:
+        limit = None
     else:
         limit = None
 
@@ -1892,8 +1896,8 @@ def main():
         "get_execution_records": lambda: get_execution_records(
             args.testcase_id,
             args.status,
-            None if getattr(args, "all", False) else args.limit,
-            fetch_all=bool(getattr(args, "all", False)),
+            list_limit,
+            fetch_all=list_fetch_all,
         ),
         "get_execution_record": lambda: get_execution_record(args.record_id),
         "get_execution_trace": lambda: get_execution_trace(args.record_id, args.refresh),
@@ -1901,8 +1905,8 @@ def main():
         # 批量执行记录
         "get_batch_records": lambda: get_batch_records(
             args.status,
-            None if getattr(args, "all", False) else args.limit,
-            fetch_all=bool(getattr(args, "all", False)),
+            list_limit,
+            fetch_all=list_fetch_all,
         ),
         "get_batch_record": lambda: get_batch_record(args.batch_id),
         "delete_batch_record": lambda: delete_batch_record(args.batch_id),

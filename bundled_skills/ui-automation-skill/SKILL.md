@@ -239,7 +239,7 @@ python ui_automation_tools.py --action update_element --element_id <id> --locato
 
 | Action | 描述 | 必填参数 | 可选参数 |
 |--------|------|----------|----------|
-| `get_execution_records` | 获取执行记录列表 | - | `--testcase_id`, `--status`, `--limit` |
+| `get_execution_records` | 获取执行记录列表（默认翻页取全量并保留平台总数） | - | `--testcase_id`, `--status`, `--limit`, `--all` |
 | `get_execution_record` | 获取执行记录详情 | `--record_id` | - |
 | `get_execution_trace` | 获取 Trace 数据 | `--record_id` | `--refresh` |
 | `delete_execution_record` | 删除执行记录 | `--record_id` | - |
@@ -255,7 +255,7 @@ python ui_automation_tools.py --action update_element --element_id <id> --locato
 
 | Action | 描述 | 必填参数 | 可选参数 |
 |--------|------|----------|----------|
-| `get_batch_records` | 获取批量执行记录列表（按页取满请求条数） | - | `--status`, `--limit`, `--all` |
+| `get_batch_records` | 获取批量执行记录列表（默认翻页取全量并保留平台总数） | - | `--status`, `--limit`, `--all` |
 | `get_batch_record` | 获取批量执行记录详情 | `--batch_id` | - |
 | `delete_batch_record` | 删除批量执行记录 | `--batch_id` | - |
 

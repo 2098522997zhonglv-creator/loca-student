@@ -797,6 +797,14 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
         filters["deliver_all"] = True
         goal.filters = filters
         goal.counts["list"] = "all"
+    if (
+        _HISTORY_QUERY_RE.search(text)
+        and list_count is None
+        and not executeish
+    ):
+        filters["deliver_all"] = True
+        goal.filters = filters
+        goal.counts["list"] = "all"
     diagnosis = bool(_DIAGNOSIS_RE.search(text))
 
     # 「执行用例的流程是什么」是在问过程，不是下达执行指令。
