@@ -11,7 +11,7 @@ else {
   const ts = createRequire(import.meta.url)('typescript');
   javascript = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } }).outputText;
 }
-const { mergeHistoryToolMessages, projectRuntimeProgress, clearedStreamSnapshot, absorbToolResultEvent, toolEventKey, isNoopCompletedTask, shouldAppendTaskTerminalMessage, keepLocalTranscript } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+const { mergeHistoryToolMessages, projectRuntimeProgress, clearedStreamSnapshot, absorbToolResultEvent, toolEventKey, isNoopCompletedTask, shouldAppendTaskTerminalMessage, keepLocalTranscript, snapshotProgressConfig } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
 const tool = (id, extra = {}) => ({ content: JSON.stringify({ status: 'succeeded', operation_id: `op-${id}`, data: {}, summary: '已观察' }), messageType: 'tool', toolName: 'execute_skill_script', toolCallId: id, time: '10:00', ...extra });
 
 test('one history card contains all 37 real calls across steps and narration', () => {
@@ -186,4 +186,16 @@ test('task_blocked stops liveGeneration so the Stop button can hide', () => {
   });
   assert.equal(stream.taskStatus, 'blocked');
   assert.equal(stream.liveGeneration, false);
+});
+
+test('refresh snapshot restores business progress from progress_view', () => {
+  const cfg = snapshotProgressConfig({
+    progress_view: {
+      business_progress: { completed: 2, expected: 3, text: '2/3' },
+      phase: 'business_exec',
+      phase_label: '业务执行',
+    },
+  });
+  assert.equal(cfg.business_progress.text, '2/3');
+  assert.equal(cfg.progress_phase, 'business_exec');
 });

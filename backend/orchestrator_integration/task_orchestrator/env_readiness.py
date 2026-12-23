@@ -94,15 +94,28 @@ def probe_required_capabilities(
 
     for name in optional_skills or []:
         n = str(name or "").strip()
-        if not n or n in available:
+        if not n:
             continue
-        optional_missing.append(
-            {
-                "capability": n,
-                "kind": "skill",
-                "reason": "optional_skill_unavailable",
-            }
-        )
+        rec = tool_records.get(n) if isinstance(tool_records, dict) else None
+        if n not in available:
+            optional_missing.append(
+                {
+                    "capability": n,
+                    "kind": "skill",
+                    "reason": "optional_skill_unavailable",
+                }
+            )
+            continue
+        if isinstance(rec, dict) and rec.get("callable") is False and str(
+            rec.get("reason") or ""
+        ) != "not_authorized":
+            optional_missing.append(
+                {
+                    "capability": n,
+                    "kind": "skill",
+                    "reason": str(rec.get("reason") or "not_callable"),
+                }
+            )
 
     if mount_execute and not executor_mounted:
         missing.append(

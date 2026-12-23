@@ -1,4 +1,4 @@
-import { projectRuntimeProgress, clearedStreamSnapshot } from '../utils/streamUiHelpers';
+import { projectRuntimeProgress, clearedStreamSnapshot, snapshotProgressConfig } from '../utils/streamUiHelpers';
 import { ref } from 'vue';
 import { request } from '@/utils/request';
 import { useAuthStore } from '@/store/authStore';
@@ -1718,8 +1718,11 @@ export function applyTaskSnapshotToStream(
   if (snap.acceptance && typeof snap.acceptance === 'object') {
     stream.acceptance = snap.acceptance as Record<string, unknown>;
   }
-  if (snap.effective_config && typeof snap.effective_config === 'object') {
-    const eff = snap.effective_config as Record<string, unknown>;
+  if (
+    (snap.effective_config && typeof snap.effective_config === 'object')
+    || (snap.progress_view && typeof snap.progress_view === 'object')
+  ) {
+    const eff = snapshotProgressConfig(snap);
     stream.effectiveConfig = {
       expected_business_steps: Number(eff.expected_business_steps ?? 0),
       completed_business_steps: Number(eff.completed_business_steps ?? 0),

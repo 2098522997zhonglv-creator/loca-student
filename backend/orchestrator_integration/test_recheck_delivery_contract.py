@@ -458,6 +458,26 @@ class SafetyTests(TestCase):
         self.assertEqual(self.task.final_response, "本轮阻塞说明")
         self.assertEqual(snap.get("final_response"), "本轮阻塞说明")
         self.assertEqual(snap.get("final_report"), "本轮阻塞说明")
+        progress = snap.get("progress_view") or {}
+        effective = snap.get("effective_config") or {}
+        self.assertEqual(
+            (effective.get("business_progress") or {}).get("text"),
+            (progress.get("business_progress") or {}).get("text"),
+        )
+        self.assertTrue((effective.get("business_progress") or {}).get("text"))
+
+    def test_optional_uncallable_skill_does_not_block(self):
+        probe = probe_required_capabilities(
+            required_skills=[],
+            optional_skills=["missing-dir-skill"],
+            skill_names_available=["missing-dir-skill"],
+            project_id=self.project.id,
+            mount_execute=False,
+            executor_mounted=True,
+        )
+        self.assertTrue(probe.get("ok"))
+        reasons = {m.get("reason") for m in (probe.get("optional_missing") or [])}
+        self.assertTrue(reasons)
 
     def test_required_skill_not_callable_blocks(self):
         probe = probe_required_capabilities(

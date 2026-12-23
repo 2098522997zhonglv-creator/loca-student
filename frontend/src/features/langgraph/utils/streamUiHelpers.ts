@@ -1,5 +1,36 @@
 /** Agent 流式 UI：中文进度、执行记录汇总、事件去重。 */
 
+export function snapshotProgressConfig(snap: Record<string, unknown>): Record<string, unknown> {
+  const eff = snap.effective_config && typeof snap.effective_config === 'object'
+    ? { ...(snap.effective_config as Record<string, unknown>) }
+    : {};
+  const view = snap.progress_view && typeof snap.progress_view === 'object'
+    ? (snap.progress_view as Record<string, unknown>)
+    : {};
+  if (!eff.business_progress && view.business_progress && typeof view.business_progress === 'object') {
+    eff.business_progress = view.business_progress;
+  }
+  if (!eff.case_coverage && view.case_coverage && typeof view.case_coverage === 'object') {
+    eff.case_coverage = view.case_coverage;
+  }
+  if (!eff.primary_cta && view.primary_cta && typeof view.primary_cta === 'object') {
+    eff.primary_cta = view.primary_cta;
+  }
+  if (!eff.progress_phase && view.phase) {
+    eff.progress_phase = view.phase;
+  }
+  if (!eff.phase_label && view.phase_label) {
+    eff.phase_label = view.phase_label;
+  }
+  if (!eff.wait_kind && view.wait_kind) {
+    eff.wait_kind = view.wait_kind;
+  }
+  if (!eff.wait_label && view.wait_label) {
+    eff.wait_label = view.wait_label;
+  }
+  return eff;
+}
+
 export interface ToolLogEntry {
   key: string;
   toolName: string;
