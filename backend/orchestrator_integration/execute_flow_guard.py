@@ -347,7 +347,7 @@ _EXEC_CASE_ID_RE = re.compile(
     r"|(?:case|testcase)_?id\s*[=:：]\s*"
     r"|case[_-]"
     r"|用例\s*(?:ID|id|编号)?\s*[=:：]?\s*"
-    r")(\d{2,6})"
+    r")(\d{1,6})"
 )
 
 
@@ -374,14 +374,14 @@ def extract_executed_case_ids(
             continue
         if cid <= 0 or cid in seen:
             continue
-        # 过滤过大编号；用例 id 通常 < 1e6，且常见为 2–6 位
+        # 过滤过大编号；用例 id 通常 < 1e6，可为 1–6 位
         if cid >= 10_000_000:
             continue
         if allow is not None and str(cid) not in allow:
             continue
         seen.add(cid)
         found.append(cid)
-    return found[:80]
+    return found[:500]
 
 
 def _merge_executed_case_ids(
@@ -401,7 +401,7 @@ def _merge_executed_case_ids(
             out.append(int(cid))
         except (TypeError, ValueError):
             out.append(cid)
-    return out[-200:]
+    return out[-500:]
 
 
 _CASE_TERMINAL_LINE_RE = re.compile(
@@ -517,7 +517,7 @@ def absorb_case_terminal_outcomes(
             }
         )
     disc = dict(out.get("discovery_evidence") or disc)
-    disc["executed_case_ids"] = prior_exec[-200:]
+    disc["executed_case_ids"] = prior_exec[-500:]
     disc["executed_case_count"] = len(disc["executed_case_ids"])
     disc["blocked_case_outcomes"] = blocked_meta[-40:]
     disc["updated_at"] = _utcnow_iso()
@@ -561,7 +561,7 @@ def absorb_executed_case_ids(
         return out
     prior = list(disc.get("executed_case_ids") or [])
     merged = _merge_executed_case_ids(prior, ids)
-    if merged == list(prior)[-200:]:
+    if merged == list(prior)[-500:]:
         return out
     disc["executed_case_ids"] = merged
     disc["executed_case_count"] = len(disc["executed_case_ids"])
@@ -621,9 +621,9 @@ def backfill_executed_case_ids_from_ledger(
     if listed:
         allow = {str(x) for x in listed}
         merged = [x for x in merged if str(x) in allow]
-    if merged == list(prior)[-200:]:
+    if merged == list(prior)[-500:]:
         return out
-    disc["executed_case_ids"] = merged[-200:]
+    disc["executed_case_ids"] = merged[-500:]
     disc["executed_case_count"] = len(disc["executed_case_ids"])
     disc["executed_case_backfilled"] = True
     disc["updated_at"] = _utcnow_iso()
@@ -713,8 +713,8 @@ def assess_module_case_coverage(
         "executed": executed,
         "remaining": remaining,
         "complete": complete,
-        "list_case_ids": listed_ids[:80],
-        "executed_case_ids": executed_ids[:80],
+        "list_case_ids": listed_ids[:500],
+        "executed_case_ids": executed_ids[:500],
     }
 
 
@@ -2719,7 +2719,7 @@ def sync_structured_results(
             or len(d.get("executed_case_ids") or [])
             or 0
         ),
-        "executed_case_ids": list(d.get("executed_case_ids") or [])[:80],
+        "executed_case_ids": list(d.get("executed_case_ids") or [])[:500],
         "case_count_parsed": int(d.get("list_case_count_parsed") or 0)
         if list_observed
         else 0,

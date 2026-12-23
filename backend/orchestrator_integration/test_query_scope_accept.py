@@ -1739,3 +1739,113 @@ class AbsorbScopeTests(SimpleTestCase):
         self.assertEqual(envs["returned_count"], 25)
         self.assertEqual(len(envs["items"]), 25)
 
+    def test_executed_case_coverage_keeps_full_module_ids(self):
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_executed_case_ids,
+            assess_module_case_coverage,
+            extract_executed_case_ids,
+            sync_structured_results,
+        )
+        from orchestrator_integration.execute_step_ledger import (
+            get_execute_ledger,
+            mark_case_completed,
+            seed_execute_ledger,
+            sync_execute_ledger_from_discovery,
+        )
+
+        ids = list(range(1, 91))
+        blob = "\n".join(
+            f"python ui_automation_tools.py --action execute_testcase --testcase_id {cid}"
+            for cid in ids
+        )
+        extracted = extract_executed_case_ids(blob, "", allow_ids=ids)
+        self.assertEqual(extracted, ids)
+
+        facts = {
+            "playbook_id": "testcase_execute",
+            "discovery_evidence": {
+                "list_query_ok": True,
+                "list_case_ids": ids,
+                "list_case_count_parsed": 90,
+                "executed_case_ids": [],
+            },
+        }
+        absorbed = absorb_executed_case_ids(
+            facts,
+            command=blob,
+            output="ok",
+            tool_succeeded=True,
+        )
+        stored = list(
+            (absorbed.get("discovery_evidence") or {}).get("executed_case_ids") or []
+        )
+        self.assertEqual(stored, ids)
+        cov = assess_module_case_coverage(absorbed)
+        self.assertEqual(cov["listed"], 90)
+        self.assertEqual(cov["executed"], 90)
+        self.assertTrue(cov["complete"])
+        self.assertEqual(cov["list_case_ids"], ids)
+        self.assertEqual(cov["executed_case_ids"], ids)
+
+        wide = list(range(1, 258))
+        ledger_facts = {
+            "playbook_id": "testcase_execute",
+            "discovery_evidence": {
+                "list_query_ok": True,
+                "list_case_ids": wide,
+                "list_case_count_parsed": 257,
+                "executed_case_ids": wide,
+                "module_ids": [2],
+            },
+            "execute_ledger": {
+                "version": 1,
+                "enabled": True,
+                "current_step": "run_cases",
+                "completed_case_ids": [],
+                "pending_case_ids": list(wide),
+                "login_ready": True,
+            },
+        }
+        for cid in wide:
+            ledger_facts = mark_case_completed(ledger_facts, cid)
+        ledger_facts = sync_execute_ledger_from_discovery(ledger_facts)
+        ledger = get_execute_ledger(ledger_facts)
+        self.assertEqual(
+            [str(x) for x in (ledger.get("completed_case_ids") or [])],
+            [str(x) for x in wide],
+        )
+        self.assertEqual(ledger.get("pending_case_ids") or [], [])
+
+        reseeded = seed_execute_ledger(
+            {
+                **ledger_facts,
+                "execute_ledger": {
+                    **ledger,
+                    "completed_case_ids": [str(x) for x in wide],
+                },
+            },
+            playbook_id="testcase_execute",
+            force=True,
+        )
+        self.assertEqual(
+            len(get_execute_ledger(reseeded).get("completed_case_ids") or []),
+            257,
+        )
+
+        structured = sync_structured_results(
+            {
+                "discovery_evidence": {
+                    "list_query_ok": True,
+                    "list_case_ids": wide,
+                    "executed_case_ids": wide,
+                    "executed_case_count": 257,
+                }
+            }
+        )
+        kept = list(
+            (structured.get("structured_results") or {}).get("executed_case_ids") or []
+        )
+        self.assertEqual(kept, wide)
+        self.assertIn(1, kept)
+        self.assertIn(257, kept)
+
