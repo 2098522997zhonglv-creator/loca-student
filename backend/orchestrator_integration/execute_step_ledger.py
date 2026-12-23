@@ -669,7 +669,7 @@ def seed_execute_ledger(
         "pipeline": list(_PIPELINE),
         "frozen_module_id": frozen,
         "pending_case_ids": _pending_from_facts(out),
-        "completed_case_ids": list(existing.get("completed_case_ids") or [])[:50],
+        "completed_case_ids": list(existing.get("completed_case_ids") or [])[:500],
         "login_ready": bool(existing.get("login_ready")),
         "hard_advance": True,
     }
@@ -764,7 +764,7 @@ def mark_case_completed(
         cid = str(case_id)
         if cid not in done:
             done.append(cid)
-        ledger["completed_case_ids"] = done[:80]
+        ledger["completed_case_ids"] = done[:500]
         pending = [
             x
             for x in (ledger.get("pending_case_ids") or [])
