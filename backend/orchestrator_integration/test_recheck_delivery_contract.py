@@ -268,6 +268,7 @@ class GoalAndDeliveryTests(SimpleTestCase):
             "查询用例18详情；不要跑用例",
             "查询用例 ID 18 的详情；不要跑用例",
             "读取用例18详情；不要跑用例",
+            "查看用例18的步骤与预期",
         ):
             goal = parse_task_goal(msg)
             self.assertEqual(goal.readonly_scope, "detail", msg)
@@ -278,6 +279,49 @@ class GoalAndDeliveryTests(SimpleTestCase):
             self.assertEqual(
                 [n.node_id for n in plan.nodes], ["query_case_detail"], msg
             )
+
+    def test_unspaced_list_and_detail_keep_separate_counts(self):
+        from orchestrator_integration.intent_router import classify_user_intent
+        from orchestrator_integration.task_orchestrator.plan import build_task_plan
+
+        for msg, list_n, detail_n in (
+            ("列前20条并核对前4条详情", 20, 4),
+            ("列前25条并核对前4条详情", 25, 4),
+            ("升序前三条并读取详情", 3, 3),
+        ):
+            goal = parse_task_goal(msg)
+            self.assertEqual(goal.readonly_scope, "list_detail", msg)
+            self.assertEqual(goal.list_count, list_n, msg)
+            self.assertEqual(goal.detail_count, detail_n, msg)
+            plan = build_task_plan(
+                msg, classify_user_intent(msg, task_goal=goal), task_goal=goal
+            )
+            self.assertEqual(
+                [n.node_id for n in plan.nodes],
+                ["query_case_list", "query_case_detail"],
+                msg,
+            )
+
+    def test_detail_and_history_keep_both_readonly_steps(self):
+        from orchestrator_integration.intent_router import classify_user_intent
+        from orchestrator_integration.task_orchestrator.plan import build_task_plan
+
+        msg = "查询用例18详情并查执行历史"
+        goal = parse_task_goal(msg)
+        self.assertEqual(goal.readonly_scope, "detail")
+        self.assertEqual(
+            [a.action for a in goal.actions], ["read_detail", "query_history"]
+        )
+        plan = build_task_plan(
+            msg, classify_user_intent(msg, task_goal=goal), task_goal=goal
+        )
+        self.assertEqual(
+            [n.node_id for n in plan.nodes],
+            ["query_case_detail", "query_execution_history"],
+        )
+        history_only = parse_task_goal("查询用例18的执行历史")
+        self.assertEqual(history_only.readonly_scope, "history")
+        self.assertEqual([a.action for a in history_only.actions], ["query_history"])
 
     def test_history_continue_formats_requested_records(self):
         from types import SimpleNamespace
@@ -300,6 +344,29 @@ class GoalAndDeliveryTests(SimpleTestCase):
         self.assertIn("9、8", text)
         self.assertNotIn("7", text)
 
+    def test_short_history_stays_unfinished_until_requested_count(self):
+        from types import SimpleNamespace
+
+        from orchestrator_integration.execute_flow_guard import absorb_execution_history
+        from orchestrator_integration.readonly_list_continue import (
+            readonly_history_unfinished,
+        )
+
+        goal = parse_task_goal("查询最近2条执行记录")
+        facts = absorb_execution_history(
+            {"task_goal": goal.to_dict(), "readonly_verify": True},
+            '{"results":[{"id":9}],"returned_count":1,"total":9}',
+            command="python ui_automation_tools.py --action get_execution_records --limit 2",
+            operation_id="op-h",
+            tool_succeeded=True,
+        )
+        task = SimpleNamespace(facts=facts, status="running")
+        self.assertTrue(readonly_history_unfinished(task))
+        facts["discovery_evidence"]["history_record_ids"] = [9]
+        facts["discovery_evidence"]["history_returned_count"] = 1
+        facts["discovery_evidence"]["history_total"] = 1
+        self.assertFalse(readonly_history_unfinished(task))
+
     def test_history_plan_queries_records(self):
         from orchestrator_integration.intent_router import classify_user_intent
         from orchestrator_integration.task_orchestrator.plan import build_task_plan
@@ -313,6 +380,9 @@ class GoalAndDeliveryTests(SimpleTestCase):
         self.assertEqual(
             [n.node_id for n in plan.nodes], ["query_execution_history"]
         )
+        asked = parse_task_goal("查历史")
+        self.assertEqual(asked.readonly_scope, "history")
+        self.assertEqual([a.action for a in asked.actions], ["query_history"])
 
     def test_execute_and_history_plan_keeps_both_steps(self):
         from orchestrator_integration.intent_router import classify_user_intent
@@ -809,11 +879,20 @@ class ReadonlyRemainContinueTests(SimpleTestCase):
 
         task = SimpleNamespace(
             facts={
-                "task_goal": {"list_count": 3, "readonly_scope": "three_step"},
+                "task_goal": {
+                    "list_count": 3,
+                    "detail_count": 3,
+                    "readonly_scope": "three_step",
+                },
                 "discovery_evidence": {
                     "list_case_ids": [11, 12, 13],
                     "list_case_count_platform": 3,
                     "detail_reads": [{"case_id": 11}, {"case_id": 12}, {"case_id": 13}],
+                    "detail_records": {
+                        "11": {"case_id": 11, "complete": True},
+                        "12": {"case_id": 12, "complete": True},
+                        "13": {"case_id": 13, "complete": True},
+                    },
                 },
             }
         )
@@ -821,6 +900,34 @@ class ReadonlyRemainContinueTests(SimpleTestCase):
         self.assertIn("已交付 3 条", text)
         self.assertIn("已核详情 3 条", text)
         self.assertIn("11、12、13", text)
+        self.assertNotIn("尚缺", text)
+
+    def test_query_reply_lists_missing_details(self):
+        from types import SimpleNamespace
+
+        from orchestrator_integration.readonly_list_continue import (
+            format_readonly_query_reply,
+        )
+
+        task = SimpleNamespace(
+            facts={
+                "task_goal": parse_task_goal(
+                    "全面真实只读验收：查模块、查模块2用例列表、读取前三条用例详情；不要跑用例"
+                ).to_dict(),
+                "query_context": {"module_id": 2},
+                "discovery_evidence": {
+                    "list_case_ids": [11, 12, 13, 14],
+                    "list_case_count_platform": 4,
+                    "detail_reads": [11],
+                    "detail_records": {"11": {"case_id": 11, "complete": True}},
+                },
+            }
+        )
+        text = format_readonly_query_reply(task)
+        self.assertIn("已核详情 1 条", text)
+        self.assertIn("详情尚缺 2 条", text)
+        self.assertIn("12", text)
+        self.assertIn("13", text)
 
 
 class ReleaseLeaseImportGuard(SimpleTestCase):

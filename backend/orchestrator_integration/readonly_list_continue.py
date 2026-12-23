@@ -104,9 +104,41 @@ def readonly_history_unfinished(task) -> bool:
     ]
     if "query_history" not in actions:
         return False
+    if str(getattr(task, "status", "") or "") in {
+        "cancelled",
+        "cancelling",
+        "awaiting_approval",
+        "waiting_approval",
+    }:
+        return False
     ckpt = _as_dict(_as_dict(facts.get("checkpoint_evidence")).get("query_execution_history"))
     if str(ckpt.get("status") or "") == "passed":
-        return False
+        disc = _as_dict(facts.get("discovery_evidence"))
+        need = goal.get("list_count")
+        if need in (None, ""):
+            return False
+        try:
+            need_n = int(need)
+        except (TypeError, ValueError):
+            return False
+        ids = []
+        for item in disc.get("history_record_ids") or []:
+            try:
+                ids.append(int(item))
+            except (TypeError, ValueError):
+                continue
+        returned = disc.get("history_returned_count")
+        try:
+            returned_n = int(returned) if returned is not None else len(ids)
+        except (TypeError, ValueError):
+            returned_n = len(ids)
+        total = disc.get("history_total")
+        try:
+            total_n = int(total) if total is not None else None
+        except (TypeError, ValueError):
+            total_n = None
+        target_n = need_n if total_n is None else min(need_n, max(total_n, 0))
+        return returned_n < target_n
     if str(goal.get("path") or "") == "execute":
         disc = _as_dict(facts.get("discovery_evidence"))
         executed = bool(
@@ -491,18 +523,42 @@ def format_readonly_modules_list_reply(task) -> str:
 
 def format_readonly_query_reply(task) -> str:
     """列表和已读详情都齐时，用同一份证据生成终答。"""
-    list_text = format_readonly_list_reply(task)
     facts = _as_dict(getattr(task, "facts", None))
     disc = _as_dict(facts.get("discovery_evidence"))
+    goal = _as_dict(facts.get("task_goal"))
+    scope = str(goal.get("readonly_scope") or "")
     reads = []
     for row in disc.get("detail_reads") or []:
         if isinstance(row, dict) and row.get("case_id") not in (None, ""):
             reads.append(str(row.get("case_id")))
         elif row not in (None, ""):
             reads.append(str(row))
-    if not reads:
+    unread = []
+    try:
+        from orchestrator_integration.execute_flow_guard import (
+            aggregate_detail_object_results,
+        )
+
+        agg = aggregate_detail_object_results(facts)
+        unread = [
+            str(x)
+            for x in list(agg.get("missing_ids") or [])
+            + list(agg.get("incomplete_ids") or [])
+            if x not in (None, "")
+        ]
+    except Exception:
+        unread = []
+    detail_text = ""
+    if reads:
+        detail_text = f"已核详情 {len(reads)} 条：{'、'.join(reads)}。"
+    if unread:
+        detail_text += f"详情尚缺 {len(unread)} 条：{'、'.join(unread)}。"
+    if scope == "detail":
+        return detail_text or "用例详情尚未读完。"
+    list_text = format_readonly_list_reply(task)
+    if not detail_text:
         return list_text
-    return f"{list_text}已核详情 {len(reads)} 条：{'、'.join(reads)}。"
+    return f"{list_text}{detail_text}"
 
 
 def try_server_readonly_case_list(

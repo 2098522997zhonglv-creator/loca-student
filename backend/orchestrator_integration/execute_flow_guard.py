@@ -2296,7 +2296,12 @@ def next_detail_batch(
         target_ids = explicit_ids
     else:
         target_ids = listed[:required_n] if listed else []
-    done = {str(x) for x in (disc.get("detail_reads") or [])}
+    done = set()
+    for item in disc.get("detail_reads") or []:
+        if isinstance(item, dict) and item.get("case_id") not in (None, ""):
+            done.add(str(item.get("case_id")))
+        elif item not in (None, ""):
+            done.add(str(item))
     records = disc.get("detail_records") if isinstance(disc.get("detail_records"), dict) else {}
     unread = []
     for cid in target_ids:
@@ -5960,9 +5965,15 @@ def absorb_execution_history(
         returned = int(m_count.group(1))
     elif ids:
         returned = len(ids)
+    total = None
+    m_total = re.search(r'"total"\s*:\s*(\d+)', blob)
+    if m_total:
+        total = int(m_total.group(1))
     disc = dict(out.get("discovery_evidence") or {})
     disc["history_record_ids"] = ids
     disc["history_returned_count"] = returned
+    if total is not None:
+        disc["history_total"] = total
     disc["history_operation_id"] = operation_id or disc.get("history_operation_id") or ""
     disc["history_query_ok"] = bool(tool_succeeded)
     out["discovery_evidence"] = disc
