@@ -72,6 +72,9 @@ def readonly_continue_env_ok(task, skill_name: str) -> bool:
                 "skill_inactive",
                 "executor_not_mounted",
                 "skill_missing",
+                "skill_missing_or_inactive",
+                "not_callable",
+                "not_authorized",
             }
         )
     except Exception:
@@ -156,7 +159,10 @@ def readonly_list_unfinished(task) -> bool:
     wants_list = stage in {"query_case_list", "query_cases"} or scope in {
         "list",
         "list_detail",
+        "three_step",
     }
+    if stage == "query_modules" and scope in {"list", "list_detail", "three_step"}:
+        wants_list = True
     if not wants_list:
         return False
     if not readonly_query_forbids_execute(
@@ -201,10 +207,14 @@ def _module_id(facts: Dict[str, Any]) -> Optional[int]:
     ctx = _as_dict(facts.get("query_context"))
     pinned = _as_dict(_as_dict(facts.get("plan_inputs")).get("target_module"))
     disc = _as_dict(facts.get("discovery_evidence"))
+    goal = _as_dict(facts.get("task_goal")) or _as_dict(
+        _as_dict(facts.get("task_plan")).get("task_goal")
+    )
     for raw in (
         ctx.get("frozen_module_id"),
         ctx.get("module_id"),
         pinned.get("module_id"),
+        goal.get("module_id"),
         disc.get("list_module_id"),
         _as_dict(facts.get("target_module_resolution")).get("module_id"),
     ):
@@ -341,6 +351,22 @@ def format_readonly_list_reply(task) -> str:
             f"列表：{shown}{extra}。"
         )
     return f"{prefix}用例共 {count_i} 条。"
+
+
+def format_readonly_query_reply(task) -> str:
+    """列表和已读详情都齐时，用同一份证据生成终答。"""
+    list_text = format_readonly_list_reply(task)
+    facts = _as_dict(getattr(task, "facts", None))
+    disc = _as_dict(facts.get("discovery_evidence"))
+    reads = []
+    for row in disc.get("detail_reads") or []:
+        if isinstance(row, dict) and row.get("case_id") not in (None, ""):
+            reads.append(str(row.get("case_id")))
+        elif row not in (None, ""):
+            reads.append(str(row))
+    if not reads:
+        return list_text
+    return f"{list_text}已核详情 {len(reads)} 条：{'、'.join(reads)}。"
 
 
 def try_server_readonly_case_list(
@@ -487,13 +513,21 @@ def try_server_readonly_case_details(
     from orchestrator_integration.execute_flow_guard import next_detail_batch
 
     batch = next_detail_batch(facts)
-    unread = list(batch.get("next_ids") or batch.get("unread_ids") or [])
+    unread = list(batch.get("unread_ids") or batch.get("next_ids") or [])
     outputs = []
     commands = []
-    for case_id in unread[:8]:
+    seen = set()
+    for case_id in unread[:32]:
+        try:
+            cid = int(case_id)
+        except (TypeError, ValueError):
+            continue
+        if cid in seen:
+            continue
+        seen.add(cid)
         cmd = (
             "python loca_stude_tools.py --action get_testcase_detail "
-            f"--project_id {project_id} --case_id {int(case_id)}"
+            f"--project_id {project_id} --case_id {cid}"
         )
         commands.append(cmd)
         try:
@@ -504,7 +538,8 @@ def try_server_readonly_case_details(
                 "ok": False,
                 "reason": "get_testcase_detail_failed",
                 "error": str(exc)[:400],
-                "case_id": case_id,
+                "case_id": cid,
+                "commands": commands,
             }
         outputs.append((raw if isinstance(raw, str) else str(raw))[:300])
         try:

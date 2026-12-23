@@ -6792,6 +6792,7 @@ class AgentLoopStreamAPIView(View):
                     try:
                         from orchestrator_integration.readonly_list_continue import (
                             format_readonly_list_reply,
+                            format_readonly_query_reply,
                             readonly_detail_unfinished,
                             readonly_list_unfinished,
                             readonly_history_unfinished,
@@ -6905,6 +6906,10 @@ class AgentLoopStreamAPIView(View):
                             if _detailed.get("ok") or _detailed.get("commands"):
                                 deferred_execution_recovered = True
                                 checkpoint_continue_attempted = True
+                                if _detailed.get("ok"):
+                                    final_ai_text = format_readonly_query_reply(
+                                        runtime_task
+                                    )
                                 logger.info(
                                     "AgentLoopStreamAPI: server readonly detail continue "
                                     "public_task_id=%s commands=%s",
