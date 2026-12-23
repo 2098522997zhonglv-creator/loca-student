@@ -42,7 +42,7 @@ python workorder_knowledge_tools.py --action <action> [参数...]
 
 | Action | 描述 | 参数 |
 |--------|------|------|
-| `list_knowledge_bases` | 列出项目知识库 | `--project_id` |
+| `list_knowledge_bases` | 列出项目知识库，默认翻页取全量并保留平台总数 | `--project_id` |
 | `render_ticket_collect` | 按模板生成工单采集 Markdown | `--product_line`, `--requirement_name`, `--payload` 或 `--payload_file` |
 | `render_knowledge_extract` | 按模板生成知识沉淀 Markdown | `--product_line`, `--requirement_name`, `--payload` 或 `--payload_file` |
 | `upsert_kb_document` | 写入/更新知识库文档（md） | `--knowledge_base_id`, `--title`, `--content` 或 `--content_file` |

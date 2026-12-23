@@ -35,7 +35,7 @@ python prototype_vision_tools.py --action <action_name> [参数...]
 
 | Action | 描述 | 参数 |
 |--------|------|------|
-| `list_knowledge_bases` | 列出项目下知识库 | `--project_id` |
+| `list_knowledge_bases` | 列出项目下知识库，默认翻页取全量并保留平台总数 | `--project_id` |
 | `query_knowledge` | 检索知识库（生成 `gate_token`） | `--knowledge_base_id`, `--query`, `--top_k`(可选) |
 | `assemble_content` | 按模板组装识图结果 + 知识库命中 | `--vision_text` 或 `--vision_file`, `--kb_payload`(query 返回 JSON), `--title`(可选) |
 | `save_document_content` | 写入需求文档正文（必须带 gate） | `--project_id`, `--document_id`, `--content` 或 `--content_file`, `--gate_token` |

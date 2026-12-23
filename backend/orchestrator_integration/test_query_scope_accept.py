@@ -1963,3 +1963,68 @@ class AbsorbScopeTests(SimpleTestCase):
         self.assertEqual(module_results["total"], 120)
         self.assertEqual(module_results["returned_count"], 120)
 
+    def test_knowledge_base_lists_page_beyond_first_page(self):
+        proto_path = (
+            Path(__file__).resolve().parents[2]
+            / "bundled_skills"
+            / "prototype-vision-skill"
+            / "prototype_vision_tools.py"
+        )
+        work_path = (
+            Path(__file__).resolve().parents[2]
+            / "bundled_skills"
+            / "workorder-knowledge-skill"
+            / "workorder_knowledge_tools.py"
+        )
+        proto_spec = importlib.util.spec_from_file_location("prototype_vision_lists", proto_path)
+        work_spec = importlib.util.spec_from_file_location("workorder_knowledge_lists", work_path)
+        proto = importlib.util.module_from_spec(proto_spec)
+        work = importlib.util.module_from_spec(work_spec)
+        proto_spec.loader.exec_module(proto)
+        work_spec.loader.exec_module(work)
+        bases = [
+            {"id": i, "name": f"kb{i}", "project": 1, "is_active": True}
+            for i in range(1, 121)
+        ]
+        docs = [{"id": i, "title": f"other-{i}"} for i in range(1, 61)]
+        docs[54] = {"id": 55, "title": "目标文档"}
+
+        class _Resp:
+            def __init__(self, payload):
+                self._payload = payload
+                self.status_code = 200
+                self.text = "{}"
+
+            def json(self):
+                return self._payload
+
+        def _request(method, url, headers=None, params=None, json=None, timeout=None):
+            params = dict(params or {})
+            page = int(params.get("page") or 1)
+            size = min(int(params.get("page_size") or 20), 200)
+            if "knowledge-bases" in str(url):
+                rows, total = bases, 120
+            elif "documents" in str(url):
+                rows, total = docs, 60
+            else:
+                raise AssertionError(url)
+            start = (page - 1) * size
+            return _Resp({
+                "status": "success",
+                "data": {"count": total, "results": rows[start : start + size]},
+            })
+
+        with patch.object(proto.requests, "request", side_effect=_request):
+            listed = proto.list_knowledge_bases(1)
+        with patch.object(work.requests, "request", side_effect=_request):
+            work_listed = work.list_knowledge_bases(1)
+            found = work._find_document_by_title("kb", "目标文档")
+        self.assertEqual(listed["total"], 120)
+        self.assertEqual(listed["returned_count"], 120)
+        self.assertEqual(listed["knowledge_bases"][-1]["id"], 120)
+        self.assertFalse(listed["truncated"])
+        self.assertEqual(work_listed["total"], 120)
+        self.assertEqual(work_listed["returned_count"], 120)
+        self.assertEqual(work_listed["results"][0]["id"], 1)
+        self.assertEqual(found["id"], 55)
+

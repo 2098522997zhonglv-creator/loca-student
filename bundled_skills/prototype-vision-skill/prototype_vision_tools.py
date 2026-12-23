@@ -159,24 +159,61 @@ def _make_gate_token(knowledge_base_id: str, query: str, kb_payload: dict) -> st
     return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
 
 
-def list_knowledge_bases(project_id: int):
-    data = _request(
-        "GET",
-        "knowledge/knowledge-bases/",
-        params={"project": project_id, "page_size": 100},
-    )
-    if isinstance(data, dict) and data.get("error"):
-        return data
+def _list_rows(data):
     if isinstance(data, dict) and "results" in data:
-        items = data.get("results") or []
-    elif isinstance(data, list):
-        items = data
-    else:
-        items = data
+        return [row for row in (data.get("results") or []) if isinstance(row, dict)]
+    if isinstance(data, list):
+        return [row for row in data if isinstance(row, dict)]
+    return []
+
+
+def _collect_knowledge_bases(project_id: int):
+    collected = []
+    seen = set()
+    total = None
+    page = 1
+    size = 200
+    while True:
+        data = _request(
+            "GET",
+            "knowledge/knowledge-bases/",
+            params={"project": project_id, "page": page, "page_size": size},
+        )
+        if isinstance(data, dict) and data.get("error"):
+            return data
+        rows = _list_rows(data)
+        if isinstance(data, dict) and data.get("count") is not None:
+            try:
+                total = int(data.get("count"))
+            except (TypeError, ValueError):
+                total = total
+        if not rows:
+            break
+        for row in rows:
+            rid = row.get("id")
+            key = rid if rid not in (None, "") else id(row)
+            if key in seen:
+                continue
+            seen.add(key)
+            collected.append(row)
+        if total is not None and len(collected) >= total:
+            break
+        if len(rows) < size:
+            break
+        page += 1
+        if page > 50:
+            break
+    total_n = int(total) if total is not None else len(collected)
+    return collected, total_n
+
+
+def list_knowledge_bases(project_id: int):
+    collected = _collect_knowledge_bases(project_id)
+    if isinstance(collected, dict) and collected.get("error"):
+        return collected
+    items, total = collected
     slim = []
-    for item in items if isinstance(items, list) else []:
-        if not isinstance(item, dict):
-            continue
+    for item in items:
         slim.append(
             {
                 "id": item.get("id"),
@@ -187,7 +224,14 @@ def list_knowledge_bases(project_id: int):
                 "document_count": item.get("document_count"),
             }
         )
-    return {"project_id": project_id, "knowledge_bases": slim, "count": len(slim)}
+    return {
+        "project_id": project_id,
+        "knowledge_bases": slim,
+        "count": total,
+        "total": total,
+        "returned_count": len(slim),
+        "truncated": len(slim) < total,
+    }
 
 
 def query_knowledge(
