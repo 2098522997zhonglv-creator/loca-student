@@ -58,11 +58,17 @@ def apply_goal_query_contract(command: str, facts: Optional[Dict[str, Any]] = No
             case_id = next(g for g in matched.groups() if g)
         elif case_ids:
             case_id = str(case_ids[0])
-        limit = goal.get("list_count") or 20
-        rewritten = (
-            "python ui_automation_tools.py --action get_execution_records "
-            f"--limit {int(limit)}"
-        )
+        history_all = bool(goal.get("execute_all") or filters.get("deliver_all"))
+        if history_all and goal.get("list_count") in (None, ""):
+            rewritten = (
+                "python ui_automation_tools.py --action get_execution_records --all"
+            )
+        else:
+            limit = goal.get("list_count") or 20
+            rewritten = (
+                "python ui_automation_tools.py --action get_execution_records "
+                f"--limit {int(limit)}"
+            )
         if case_id:
             rewritten += f" --testcase_id {int(case_id)}"
         return rewritten
@@ -71,8 +77,16 @@ def apply_goal_query_contract(command: str, facts: Optional[Dict[str, Any]] = No
         case_ids = list(filters.get("case_ids") or [])
         if case_ids and not re.search(r"(?i)--testcase_id\s+\d+", cmd):
             cmd = _set_flag(cmd, "--testcase_id", str(int(case_ids[0])))
+        history_all = history_only(goal) and bool(
+            goal.get("execute_all") or filters.get("deliver_all")
+        )
         limit = goal.get("list_count")
-        if limit not in (None, ""):
+        if history_all:
+            cmd = _drop_flag(cmd, "--limit")
+            if not re.search(r"(?i)(?:^|\s)--all(?:\s|$)", cmd):
+                cmd = cmd.rstrip() + " --all"
+        elif limit not in (None, ""):
+            cmd = _drop_flag(cmd, "--all")
             cmd = _set_flag(cmd, "--limit", str(int(limit)))
         return cmd
 

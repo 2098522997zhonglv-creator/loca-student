@@ -1143,6 +1143,16 @@ def reconcile_card_facts_for_consistency(
             }
             out["checkpoint_evidence"] = ckpt
             out = sync_structured_results(out)
+    if disc.get("history_echo_truncated") and isinstance(
+        ckpt.get("query_execution_history"), dict
+    ):
+        if ckpt["query_execution_history"].get("status") == "passed":
+            ckpt["query_execution_history"] = {
+                **ckpt["query_execution_history"],
+                "status": "pending",
+            }
+            out["checkpoint_evidence"] = ckpt
+            out = sync_structured_results(out)
     return out
 
 
@@ -2666,6 +2676,9 @@ def sync_structured_results(
     if "query_case_detail" in expected_ids and not detail_ok:
         if "query_case_detail" not in missing_ev:
             missing_ev.append("query_case_detail")
+    if "query_execution_history" in expected_ids and d.get("history_echo_truncated"):
+        if "query_execution_history" not in missing_ev:
+            missing_ev.append("query_execution_history")
     # 旧合并节点 query_cases：只读要列表+详情；执行计划查到用例或可转浏览器即可
     if "query_cases" in expected_ids:
         if plan_is_execute_query(target):
@@ -2722,6 +2735,10 @@ def sync_structured_results(
         if list_observed
         else False,
         "modules_echo_truncated": bool(d.get("modules_echo_truncated")),
+        "history_echo_truncated": bool(d.get("history_echo_truncated")),
+        "history_record_ids": list(d.get("history_record_ids") or [])[:500],
+        "history_returned_count": d.get("history_returned_count"),
+        "history_total": d.get("history_total"),
         "case_ids": case_ids_now[:500] if list_observed else [],
         "first_case_id": first_case if list_observed else None,
         "module_ids": module_ids_now[:500] if modules_op else [],
@@ -5719,6 +5736,27 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
             )
         if disc.get("list_recount_failed"):
             parts.append("独立计数/复核失败（不反写已成功列表）")
+    history_ids = list(
+        struct.get("history_record_ids") or disc.get("history_record_ids") or []
+    )
+    history_total = struct.get("history_total")
+    if history_total in (None, ""):
+        history_total = disc.get("history_total")
+    hop = disc.get("history_operation_id") or ""
+    if hop or history_ids:
+        sampled_h = len(history_ids)
+        if disc.get("history_echo_truncated"):
+            parts.append(
+                f"执行记录已取 {sampled_h} 条，总数待补证"
+            )
+        elif history_total not in (None, ""):
+            parts.append(
+                f"执行记录共 {int(history_total)} 条，已取 {sampled_h} 条"
+            )
+        elif sampled_h:
+            parts.append(f"执行记录已取 {sampled_h} 条")
+        if hop:
+            parts.append(f"执行记录 op={hop}")
         lop = struct.get("list_operation_id") or disc.get("list_operation_id")
         if lop:
             parts.append(f"列表 op={lop}")
@@ -5939,6 +5977,14 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
             if mop
             else []
         ),
+        "history_record_ids": list(
+            struct.get("history_record_ids") or disc.get("history_record_ids") or []
+        )[:500],
+        "history_total": (
+            struct.get("history_total")
+            if struct.get("history_total") not in (None, "")
+            else disc.get("history_total")
+        ),
         "module_count": module_n if mop else 0,
         "module_names": list(disc.get("module_names") or [])[:500],
         "list_query_ok": list_ok,
@@ -5969,6 +6015,142 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
     }
 
 
+def _history_goal(facts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    blob = dict(facts or {})
+    goal = blob.get("task_goal")
+    if isinstance(goal, dict) and goal:
+        return goal
+    plan = blob.get("task_plan") if isinstance(blob.get("task_plan"), dict) else {}
+    nested = plan.get("task_goal")
+    return dict(nested) if isinstance(nested, dict) else {}
+
+
+def _history_requested_count(
+    facts: Optional[Dict[str, Any]],
+    command: str = "",
+) -> tuple:
+    """返回 (请求条数或 None, 是否要求全量)。"""
+    goal = _history_goal(facts)
+    filters = goal.get("filters") if isinstance(goal.get("filters"), dict) else {}
+    actions = [
+        str(a.get("action") or "")
+        for a in (goal.get("actions") or [])
+        if isinstance(a, dict)
+    ]
+    history_only = "query_history" in actions and "list" not in actions
+    deliver_all = bool(
+        re.search(r"(?i)(?:^|\s)--all(?:\s|$)", command or "")
+        or (
+            history_only
+            and (goal.get("execute_all") or filters.get("deliver_all"))
+            and goal.get("list_count") in (None, "")
+        )
+    )
+    need = goal.get("list_count")
+    matched = re.search(r"(?i)--limit\s+(\d+)", command or "")
+    if matched:
+        try:
+            need = int(matched.group(1))
+        except (TypeError, ValueError):
+            pass
+    try:
+        need_n = int(need) if need not in (None, "") else None
+    except (TypeError, ValueError):
+        need_n = None
+    if deliver_all:
+        need_n = None
+    return need_n, deliver_all
+
+
+def _parse_history_blob(text: str) -> Dict[str, Any]:
+    blob = text or ""
+    ids: List[int] = []
+    returned = None
+    total = None
+    parsed = None
+    try:
+        parsed = json.loads(blob)
+    except Exception:
+        start = blob.find("{")
+        end = blob.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                parsed = json.loads(blob[start : end + 1])
+            except Exception:
+                parsed = None
+    rows = []
+    if isinstance(parsed, dict):
+        data = parsed.get("data") if isinstance(parsed.get("data"), dict) else parsed
+        for key in ("results", "records", "items", "list"):
+            value = data.get(key) if isinstance(data, dict) else None
+            if isinstance(value, list):
+                rows = [row for row in value if isinstance(row, dict)]
+                break
+        if isinstance(data, dict):
+            if data.get("returned_count") is not None:
+                returned = data.get("returned_count")
+            if data.get("total") is not None:
+                total = data.get("total")
+            elif data.get("count") is not None:
+                total = data.get("count")
+        if parsed.get("returned_count") is not None:
+            returned = parsed.get("returned_count")
+        if parsed.get("total") is not None:
+            total = parsed.get("total")
+        raw_ids = None
+        if isinstance(data, dict):
+            raw_ids = data.get("returned_ids")
+        if raw_ids is None:
+            raw_ids = parsed.get("returned_ids")
+        if isinstance(raw_ids, list) and raw_ids:
+            for item in raw_ids:
+                try:
+                    ids.append(int(item))
+                except (TypeError, ValueError):
+                    continue
+        if not ids:
+            for row in rows:
+                raw = row.get("id", row.get("record_id"))
+                try:
+                    ids.append(int(raw))
+                except (TypeError, ValueError):
+                    continue
+    if not ids:
+        ids = [int(x) for x in re.findall(r'"id"\s*:\s*(\d+)', blob)]
+        if not ids:
+            ids = [int(x) for x in re.findall(r'"record_id"\s*:\s*(\d+)', blob)]
+    if returned is None:
+        matched = re.search(r'"returned_count"\s*:\s*(\d+)', blob)
+        if matched:
+            returned = int(matched.group(1))
+        elif ids:
+            returned = len(ids)
+    if total is None:
+        matched = re.search(r'"total"\s*:\s*(\d+)', blob)
+        if matched:
+            total = int(matched.group(1))
+        else:
+            matched = re.search(r'"count"\s*:\s*(\d+)', blob)
+            if matched:
+                total = int(matched.group(1))
+    try:
+        returned_n = int(returned) if returned is not None else len(ids)
+    except (TypeError, ValueError):
+        returned_n = len(ids)
+    try:
+        total_n = int(total) if total is not None else None
+    except (TypeError, ValueError):
+        total_n = None
+    return {
+        "ids": ids,
+        "returned_count": returned_n,
+        "total": total_n,
+        "truncated_echo": bool(
+            returned_n and len(ids) < returned_n
+        ),
+    }
+
+
 def absorb_execution_history(
     facts: Optional[Dict[str, Any]],
     text: str,
@@ -5981,37 +6163,56 @@ def absorb_execution_history(
     out = dict(facts or {})
     if not re.search(r"(?i)get_execution_records", command or ""):
         return out
-    blob = text or ""
-    ids = [int(x) for x in re.findall(r'"id"\s*:\s*(\d+)', blob)]
-    if not ids:
-        ids = [int(x) for x in re.findall(r'"record_id"\s*:\s*(\d+)', blob)]
-    returned = None
-    m_count = re.search(r'"returned_count"\s*:\s*(\d+)', blob)
-    if m_count:
-        returned = int(m_count.group(1))
-    elif ids:
+    parsed = _parse_history_blob(text or "")
+    ids = list(parsed.get("ids") or [])
+    prior = dict(out.get("discovery_evidence") or {})
+    prior_ids = []
+    for item in prior.get("history_record_ids") or []:
+        try:
+            prior_ids.append(int(item))
+        except (TypeError, ValueError):
+            continue
+    if parsed.get("truncated_echo") and prior_ids and len(ids) < len(prior_ids):
+        ids = prior_ids
+    returned = parsed.get("returned_count")
+    if returned is None:
         returned = len(ids)
-    total = None
-    m_total = re.search(r'"total"\s*:\s*(\d+)', blob)
-    if m_total:
-        total = int(m_total.group(1))
-    disc = dict(out.get("discovery_evidence") or {})
-    disc["history_record_ids"] = ids
+    if len(ids) > int(returned or 0):
+        returned = len(ids)
+    total = parsed.get("total")
+    if total is None and prior.get("history_total") is not None:
+        total = prior.get("history_total")
+    need_n, deliver_all = _history_requested_count(out, command)
+    sampled = len(ids)
+    truncated = bool(parsed.get("truncated_echo"))
+    if need_n is not None:
+        target = need_n if total is None else min(need_n, max(int(total), 0))
+        if sampled < target:
+            truncated = True
+    elif deliver_all and total is not None and sampled < int(total):
+        truncated = True
+    disc = dict(prior)
+    disc["history_record_ids"] = ids[:500]
     disc["history_returned_count"] = returned
+    disc["history_sampled"] = sampled
     if total is not None:
-        disc["history_total"] = total
+        disc["history_total"] = int(total)
+    disc["history_echo_truncated"] = truncated
     disc["history_operation_id"] = operation_id or disc.get("history_operation_id") or ""
-    disc["history_query_ok"] = bool(tool_succeeded)
+    disc["history_query_ok"] = bool(tool_succeeded) and not truncated
     out["discovery_evidence"] = disc
     if tool_succeeded and operation_id:
+        status = "pending" if truncated else "passed"
         out = update_checkpoint_evidence(
             out,
             stage_id="query_execution_history",
-            status="passed",
+            status=status,
             evidence={
                 "operation_id": operation_id,
-                "record_ids": ids[:50],
+                "record_ids": ids[:500],
                 "returned_count": returned,
+                "total": total,
+                "echo_truncated": truncated,
                 "op_kind": "execution_history",
             },
         )
