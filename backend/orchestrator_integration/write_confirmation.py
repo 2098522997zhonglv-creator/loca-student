@@ -945,6 +945,10 @@ def run_approval_write_flow(
     """审批恢复：事务外执行远端动作，再统一落库。首次执行/自动续跑也走同一转换。"""
     from orchestrator_integration.action_receipt import apply_action_receipts
 
+    claimed_generation = getattr(task, "lease_generation", None) if task is not None else None
+    claimed_owner = lease_owner or (
+        str(getattr(task, "lease_owner", "") or "") if task is not None else ""
+    )
     executed = execute_approved_pending(
         pending,
         user_id=user_id,
@@ -963,8 +967,8 @@ def run_approval_write_flow(
         source=source,
         finalize=True,
         persist_steps=True,
-        lease_owner=lease_owner,
-        lease_generation=getattr(task, "lease_generation", None),
+        lease_owner=claimed_owner,
+        lease_generation=claimed_generation,
         interrupt_id=interrupt_id,
         release_lease_on_exit=True,
     )

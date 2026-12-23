@@ -1232,8 +1232,17 @@ def record_step_result(
             finalize=False,
             persist_steps=False,
             emit_events=False,
-            lease_owner=str(getattr(task, "lease_owner", "") or ""),
-            lease_generation=getattr(task, "lease_generation", None),
+            lease_owner=str(
+                (evidence or {}).get("lease_owner")
+                or getattr(task, "lease_owner", "")
+                or ""
+            ),
+            lease_generation=(
+                (evidence or {}).get("lease_generation")
+                if isinstance(evidence, dict)
+                and (evidence or {}).get("lease_generation") is not None
+                else getattr(task, "lease_generation", None)
+            ),
         )
         task.refresh_from_db()
     except Exception as receipt_err:
@@ -1413,6 +1422,8 @@ def apply_acceptance(task, acceptance: Dict[str, Any]) -> Dict[str, Any]:
         }
         if final_text:
             update_fields["final_response"] = final_text
+            facts_row["last_final_report"] = final_text[:8000]
+            update_fields["facts"] = facts_row
         updated = (
             AgentTask.objects.filter(pk=row.pk)
             .exclude(status__in=terminal)
@@ -1510,6 +1521,7 @@ def commit_user_delivery(
         facts = dict(row.facts or {})
         if raw:
             facts["model_final_raw"] = raw
+        facts["last_final_report"] = delivery
         row.facts = facts
         row.final_response = delivery
         row.save(update_fields=["facts", "final_response", "updated_at"])
@@ -1652,7 +1664,8 @@ def task_snapshot(
     ):
         acceptance["evidence_summary"] = progress_view.get("evidence_summary")
     facts = dict(task.facts or {})
-    last_report = str(facts.get("last_final_report") or "").strip()
+    committed = str(getattr(task, "final_response", "") or "").strip()
+    last_report = committed or str(facts.get("last_final_report") or "").strip()
     bound_project = facts.get("bound_project") if isinstance(
         facts.get("bound_project"), dict
     ) else {
@@ -1685,6 +1698,7 @@ def task_snapshot(
             else ((task.budget or {}).get("latency") or {})
         ),
         "final_report": last_report,
+        "final_response": last_report,
         "delivery_version": int(facts.get("delivery_version") or 0),
         "action_receipts": facts.get("action_receipts") or {},
         "bound_project": bound_project,

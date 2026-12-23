@@ -2698,7 +2698,7 @@ async function restoreTaskProgressFromSnapshot(targetSessionId?: string) {
   const stream = activeStreams.value[sid];
   const evts = stream?.taskEvents || [];
   const lastEvt = evts.length ? evts[evts.length - 1] : undefined;
-  const afterId = lastEvt?.event_id ? String(lastEvt.event_id) : '';
+  const afterId = String(stream?.lastEventId || lastEvt?.event_id || '').trim();
   const afterSeq = Number(
     stream?.lastEventSequence
     || lastEvt?.sequence
@@ -2708,7 +2708,7 @@ async function restoreTaskProgressFromSnapshot(targetSessionId?: string) {
     taskId: stream?.taskId != null ? String(stream.taskId) : undefined,
     sessionId: sid,
     afterSequence: afterSeq > 0 ? afterSeq : undefined,
-    afterEventId: afterSeq > 0 ? undefined : (afterId || undefined),
+    afterEventId: afterId || undefined,
   });
   if (snap) {
     applyTaskSnapshotToStream(sid, snap);

@@ -5092,14 +5092,32 @@ class AgentLoopStreamAPIView(View):
                                         agent_runtime.task
                                     )
                                     if cancel_fin.get("status") == "cancelled":
-                                        yield create_sse_data(
-                                            {
-                                                "type": "task_completed",
-                                                "status": "cancelled",
-                                                "task_id": cancel_fin.get("task_id"),
-                                                "payload": cancel_fin,
-                                            }
-                                        )
+                                        cancel_event = None
+                                        try:
+                                            from orchestrator_integration.models import (
+                                                TaskEvent,
+                                            )
+
+                                            cancel_event = await sync_to_async(
+                                                lambda: TaskEvent.objects.filter(
+                                                    task_id=agent_runtime.task.pk,
+                                                    event_type="task_cancelled",
+                                                )
+                                                .order_by("-sequence")
+                                                .first()
+                                            )()
+                                        except Exception:
+                                            cancel_event = None
+                                        cancel_payload = {
+                                            "type": "task_completed",
+                                            "status": "cancelled",
+                                            "task_id": cancel_fin.get("task_id"),
+                                            "payload": cancel_fin,
+                                        }
+                                        if cancel_event is not None:
+                                            cancel_payload["event_id"] = cancel_event.event_id
+                                            cancel_payload["sequence"] = cancel_event.sequence
+                                        yield create_sse_data(cancel_payload)
                             except Exception as cancel_fin_err:
                                 logger.debug(
                                     "finalize_cancel after stop failed: %s",
