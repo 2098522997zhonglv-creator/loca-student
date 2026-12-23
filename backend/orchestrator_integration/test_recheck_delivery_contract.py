@@ -206,6 +206,8 @@ class GoalAndDeliveryTests(SimpleTestCase):
             "列出当前项目的模块",
             "列出当前项目的模块；不要跑用例",
             "列出模块",
+            "模块清单",
+            "当前项目有几个模块",
         ):
             goal = parse_task_goal(msg)
             self.assertEqual(goal.readonly_scope, "modules", msg)
@@ -322,6 +324,58 @@ class GoalAndDeliveryTests(SimpleTestCase):
         history_only = parse_task_goal("查询用例18的执行历史")
         self.assertEqual(history_only.readonly_scope, "history")
         self.assertEqual([a.action for a in history_only.actions], ["query_history"])
+
+    def test_front_n_and_readonly_prefix_keep_list_count(self):
+        from orchestrator_integration.intent_router import classify_user_intent
+        from orchestrator_integration.task_orchestrator.plan import build_task_plan
+
+        for msg, count in (
+            ("要前 21 条", 21),
+            ("前 25 条", 25),
+            ("只读列出前21条用例", 21),
+            ("P0筛选前20条", 20),
+        ):
+            goal = parse_task_goal(msg)
+            self.assertEqual(goal.readonly_scope, "list", msg)
+            self.assertEqual(goal.list_count, count, msg)
+            self.assertIsNone(goal.detail_count, msg)
+            plan = build_task_plan(
+                msg, classify_user_intent(msg, task_goal=goal), task_goal=goal
+            )
+            self.assertEqual([n.node_id for n in plan.nodes], ["query_case_list"], msg)
+        p0 = parse_task_goal("P0筛选前20条")
+        self.assertEqual((p0.filters or {}).get("level"), "P0")
+
+    def test_which_cases_is_list_not_modules(self):
+        for msg in (
+            "当前模块有哪些用例",
+            "项目里有哪些用例",
+            "查询当前项目模块2的用例",
+        ):
+            goal = parse_task_goal(msg)
+            self.assertEqual(goal.readonly_scope, "list", msg)
+            self.assertEqual([a.action for a in goal.actions], ["list"], msg)
+
+    def test_modules_and_named_detail_skip_list(self):
+        from orchestrator_integration.intent_router import classify_user_intent
+        from orchestrator_integration.task_orchestrator.plan import build_task_plan
+
+        msg = "列出模块和用例18详情"
+        goal = parse_task_goal(msg)
+        self.assertEqual(goal.readonly_scope, "modules_detail")
+        self.assertEqual(
+            [a.action for a in goal.actions], ["query_modules", "read_detail"]
+        )
+        plan = build_task_plan(
+            msg, classify_user_intent(msg, task_goal=goal), task_goal=goal
+        )
+        self.assertEqual(
+            [n.node_id for n in plan.nodes],
+            ["query_modules", "query_case_detail"],
+        )
+        named = parse_task_goal("读取用例18")
+        self.assertEqual(named.readonly_scope, "detail")
+        self.assertEqual([a.action for a in named.actions], ["read_detail"])
 
     def test_history_continue_formats_requested_records(self):
         from types import SimpleNamespace
@@ -800,6 +854,8 @@ class ReadonlyRemainContinueTests(SimpleTestCase):
         self.assertTrue(_list_ready(task))
         task.facts["discovery_evidence"]["list_echo_truncated"] = True
         self.assertTrue(readonly_list_unfinished(task))
+        task.status = "cancelled"
+        self.assertFalse(readonly_list_unfinished(task))
 
     def test_modules_continue_calls_get_modules(self):
         from types import SimpleNamespace

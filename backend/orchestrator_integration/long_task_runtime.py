@@ -18,7 +18,9 @@ INDEPENDENT_FACT = "independent_run"
 PENDING_TURN_FACT = "pending_turn"
 CLAIMED_CHECKPOINT_FACT = "claimed_checkpoint"
 SSE_EVENT_TYPE = "chat_sse"
-COMPLEX_READONLY_SCOPES = frozenset({"three_step", "list_detail", "modules_list"})
+COMPLEX_READONLY_SCOPES = frozenset(
+    {"three_step", "list_detail", "modules_list", "modules_detail"}
+)
 TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 SUBSCRIBE_OPEN_STATUSES = frozenset(
     {"pending", "queued", "running", "cancelling"}
