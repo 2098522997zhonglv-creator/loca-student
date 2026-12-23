@@ -25,12 +25,12 @@ python requirement_tools.py --action <action_name> --project_id <项目ID> [其�
 
 | Action | 描述 | 参数 |
 |--------|------|------|
-| `list_documents` | 列出需求文档（不含正文） | `--project_id`, `--status`(可选), `--search`(可选), `--page`, `--page_size` |
+| `list_documents` | 列出需求文档（不含正文），默认翻页取全量并保留平台总数 | `--project_id`, `--status`(可选), `--search`(可选), `--page`, `--page_size`, `--limit`, `--all` |
 | `get_document` | 获取文档详情与正文 | `--project_id`, `--document_id`, `--max_chars`(可选) |
-| `list_modules` | 列出文档的模块拆分结果 | `--project_id`, `--document_id` |
+| `list_modules` | 列出文档的模块拆分结果，默认翻页取全量并保留平台总数 | `--project_id`, `--document_id`, `--limit`, `--all` |
 | `get_report` | 获取评审报告概要与各维度评分 | `--project_id`, `--document_id` 或 `--report_id` |
-| `list_issues` | 列出评审发现的问题 | `--project_id`, `--document_id` 或 `--report_id`, `--priority`(可选), `--issue_type`(可选), `--is_resolved`(可选) |
-| `list_module_results` | 列出各模块的评审结果 | `--project_id`, `--document_id` 或 `--report_id` |
+| `list_issues` | 列出评审发现的问题，默认翻页取全量并保留平台总数 | `--project_id`, `--document_id` 或 `--report_id`, `--priority`(可选), `--issue_type`(可选), `--is_resolved`(可选), `--limit`, `--all` |
+| `list_module_results` | 列出各模块的评审结果，默认翻页取全量并保留平台总数 | `--project_id`, `--document_id` 或 `--report_id`, `--limit`, `--all` |
 
 `get_report`、`list_issues`、`list_module_results` 传 `--document_id` 时会自动取该文档**最近一次**的评审报告；要查历史报告则显式传 `--report_id`。
 

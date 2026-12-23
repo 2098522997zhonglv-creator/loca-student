@@ -87,6 +87,97 @@ def _results(data):
     return data if isinstance(data, list) else []
 
 
+def _page_total(data, rows):
+    if isinstance(data, dict) and data.get("count") is not None:
+        try:
+            return int(data.get("count"))
+        except (TypeError, ValueError):
+            pass
+    return len(rows)
+
+
+def _collect_pages(path, params, *, page=1, page_size=20, fetch_all=True, limit=None):
+    """按平台分页取回列表，并保留总数。"""
+    try:
+        page = max(1, int(page or 1))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        page_size = int(page_size or 20)
+    except (TypeError, ValueError):
+        page_size = 20
+    page_size = max(1, min(page_size, 200))
+    if limit not in (None, ""):
+        try:
+            limit = max(1, int(limit))
+        except (TypeError, ValueError):
+            limit = None
+    else:
+        limit = None
+    if limit:
+        fetch_all = False
+    if fetch_all:
+        page = 1
+        page_size = 200
+
+    collected = []
+    seen = set()
+    total = None
+    page_no = page
+    size = page_size
+    while True:
+        query = dict(params or {})
+        query["page"] = page_no
+        query["page_size"] = size
+        data = _get(path, query)
+        if isinstance(data, dict) and "error" in data:
+            return data
+        rows = [row for row in _results(data) if isinstance(row, dict)]
+        page_total = _page_total(data, rows)
+        if total is None:
+            total = page_total
+        if not rows:
+            break
+        for row in rows:
+            rid = row.get("id")
+            key = rid if rid not in (None, "") else id(row)
+            if key in seen:
+                continue
+            seen.add(key)
+            collected.append(row)
+            if limit and len(collected) >= limit:
+                break
+        if limit and len(collected) >= limit:
+            break
+        if not fetch_all and not limit:
+            break
+        if total is not None and len(collected) >= int(total):
+            break
+        if len(rows) < size:
+            break
+        page_no += 1
+        if page_no > 50:
+            break
+    if limit:
+        collected = collected[:limit]
+    total_n = int(total) if total is not None else len(collected)
+    if limit:
+        need = min(limit, total_n)
+        covered = len(collected)
+    elif fetch_all:
+        need = total_n
+        covered = len(collected)
+    else:
+        need = total_n
+        covered = (page - 1) * size + len(collected)
+    return {
+        "rows": collected,
+        "total": total_n,
+        "returned_count": len(collected),
+        "truncated": covered < need,
+    }
+
+
 def _truncate(text, limit):
     """按字符数截断，并标注剩余长度。"""
     if not text:
@@ -109,12 +200,19 @@ def _resolve_report_id(project_id: int, document_id: str):
 
 
 def list_documents(project_id: int, status: str = None, search: str = None,
-                   page: int = 1, page_size: int = 20):
-    """列出项目下的需求文档（不含正文）。"""
-    data = _get("documents/", {"project": project_id, "status": status,
-                               "search": search, "page": page, "page_size": page_size})
-    if isinstance(data, dict) and "error" in data:
-        return data
+                   page: int = 1, page_size: int = 20, limit: int = None,
+                   fetch_all: bool = True):
+    """列出项目下的需求文档（不含正文）。默认翻页取全量，并保留平台总数。"""
+    collected = _collect_pages(
+        "documents/",
+        {"project": project_id, "status": status, "search": search},
+        page=page,
+        page_size=page_size,
+        fetch_all=fetch_all,
+        limit=limit,
+    )
+    if isinstance(collected, dict) and "error" in collected:
+        return collected
 
     # 接口的 list 会带回整份正文，这里丢掉只留概览字段
     documents = [{
@@ -127,10 +225,14 @@ def list_documents(project_id: int, status: str = None, search: str = None,
         "modules_count": d.get("modules_count"),
         "uploader": d.get("uploader_name"),
         "uploaded_at": d.get("uploaded_at"),
-    } for d in _results(data)]
+    } for d in collected["rows"]]
 
-    return {"total": data.get("count") if isinstance(data, dict) else len(documents),
-            "documents": documents}
+    return {
+        "total": collected["total"],
+        "documents": documents,
+        "returned_count": len(documents),
+        "truncated": collected["truncated"],
+    }
 
 
 def get_document(project_id: int, document_id: str, max_chars: int = _DEFAULT_CONTENT_CHARS):
@@ -157,12 +259,18 @@ def get_document(project_id: int, document_id: str, max_chars: int = _DEFAULT_CO
     }
 
 
-def list_modules(project_id: int, document_id: str, page_size: int = 100):
-    """列出文档的模块拆分结果。"""
-    data = _get("modules/", {"project": project_id, "document": document_id,
-                             "page_size": page_size})
-    if isinstance(data, dict) and "error" in data:
-        return data
+def list_modules(project_id: int, document_id: str, page_size: int = 100,
+                 limit: int = None, fetch_all: bool = True):
+    """列出文档的模块拆分结果。默认翻页取全量，并保留平台总数。"""
+    collected = _collect_pages(
+        "modules/",
+        {"project": project_id, "document": document_id},
+        page_size=page_size,
+        fetch_all=fetch_all,
+        limit=limit,
+    )
+    if isinstance(collected, dict) and "error" in collected:
+        return collected
 
     modules = [{
         "module_id": m.get("id"),
@@ -172,9 +280,14 @@ def list_modules(project_id: int, document_id: str, page_size: int = 100):
         "end_page": m.get("end_page"),
         "issues_count": m.get("issues_count"),
         "is_auto_generated": m.get("is_auto_generated"),
-    } for m in _results(data)]
+    } for m in collected["rows"]]
 
-    return {"total": len(modules), "modules": modules}
+    return {
+        "total": collected["total"],
+        "modules": modules,
+        "returned_count": len(modules),
+        "truncated": collected["truncated"],
+    }
 
 
 def get_report(project_id: int, document_id: str = None, report_id: str = None):
@@ -212,8 +325,9 @@ def get_report(project_id: int, document_id: str = None, report_id: str = None):
 
 def list_issues(project_id: int, report_id: str = None, document_id: str = None,
                 priority: str = None, issue_type: str = None,
-                is_resolved: str = None, page: int = 1, page_size: int = 50):
-    """列出评审发现的问题。"""
+                is_resolved: str = None, page: int = 1, page_size: int = 50,
+                limit: int = None, fetch_all: bool = True):
+    """列出评审发现的问题。默认翻页取全量，并保留平台总数。"""
     if not report_id:
         if not document_id:
             return {"error": "需要提供 --report_id 或 --document_id"}
@@ -221,12 +335,18 @@ def list_issues(project_id: int, report_id: str = None, document_id: str = None,
         if isinstance(report_id, dict):
             return report_id
 
-    data = _get("issues/", {"project": project_id, "report": report_id,
-                            "priority": priority, "issue_type": issue_type,
-                            "is_resolved": is_resolved,
-                            "page": page, "page_size": page_size})
-    if isinstance(data, dict) and "error" in data:
-        return data
+    collected = _collect_pages(
+        "issues/",
+        {"project": project_id, "report": report_id,
+         "priority": priority, "issue_type": issue_type,
+         "is_resolved": is_resolved},
+        page=page,
+        page_size=page_size,
+        fetch_all=fetch_all,
+        limit=limit,
+    )
+    if isinstance(collected, dict) and "error" in collected:
+        return collected
 
     issues = [{
         "issue_id": i.get("id"),
@@ -240,16 +360,20 @@ def list_issues(project_id: int, report_id: str = None, document_id: str = None,
         "page_number": i.get("page_number"),
         "module_name": i.get("module_name"),
         "is_resolved": i.get("is_resolved"),
-    } for i in _results(data)]
+    } for i in collected["rows"]]
 
-    return {"report_id": report_id,
-            "total": data.get("count") if isinstance(data, dict) else len(issues),
-            "issues": issues}
+    return {
+        "report_id": report_id,
+        "total": collected["total"],
+        "issues": issues,
+        "returned_count": len(issues),
+        "truncated": collected["truncated"],
+    }
 
 
 def list_module_results(project_id: int, report_id: str = None, document_id: str = None,
-                        page_size: int = 100):
-    """列出各模块的评审结果。"""
+                        page_size: int = 100, limit: int = None, fetch_all: bool = True):
+    """列出各模块的评审结果。默认翻页取全量，并保留平台总数。"""
     if not report_id:
         if not document_id:
             return {"error": "需要提供 --report_id 或 --document_id"}
@@ -257,10 +381,15 @@ def list_module_results(project_id: int, report_id: str = None, document_id: str
         if isinstance(report_id, dict):
             return report_id
 
-    data = _get("module-results/", {"project": project_id, "report": report_id,
-                                    "page_size": page_size})
-    if isinstance(data, dict) and "error" in data:
-        return data
+    collected = _collect_pages(
+        "module-results/",
+        {"project": project_id, "report": report_id},
+        page_size=page_size,
+        fetch_all=fetch_all,
+        limit=limit,
+    )
+    if isinstance(collected, dict) and "error" in collected:
+        return collected
 
     results = [{
         "module_name": r.get("module_name"),
@@ -271,28 +400,48 @@ def list_module_results(project_id: int, report_id: str = None, document_id: str
         "strengths": r.get("strengths"),
         "weaknesses": r.get("weaknesses"),
         "recommendations": r.get("recommendations"),
-    } for r in _results(data)]
+    } for r in collected["rows"]]
 
-    return {"report_id": report_id, "total": len(results), "module_results": results}
+    return {
+        "report_id": report_id,
+        "total": collected["total"],
+        "module_results": results,
+        "returned_count": len(results),
+        "truncated": collected["truncated"],
+    }
+
+
+def _cli_fetch_all(args):
+    return bool(getattr(args, "all", False)) or getattr(args, "limit", None) in (None, "")
 
 
 ACTIONS = {
     "list_documents": lambda args: list_documents(
-        args.project_id, args.status, args.search, args.page, args.page_size
+        args.project_id, args.status, args.search, args.page, args.page_size,
+        limit=getattr(args, "limit", None),
+        fetch_all=_cli_fetch_all(args),
     ),
     "get_document": lambda args: get_document(
         args.project_id, args.document_id, args.max_chars
     ),
-    "list_modules": lambda args: list_modules(args.project_id, args.document_id),
+    "list_modules": lambda args: list_modules(
+        args.project_id, args.document_id,
+        limit=getattr(args, "limit", None),
+        fetch_all=_cli_fetch_all(args),
+    ),
     "get_report": lambda args: get_report(
         args.project_id, args.document_id, args.report_id
     ),
     "list_issues": lambda args: list_issues(
         args.project_id, args.report_id, args.document_id, args.priority,
-        args.issue_type, args.is_resolved, args.page, args.page_size
+        args.issue_type, args.is_resolved, args.page, args.page_size,
+        limit=getattr(args, "limit", None),
+        fetch_all=_cli_fetch_all(args),
     ),
     "list_module_results": lambda args: list_module_results(
-        args.project_id, args.report_id, args.document_id
+        args.project_id, args.report_id, args.document_id,
+        limit=getattr(args, "limit", None),
+        fetch_all=_cli_fetch_all(args),
     ),
 }
 
@@ -312,6 +461,8 @@ def main():
                         help=f"正文最大返回字符数，0 表示不截断（默认 {_DEFAULT_CONTENT_CHARS}）")
     parser.add_argument("--page", type=int, default=1, help="页码")
     parser.add_argument("--page_size", type=int, default=20, help="每页数量（上限 200）")
+    parser.add_argument("--limit", type=int, default=None, help="只返回前 N 条，并保留平台总数")
+    parser.add_argument("--all", action="store_true", help="翻页取回当前筛选下的全部行")
 
     args = parser.parse_args()
     result = ACTIONS[args.action](args)
