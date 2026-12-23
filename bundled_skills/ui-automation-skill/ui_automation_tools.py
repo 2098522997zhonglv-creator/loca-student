@@ -661,24 +661,26 @@ def get_testcases(
     project_id: int,
     module_id: int = None,
     level: str = None,
-    limit: int = 50,
+    limit: int = None,
     ordering: str = None,
-    fetch_all: bool = False,
+    fetch_all: bool = True,
     page_size: int = 200,
 ):
-    """获取 UI 用例列表。保留平台总数，按页取满请求条数或全量。"""
+    """获取 UI 用例列表。默认翻页取全量，并保留平台总数。"""
     try:
         page_size = int(page_size or 200)
     except (TypeError, ValueError):
         page_size = 200
     page_size = max(1, min(page_size, 200))
-    if fetch_all:
-        limit = None
-    elif limit not in (None, ""):
+    if limit not in (None, ""):
         try:
             limit = max(1, int(limit))
         except (TypeError, ValueError):
-            limit = 50
+            limit = None
+    if limit:
+        fetch_all = False
+    elif fetch_all:
+        limit = None
     else:
         limit = None
     level = str(level or "").strip().upper() or None
@@ -1851,9 +1853,9 @@ def main():
             args.project_id,
             args.module_id,
             args.level,
-            None if getattr(args, "all", False) else args.limit,
+            list_limit,
             ordering=getattr(args, "ordering", None),
-            fetch_all=bool(getattr(args, "all", False)),
+            fetch_all=list_fetch_all,
         ),
         "get_testcase": lambda: get_testcase(args.testcase_id),
         "create_testcase": lambda: create_testcase(

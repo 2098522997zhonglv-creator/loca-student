@@ -69,6 +69,31 @@ class GetTestcasesScopeTests(SimpleTestCase):
         self.assertEqual(out["returned_ids"], [3])
         self.assertIn("level=P0", mocked.call_args[0][0])
 
+    def test_default_case_list_pages_past_twenty(self):
+        tools = _load_tools()
+        rows = list(range(1, 33))
+
+        def _get(url, headers=None):
+            page = 1
+            size = 20
+            match = __import__("re").search(r"page=(\d+)", url or "")
+            if match:
+                page = int(match.group(1))
+            size_match = __import__("re").search(r"page_size=(\d+)", url or "")
+            if size_match:
+                size = int(size_match.group(1))
+            start = (page - 1) * size
+            resp = MagicMock()
+            resp.raise_for_status.return_value = None
+            resp.json.return_value = self._payload(rows[start : start + size], 32)
+            return resp
+
+        with patch.object(tools.requests, "get", side_effect=_get):
+            out = tools.get_testcases(1, 2)
+        self.assertEqual(out["total"], 32)
+        self.assertEqual(out["returned_ids"], rows)
+        self.assertFalse(out["truncated"])
+
     def test_default_page_does_not_use_page_length_as_total(self):
         tools = _load_tools()
 
@@ -76,7 +101,7 @@ class GetTestcasesScopeTests(SimpleTestCase):
         resp.json.return_value = self._payload(list(range(1, 21)), 257)
         resp.raise_for_status.return_value = None
         with patch.object(tools.requests, "get", return_value=resp):
-            out = tools.get_testcases(1, 2)
+            out = tools.get_testcases(1, 2, fetch_all=False)
         self.assertEqual(out["total"], 257)
         self.assertEqual(len(out["cases"]), 20)
         self.assertTrue(out["truncated"])
@@ -250,10 +275,15 @@ class AbsorbScopeTests(SimpleTestCase):
         disc = facts.get("discovery_evidence") or {}
         struct = facts.get("structured_results") or {}
         self.assertEqual(disc.get("list_case_count_platform"), 257)
-        self.assertFalse(disc.get("list_echo_truncated"))
+        self.assertTrue(disc.get("list_echo_truncated"))
         self.assertEqual(struct.get("case_count"), 257)
+        self.assertEqual(struct.get("case_count_parsed"), 20)
         ckpt = (facts.get("checkpoint_evidence") or {}).get("query_case_list") or {}
-        self.assertEqual(ckpt.get("status"), "passed")
+        self.assertEqual(ckpt.get("status"), "pending")
+        self.assertIn(
+            "query_case_list",
+            (struct.get("checkpoint_missing_evidence") or []),
+        )
 
     def test_child_success_does_not_clear_parent_failure(self):
         from orchestrator_integration.execute_flow_guard import absorb_discovery_into_facts
@@ -2093,4 +2123,103 @@ class AbsorbScopeTests(SimpleTestCase):
         self.assertEqual(grouped["data"]["returned_count"], 45)
         self.assertEqual(available_list["data"]["returned_count"], 120)
         self.assertEqual(tree["data"][0]["id"], 1)
+
+    def test_unspecified_case_list_requires_full_delivery(self):
+        from types import SimpleNamespace
+
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+            plan_query_targets,
+            sync_structured_results,
+        )
+        from orchestrator_integration.query_contract import apply_goal_query_contract
+        from orchestrator_integration.readonly_list_continue import (
+            format_readonly_list_reply,
+            readonly_list_unfinished,
+        )
+        from orchestrator_integration.task_goal import (
+            parse_task_goal,
+            persist_task_goal_into_facts,
+        )
+        from orchestrator_integration.task_state_closure import public_progress_view
+
+        goal = parse_task_goal("列出模块2用例列表")
+        self.assertTrue(goal.filters.get("deliver_all"))
+        self.assertEqual((goal.counts or {}).get("list"), "all")
+        cmd = apply_goal_query_contract(
+            "python loca_stude_tools.py --action get_testcases --project_id 1 --module_id 2",
+            {"task_goal": goal.to_dict()},
+        )
+        self.assertIn("--all", cmd)
+        self.assertTrue(plan_query_targets({"task_goal": goal.to_dict()})["count_all"])
+
+        facts = persist_task_goal_into_facts(
+            {
+                "readonly_verify": True,
+                "task_plan": {"nodes": [{"node_id": "query_case_list"}]},
+                "query_context": {"module_id": 2, "project_id": 1},
+            },
+            goal,
+        )
+        short = absorb_discovery_into_facts(
+            facts,
+            json.dumps(
+                {
+                    "module_id": 2,
+                    "total": 32,
+                    "cases": [{"case_id": i, "module_id": 2} for i in range(1, 21)],
+                }
+            ),
+            command="python loca_stude_tools.py --action get_testcases --project_id 1 --module_id 2",
+            tool_succeeded=True,
+            operation_id="op-list-20-of-32",
+            stage_id="query_case_list",
+        )
+        short = sync_structured_results(short)
+        self.assertIn(
+            "query_case_list",
+            (short.get("structured_results") or {}).get("checkpoint_missing_evidence")
+            or [],
+        )
+        short_task = SimpleNamespace(
+            facts=short,
+            status="blocked",
+            current_stage="query_case_list",
+            budget={},
+            auth_scope={"readonly_verify": True},
+            refresh_from_db=lambda fields=None: None,
+            project_id=1,
+        )
+        self.assertTrue(readonly_list_unfinished(short_task))
+        self.assertTrue(public_progress_view(short_task).get("incomplete"))
+        self.assertIn("还缺 12 条", format_readonly_list_reply(short_task))
+
+        full = absorb_discovery_into_facts(
+            facts,
+            json.dumps(
+                {
+                    "module_id": 2,
+                    "total": 32,
+                    "cases": [{"case_id": i, "module_id": 2} for i in range(1, 33)],
+                }
+            ),
+            command="python loca_stude_tools.py --action get_testcases --project_id 1 --module_id 2 --all",
+            tool_succeeded=True,
+            operation_id="op-list-32",
+            stage_id="query_case_list",
+        )
+        full = sync_structured_results(full)
+        ckpt = (full.get("checkpoint_evidence") or {}).get("query_case_list") or {}
+        self.assertEqual(ckpt.get("status"), "passed")
+        full_task = SimpleNamespace(
+            facts=full,
+            status="running",
+            current_stage="query_case_list",
+            budget={},
+            auth_scope={"readonly_verify": True},
+        )
+        reply = format_readonly_list_reply(full_task)
+        self.assertIn("已交付 32 条", reply)
+        self.assertNotIn("…", reply)
+        self.assertIn("32", reply)
 

@@ -770,6 +770,10 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
     process_question = bool(_PROCESS_QUESTION_RE.search(text) or _QA_ASK_RE.search(text))
     wants_modules, wants_list, wants_detail = _readonly_flags(text)
     executeish = _looks_like_execute(text)
+    if wants_list and list_count is None and not executeish:
+        filters["deliver_all"] = True
+        goal.filters = filters
+        goal.counts["list"] = "all"
     diagnosis = bool(_DIAGNOSIS_RE.search(text))
 
     # 「执行用例的流程是什么」是在问过程，不是下达执行指令。
@@ -1020,7 +1024,11 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
                     object="testcase",
                     filters=action_filters,
                     count=list_count,
-                    count_all=bool(execute_all),
+                    count_all=bool(
+                        execute_all
+                        or filters.get("deliver_all")
+                        or list_count is None
+                    ),
                 )
             )
         if readonly_scope in {"detail", "list_detail", "modules_detail", "three_step"}:

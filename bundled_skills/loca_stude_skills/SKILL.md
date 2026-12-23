@@ -31,7 +31,7 @@ python loca_stude_tools.py --action <action_name> [--参数名 参数值]
 | Action | 描述 | 参数 |
 |--------|------|------|
 | `get_levels` | 获取用例等级列表 | 无 |
-| `get_testcases` | 获取模块下的用例列表，返回平台总数、当前页和用例 ID | `--project_id`, `--module_id`, `--limit`, `--level`, `--page`, `--all` |
+| `get_testcases` | 获取模块下的用例列表，默认翻页取全量并保留平台总数 | `--project_id`, `--module_id`, `--limit`, `--level`, `--page`, `--all` |
 | `get_testcase_detail` | 获取用例详情 | `--project_id`, `--case_id` |
 | `add_testcase` | 新增测试用例 | `--project_id`, `--module_id`, `--name`, `--level`, `--precondition`, `--steps` 或 `--steps_file`, `--notes`, `--review_status`, `--test_type` |
 | `edit_testcase` | 编辑测试用例 | `--project_id`, `--case_id`, `--name`, `--level`, `--module_id`, `--precondition`, `--steps` 或 `--steps_file`, `--notes`, `--review_status`, `--test_type`, `--is_optimization` |
