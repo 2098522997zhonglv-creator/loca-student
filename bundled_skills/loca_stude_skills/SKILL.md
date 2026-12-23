@@ -22,7 +22,7 @@ python loca_stude_tools.py --action <action_name> [--参数名 参数值]
 
 | Action | 描述 | 参数 |
 |--------|------|------|
-| `get_projects` | 获取所有项目列表 | 无 |
+| `get_projects` | 获取所有项目列表，默认翻页取全量并保留平台总数 | `--limit`, `--all` |
 | `get_modules` | 获取项目下的模块列表 | `--project_id` |
 | `add_module` | 新增用例模块 | `--project_id`, `--name`, `--parent_id` (可选) |
 
@@ -52,7 +52,7 @@ python loca_stude_tools.py --action <action_name> [--参数名 参数值]
 
 | Action | 描述 | 参数 |
 |--------|------|------|
-| `list_files` | 获取项目文件列表 | `--project_id`, `--page`, `--page_size`, `--search`, `--status`, `--extension`, `--mime_type`, `--ordering` |
+| `list_files` | 获取项目文件列表，默认翻页取全量并保留平台总数 | `--project_id`, `--page`, `--page_size`, `--limit`, `--all`, `--search`, `--status`, `--extension`, `--mime_type`, `--ordering` |
 | `get_file_detail` | 获取文件详情 | `--project_id`, `--file_id` |
 | `upload_file` | 上传单个项目文件 | `--project_id`, `--file_path` |
 | `upload_files` | 批量上传项目文件 | `--project_id`, `--file_paths`(逗号分隔) |
@@ -158,7 +158,7 @@ python loca_stude_tools.py --action upload_file \
 python loca_stude_tools.py --action list_files \
   --project_id 1 \
   --search "需求" \
-  --page_size 20
+  --all
 
 # 校验附件 file_ids
 python loca_stude_tools.py --action validate_files \

@@ -179,6 +179,7 @@ class LocaStudeToolsFileManagementTests(unittest.TestCase):
             extension=".docx",
             mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             ordering="original_name",
+            fetch_all=False,
         )
 
         self.assertEqual(result["count"], 1)
@@ -186,13 +187,13 @@ class LocaStudeToolsFileManagementTests(unittest.TestCase):
             f"{loca_stude_tools.BASE_URL}/api/projects/1/files/",
             headers=loca_stude_tools.HEADERS,
             params={
-                "page": 2,
-                "page_size": 50,
                 "search": "需求",
                 "status": "available",
                 "extension": ".docx",
                 "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 "ordering": "original_name",
+                "page": 2,
+                "page_size": 50,
             },
         )
 

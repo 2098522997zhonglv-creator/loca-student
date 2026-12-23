@@ -215,14 +215,102 @@ def _unwrap_page(payload):
     return rows, count
 
 
-def get_projects():
-    """获取项目列表"""
+def _normalize_limit(limit):
+    if limit in (None, ""):
+        return None
+    try:
+        return max(1, int(limit))
+    except (TypeError, ValueError):
+        return None
+
+
+def _collect_paged_rows(url, *, params=None, page=1, page_size=200, fetch_all=True, limit=None):
+    """按平台分页取回列表，并保留总数。"""
+    try:
+        page = max(1, int(page or 1))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        page_size = int(page_size or 200)
+    except (TypeError, ValueError):
+        page_size = 200
+    page_size = max(1, min(page_size, 200))
+    limit = _normalize_limit(limit)
+    if limit:
+        fetch_all = False
+    if fetch_all:
+        page = 1
+        page_size = 200
+
+    collected = []
+    seen = set()
+    total = None
+    page_no = page
+    size = page_size
+    while True:
+        query = dict(params or {})
+        query["page"] = page_no
+        query["page_size"] = size
+        resp = requests.get(url, headers=_headers(), params=query)
+        resp.raise_for_status()
+        rows, page_total = _unwrap_page(resp.json())
+        if page_total is not None:
+            total = page_total
+        if not rows:
+            break
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            rid = row.get("id")
+            key = rid if rid not in (None, "") else id(row)
+            if key in seen:
+                continue
+            seen.add(key)
+            collected.append(row)
+            if limit and len(collected) >= limit:
+                break
+        if limit and len(collected) >= limit:
+            break
+        if not fetch_all and not limit:
+            break
+        if total is not None and len(collected) >= int(total):
+            break
+        if len(rows) < size:
+            break
+        page_no += 1
+        if page_no > 50:
+            break
+    if limit:
+        collected = collected[:limit]
+    total_n = int(total) if total is not None else len(collected)
+    if limit:
+        need = min(limit, total_n)
+    elif fetch_all:
+        need = total_n
+    else:
+        # 单页预览仍要标明后面还有未取回的行
+        need = total_n
+    covered = (page - 1) * size + len(collected) if not fetch_all and not limit else len(collected)
+    return collected, total_n, bool(covered < need)
+
+
+def get_projects(limit: int = None, fetch_all: bool = True):
+    """获取项目列表。默认翻页取全量，并保留平台总数。"""
     url = f"{_base_url()}/api/projects/"
     try:
-        resp = requests.get(url, headers=_headers())
-        resp.raise_for_status()
-        data = _unwrap_list(resp.json().get("data", []))
-        return _extract_tree(data, "project_id", "project_name")
+        rows, total, truncated = _collect_paged_rows(
+            url, fetch_all=fetch_all, limit=limit
+        )
+        projects = _extract_tree(rows, "project_id", "project_name")
+        if limit:
+            projects = projects[: _normalize_limit(limit)]
+        return {
+            "total": total,
+            "count": total,
+            "projects": projects,
+            "returned_count": len(projects),
+            "truncated": truncated,
+        }
     except Exception as e:
         return {"error": str(e)}
 
@@ -874,13 +962,10 @@ def upload_screenshots(project_id: int, case_id: int, file_paths: str, title: st
 
 def list_files(project_id: int, page: int = 1, page_size: int = 20, search: str = None,
                status: str = None, extension: str = None, mime_type: str = None,
-               ordering: str = "-created_at"):
-    """获取项目文件列表"""
+               ordering: str = "-created_at", limit: int = None, fetch_all: bool = True):
+    """获取项目文件列表。默认翻页取回当前筛选下的全部文件，并保留平台总数。"""
     url = f"{_base_url()}/api/projects/{project_id}/files/"
-    params = {
-        "page": page,
-        "page_size": page_size,
-    }
+    params = {}
     if search:
         params["search"] = search
     if status:
@@ -892,9 +977,23 @@ def list_files(project_id: int, page: int = 1, page_size: int = 20, search: str 
     if ordering:
         params["ordering"] = ordering
     try:
-        resp = requests.get(url, headers=_headers(), params=params)
-        resp.raise_for_status()
-        return _response_json(resp)
+        rows, total, truncated = _collect_paged_rows(
+            url,
+            params=params,
+            page=page,
+            page_size=page_size,
+            fetch_all=fetch_all,
+            limit=limit,
+        )
+        return {
+            "count": total,
+            "total": total,
+            "results": rows,
+            "returned_count": len(rows),
+            "truncated": truncated,
+            "page": 1 if fetch_all or limit else page,
+            "page_size": 200 if fetch_all or limit else page_size,
+        }
     except Exception as e:
         return {"error": str(e)}
 
@@ -1184,7 +1283,11 @@ def _resolve_steps_arg(args):
 
 # Action 路由
 ACTIONS = {
-    "get_projects": lambda args: get_projects(),
+    "get_projects": lambda args: get_projects(
+        limit=getattr(args, "limit", None),
+        fetch_all=bool(getattr(args, "all", False))
+        or getattr(args, "limit", None) in (None, ""),
+    ),
     "get_modules": lambda args: get_modules(
         args.project_id,
         page=args.page,
@@ -1237,7 +1340,10 @@ ACTIONS = {
     ),
     "list_files": lambda args: list_files(
         args.project_id, args.page, args.page_size, args.search, args.status,
-        args.extension, args.mime_type, args.ordering
+        args.extension, args.mime_type, args.ordering,
+        limit=getattr(args, "limit", None),
+        fetch_all=bool(getattr(args, "all", False))
+        or getattr(args, "limit", None) in (None, ""),
     ),
     "get_file_detail": lambda args: get_file_detail(args.project_id, args.file_id),
     "upload_file": lambda args: upload_files(args.project_id, args.file_path),
