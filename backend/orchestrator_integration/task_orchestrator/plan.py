@@ -427,10 +427,9 @@ def classify_readonly_query_scope(
             "get_modules",
             "有哪些模块",
             "模块总数",
-            "模块有哪些",
             "列出模块",
         )
-    ) or bool(
+    ) or bool(re.search(r"模块有哪些(?!\s*用例)", t)) or bool(
         re.search(r"(?:查询|查一下|列出|统计).{0,8}模块", t)
         and "用例" not in t
     )
@@ -448,8 +447,13 @@ def classify_readonly_query_scope(
             "get_testcases",
             "list_testcases",
             "拉取用例",
+            "有哪些用例",
+            "用例清单",
         )
-    ) or list_with_module_filter
+    ) or list_with_module_filter or bool(
+        re.search(r"(?:要)?前\s*(?:[一二两三四五六七八九十]|\d+)\s*条", t)
+        and "详情" not in t
+    )
     wants_detail = any(
         k in t
         for k in (
@@ -491,6 +495,8 @@ def classify_readonly_query_scope(
         return "list_detail"
     if wants_modules and wants_list and not wants_detail:
         return "modules_list"
+    if wants_modules and wants_detail and not wants_list:
+        return "modules_detail"
     if list_with_module_filter and not wants_detail and not three_explicit:
         return "list"
     if wants_detail and not wants_modules and not (
@@ -662,6 +668,11 @@ def build_readonly_query_nodes(scope: str) -> List[PlanNode]:
         return [
             _node_query_modules(depends_on=[]),
             _node_query_case_list(depends_on=["query_modules"]),
+        ]
+    if s == "modules_detail":
+        return [
+            _node_query_modules(depends_on=[]),
+            _node_query_case_detail(depends_on=["query_modules"]),
         ]
     # three_step：模块 → 列表 → 详情
     return [

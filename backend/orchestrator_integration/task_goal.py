@@ -144,14 +144,18 @@ _REQUIREMENT_PLATFORM_RE = re.compile(
 _ANSWER_ITEM_COUNT_RE = re.compile(
     r"列出\s*([一二两三四五六七八九十]|\d+)\s*(?:项|点|条)"
 )
-_LIST_VERB_RE = re.compile(r"列出|列一下|列前|列\s*前|用例列表|查询用例|查用例|拉取用例|get_testcases|list_testcases")
+_LIST_VERB_RE = re.compile(
+    r"列出|列一下|列前|列\s*前|用例列表|用例清单|查询用例|查用例|拉取用例|"
+    r"有哪些用例|get_testcases|list_testcases"
+)
 _DETAIL_VERB_RE = re.compile(
     r"用例详情|读取首条|读取详情|查详情|读前|读\s*前|核对前|核验前|前三详|"
     r"get_testcase_detail|(?<!页)详情(?!页)"
 )
 _MODULE_QUERY_RE = re.compile(
-    r"查询模块|查模块|模块列表|get_modules|有哪些模块|模块总数|模块有哪些|列出模块|"
-    r"(?:查询|查一下|列出|统计).{0,8}模块"
+    r"查询模块|查模块|模块列表|模块清单|get_modules|有哪些模块|模块总数|模块有哪些(?!\s*用例)|列出模块|"
+    r"有几个模块|多少个模块|模块数量|"
+    r"(?:查询|查一下|列出|统计).{0,8}模块(?!\s*\d*\s*的?用例)"
 )
 _READ_VERB_RE = re.compile(
     r"查看|查询|查一下|查下|查查|看看|看下|看一下|列出|列一下|有哪些|已有|现有|多少|统计|详情|打开|列前|读前|读\s*前|列\s*前"
@@ -178,8 +182,9 @@ def _assign_action_counts(text: str) -> Tuple[Optional[int], Optional[int], bool
         after_clause = re.split(
             r"[，,。；;]|并且|并|再|然后|以及|和", after, maxsplit=1
         )[0]
-        detailish = any(k in after_clause for k in ("详情", "步骤", "预期")) or any(
-            v in before for v in ("读", "读取", "核对", "核验")
+        # 「只读」里的「读」不是详情动词。
+        detailish = any(k in after_clause for k in ("详情", "步骤", "预期")) or bool(
+            re.search(r"读取|核对|核验|读前|读\s*前|(?<!只)读", before)
         )
         listish = any(v in before for v in ("列", "列出", "列表")) or "列表" in after_clause
         if detailish:
@@ -261,15 +266,23 @@ def _explicit_module_listing(text: str) -> bool:
             "get_modules",
             "有哪些模块",
             "模块总数",
-            "模块有哪些",
-            "当前项目模块",
             "全部模块",
+            "模块清单",
         )
     ):
         return True
+    if re.search(r"模块有哪些(?!\s*用例)", query_text):
+        return True
+    if re.search(r"当前项目模块(?!\s*\d*\s*的?用例)", query_text):
+        return True
     if re.search(r"列出模块(?!\s*\d)", query_text):
         return True
-    return bool(re.search(r"(?:查询|查一下|查|列出|统计).{0,8}模块(?!\s*\d)", query_text))
+    return bool(
+        re.search(
+            r"(?:查询|查一下|查|列出|统计).{0,8}模块(?!\s*\d)(?!\s*的?用例)",
+            query_text,
+        )
+    )
 
 
 def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
@@ -289,7 +302,9 @@ def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
         and not _explicit_module_listing(text)
     )
     query_text = _DO_NOT_EXECUTE_RE.sub(" ", text)
-    if "模块" in query_text and "用例" not in query_text and _READ_VERB_RE.search(text):
+    if "模块" in query_text and "用例" not in query_text and (
+        _READ_VERB_RE.search(text) or re.search(r"几个|清单|数量", text)
+    ):
         wants_modules = True
     wants_list = bool(_LIST_VERB_RE.search(text) or list_with_module_filter)
     # 「列出当前项目的模块」里的「列出」是模块查询，不是用例列表。
@@ -302,6 +317,13 @@ def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
     ):
         wants_list = False
     if re.search(r"列\s*前\s*(?:[一二两三四五六七八九十]|\d+)\s*条", text):
+        wants_list = True
+    # 原型验收里的「前 21 条」「要前 25 条」是列表数量，不是空计划。
+    if (
+        re.search(r"(?:要)?前\s*(?:[一二两三四五六七八九十]|\d+)\s*条", text)
+        and "详情" not in text
+        and not re.search(r"步骤|预期", text)
+    ):
         wants_list = True
     if (_SORT_ASC_RE.search(text) or _SORT_DESC_RE.search(text)) and (
         "用例" in text
@@ -333,12 +355,20 @@ def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
         )
     )
     # 「查询用例18详情」是指定对象的详情，不是先列列表再读详情。
+    # 「列出模块和用例18详情」里的「列出」只作用于模块。
     if (
         wants_detail
         and re.search(r"用例\s*(?:ID|id|编号)?\s*\d+", text)
-        and not re.search(r"列表|列出|列前|列\s*前", text)
+        and not re.search(r"用例列表|列出用例|列前|列\s*前", text)
         and not re.search(r"前\s*[一二三四五六七八九十\d]+\s*条", text)
     ):
+        wants_list = False
+    if (
+        re.search(r"(?:读取|查看)用例\s*\d+", text)
+        and "列表" not in text
+        and not re.search(r"执行历史|执行记录|运行历史|运行记录", text)
+    ):
+        wants_detail = True
         wants_list = False
     return wants_modules, wants_list, wants_detail
 
@@ -370,6 +400,8 @@ def _readonly_scope(text: str, wants_modules: bool, wants_list: bool, wants_deta
         return "list_detail"
     if wants_modules and wants_list and not wants_detail:
         return "modules_list"
+    if wants_modules and wants_detail and not wants_list:
+        return "modules_detail"
     if list_with_module_filter and not wants_detail and not three_explicit:
         return "list"
     if wants_detail and not wants_modules:
@@ -798,6 +830,7 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
         goal.path = PATH_READONLY
         goal.readonly_scope = readonly_scope if readonly_scope != "none" else (
             "list_detail" if wants_list and wants_detail else
+            "modules_detail" if wants_modules and wants_detail else
             "detail" if wants_detail else
             "list" if wants_list else
             "modules"
@@ -909,7 +942,10 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
             if wants_list and wants_detail:
                 readonly_scope = "list_detail"
             elif wants_detail or detail_count:
-                readonly_scope = "list_detail" if (wants_list or list_count) else "detail"
+                if wants_modules and not wants_list:
+                    readonly_scope = "modules_detail"
+                else:
+                    readonly_scope = "list_detail" if (wants_list or list_count) else "detail"
             elif wants_list or list_count:
                 readonly_scope = "list"
             elif wants_modules:
@@ -917,7 +953,7 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
         goal.path = PATH_READONLY
         goal.readonly_scope = readonly_scope
         actions: List[GoalAction] = []
-        if readonly_scope in {"modules", "modules_list", "three_step"}:
+        if readonly_scope in {"modules", "modules_list", "modules_detail", "three_step"}:
             actions.append(
                 GoalAction(action=ACTION_QUERY_MODULES, object="module", filters=action_filters)
             )
@@ -931,7 +967,7 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
                     count_all=bool(execute_all),
                 )
             )
-        if readonly_scope in {"detail", "list_detail", "three_step"}:
+        if readonly_scope in {"detail", "list_detail", "modules_detail", "three_step"}:
             actions.append(
                 GoalAction(
                     action=ACTION_READ_DETAIL,

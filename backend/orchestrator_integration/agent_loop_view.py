@@ -6927,7 +6927,7 @@ class AgentLoopStreamAPIView(View):
                                     final_ai_text = format_readonly_modules_list_reply(
                                         runtime_task
                                     )
-                                elif _scope_now in {"list_detail", "three_step"}:
+                                elif _scope_now in {"list_detail", "modules_detail", "three_step"}:
                                     final_ai_text = format_readonly_query_reply(
                                         runtime_task
                                     )

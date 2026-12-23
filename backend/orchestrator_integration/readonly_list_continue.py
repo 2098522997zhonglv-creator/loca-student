@@ -208,6 +208,13 @@ def readonly_list_unfinished(task) -> bool:
         wants_list = True
     if not wants_list:
         return False
+    if str(getattr(task, "status", "") or "") in {
+        "cancelled",
+        "cancelling",
+        "awaiting_approval",
+        "waiting_approval",
+    }:
+        return False
     if not readonly_query_forbids_execute(
         facts,
         auth_scope=_as_dict(getattr(task, "auth_scope", None)),
@@ -254,8 +261,9 @@ def readonly_modules_unfinished(task) -> bool:
     goal = _as_dict(facts.get("task_goal"))
     scope = str(goal.get("readonly_scope") or "")
     stage = str(getattr(task, "current_stage", "") or "")
-    wants_modules = scope in {"modules", "modules_list"} or (
-        stage == "query_modules" and scope in {"modules", "modules_list", "three_step"}
+    wants_modules = scope in {"modules", "modules_list", "modules_detail"} or (
+        stage == "query_modules"
+        and scope in {"modules", "modules_list", "modules_detail", "three_step"}
     )
     if not wants_modules:
         return False
@@ -555,6 +563,11 @@ def format_readonly_query_reply(task) -> str:
         detail_text += f"详情尚缺 {len(unread)} 条：{'、'.join(unread)}。"
     if scope == "detail":
         return detail_text or "用例详情尚未读完。"
+    if scope == "modules_detail":
+        modules_text = format_readonly_modules_reply(task)
+        if not detail_text:
+            return modules_text
+        return f"{modules_text}{detail_text}"
     list_text = format_readonly_list_reply(task)
     if not detail_text:
         return list_text
@@ -659,6 +672,7 @@ def readonly_detail_unfinished(task) -> bool:
     wants_detail = stage in {"query_case_detail", "query_cases"} or scope in {
         "detail",
         "list_detail",
+        "modules_detail",
         "three_step",
     }
     if not wants_detail:
