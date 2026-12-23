@@ -389,6 +389,9 @@ def compute_ops_metrics(
             "duration_ms",
             "attempt_count",
             "created_at",
+            "stage_id",
+            "tool_name",
+            "tool_output_summary",
         )
     )
     key_counts: Dict[str, int] = {}
@@ -445,6 +448,7 @@ def compute_ops_metrics(
             "remote_confirmed_duplicate_write_rate"
         ),
         "by_task_type": stability.get("by_task_type") or {},
+        "by_stage": stability.get("by_stage") or {},
         "avg_wait_user_ms": stability.get("avg_wait_user_ms"),
         "avg_active_execution_ms": stability.get("avg_active_execution_ms"),
         "sample_scope": stability.get("sample_scope"),

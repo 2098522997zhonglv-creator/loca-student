@@ -188,11 +188,16 @@ class ReadonlyListEnvProbeTests(LiveServerTestCase):
                 if isinstance(raw, (bytes, bytearray))
                 else str(raw)
             )
-            if text.startswith("data: ") and "[DONE]" not in text:
-                try:
-                    events.append(json.loads(text[6:]))
-                except Exception:
-                    continue
+            data_line = ""
+            for line in text.splitlines():
+                if line.startswith("data: ") and "[DONE]" not in line:
+                    data_line = line[6:]
+            if not data_line:
+                continue
+            try:
+                events.append(json.loads(data_line))
+            except Exception:
+                continue
         return events
 
     def test_granted_readonly_list_reaches_skill_read(self):
@@ -281,4 +286,21 @@ class ReadonlyListEnvProbeTests(LiveServerTestCase):
         self.assertNotIn(
             "execute_testcase",
             " ".join(step_tools),
+        )
+        from orchestrator_integration.models import TaskEvent
+
+        completed_sse = [
+            event
+            for event in events
+            if isinstance(event, dict) and event.get("type") == "task_completed"
+        ]
+        self.assertEqual(len(completed_sse), 1, completed_sse)
+        self.assertTrue(completed_sse[0].get("event_id"), completed_sse[0])
+        self.assertEqual(
+            TaskEvent.objects.filter(task=task, event_type="task_completed").count(),
+            1,
+        )
+        self.assertEqual(
+            completed_sse[0].get("event_id"),
+            TaskEvent.objects.get(task=task, event_type="task_completed").event_id,
         )
