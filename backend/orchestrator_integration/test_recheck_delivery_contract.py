@@ -217,6 +217,41 @@ class GoalAndDeliveryTests(SimpleTestCase):
                 [n.node_id for n in plan.nodes], ["query_modules"], msg
             )
 
+    def test_modules_and_list_without_details_stays_two_steps(self):
+        from orchestrator_integration.intent_router import classify_user_intent
+        from orchestrator_integration.task_orchestrator.plan import (
+            build_task_plan,
+            classify_readonly_query_scope,
+        )
+
+        for msg in (
+            "列出当前项目模块和用例列表",
+            "列出当前项目模块和用例列表；不要跑用例",
+            "查询模块和用例列表",
+            "列出当前项目的模块和前20条用例",
+            "查模块、查模块2用例列表",
+        ):
+            goal = parse_task_goal(msg)
+            self.assertEqual(goal.readonly_scope, "modules_list", msg)
+            self.assertEqual(classify_readonly_query_scope(msg), "modules_list", msg)
+            self.assertEqual(
+                [a.action for a in goal.actions],
+                ["query_modules", "list"],
+                msg,
+            )
+            plan = build_task_plan(
+                msg, classify_user_intent(msg, task_goal=goal), task_goal=goal
+            )
+            self.assertEqual(
+                [n.node_id for n in plan.nodes],
+                ["query_modules", "query_case_list"],
+                msg,
+            )
+        three = "全面真实只读验收：查模块、查模块2用例列表、读取前三条用例详情；不要跑用例"
+        self.assertEqual(parse_task_goal(three).readonly_scope, "three_step")
+        listed = parse_task_goal("查询模块2的用例列表")
+        self.assertEqual(listed.readonly_scope, "list")
+
     def test_history_plan_queries_records(self):
         from orchestrator_integration.intent_router import classify_user_intent
         from orchestrator_integration.task_orchestrator.plan import build_task_plan
@@ -537,6 +572,31 @@ class ReadonlyRemainContinueTests(SimpleTestCase):
             status="running",
         )
         self.assertTrue(readonly_list_unfinished(task))
+
+    def test_modules_list_early_stop_needs_modules_and_list_not_details(self):
+        from types import SimpleNamespace
+
+        from orchestrator_integration.readonly_list_continue import (
+            readonly_detail_unfinished,
+            readonly_list_unfinished,
+            readonly_modules_unfinished,
+        )
+        from orchestrator_integration.task_goal import parse_task_goal
+
+        goal = parse_task_goal("列出当前项目模块和用例列表；不要跑用例")
+        self.assertEqual(goal.readonly_scope, "modules_list")
+        task = SimpleNamespace(
+            facts={
+                "readonly_verify": True,
+                "task_goal": goal.to_dict(),
+            },
+            current_stage="query_modules",
+            auth_scope={"readonly_verify": True},
+            status="running",
+        )
+        self.assertTrue(readonly_modules_unfinished(task))
+        self.assertTrue(readonly_list_unfinished(task))
+        self.assertFalse(readonly_detail_unfinished(task))
 
     def test_modules_only_query_does_not_start_list_continue(self):
         from types import SimpleNamespace

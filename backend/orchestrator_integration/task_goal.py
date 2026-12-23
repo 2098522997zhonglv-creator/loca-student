@@ -247,6 +247,26 @@ def _answer_item_count(text: str) -> Optional[int]:
     return _parse_count_token(match.group(1))
 
 
+def _explicit_module_listing(text: str) -> bool:
+    """独立的模块清单查询，不含「模块N的用例」这种过滤话术。"""
+    query_text = _DO_NOT_EXECUTE_RE.sub(" ", text or "")
+    if any(
+        k in query_text
+        for k in (
+            "模块列表",
+            "get_modules",
+            "有哪些模块",
+            "模块总数",
+            "模块有哪些",
+            "列出模块",
+            "当前项目模块",
+            "全部模块",
+        )
+    ):
+        return True
+    return bool(re.search(r"(?:查询|查一下|查|列出|统计).{0,8}模块(?!\s*\d)", query_text))
+
+
 def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
     if _is_requirement_content_query(text):
         # 「列出两项」在文档问答里是输出格式，不是用例列表查询。
@@ -261,19 +281,7 @@ def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
     wants_modules = bool(_MODULE_QUERY_RE.search(text)) and not (
         list_with_module_filter
         and "用例" in text
-        and not any(
-            k in text
-            for k in (
-                "模块列表",
-                "get_modules",
-                "有哪些模块",
-                "模块总数",
-                "模块有哪些",
-                "列出模块",
-                "当前项目模块",
-                "全部模块",
-            )
-        )
+        and not _explicit_module_listing(text)
     )
     query_text = _DO_NOT_EXECUTE_RE.sub(" ", text)
     if "模块" in query_text and "用例" not in query_text and _READ_VERB_RE.search(text):
@@ -338,10 +346,10 @@ def _readonly_scope(text: str, wants_modules: bool, wants_list: bool, wants_deta
         return "list_detail"
     if wants_list and wants_detail and not wants_modules:
         return "list_detail"
+    if wants_modules and wants_list and not wants_detail:
+        return "modules_list"
     if list_with_module_filter and not wants_detail and not three_explicit:
         return "list"
-    if wants_modules and wants_list and not wants_detail:
-        return "list" if list_with_module_filter else "three_step"
     if wants_detail and not wants_modules:
         if wants_list and "详情" in text:
             return "list_detail"
@@ -876,11 +884,11 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
         goal.path = PATH_READONLY
         goal.readonly_scope = readonly_scope
         actions: List[GoalAction] = []
-        if readonly_scope in {"modules", "three_step"}:
+        if readonly_scope in {"modules", "modules_list", "three_step"}:
             actions.append(
                 GoalAction(action=ACTION_QUERY_MODULES, object="module", filters=action_filters)
             )
-        if readonly_scope in {"list", "list_detail", "three_step"}:
+        if readonly_scope in {"list", "modules_list", "list_detail", "three_step"}:
             actions.append(
                 GoalAction(
                     action=ACTION_LIST,

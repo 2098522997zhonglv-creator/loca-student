@@ -6792,6 +6792,7 @@ class AgentLoopStreamAPIView(View):
                     try:
                         from orchestrator_integration.readonly_list_continue import (
                             format_readonly_list_reply,
+                            format_readonly_modules_list_reply,
                             format_readonly_modules_reply,
                             format_readonly_query_reply,
                             readonly_detail_unfinished,
@@ -6912,9 +6913,19 @@ class AgentLoopStreamAPIView(View):
                             if _listed.get("ok"):
                                 deferred_execution_recovered = True
                                 checkpoint_continue_attempted = True
-                                final_ai_text = format_readonly_list_reply(
-                                    runtime_task
-                                )
+                                _goal_now = (
+                                    (runtime_task.facts or {}).get("task_goal")
+                                    if isinstance(runtime_task.facts, dict)
+                                    else {}
+                                ) or {}
+                                if str(_goal_now.get("readonly_scope") or "") == "modules_list":
+                                    final_ai_text = format_readonly_modules_list_reply(
+                                        runtime_task
+                                    )
+                                else:
+                                    final_ai_text = format_readonly_list_reply(
+                                        runtime_task
+                                    )
                                 logger.info(
                                     "AgentLoopStreamAPI: server readonly list ok "
                                     "public_task_id=%s module_id=%s",

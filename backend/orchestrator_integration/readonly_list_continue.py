@@ -168,10 +168,11 @@ def readonly_list_unfinished(task) -> bool:
     scope = str(goal.get("readonly_scope") or "")
     wants_list = stage in {"query_case_list", "query_cases"} or scope in {
         "list",
+        "modules_list",
         "list_detail",
         "three_step",
     }
-    if stage == "query_modules" and scope in {"list", "list_detail", "three_step"}:
+    if stage == "query_modules" and scope in {"list", "modules_list", "list_detail", "three_step"}:
         wants_list = True
     if not wants_list:
         return False
@@ -221,8 +222,8 @@ def readonly_modules_unfinished(task) -> bool:
     goal = _as_dict(facts.get("task_goal"))
     scope = str(goal.get("readonly_scope") or "")
     stage = str(getattr(task, "current_stage", "") or "")
-    wants_modules = scope == "modules" or (
-        stage == "query_modules" and scope in {"modules", "three_step"}
+    wants_modules = scope in {"modules", "modules_list"} or (
+        stage == "query_modules" and scope in {"modules", "modules_list", "three_step"}
     )
     if not wants_modules:
         return False
@@ -449,6 +450,11 @@ def format_readonly_list_reply(task) -> str:
             f"列表：{shown}{extra}。"
         )
     return f"{prefix}用例共 {count_i} 条。"
+
+
+def format_readonly_modules_list_reply(task) -> str:
+    """模块和列表都齐时，用同一份证据生成终答。"""
+    return f"{format_readonly_modules_reply(task)}{format_readonly_list_reply(task)}"
 
 
 def format_readonly_query_reply(task) -> str:
