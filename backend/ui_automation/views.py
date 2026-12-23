@@ -781,7 +781,7 @@ class UiTestCaseViewSet(viewsets.ModelViewSet):
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
     filterset_class = UiTestCaseFilter
     search_fields = ['name']
-    ordering_fields = ['name', 'level', 'created_at']
+    ordering_fields = ['id', 'name', 'level', 'created_at']
     ordering = ['-created_at']
 
     def get_queryset(self):

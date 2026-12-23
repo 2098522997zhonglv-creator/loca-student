@@ -490,55 +490,161 @@ def set_step_details(step_id: int, steps: list):
 
 # ==================== 测试用例管理 ====================
 
-def get_testcases(project_id: int, module_id: int = None, level: str = None, limit: int = 50):
-    """
-    获取测试用例列表（精简版，只返回基本信息）
-    
-    Args:
-        project_id: 项目 ID
-        module_id: 模块 ID（可选）
-        level: 用例等级（可选）
-        limit: 返回数量限制（默认 50）
-    """
-    params = {"project": project_id}
-    if module_id:
-        params["module"] = module_id
-    if level:
-        params["level"] = level
-    result = _request("GET", "testcases/", params=params)
-    if isinstance(result, dict) and str(result.get("status") or "").lower() == "error":
-        if result.get("http_status") == 400:
+def _ui_case_row(item):
+    if not isinstance(item, dict):
+        return None
+    cid = item.get("case_id", item.get("id"))
+    module = item.get("module_id", item.get("module"))
+    description = item.get("description") or ""
+    return {
+        "id": cid,
+        "case_id": cid,
+        "name": item.get("name"),
+        "level": item.get("level"),
+        "status": item.get("status"),
+        "module": module,
+        "module_id": module,
+        "module_name": item.get("module_name"),
+        "description": str(description)[:100],
+        "created_at": item.get("created_at"),
+    }
+
+
+def _ui_case_rows(data):
+    if isinstance(data, list):
+        return [row for row in (_ui_case_row(item) for item in data) if row], None
+    if isinstance(data, dict):
+        for key in ("cases", "results", "items", "list"):
+            rows = data.get(key)
+            if isinstance(rows, list):
+                total = data.get("count", data.get("total"))
+                return [row for row in (_ui_case_row(item) for item in rows) if row], total
+    return [], None
+
+
+def get_testcases(
+    project_id: int,
+    module_id: int = None,
+    level: str = None,
+    limit: int = 50,
+    ordering: str = None,
+    fetch_all: bool = False,
+    page_size: int = 200,
+):
+    """获取 UI 用例列表。保留平台总数，按页取满请求条数或全量。"""
+    try:
+        page_size = int(page_size or 200)
+    except (TypeError, ValueError):
+        page_size = 200
+    page_size = max(1, min(page_size, 200))
+    if fetch_all:
+        limit = None
+    elif limit not in (None, ""):
+        try:
+            limit = max(1, int(limit))
+        except (TypeError, ValueError):
+            limit = 50
+    else:
+        limit = None
+    level = str(level or "").strip().upper() or None
+    ordering = str(ordering or "").strip() or None
+
+    def _fetch(page_no, size):
+        params = {"project": project_id, "page": page_no, "page_size": size}
+        if module_id:
+            params["module"] = module_id
+        if level:
+            params["level"] = level
+        if ordering:
+            params["ordering"] = ordering
+        result = _request("GET", "testcases/", params=params)
+        if isinstance(result, dict) and str(result.get("status") or "").lower() in {
+            "error",
+            "failed",
+            "rejected",
+        }:
+            return [], None, result
+        data = result.get("data", result) if isinstance(result, dict) else result
+        rows, total = _ui_case_rows(data)
+        if total is None and isinstance(data, dict):
+            total = data.get("count", data.get("total"))
+        return rows, total, result
+
+    collected = []
+    seen = set()
+    total = None
+    page_no = 1
+    size = page_size if (fetch_all or (limit and limit > page_size)) else (
+        min(page_size, limit) if limit else page_size
+    )
+    last_error = None
+    while True:
+        rows, page_total, raw = _fetch(page_no, size)
+        if isinstance(raw, dict) and str(raw.get("status") or "").lower() in {
+            "error",
+            "failed",
+            "rejected",
+        }:
+            last_error = raw
+            break
+        if page_total is not None and str(page_total).isdigit():
+            total = int(page_total)
+        if not rows:
+            break
+        for row in rows:
+            cid = row.get("case_id")
+            key = cid if cid not in (None, "") else id(row)
+            if key in seen:
+                continue
+            seen.add(key)
+            collected.append(row)
+            if limit and len(collected) >= limit:
+                break
+        if limit and len(collected) >= limit:
+            break
+        if total is not None and len(collected) >= total:
+            break
+        if len(rows) < size:
+            break
+        page_no += 1
+        if page_no > 50:
+            break
+    if last_error and not collected:
+        if last_error.get("http_status") == 400:
             return {
                 "status": "success",
                 "items": [],
+                "cases": [],
+                "returned_ids": [],
+                "returned_count": 0,
                 "total": 0,
                 "note": "该模块没有 UI 用例，或这个 ID 不是 UI 模块。空列表不是批处理失败。",
-                "upstream_message": result.get("message"),
-                "upstream_errors": result.get("errors"),
+                "upstream_message": last_error.get("message"),
+                "upstream_errors": last_error.get("errors"),
             }
-        return result
-    data = result.get("data", result)
-    
-    # 处理返回数据，只保留关键字段
-    if isinstance(data, list):
-        simplified = []
-        for item in data[:limit]:  # 限制数量
-            simplified.append({
-                "id": item.get("id"),
-                "name": item.get("name"),
-                "level": item.get("level"),
-                "status": item.get("status"),
-                "module": item.get("module"),
-                "module_name": item.get("module_name"),
-                "description": item.get("description", "")[:100],  # 描述截断
-                "created_at": item.get("created_at"),
-            })
-        return {
-            "total": len(data),
-            "returned": len(simplified),
-            "items": simplified
-        }
-    return data
+        return last_error
+    if limit:
+        collected = collected[:limit]
+    total_n = int(total) if total is not None else len(collected)
+    need = total_n if fetch_all or limit is None else min(limit, total_n)
+    payload = {
+        "cases": collected,
+        "items": collected,
+        "returned_ids": [
+            row.get("case_id")
+            for row in collected
+            if row.get("case_id") not in (None, "")
+        ],
+        "returned_count": len(collected),
+        "returned": len(collected),
+        "total": total_n,
+        "count": total_n,
+        "limit": int(limit or 0),
+        "ordering": ordering or "",
+        "fetch_all": bool(fetch_all),
+        "truncated": len(collected) < need,
+    }
+    return payload
 
 
 def get_testcase(testcase_id: int):
@@ -1363,6 +1469,7 @@ def main():
     
     # 用例参数
     parser.add_argument("--level", help="用例等级 (P0/P1/P2/P3)")
+    parser.add_argument("--ordering", help="排序，如 id 或 -id")
     parser.add_argument("--front_custom", help="前置自定义变量 (JSON)")
     parser.add_argument("--front_sql", help="前置 SQL (JSON)")
     parser.add_argument("--posterior_sql", help="后置 SQL (JSON)")
@@ -1383,7 +1490,7 @@ def main():
     parser.add_argument(
         "--all",
         action="store_true",
-        help="翻页取回全部执行记录",
+        help="翻页取回全部用例或执行记录",
     )
     parser.add_argument("--refresh", action="store_true", help="强制刷新")
     
@@ -1454,7 +1561,14 @@ def main():
         "delete_page_step": lambda: delete_page_step(args.step_id),
         "set_step_details": lambda: set_step_details(args.step_id, json.loads(args.steps)),
         # 测试用例
-        "get_testcases": lambda: get_testcases(args.project_id, args.module_id, args.level, args.limit),
+        "get_testcases": lambda: get_testcases(
+            args.project_id,
+            args.module_id,
+            args.level,
+            None if getattr(args, "all", False) else args.limit,
+            ordering=getattr(args, "ordering", None),
+            fetch_all=bool(getattr(args, "all", False)),
+        ),
         "get_testcase": lambda: get_testcase(args.testcase_id),
         "create_testcase": lambda: create_testcase(
             args.project_id,

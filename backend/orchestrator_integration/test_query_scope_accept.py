@@ -1307,3 +1307,163 @@ class AbsorbScopeTests(SimpleTestCase):
         self.assertEqual(len(seen), 51)
         for cid in ids:
             self.assertTrue(any(f"--case_id {cid}" in cmd for cmd in seen), cid)
+
+    def test_ui_case_list_pages_and_keeps_requested_delivery(self):
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+            sync_structured_results,
+        )
+        from orchestrator_integration.query_contract import apply_goal_query_contract
+        from orchestrator_integration.readonly_list_continue import (
+            format_readonly_list_reply,
+        )
+        from orchestrator_integration.task_goal import (
+            parse_task_goal,
+            persist_task_goal_into_facts,
+        )
+        from orchestrator_integration.task_state_closure import public_progress_view
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "bundled_skills"
+            / "ui-automation-skill"
+            / "ui_automation_tools.py"
+        )
+        spec = importlib.util.spec_from_file_location("ui_automation_tools_cases", path)
+        tools = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tools)
+        rows = [
+            {
+                "id": i,
+                "name": f"ui-{i}",
+                "level": "P1",
+                "status": 1,
+                "module": 2,
+                "created_at": f"2026-12-01T00:00:{i % 60:02d}",
+            }
+            for i in range(1, 258)
+        ]
+
+        def _request(method, endpoint, data=None, params=None):
+            params = params or {}
+            ordered = list(rows)
+            ordering = str(params.get("ordering") or "")
+            if ordering == "id":
+                ordered = sorted(ordered, key=lambda row: int(row["id"]))
+            elif ordering == "-id":
+                ordered = sorted(ordered, key=lambda row: int(row["id"]), reverse=True)
+            page = int(params.get("page") or 1)
+            size = min(int(params.get("page_size") or 20), 200)
+            start = (page - 1) * size
+            return {
+                "status": "success",
+                "data": {"count": 257, "results": ordered[start : start + size]},
+            }
+
+        with patch.object(tools, "_request", side_effect=_request):
+            twenty_five = tools.get_testcases(1, 2, limit=25)
+            ascending = tools.get_testcases(1, 2, limit=3, ordering="id")
+        self.assertEqual(twenty_five["total"], 257)
+        self.assertEqual(twenty_five["returned_count"], 25)
+        self.assertEqual(twenty_five["returned_ids"], list(range(1, 26)))
+        self.assertEqual(twenty_five["cases"][0]["case_id"], 1)
+        self.assertFalse(twenty_five["truncated"])
+        self.assertEqual(ascending["returned_ids"], [1, 2, 3])
+
+        with patch.object(tools, "_request", side_effect=_request) as mocked:
+            full = tools.get_testcases(1, 2, fetch_all=True)
+        self.assertEqual(full["returned_count"], 257)
+        self.assertEqual(full["total"], 257)
+        self.assertFalse(full["truncated"])
+        self.assertGreaterEqual(mocked.call_count, 2)
+
+        goal = parse_task_goal("升序前三条")
+        cmd = apply_goal_query_contract(
+            "python ui_automation_tools.py --action get_testcases --project_id 1 --module_id 2",
+            {"task_goal": goal.to_dict()},
+        )
+        self.assertIn("--limit 3", cmd)
+        self.assertIn("--ordering id", cmd)
+
+        all_goal = parse_task_goal("逐条列出所有用例")
+        all_cmd = apply_goal_query_contract(
+            "python ui_automation_tools.py --action get_testcases --project_id 1 --module_id 2 --limit 20",
+            {"task_goal": all_goal.to_dict()},
+        )
+        self.assertIn("--all", all_cmd)
+        self.assertNotIn("--limit", all_cmd)
+
+        facts = persist_task_goal_into_facts(
+            {
+                "readonly_verify": True,
+                "task_plan": {"nodes": [{"node_id": "query_case_list"}]},
+            },
+            parse_task_goal("列前25条用例"),
+        )
+        facts = absorb_discovery_into_facts(
+            facts,
+            json.dumps(twenty_five),
+            command=(
+                "python ui_automation_tools.py --action get_testcases "
+                "--project_id 1 --module_id 2 --limit 25"
+            ),
+            tool_succeeded=True,
+            operation_id="op-ui-list-25",
+            stage_id="query_case_list",
+        )
+        facts = sync_structured_results(facts)
+        self.assertEqual(
+            list((facts.get("discovery_evidence") or {}).get("list_case_ids") or []),
+            list(range(1, 26)),
+        )
+        task = SimpleNamespace(
+            facts=facts,
+            status="running",
+            current_stage="query_case_list",
+            budget={},
+            auth_scope={"readonly_verify": True},
+        )
+        reply = format_readonly_list_reply(task)
+        self.assertIn("25", reply)
+        self.assertFalse(public_progress_view(task).get("incomplete"))
+
+        short_payload = dict(twenty_five)
+        short_payload["cases"] = twenty_five["cases"][:20]
+        short_payload["items"] = short_payload["cases"]
+        short_payload["returned_ids"] = list(range(1, 21))
+        short_payload["returned_count"] = 20
+        short_payload["returned"] = 20
+        short_payload["truncated"] = True
+        short = persist_task_goal_into_facts(
+            {
+                "readonly_verify": True,
+                "task_plan": {"nodes": [{"node_id": "query_case_list"}]},
+            },
+            parse_task_goal("列前25条用例"),
+        )
+        short = absorb_discovery_into_facts(
+            short,
+            json.dumps(short_payload),
+            command=(
+                "python ui_automation_tools.py --action get_testcases "
+                "--project_id 1 --module_id 2 --limit 25"
+            ),
+            tool_succeeded=True,
+            operation_id="op-ui-list-short",
+            stage_id="query_case_list",
+        )
+        short = sync_structured_results(short)
+        self.assertIn(
+            "query_case_list",
+            (short.get("structured_results") or {}).get("checkpoint_missing_evidence")
+            or [],
+        )
+        short_task = SimpleNamespace(
+            facts=short,
+            status="blocked",
+            current_stage="query_case_list",
+            budget={},
+            auth_scope={"readonly_verify": True},
+        )
+        self.assertTrue(public_progress_view(short_task).get("incomplete"))
+        self.assertIn("还缺", format_readonly_list_reply(short_task))
