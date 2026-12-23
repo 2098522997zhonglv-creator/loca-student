@@ -64,6 +64,9 @@ class ListObjectIdentityTests(SimpleTestCase):
             "列出模块2用例列表": "testcase",
             "列出当前项目的模块": "",
             "只读查询当前项目「SKU预览文件适配」模块的用例列表和总数，不执行用例。": "testcase",
+            "按ID升序列前三条项目文件": "file",
+            "升序列出UI页面": "ui_page",
+            "按从小到大列出接口": "interface",
         }
         for message, expected in cases.items():
             with self.subTest(message=message):
@@ -218,6 +221,89 @@ class ListObjectContractAndAbsorbTests(SimpleTestCase):
         )
         self.assertIn("--limit 25", cmd)
         self.assertNotIn("--all", cmd)
+
+    def test_sorted_object_list_keeps_object_and_full_fetch(self):
+        goal = parse_task_goal("按ID升序列前三条项目文件")
+        self.assertEqual(detect_list_object("按ID升序列前三条项目文件"), "file")
+        self.assertEqual(goal.readonly_scope, "list")
+        self.assertEqual(
+            [a.object for a in goal.actions if a.action == "list"], ["file"]
+        )
+        self.assertEqual(goal.list_count, 3)
+        self.assertEqual((goal.filters or {}).get("ordering"), "id")
+        self.assertNotIn("testcase", goal.objects)
+        cmd = apply_goal_query_contract(
+            "python loca_stude_tools.py --action list_files --project_id 1 --limit 20",
+            {"task_goal": goal.to_dict()},
+        )
+        self.assertIn("--all", cmd)
+        self.assertNotIn("--limit 20", cmd)
+        self.assertNotIn("--limit 3", cmd)
+
+        pages = parse_task_goal("升序列出UI页面")
+        self.assertEqual(
+            [a.object for a in pages.actions if a.action == "list"], ["ui_page"]
+        )
+        self.assertIsNone(pages.list_count)
+        self.assertTrue((pages.filters or {}).get("deliver_all"))
+        page_cmd = apply_goal_query_contract(
+            "python ui_automation_tools.py --action get_ui_pages --project_id 1 --limit 20",
+            {"task_goal": pages.to_dict()},
+        )
+        self.assertIn("--all", page_cmd)
+
+        facts = _facts("按ID升序列前三条项目文件")
+        absorbed = absorb_discovery_into_facts(
+            facts,
+            json.dumps(
+                {
+                    "total": 8,
+                    "results": _rows(range(8, 0, -1)),
+                    "returned_count": 8,
+                    "truncated": False,
+                }
+            ),
+            command="python loca_stude_tools.py --action list_files --project_id 1 --all",
+            tool_succeeded=True,
+            operation_id="op-sort",
+            stage_id="query_case_list",
+        )
+        absorbed = sync_structured_results(absorbed)
+        ids = ((absorbed.get("discovery_evidence") or {}).get("object_list") or {}).get(
+            "ids"
+        )
+        self.assertEqual([str(x) for x in ids[:3]], ["1", "2", "3"])
+        self.assertTrue(orch_node_acceptance("query_case_list", facts=absorbed).get("ok"))
+        task = SimpleNamespace(
+            facts=absorbed,
+            status="running",
+            current_stage="query_case_list",
+            auth_scope={"readonly_verify": True},
+            refresh_from_db=lambda fields=None: None,
+            project_id=1,
+        )
+        reply = format_readonly_list_reply(task)
+        self.assertIn("已交付 3 条", reply)
+        self.assertIn("1、2、3", reply)
+        self.assertNotIn("8、7、6", reply)
+
+        short = absorb_discovery_into_facts(
+            _facts("按ID升序列前三条项目文件"),
+            json.dumps(
+                {
+                    "total": 8,
+                    "results": _rows(range(8, 4, -1)),
+                    "returned_count": 4,
+                    "truncated": True,
+                }
+            ),
+            command="python loca_stude_tools.py --action list_files --project_id 1 --limit 4",
+            tool_succeeded=True,
+            operation_id="op-sort-short",
+            stage_id="query_case_list",
+        )
+        short = sync_structured_results(short)
+        self.assertFalse(orch_node_acceptance("query_case_list", facts=short).get("ok"))
 
     def test_full_payload_passes_and_short_page_stays_pending(self):
         for message, command, full, short in self.OBJECTS:

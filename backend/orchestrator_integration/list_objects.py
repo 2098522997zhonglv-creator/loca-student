@@ -166,7 +166,7 @@ _LIST_ACTION_RE = re.compile(
     + "|".join(sorted(_ACTION_TO_SPEC, key=len, reverse=True))
     + r")\b"
 )
-_LIST_ASK_RE = re.compile(r"列出|列一下|列表|清单|有哪些|查询|查一下|查下|查看")
+_LIST_ASK_RE = re.compile(r"列出|列一下|列前|列\s*前|列表|清单|有哪些|查询|查一下|查下|查看")
 
 
 def spec_for_object(name: str) -> Optional[Dict[str, Any]]:
@@ -329,6 +329,26 @@ def parse_object_list_payload(
     }
 
 
+def _goal_ordering(goal: Optional[Any]) -> str:
+    blob = goal_mapping(goal)
+    filters = blob.get("filters") if isinstance(blob.get("filters"), dict) else {}
+    return str(filters.get("ordering") or blob.get("ordering") or "").strip()
+
+
+def _sort_object_ids(ids: List[str], ordering: str) -> List[str]:
+    if not ordering or not ids:
+        return list(ids)
+    reverse = str(ordering).startswith("-")
+
+    def _key(value: str):
+        try:
+            return (0, int(value))
+        except (TypeError, ValueError):
+            return (1, str(value))
+
+    return sorted((str(x) for x in ids), key=_key, reverse=reverse)
+
+
 def _deliver_all(goal: Dict[str, Any]) -> bool:
     need = goal.get("list_count")
     return bool(
@@ -359,7 +379,7 @@ def object_list_complete(
     goal_blob = goal_mapping(goal)
     need = goal_blob.get("list_count")
     deliver_all = _deliver_all(goal_blob)
-    if blob.get("truncated") and deliver_all:
+    if blob.get("truncated") and (deliver_all or _goal_ordering(goal_blob)):
         return False
     if deliver_all:
         if total_n is None:
@@ -398,6 +418,7 @@ def build_object_list_command(
     page_id: Optional[int] = None,
     list_count: Optional[int] = None,
     deliver_all: bool = True,
+    ordering: str = "",
 ) -> str:
     spec = spec_for_object(object_name)
     if spec is None:
@@ -415,7 +436,8 @@ def build_object_list_command(
     if page_id is not None and object_name in {OBJECT_ELEMENT, OBJECT_PAGE_STEP}:
         parts.append(f"--page_id {int(page_id)}")
     if spec.get("cli_paging"):
-        if deliver_all or list_count in (None, ""):
+        # 非用例列表接口多数不能按 ID 排序；有排序要求时先取齐再在交付侧排序。
+        if deliver_all or list_count in (None, "") or str(ordering or "").strip():
             parts.append("--all")
         else:
             parts.append(f"--limit {int(list_count)}")
@@ -434,6 +456,7 @@ def apply_object_list_contract(command: str, goal: Dict[str, Any]) -> str:
         return cmd
     filters = goal.get("filters") if isinstance(goal.get("filters"), dict) else {}
     list_count = goal.get("list_count")
+    ordering = _goal_ordering(goal)
     deliver_all = bool(
         goal.get("execute_all")
         or filters.get("deliver_all")
@@ -442,6 +465,7 @@ def apply_object_list_contract(command: str, goal: Dict[str, Any]) -> str:
             list_count in (None, "")
             and str(goal.get("path") or "") == "readonly"
         )
+        or ordering
     )
     if deliver_all:
         cmd = re.sub(r"(?i)\s*--limit(?:\s+\S+)?", "", cmd).strip()
@@ -493,6 +517,9 @@ def absorb_object_list(
         parsed["returned"] = max(int(prior.get("returned") or 0), len(ids))
         if prior.get("total") is not None:
             parsed["total"] = prior.get("total")
+    goal = out.get("task_goal") if isinstance(out.get("task_goal"), dict) else {}
+    ids = _sort_object_ids(ids, _goal_ordering(goal))
+    parsed["ids"] = ids
     ok = bool(tool_succeeded) and bool(parsed)
     record = {
         "object": obj,
@@ -504,8 +531,8 @@ def absorb_object_list(
         "operation_id": str(operation_id or prior.get("operation_id") or ""),
         "ok": ok,
         "command": (command or "")[:240],
+        "ordering": _goal_ordering(goal),
     }
-    goal = out.get("task_goal") if isinstance(out.get("task_goal"), dict) else {}
     if object_list_complete(record, goal):
         record["truncated"] = False
     elif _deliver_all(goal_mapping(goal)) and record.get("total") is not None:
