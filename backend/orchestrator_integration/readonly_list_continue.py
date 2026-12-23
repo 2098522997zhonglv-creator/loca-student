@@ -799,11 +799,15 @@ def try_server_readonly_case_list(
         except (TypeError, ValueError):
             page_id = None
         list_count = goal.get("list_count")
+        ordering = str(
+            (goal.get("filters") or {}).get("ordering") or goal.get("ordering") or ""
+        ).strip()
         deliver_all = bool(
             goal.get("execute_all")
             or (goal.get("counts") or {}).get("list") == "all"
             or (goal.get("filters") or {}).get("deliver_all")
             or list_count in (None, "")
+            or ordering
         )
         cmd = build_object_list_command(
             listed_object,
@@ -812,6 +816,7 @@ def try_server_readonly_case_list(
             page_id=page_id,
             list_count=int(list_count) if list_count not in (None, "") else None,
             deliver_all=deliver_all,
+            ordering=ordering,
         )
         if not cmd:
             return {"ok": False, "skipped": True, "reason": "object_scope_unresolved"}

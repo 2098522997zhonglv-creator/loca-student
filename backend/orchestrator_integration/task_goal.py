@@ -236,7 +236,14 @@ def _assign_action_counts(text: str) -> Tuple[Optional[int], Optional[int], bool
         and "详情" not in text
         and re.fullmatch(r".{0,12}(?:从小到大|从大到小|升序|降序).{0,8}", text.strip())
     ):
-        list_count = 3
+        from orchestrator_integration.list_objects import (
+            detect_list_object,
+            is_generic_list_object,
+        )
+
+        listed = detect_list_object(text)
+        if not is_generic_list_object(listed):
+            list_count = 3
     recent = re.search(rf"最近\s*({_COUNT_TOKEN})\s*条", text)
     if recent and list_count is None:
         list_count = _parse_count_token(recent.group(1))
