@@ -5205,12 +5205,13 @@ def absorb_discovery_into_facts(
 
     module_names = _uniq_strs(
         list(disc.get("module_names") or [])
-        + [g for m in _MODULE_NAME_RE.finditer(blob) for g in m.groups() if g]
+        + [g for m in _MODULE_NAME_RE.finditer(blob) for g in m.groups() if g],
+        limit=500,
     )
     # 过滤过泛的 name（整段 JSON 里大量 "name" 键）
     if "get_modules" in (command or "").lower() or "module" in blob.lower()[:800]:
         if module_names != list(disc.get("module_names") or []):
-            disc["module_names"] = module_names[:20]
+            disc["module_names"] = module_names[:500]
             changed = True
 
     urls = _uniq_strs(

@@ -154,7 +154,7 @@ python ui_automation_tools.py --action update_element --element_id <id> --locato
 
 | Action | 描述 | 必填参数 | 可选参数 |
 |--------|------|----------|----------|
-| `get_ui_pages` | 获取页面列表 | `--project_id` | `--module_id` |
+| `get_ui_pages` | 获取页面列表（默认翻页取全量） | `--project_id` | `--module_id`, `--limit`, `--all` |
 | `get_ui_page` | 获取页面详情（含元素） | `--page_id` | - |
 | `create_ui_page` | 创建页面 | `--project_id`, `--module_id`, `--name` | `--url`, `--description` |
 | `update_ui_page` | 更新页面 | `--page_id` | `--name`, `--url`, `--description` |
@@ -164,7 +164,7 @@ python ui_automation_tools.py --action update_element --element_id <id> --locato
 
 | Action | 描述 | 必填参数 | 可选参数 |
 |--------|------|----------|----------|
-| `get_elements` | 获取页面元素列表 | `--page_id` | - |
+| `get_elements` | 获取页面元素列表（默认翻页取全量） | `--page_id` | `--limit`, `--all` |
 | `create_element` | 创建/更新元素（同页主定位去重） | `--page_id`, `--name`, `--locator_type`, `--locator_value` | `--locator_type_2`, `--locator_value_2`, `--wait_time`, `--description` |
 | `update_element` | 更新元素 | `--element_id` | `--name`, `--locator_type`, `--locator_value`, 等 |
 | `delete_element` | 删除元素 | `--element_id` | - |
@@ -191,7 +191,7 @@ python ui_automation_tools.py --action update_element --element_id <id> --locato
 
 | Action | 描述 | 必填参数 | 可选参数 |
 |--------|------|----------|----------|
-| `get_page_steps` | 获取页面步骤列表 | `--project_id` | `--page_id`, `--module_id` |
+| `get_page_steps` | 获取页面步骤列表（默认翻页取全量） | `--project_id` | `--page_id`, `--module_id`, `--limit`, `--all` |
 | `get_page_step` | 获取页面步骤详情 | `--step_id` | - |
 | `create_page_step` | 创建页面步骤 | `--project_id`, `--page_id`, `--module_id`, `--name` | `--description` |
 | `update_page_step` | 更新页面步骤 | `--step_id` | `--name`, `--description` |
@@ -230,7 +230,7 @@ python ui_automation_tools.py --action update_element --element_id <id> --locato
 
 | Action | 描述 | 必填参数 | 可选参数 |
 |--------|------|----------|----------|
-| `get_public_data` | 获取公共数据列表 | `--project_id` | - |
+| `get_public_data` | 获取公共数据列表（默认翻页取全量） | `--project_id` | `--limit`, `--all` |
 | `create_public_data` | 创建公共数据 | `--project_id`, `--key`, `--value` | `--type`, `--description` |
 | `update_public_data` | 更新公共数据 | `--data_id` | `--key`, `--value`, `--is_enabled` |
 | `delete_public_data` | 删除公共数据 | `--data_id` | - |
@@ -263,7 +263,7 @@ python ui_automation_tools.py --action update_element --element_id <id> --locato
 
 | Action | 描述 | 必填参数 | 可选参数 |
 |--------|------|----------|----------|
-| `get_env_configs` | 获取环境配置列表 | `--project_id` | - |
+| `get_env_configs` | 获取环境配置列表（默认翻页取全量） | `--project_id` | `--branch`, `--module_name`, `--limit`, `--all` |
 | `create_env_config` | 创建环境配置 | `--project_id`, `--name` | `--base_url`, `--browser`, `--headless`, `--viewport_width`, `--viewport_height`, `--timeout`, `--is_default` |
 | `update_env_config` | 更新环境配置 | `--config_id` | 同上 |
 | `delete_env_config` | 删除环境配置 | `--config_id` | - |

@@ -870,6 +870,10 @@ class AbsorbScopeTests(SimpleTestCase):
             len((facts.get("structured_results") or {}).get("module_list_ids") or []),
             45,
         )
+        self.assertEqual(
+            len((facts.get("discovery_evidence") or {}).get("module_names") or []),
+            45,
+        )
         task = SimpleNamespace(
             facts=facts,
             status="running",
@@ -1658,4 +1662,80 @@ class AbsorbScopeTests(SimpleTestCase):
         self.assertTrue(public_progress_view(short_task).get("incomplete"))
         self.assertIn("还缺 5 条", format_readonly_history_reply(short_task))
         self.assertTrue(readonly_history_unfinished(short_task))
+
+    def test_ui_discovery_lists_page_beyond_first_page(self):
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "bundled_skills"
+            / "ui-automation-skill"
+            / "ui_automation_tools.py"
+        )
+        spec = importlib.util.spec_from_file_location("ui_automation_tools_lists", path)
+        tools = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tools)
+        rows = [{"id": i, "name": f"n{i}", "key": f"k{i}"} for i in range(1, 258)]
+        calls = []
+
+        def _request(method, endpoint, data=None, params=None):
+            params = dict(params or {})
+            calls.append((endpoint, params))
+            page_key = "page_num" if endpoint in {"elements/", "page-steps/"} else "page"
+            page = int(params.get(page_key) or 1)
+            size = min(int(params.get("page_size") or 20), 200)
+            start = (page - 1) * size
+            return {
+                "status": "success",
+                "data": {"count": 257, "results": rows[start : start + size]},
+            }
+
+        with patch.object(tools, "_request", side_effect=_request):
+            pages = tools.get_ui_pages(1, 2)
+            elements = tools.get_elements(9)
+            steps = tools.get_page_steps(1, 9)
+            public = tools.get_public_data(1)
+            limited = tools.get_ui_pages(1, 2, limit=25, fetch_all=False)
+        self.assertEqual(pages["returned_count"], 257)
+        self.assertEqual(pages["total"], 257)
+        self.assertFalse(pages["truncated"])
+        self.assertEqual(elements["returned_count"], 257)
+        self.assertEqual(steps["returned_count"], 257)
+        self.assertEqual(public["returned_count"], 257)
+        self.assertEqual(limited["returned_count"], 25)
+        self.assertEqual(limited["total"], 257)
+        self.assertTrue(
+            any(item[0] == "elements/" and "page_num" in item[1] for item in calls)
+        )
+        self.assertTrue(
+            any(item[0] == "page-steps/" and item[1].get("page") == 9 for item in calls)
+        )
+        self.assertFalse(
+            any(item[0] == "elements/" and item[1].get("page") != 9 for item in calls)
+        )
+
+        env_rows = [
+            {
+                "id": i,
+                "name": f"env-{i}",
+                "base_url": f"https://admin.example/{i}",
+                "extra_config": {"branch": "test", "module": "goods"},
+            }
+            for i in range(1, 26)
+        ]
+
+        def _env(method, endpoint, data=None, params=None):
+            params = dict(params or {})
+            page = int(params.get("page") or 1)
+            size = min(int(params.get("page_size") or 20), 200)
+            start = (page - 1) * size
+            return {
+                "status": "success",
+                "data": {"count": 25, "results": env_rows[start : start + size]},
+            }
+
+        with patch.object(tools, "_request", side_effect=_env):
+            envs = tools.get_env_configs(1)
+        self.assertEqual(envs["count"], 25)
+        self.assertEqual(envs["total"], 25)
+        self.assertEqual(envs["returned_count"], 25)
+        self.assertEqual(len(envs["items"]), 25)
 
