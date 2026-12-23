@@ -302,6 +302,62 @@ class SafetyTests(TestCase):
             facts={},
         )
 
+    def test_acceptance_commits_final_response_with_event(self):
+        from orchestrator_integration.agent_runtime import (
+            apply_acceptance,
+            commit_user_delivery,
+        )
+        from orchestrator_integration.models import TaskEvent
+
+        self.task.status = "running"
+        self.task.save(update_fields=["status"])
+        evt = apply_acceptance(
+            self.task,
+            {
+                "ok": True,
+                "final_report": "已列出 3 条用例",
+                "model_final_raw": "模型原稿",
+            },
+        )
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.status, "completed")
+        self.assertEqual(self.task.final_response, "已列出 3 条用例")
+        self.assertEqual((self.task.facts or {}).get("model_final_raw"), "模型原稿")
+        row = TaskEvent.objects.get(event_id=evt["event_id"])
+        self.assertEqual((row.payload or {}).get("final_response"), "已列出 3 条用例")
+        self.assertEqual(
+            TaskEvent.objects.filter(task=self.task, event_type="task_completed").count(),
+            1,
+        )
+        commit_user_delivery(self.task, "已列出前 3 条用例", model_final_raw="模型原稿")
+        self.task.refresh_from_db()
+        row.refresh_from_db()
+        self.assertEqual(self.task.final_response, "已列出前 3 条用例")
+        self.assertEqual((row.payload or {}).get("final_response"), "已列出前 3 条用例")
+        self.assertEqual(
+            TaskEvent.objects.filter(task=self.task, event_type="task_completed").count(),
+            1,
+        )
+
+    def test_step_keeps_claim_generation(self):
+        from orchestrator_integration.runtime_progress import start_call
+        from orchestrator_integration.models import AgentStep
+
+        claimed = try_claim_execution(self.task, "executor-a")
+        self.assertTrue(claimed.get("acquired"))
+        start_call(
+            self.task.pk,
+            "call-gen-1",
+            "execute_skill_script",
+            {"skill_name": "loca-stude", "command": "python loca_stude_tools.py --action get_modules"},
+        )
+        step = AgentStep.objects.get(task=self.task, step_id="call-gen-1")
+        self.assertEqual(
+            int((step.evidence or {}).get("lease_generation") or 0),
+            int(claimed.get("lease_generation") or 0),
+        )
+        self.assertEqual((step.evidence or {}).get("lease_owner"), "executor-a")
+
     def test_late_receipt_cannot_rewrite_completed_task(self):
         first = try_claim_execution(self.task, "executor-a")
         self.assertTrue(first.get("acquired"))

@@ -30,6 +30,7 @@ class RuntimeSession:
     stage_specs: List[Any] = field(default_factory=list)
     auth_scope: Dict[str, Any] = field(default_factory=dict)
     final_response: str = ""
+    model_final_raw: str = ""
     executor_mounted: bool = False
     pure_knowledge_qa: bool = False
 
@@ -168,6 +169,9 @@ def finalize_task_acceptance(
                     "task_id": session.task_id,
                     "status": persisted.get("status") or "blocked",
                     "acceptance": acceptance,
+                    "event_id": persisted.get("event_id") or "",
+                    "sequence": persisted.get("sequence"),
+                    "final_response": (acceptance or {}).get("final_report") or "",
                 }
             )
         else:
@@ -268,6 +272,9 @@ def finalize_task_acceptance(
     if session.final_response and not (acceptance or {}).get("final_report"):
         acceptance = dict(acceptance or {})
         acceptance["final_report"] = str(session.final_response)[:8000]
+    if session.model_final_raw:
+        acceptance = dict(acceptance or {})
+        acceptance["model_final_raw"] = str(session.model_final_raw)[:8000]
 
     if session.runtime.task is not None:
         persisted = session.runtime.accept(acceptance)

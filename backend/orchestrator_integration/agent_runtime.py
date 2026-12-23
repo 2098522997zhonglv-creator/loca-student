@@ -1361,6 +1361,9 @@ def apply_acceptance(task, acceptance: Dict[str, Any]) -> Dict[str, Any]:
                     "error_code": "duplicate_completion",
                 }
         facts_row = dict(row.facts or {})
+        raw_model = str((acceptance or {}).get("model_final_raw") or "").strip()
+        if raw_model:
+            facts_row["model_final_raw"] = raw_model[:8000]
         if not ok:
             blockers = [
                 b for b in (acceptance.get("blockers") or []) if isinstance(b, dict)
@@ -1438,7 +1441,11 @@ def apply_acceptance(task, acceptance: Dict[str, Any]) -> Dict[str, Any]:
             row,
             "task_completed" if ok else "task_blocked",
             status=status,
-            payload={"acceptance": acceptance},
+            payload={
+                "acceptance": acceptance,
+                "final_response": final_text,
+                "error_message": update_fields.get("error_message") or "",
+            },
         )
     # 阶段5：状态迁移 + 最终交付审计
     try:
@@ -1466,6 +1473,72 @@ def apply_acceptance(task, acceptance: Dict[str, Any]) -> Dict[str, Any]:
     if "time" not in evt:
         evt["time"] = timezone.now().isoformat()
     return evt
+
+
+def sequence_after_event_id(task, event_id: str) -> int:
+    """把事件 ID 解析成续读游标。未知 ID 返回 0，避免跳过未读事件。"""
+    from orchestrator_integration.models import TaskEvent
+
+    eid = str(event_id or "").strip()
+    if task is None or not eid:
+        return 0
+    seq = (
+        TaskEvent.objects.filter(task=task, event_id=eid)
+        .values_list("sequence", flat=True)
+        .first()
+    )
+    return int(seq or 0)
+
+
+def commit_user_delivery(
+    task,
+    text: str,
+    *,
+    model_final_raw: str = "",
+) -> Dict[str, Any]:
+    """终答与已落库终态事件同一事务对齐。不另发第二条完成事件。"""
+    from orchestrator_integration.models import AgentTask, TaskEvent
+
+    delivery = str(text or "")[:8000]
+    raw = str(model_final_raw or "")[:8000]
+    if task is None or not delivery:
+        return {"ok": False, "reason": "empty"}
+    with transaction.atomic():
+        row = AgentTask.objects.select_for_update().filter(pk=task.pk).first()
+        if row is None:
+            return {"ok": False, "reason": "task_missing"}
+        facts = dict(row.facts or {})
+        if raw:
+            facts["model_final_raw"] = raw
+        row.facts = facts
+        row.final_response = delivery
+        row.save(update_fields=["facts", "final_response", "updated_at"])
+        event_type = ""
+        if str(row.status or "") == "completed":
+            event_type = "task_completed"
+        elif str(row.status or "") == "blocked":
+            event_type = "task_blocked"
+        event = None
+        if event_type:
+            event = (
+                TaskEvent.objects.select_for_update()
+                .filter(task=row, event_type=event_type)
+                .order_by("-sequence")
+                .first()
+            )
+            if event is not None:
+                payload = dict(event.payload or {})
+                payload["final_response"] = delivery
+                event.payload = payload
+                event.save(update_fields=["payload"])
+        task.facts = facts
+        task.final_response = delivery
+    return {
+        "ok": True,
+        "final_response": delivery,
+        "event_id": getattr(event, "event_id", "") if event_type else "",
+        "sequence": getattr(event, "sequence", 0) if event_type else 0,
+    }
 
 
 def task_snapshot(
