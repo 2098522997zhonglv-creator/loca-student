@@ -254,6 +254,40 @@ class UnknownWriteRecoveryTests(TestCase):
         self.assertEqual(self.remote.writes, 1)
         self.assertEqual(result.get("status"), "failed")
 
+    def test_confirmed_write_leaves_only_remaining_checkpoints(self):
+        task = self._task("uw3remain1")
+        task.facts = {
+            "task_plan": {
+                "nodes": [
+                    {"node_id": "run_or_browser"},
+                    {"node_id": "query_case_detail"},
+                ]
+            },
+            "checkpoint_evidence": {
+                "run_or_browser": {"status": "pending"},
+                "query_case_detail": {"status": "pending"},
+            },
+        }
+        task.save(update_fields=["facts"])
+        start_call(task.pk, "call-A", "execute_skill_script", WRITE_ARGS)
+        step = AgentStep.objects.get(task=task, step_id="call-A")
+        self.remote.execute(WRITE_ARGS)
+        self.remote.records[WRITE_CMD]["operation_id"] = step.operation_id
+        self._stale(task)
+        reconcile_stale_running_tasks(older_than_seconds=60)
+        claim = try_claim_execution(task, "worker-b")
+        self.assertTrue(claim.get("acquired"))
+        recovery = recover_unresolved_writes(task, lease_owner="worker-b")
+        task.refresh_from_db()
+        self.assertFalse(recovery.get("still_unknown"))
+        self.assertEqual(self.remote.writes, 1)
+        self.assertEqual(recovery.get("remaining_checkpoints"), ["query_case_detail"])
+        evidence = (task.facts or {}).get("checkpoint_evidence") or {}
+        self.assertEqual((evidence.get("run_or_browser") or {}).get("status"), "passed")
+        self.assertNotEqual(
+            (evidence.get("query_case_detail") or {}).get("status"), "passed"
+        )
+
 
 class UnknownWriteRestartContinueTests(TransactionTestCase):
     def setUp(self):

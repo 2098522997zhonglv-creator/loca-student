@@ -1777,8 +1777,8 @@ export function applyTaskSnapshotToStream(
       stream.responseLocale = stream.effectiveConfig.response_locale;
     }
   }
-  // 刷新恢复：最终报告 / 阻塞态不得丢失
-  const report = String(snap.final_report || '').trim();
+  // 刷新恢复：最终报告 / 阻塞态不得丢失。优先用已提交的 final_response。
+  const report = String(snap.final_response || snap.final_report || '').trim();
   if (report && !String(stream.content || '').trim()) {
     stream.content = report;
   }
@@ -1810,6 +1810,8 @@ export function applyTaskSnapshotToStream(
       Number(stream.lastEventSequence || 0)
     );
     if (lastSeq > 0) stream.lastEventSequence = lastSeq;
+    const lastWithId = [...merged].reverse().find((ev) => String(ev.event_id || '').trim());
+    if (lastWithId?.event_id) stream.lastEventId = String(lastWithId.event_id);
   }
   const snapSeq = Number(snap.last_event_sequence || 0);
   if (snapSeq > 0) {

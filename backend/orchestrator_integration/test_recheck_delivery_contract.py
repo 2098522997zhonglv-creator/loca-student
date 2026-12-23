@@ -322,6 +322,7 @@ class SafetyTests(TestCase):
         self.task.refresh_from_db()
         self.assertEqual(self.task.status, "completed")
         self.assertEqual(self.task.final_response, "已列出 3 条用例")
+        self.assertEqual((self.task.facts or {}).get("last_final_report"), "已列出 3 条用例")
         self.assertEqual((self.task.facts or {}).get("model_final_raw"), "模型原稿")
         row = TaskEvent.objects.get(event_id=evt["event_id"])
         self.assertEqual((row.payload or {}).get("final_response"), "已列出 3 条用例")
@@ -333,7 +334,13 @@ class SafetyTests(TestCase):
         self.task.refresh_from_db()
         row.refresh_from_db()
         self.assertEqual(self.task.final_response, "已列出前 3 条用例")
+        self.assertEqual((self.task.facts or {}).get("last_final_report"), "已列出前 3 条用例")
         self.assertEqual((row.payload or {}).get("final_response"), "已列出前 3 条用例")
+        from orchestrator_integration.agent_runtime import task_snapshot
+
+        snap = task_snapshot(self.task)
+        self.assertEqual(snap.get("final_response"), "已列出前 3 条用例")
+        self.assertEqual(snap.get("final_report"), "已列出前 3 条用例")
         self.assertEqual(
             TaskEvent.objects.filter(task=self.task, event_type="task_completed").count(),
             1,
@@ -435,6 +442,22 @@ class SafetyTests(TestCase):
                 summary="商品列表",
             )
         )
+
+    def test_refresh_prefers_committed_final_response(self):
+        from orchestrator_integration.agent_runtime import apply_acceptance, task_snapshot
+
+        self.task.facts = {"last_final_report": "上一轮旧终答"}
+        self.task.final_response = ""
+        self.task.save(update_fields=["facts", "final_response"])
+        apply_acceptance(
+            self.task,
+            {"ok": False, "final_report": "本轮阻塞说明", "reasons": ["缺证据"]},
+        )
+        self.task.refresh_from_db()
+        snap = task_snapshot(self.task)
+        self.assertEqual(self.task.final_response, "本轮阻塞说明")
+        self.assertEqual(snap.get("final_response"), "本轮阻塞说明")
+        self.assertEqual(snap.get("final_report"), "本轮阻塞说明")
 
     def test_required_skill_not_callable_blocks(self):
         probe = probe_required_capabilities(

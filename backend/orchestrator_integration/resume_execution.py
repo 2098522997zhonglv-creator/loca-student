@@ -1066,7 +1066,7 @@ def recover_unresolved_writes(
         source="auto_resume",
         finalize=False,
         persist_steps=True,
-        lease_owner=lease_owner or "",
+        lease_owner=lease_owner or str(getattr(task, "lease_owner", "") or ""),
         lease_generation=getattr(task, "lease_generation", None),
         release_lease_on_exit=False,
     )
@@ -1138,9 +1138,18 @@ def recover_unresolved_writes(
                 task.status = "running"
         task.facts = facts
         type(task).objects.filter(pk=task.pk).update(**update_fields)
+        _mark_recovered_write_checkpoint(task, transition)
+
+    try:
+        from orchestrator_integration.long_task_runtime import remaining_checkpoints
+
+        remaining_after = remaining_checkpoints(task)
+    except Exception:
+        remaining_after = []
 
     return {
         "still_unknown": still_unknown,
+        "remaining_checkpoints": remaining_after,
         "checked": True,
         "items": (transition or {}).get("items") or items,
         "transition": transition,
@@ -1148,6 +1157,55 @@ def recover_unresolved_writes(
         "hint": hint,
         "verification_entry": (remaining_entries or entries or [None])[0],
     }
+
+
+def _mark_recovered_write_checkpoint(task, transition: Optional[Dict[str, Any]]) -> None:
+    """远端核对成功后，已完成的写入检查点不再留在剩余步骤里。回读仍单独保留。"""
+    from orchestrator_integration.action_receipt import _plan_requires_readback
+    from orchestrator_integration.execute_flow_guard import update_checkpoint_evidence
+
+    if task is None:
+        return
+    facts = dict(getattr(task, "facts", None) or {})
+    if _plan_requires_readback(task, facts):
+        return
+    stage = str(getattr(task, "current_stage", "") or "").strip()
+    if not stage:
+        return
+    items = list((transition or {}).get("items") or [])
+    success = next(
+        (
+            item
+            for item in items
+            if isinstance(item, dict) and str(item.get("status") or "") == "success"
+        ),
+        None,
+    )
+    if success is None:
+        ledger = facts.get("action_receipts") if isinstance(facts.get("action_receipts"), dict) else {}
+        success = next(
+            (
+                item
+                for item in ledger.values()
+                if isinstance(item, dict) and str(item.get("status") or "") == "success"
+            ),
+            None,
+        )
+    if success is None:
+        return
+    facts = update_checkpoint_evidence(
+        facts,
+        stage_id=stage,
+        status="passed",
+        evidence={
+            "source": "write_reconcile",
+            "operation_id": success.get("operation_id") or "",
+            "remote_object_id": success.get("remote_object_id") or "",
+        },
+        reason="remote_write_confirmed",
+    )
+    task.facts = facts
+    type(task).objects.filter(pk=task.pk).update(facts=facts)
 
 
 def resume_preflight_v2(task) -> Dict[str, Any]:

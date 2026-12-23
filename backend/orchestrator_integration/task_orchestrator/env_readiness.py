@@ -80,12 +80,7 @@ def probe_required_capabilities(
             recovery.append(f"在项目 Skills 中启用或安装「{n}」后发送「继续」。")
         elif isinstance(rec, dict) and rec.get("callable") is False and str(
             rec.get("reason") or ""
-        ) in {
-            "skill_dir_missing",
-            "skill_missing",
-            "skill_inactive",
-            "executor_not_mounted",
-        }:
+        ) != "not_authorized":
             missing.append(
                 {
                     "capability": n,
