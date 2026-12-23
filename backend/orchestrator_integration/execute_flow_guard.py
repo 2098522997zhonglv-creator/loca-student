@@ -2512,6 +2512,7 @@ def sync_structured_results(
             if (
                 platform_count is not None
                 and not d.get("list_case_count_platform_unverified")
+                and str(d.get("list_case_count_source") or "") != "parsed_ids"
             ):
                 list_case_count = int(platform_count)
             else:
@@ -4694,7 +4695,8 @@ def absorb_discovery_into_facts(
                     count_all_now = bool(
                         targets_now.get("count_all") or current_scope.get("fetch_all")
                     )
-                    truncated_list = bool(_looks_like_truncated_json(blob))
+                    echo_truncated = bool(_looks_like_truncated_json(blob))
+                    truncated_list = echo_truncated
                     if count_all_now and (
                         platform_total is None or parsed_n < int(platform_total)
                     ):
@@ -4708,8 +4710,13 @@ def absorb_discovery_into_facts(
                     disc["list_echo_truncated"] = bool(truncated_list)
                     if platform_total is not None:
                         disc["list_case_count_platform"] = platform_total
-                        disc["list_case_count_platform_unverified"] = False
-                        disc["list_case_count_source"] = "platform_count"
+                        # 回显被截断时，平台声明不能当作已复核总数上卡
+                        if echo_truncated:
+                            disc["list_case_count_platform_unverified"] = True
+                            disc["list_case_count_source"] = "parsed_ids"
+                        else:
+                            disc["list_case_count_platform_unverified"] = False
+                            disc["list_case_count_source"] = "platform_count"
                     else:
                         disc["list_case_count_source"] = "parsed_ids"
                     if op_id:
@@ -4722,7 +4729,7 @@ def absorb_discovery_into_facts(
                         disc["list_project_id"] = ctx.get("project_id")
                     count_for_card = (
                         int(platform_total)
-                        if platform_total is not None
+                        if platform_total is not None and not echo_truncated
                         else parsed_n
                     )
                     list_status = (

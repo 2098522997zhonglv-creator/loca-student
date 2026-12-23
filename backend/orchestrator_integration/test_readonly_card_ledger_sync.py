@@ -82,6 +82,20 @@ class UnverifiedCaseTotalNotOnCardTests(SimpleTestCase):
         self.assertNotIn("用例 33 条", summary["text"])
         self.assertIn("总数待复核", summary["text"])
         self.assertIn("平台声明 33", summary["text"])
+        disc = facts.get("discovery_evidence") or {}
+        self.assertTrue(disc.get("list_case_count_platform_unverified"))
+        self.assertEqual(disc.get("list_case_count_source"), "parsed_ids")
+        from types import SimpleNamespace
+
+        from orchestrator_integration.readonly_list_continue import (
+            format_readonly_list_reply,
+        )
+
+        reply = format_readonly_list_reply(
+            SimpleNamespace(facts=facts, status="blocked")
+        )
+        self.assertIn("用例共 30 条", reply)
+        self.assertNotIn("用例共 33 条", reply)
 
 
 class ProgressMatchesEvidencePassedTests(SimpleTestCase):

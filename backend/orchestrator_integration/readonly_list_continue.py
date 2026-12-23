@@ -455,6 +455,13 @@ def format_readonly_list_reply(task) -> str:
     goal = _as_dict(facts.get("task_goal"))
     ids = list(disc.get("list_case_ids") or [])
     count = disc.get("list_case_count_platform")
+    if (
+        disc.get("list_case_count_platform_unverified")
+        or str(disc.get("list_case_count_source") or "") == "parsed_ids"
+    ):
+        count = disc.get("list_case_count_parsed")
+        if count is None:
+            count = len(ids)
     if count is None:
         count = disc.get("list_case_count_parsed")
     if count is None:

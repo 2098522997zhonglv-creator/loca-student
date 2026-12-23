@@ -516,6 +516,8 @@ class AbsorbScopeTests(SimpleTestCase):
         facts = sync_structured_results(facts)
         disc = facts.get("discovery_evidence") or {}
         self.assertTrue(disc.get("list_echo_truncated"))
+        self.assertFalse(disc.get("list_case_count_platform_unverified"))
+        self.assertEqual((facts.get("structured_results") or {}).get("case_count"), 32)
         self.assertIn(
             "query_case_list",
             (facts.get("structured_results") or {}).get("checkpoint_missing_evidence")
