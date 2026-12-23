@@ -194,16 +194,23 @@ def try_server_readonly_history(
         and (goal.get("execute_all") or filters.get("deliver_all"))
         and goal.get("list_count") in (None, "")
     )
-    if deliver_all:
-        cmd = "python ui_automation_tools.py --action get_execution_records --all"
-    else:
-        limit = goal.get("list_count") or 20
-        cmd = (
-            "python ui_automation_tools.py --action get_execution_records "
-            f"--limit {int(limit)}"
+    try:
+        from orchestrator_integration.query_contract import history_list_command
+
+        cmd = history_list_command(
+            goal, str(case_ids[0]) if case_ids else ""
         )
-    if case_ids:
-        cmd += f" --testcase_id {int(case_ids[0])}"
+    except Exception:
+        if deliver_all:
+            cmd = "python ui_automation_tools.py --action get_execution_records --all"
+        else:
+            limit = goal.get("list_count") or 20
+            cmd = (
+                "python ui_automation_tools.py --action get_execution_records "
+                f"--limit {int(limit)}"
+            )
+        if case_ids:
+            cmd += f" --testcase_id {int(case_ids[0])}"
     try:
         from orchestrator_integration.query_contract import apply_goal_query_contract
 
@@ -629,6 +636,10 @@ def format_readonly_history_reply(task) -> str:
             show_n = len(ids) or fetched_i
     except (TypeError, ValueError):
         show_n = len(ids) or fetched_i
+    label = "批量执行记录" if (
+        str(disc.get("history_kind") or "") == "batch"
+        or re.search(r"批量.{0,8}(?:执行记录|执行历史|运行记录|运行历史)", str(goal.get("raw") or ""))
+    ) else "执行记录"
     if ids:
         shown_ids = ids[: max(1, show_n)]
         shown = "、".join(str(x) for x in shown_ids)
@@ -645,12 +656,12 @@ def format_readonly_history_reply(task) -> str:
         if delivered < need_n:
             missing = f"还缺 {need_n - delivered} 条。"
         return (
-            f"执行记录共 {total_i} 条，已取 {fetched_i} 条，已交付 {delivered} 条。"
+            f"{label}共 {total_i} 条，已取 {fetched_i} 条，已交付 {delivered} 条。"
             f"{missing}记录：{shown}{extra}。"
         )
     if total_i == 0 and fetched_i == 0:
-        return "未查到执行记录。"
-    return f"执行记录共 {total_i} 条，已取 {fetched_i} 条。"
+        return f"未查到{label}。"
+    return f"{label}共 {total_i} 条，已取 {fetched_i} 条。"
 
 
 def format_readonly_modules_list_reply(task) -> str:

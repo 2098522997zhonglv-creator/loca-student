@@ -942,16 +942,103 @@ def delete_execution_record(record_id: int):
 
 # ==================== 批量执行记录管理 ====================
 
-def get_batch_records(status: int = None, limit: int = 20):
-    """获取批量执行记录列表（过滤截图）"""
-    params = {}
-    if status is not None:
-        params["status"] = status
-    result = _request("GET", "batch-records/", params=params)
-    data = result.get("data", result)
-    if isinstance(data, list):
-        return _filter_images(data[:limit])
-    return _filter_images(data)
+def get_batch_records(
+    status: int = None,
+    limit: int = 20,
+    fetch_all: bool = False,
+    page_size: int = 200,
+):
+    """获取批量执行记录。保留平台总数，按页取满请求条数或全量。"""
+    try:
+        page_size = int(page_size or 200)
+    except (TypeError, ValueError):
+        page_size = 200
+    page_size = max(1, min(page_size, 200))
+    if fetch_all:
+        limit = None
+    elif limit not in (None, ""):
+        try:
+            limit = max(1, int(limit))
+        except (TypeError, ValueError):
+            limit = 20
+    else:
+        limit = None
+
+    def _fetch(page_no, size):
+        params = {"page": page_no, "page_size": size}
+        if status is not None:
+            params["status"] = status
+        result = _request("GET", "batch-records/", params=params)
+        if not isinstance(result, dict):
+            return [], None, result
+        if str(result.get("status") or "").lower() in {"error", "failed", "rejected"}:
+            return [], None, result
+        data = result.get("data", result)
+        rows, total = _execution_record_rows(data)
+        if total is None and isinstance(data, dict):
+            total = data.get("count", data.get("total"))
+        return rows, total, result
+
+    collected = []
+    seen = set()
+    total = None
+    page_no = 1
+    size = page_size if (fetch_all or (limit and limit > page_size)) else (
+        min(page_size, limit) if limit else page_size
+    )
+    last_error = None
+    while True:
+        rows, page_total, raw = _fetch(page_no, size)
+        if isinstance(raw, dict) and str(raw.get("status") or "").lower() in {
+            "error",
+            "failed",
+            "rejected",
+        }:
+            last_error = raw
+            break
+        if page_total is not None and str(page_total).isdigit():
+            total = int(page_total)
+        if not rows:
+            break
+        for row in rows:
+            rid = row.get("id", row.get("record_id"))
+            key = rid if rid not in (None, "") else id(row)
+            if key in seen:
+                continue
+            seen.add(key)
+            collected.append(row)
+            if limit and len(collected) >= limit:
+                break
+        if limit and len(collected) >= limit:
+            break
+        if total is not None and len(collected) >= total:
+            break
+        if len(rows) < size:
+            break
+        page_no += 1
+        if page_no > 50:
+            break
+    if last_error and not collected:
+        return last_error
+    collected = sorted(collected, key=_execution_record_sort_key, reverse=True)
+    if limit:
+        collected = collected[:limit]
+    total_n = int(total) if total is not None else len(collected)
+    need = total_n if fetch_all or limit is None else min(limit, total_n)
+    payload = {
+        "results": collected,
+        "returned_ids": [
+            row.get("id", row.get("record_id"))
+            for row in collected
+            if row.get("id", row.get("record_id")) not in (None, "")
+        ],
+        "returned_count": len(collected),
+        "total": total_n,
+        "limit": int(limit or 0),
+        "fetch_all": bool(fetch_all),
+        "truncated": len(collected) < need,
+    }
+    return _filter_images(payload)
 
 
 def get_batch_record(batch_id: int):
@@ -1490,7 +1577,7 @@ def main():
     parser.add_argument(
         "--all",
         action="store_true",
-        help="翻页取回全部用例或执行记录",
+        help="翻页取回全部用例、执行记录或批量执行记录",
     )
     parser.add_argument("--refresh", action="store_true", help="强制刷新")
     
@@ -1609,7 +1696,11 @@ def main():
         "get_execution_trace": lambda: get_execution_trace(args.record_id, args.refresh),
         "delete_execution_record": lambda: delete_execution_record(args.record_id),
         # 批量执行记录
-        "get_batch_records": lambda: get_batch_records(args.status, args.limit),
+        "get_batch_records": lambda: get_batch_records(
+            args.status,
+            None if getattr(args, "all", False) else args.limit,
+            fetch_all=bool(getattr(args, "all", False)),
+        ),
         "get_batch_record": lambda: get_batch_record(args.batch_id),
         "delete_batch_record": lambda: delete_batch_record(args.batch_id),
         # 环境配置

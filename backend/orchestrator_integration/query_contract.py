@@ -29,6 +29,24 @@ def history_only(goal: Dict[str, Any]) -> bool:
     )
 
 
+def batch_history(goal: Dict[str, Any]) -> bool:
+    raw = str(goal.get("raw") or "")
+    return bool(re.search(r"批量.{0,8}(?:执行记录|执行历史|运行记录|运行历史)", raw))
+
+
+def history_list_command(goal: Dict[str, Any], case_id: str = "") -> str:
+    action = "get_batch_records" if batch_history(goal) else "get_execution_records"
+    history_all = bool(goal.get("execute_all") or (goal.get("filters") or {}).get("deliver_all"))
+    if history_all and goal.get("list_count") in (None, ""):
+        cmd = f"python ui_automation_tools.py --action {action} --all"
+    else:
+        limit = goal.get("list_count") or 20
+        cmd = f"python ui_automation_tools.py --action {action} --limit {int(limit)}"
+    if case_id and action == "get_execution_records":
+        cmd += f" --testcase_id {int(case_id)}"
+    return cmd
+
+
 def _set_flag(command: str, flag: str, value: str) -> str:
     pattern = re.compile(rf"(?i)({re.escape(flag)})\s+\S+")
     if pattern.search(command):
@@ -58,25 +76,24 @@ def apply_goal_query_contract(command: str, facts: Optional[Dict[str, Any]] = No
             case_id = next(g for g in matched.groups() if g)
         elif case_ids:
             case_id = str(case_ids[0])
-        history_all = bool(goal.get("execute_all") or filters.get("deliver_all"))
-        if history_all and goal.get("list_count") in (None, ""):
-            rewritten = (
-                "python ui_automation_tools.py --action get_execution_records --all"
-            )
-        else:
-            limit = goal.get("list_count") or 20
-            rewritten = (
-                "python ui_automation_tools.py --action get_execution_records "
-                f"--limit {int(limit)}"
-            )
-        if case_id:
-            rewritten += f" --testcase_id {int(case_id)}"
-        return rewritten
+        return history_list_command(goal, case_id)
 
-    if re.search(r"(?i)get_execution_records", cmd):
-        case_ids = list(filters.get("case_ids") or [])
-        if case_ids and not re.search(r"(?i)--testcase_id\s+\d+", cmd):
-            cmd = _set_flag(cmd, "--testcase_id", str(int(case_ids[0])))
+    if re.search(r"(?i)get_execution_records|get_batch_records", cmd):
+        if history_only(goal) and batch_history(goal) and re.search(
+            r"(?i)get_execution_records", cmd
+        ):
+            cmd = history_list_command(goal)
+        elif history_only(goal) and not batch_history(goal) and re.search(
+            r"(?i)get_batch_records", cmd
+        ):
+            case_ids = list(filters.get("case_ids") or [])
+            cmd = history_list_command(
+                goal, str(case_ids[0]) if case_ids else ""
+            )
+        if re.search(r"(?i)get_execution_records", cmd):
+            case_ids = list(filters.get("case_ids") or [])
+            if case_ids and not re.search(r"(?i)--testcase_id\s+\d+", cmd):
+                cmd = _set_flag(cmd, "--testcase_id", str(int(case_ids[0])))
         history_all = history_only(goal) and bool(
             goal.get("execute_all") or filters.get("deliver_all")
         )

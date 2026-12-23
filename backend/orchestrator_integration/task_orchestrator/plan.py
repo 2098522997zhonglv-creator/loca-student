@@ -621,7 +621,7 @@ def _node_query_execution_history(*, depends_on: Optional[List[str]] = None) -> 
     return PlanNode(
         node_id="query_execution_history",
         goal=(
-            "只读：查询执行记录 get_execution_records；"
+            "只读：查询执行记录 get_execution_records，批量执行记录用 get_batch_records；"
             "按用例 ID 和最近条数裁剪；禁止 execute_testcase"
         ),
         depends_on=deps,
