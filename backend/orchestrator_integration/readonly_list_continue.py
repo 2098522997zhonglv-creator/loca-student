@@ -282,11 +282,28 @@ def readonly_modules_unfinished(task) -> bool:
         return False
     disc = _as_dict(facts.get("discovery_evidence"))
     ckpt = _as_dict(_as_dict(facts.get("checkpoint_evidence")).get("query_modules"))
+    ids = list(disc.get("module_list_ids") or disc.get("module_ids") or [])
     if (
         str(ckpt.get("status") or "") == "passed"
         and not disc.get("modules_echo_truncated")
-        and (disc.get("module_ids") or disc.get("module_list_ids"))
+        and ids
     ):
+        need = (goal.get("counts") or {}).get("modules")
+        total = disc.get("module_list_total") or disc.get("module_list_count")
+        try:
+            total_n = int(total)
+        except (TypeError, ValueError):
+            total_n = None
+        if need not in (None, "", "all"):
+            try:
+                need_n = int(need)
+            except (TypeError, ValueError):
+                return False
+            if total_n is not None:
+                need_n = min(need_n, total_n)
+            return len(ids) < need_n
+        if total_n is not None and len(ids) < total_n:
+            return True
         return False
     return True
 
@@ -294,16 +311,34 @@ def readonly_modules_unfinished(task) -> bool:
 def format_readonly_modules_reply(task) -> str:
     facts = _as_dict(getattr(task, "facts", None))
     disc = _as_dict(facts.get("discovery_evidence"))
-    ids = list(disc.get("module_ids") or disc.get("module_list_ids") or [])
+    goal = _as_dict(facts.get("task_goal"))
+    ids = list(disc.get("module_list_ids") or disc.get("module_ids") or [])
     total = disc.get("module_list_total") or disc.get("module_list_count") or len(ids)
     try:
         total_i = int(total)
     except (TypeError, ValueError):
         total_i = len(ids)
+    need = (goal.get("counts") or {}).get("modules")
+    deliver_all = need in (None, "", "all")
+    try:
+        show_n = len(ids) if deliver_all else int(need)
+    except (TypeError, ValueError):
+        show_n = len(ids)
     if ids:
-        shown = "、".join(str(x) for x in ids[:40])
-        extra = "…" if len(ids) > 40 else ""
-        return f"当前项目模块共 {total_i} 个。模块：{shown}{extra}。"
+        shown_ids = ids[: max(1, show_n)]
+        shown = "、".join(str(x) for x in shown_ids)
+        extra = "…" if len(ids) > len(shown_ids) else ""
+        delivered = len(shown_ids)
+        missing = ""
+        need_n = total_i if deliver_all else show_n
+        if total_i:
+            need_n = min(need_n, total_i) if not deliver_all else total_i
+        if delivered < need_n:
+            missing = f"还缺 {need_n - delivered} 个。"
+        return (
+            f"当前项目模块共 {total_i} 个，已取 {len(ids)} 个，已交付 {delivered} 个。"
+            f"{missing}模块：{shown}{extra}。"
+        )
     return f"当前项目模块共 {total_i} 个。"
 
 
@@ -327,6 +362,12 @@ def try_server_readonly_modules(
         "python loca_stude_tools.py --action get_modules "
         f"--project_id {project_id}"
     )
+    try:
+        from orchestrator_integration.query_contract import apply_goal_query_contract
+
+        cmd = apply_goal_query_contract(cmd, facts)
+    except Exception:
+        cmd = cmd.rstrip() + " --all"
     try:
         raw = invoke_tool("loca-stude", cmd)
     except Exception as exc:
@@ -615,7 +656,7 @@ def try_server_readonly_case_list(
     if module_id is None:
         cmd = (
             "python loca_stude_tools.py --action get_modules "
-            f"--project_id {project_id}"
+            f"--project_id {project_id} --all"
         )
         try:
             raw = invoke_tool("loca-stude", cmd)

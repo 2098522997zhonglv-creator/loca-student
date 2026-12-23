@@ -197,7 +197,7 @@ def _page_count(payload):
         if isinstance(nested, dict):
             bodies.append(nested)
     for body in bodies:
-        for key in ("count", "total", "total_count", "case_count"):
+        for key in ("count", "total", "total_count", "case_count", "module_count"):
             if body.get(key) is None:
                 continue
             try:
@@ -227,14 +227,149 @@ def get_projects():
         return {"error": str(e)}
 
 
-def get_modules(project_id: int):
-    """获取项目下的模块"""
-    url = f"{_base_url()}/api/projects/{project_id}/testcase-modules/"
+def _module_row(item):
+    if not isinstance(item, dict):
+        return None
+    mid = item.get("id")
+    if mid is None:
+        mid = item.get("module_id")
+    if mid is None:
+        return None
+    row = {
+        "module_id": mid,
+        "module_name": item.get("name") or item.get("module_name") or "",
+    }
+    parent = item.get("parent_id")
+    if parent is None:
+        parent = item.get("parent")
+    if isinstance(parent, dict):
+        parent = parent.get("id") or parent.get("module_id")
+    if parent not in (None, ""):
+        row["parent_id"] = parent
+    return row
+
+
+def get_modules(
+    project_id: int,
+    page: int = 1,
+    page_size: int = 200,
+    fetch_all: bool = True,
+    limit: int = None,
+):
+    """获取项目下的模块。默认翻页取全量，并保留平台总数。
+
+    平台模块接口默认每页 20 条。只要前 N 个时用 limit；明确要求全部或未给数量时 fetch_all。
+    """
     try:
-        resp = requests.get(url, headers=_headers())
+        page = max(1, int(page or 1))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        page_size = int(page_size or 200)
+    except (TypeError, ValueError):
+        page_size = 200
+    page_size = max(1, min(page_size, 200))
+    if limit not in (None, ""):
+        try:
+            limit = max(1, int(limit))
+        except (TypeError, ValueError):
+            limit = None
+    if limit:
+        fetch_all = False
+        if limit <= page_size:
+            page_size = min(page_size, max(limit, 20))
+
+    def _fetch(page_no, size):
+        req_url = (
+            f"{_base_url()}/api/projects/{project_id}/testcase-modules/"
+            f"?page={page_no}&page_size={size}"
+        )
+        resp = requests.get(req_url, headers=_headers())
         resp.raise_for_status()
-        data = _unwrap_list(resp.json().get("data", []))
-        return _extract_tree(data, "module_id", "module_name")
+        rows, total = _unwrap_page(resp.json())
+        parsed = []
+        seen = set()
+        for item in rows:
+            nodes = _extract_tree([item], "module_id", "module_name")
+            if not nodes:
+                row = _module_row(item)
+                nodes_rows = [row] if row is not None else []
+            else:
+                nodes_rows = []
+                for idx, node in enumerate(nodes):
+                    src = item if idx == 0 else {
+                        "id": node.get("module_id"),
+                        "name": node.get("module_name"),
+                    }
+                    row = _module_row(src)
+                    if row is not None:
+                        nodes_rows.append(row)
+            for row in nodes_rows:
+                mid = row.get("module_id")
+                if mid in seen:
+                    continue
+                seen.add(mid)
+                parsed.append(row)
+        return parsed, total, req_url
+
+    try:
+        collected = []
+        seen = set()
+        total = 0
+        page_no = page
+        size = page_size
+        if fetch_all:
+            size = 200
+            page_no = 1
+        while True:
+            rows, total, _url = _fetch(page_no, size)
+            if not rows:
+                break
+            for row in rows:
+                mid = row.get("module_id")
+                if mid in seen:
+                    continue
+                seen.add(mid)
+                collected.append(row)
+                if limit and len(collected) >= limit:
+                    break
+            if limit and len(collected) >= limit:
+                break
+            if not fetch_all and not limit:
+                break
+            if len(collected) >= int(total or 0):
+                break
+            page_no += 1
+            if page_no > 50:
+                break
+        if limit:
+            collected = collected[:limit]
+        need = None
+        if limit:
+            need = min(limit, int(total or 0)) if total else limit
+        elif fetch_all:
+            need = int(total or 0)
+        return {
+            "project_id": project_id,
+            "total": int(total or 0),
+            "count": int(total or 0),
+            "module_count": int(total or 0),
+            "page": 1 if fetch_all or limit else page,
+            "page_size": size,
+            "fetch_all": bool(fetch_all),
+            "limit": limit,
+            "modules": collected,
+            "returned_ids": [row.get("module_id") for row in collected],
+            "returned_count": len(collected),
+            "truncated": bool(
+                (need is not None and len(collected) < need)
+                or (
+                    not fetch_all
+                    and limit is None
+                    and (page - 1) * page_size + len(collected) < int(total or 0)
+                )
+            ),
+        }
     except Exception as e:
         return {"error": str(e)}
 
@@ -1050,7 +1185,14 @@ def _resolve_steps_arg(args):
 # Action 路由
 ACTIONS = {
     "get_projects": lambda args: get_projects(),
-    "get_modules": lambda args: get_modules(args.project_id),
+    "get_modules": lambda args: get_modules(
+        args.project_id,
+        page=args.page,
+        page_size=args.page_size,
+        fetch_all=bool(getattr(args, "all", False))
+        or getattr(args, "limit", None) in (None, ""),
+        limit=getattr(args, "limit", None),
+    ),
     "add_module": lambda args: add_module(args.project_id, args.name, args.parent_id),
     "get_levels": lambda args: get_levels(),
     "get_testcases": lambda args: get_testcases(
@@ -1160,7 +1302,7 @@ def main():
     parser.add_argument(
         "--all",
         action="store_true",
-        help="翻页取回当前筛选下的全部用例",
+        help="翻页取回全部用例或全部模块",
     )
     parser.add_argument("--search", help="搜索关键词")
     parser.add_argument("--status", help="文件状态过滤 (available/processing/broken/deleted)")

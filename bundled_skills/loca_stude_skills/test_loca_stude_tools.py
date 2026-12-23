@@ -378,5 +378,43 @@ class LocaStudeToolsListPagingTests(unittest.TestCase):
         self.assertFalse(result["truncated"])
 
 
+class LocaStudeToolsModulePagingTests(unittest.TestCase):
+    def _paged_get(self, rows, page_size=20):
+        def _get(url, headers=None):
+            page = 1
+            match = __import__("re").search(r"page=(\d+)", url or "")
+            if match:
+                page = int(match.group(1))
+            size = page_size
+            size_match = __import__("re").search(r"page_size=(\d+)", url or "")
+            if size_match:
+                size = int(size_match.group(1))
+            start = (page - 1) * size
+            chunk = rows[start : start + size]
+            return _JsonResponse({"data": {"count": len(rows), "results": chunk}})
+
+        return _get
+
+    def test_default_fetch_all_pages_past_twenty(self):
+        rows = [{"id": i, "name": f"m{i}"} for i in range(1, 46)]
+        with patch.object(
+            loca_stude_tools.requests, "get", side_effect=self._paged_get(rows)
+        ):
+            result = loca_stude_tools.get_modules(1)
+        self.assertEqual(result["total"], 45)
+        self.assertEqual(result["returned_ids"], list(range(1, 46)))
+        self.assertFalse(result["truncated"])
+
+    def test_limit_keeps_platform_total(self):
+        rows = [{"id": i, "name": f"m{i}"} for i in range(1, 46)]
+        with patch.object(
+            loca_stude_tools.requests, "get", side_effect=self._paged_get(rows)
+        ):
+            result = loca_stude_tools.get_modules(1, limit=21)
+        self.assertEqual(result["total"], 45)
+        self.assertEqual(result["returned_ids"], list(range(1, 22)))
+        self.assertFalse(result["truncated"])
+
+
 if __name__ == "__main__":
     unittest.main()

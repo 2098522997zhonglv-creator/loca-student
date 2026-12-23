@@ -43,6 +43,9 @@ _COUNT_TOKEN = r"(?:[二三四五六七八九]?十[一二三四五六七八九]?
 _FIRST_N_RE = re.compile(
     rf"前\s*({_COUNT_TOKEN})(?!\d)(?:\s*条)?(?!\s*个?\s*模块)"
 )
+_MODULE_N_RE = re.compile(
+    rf"(?:前\s*)?({_COUNT_TOKEN})\s*个\s*模块"
+)
 _N_DETAIL_RE = re.compile(
     rf"(?:核验|核对|读取|查看|查|读)\s*(?:前\s*)?({_COUNT_TOKEN})\s*条"
     r".{0,8}详情"
@@ -749,6 +752,16 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
         goal.counts["detail"] = detail_count
     if execute_all:
         goal.counts["execute"] = "all"
+    module_need = None
+    module_match = _MODULE_N_RE.search(text)
+    if module_match and "用例" not in text:
+        module_need = _parse_count_token(module_match.group(1))
+    if module_need is not None:
+        goal.counts["modules"] = module_need
+    elif re.search(r"全部模块|所有模块|模块全部|模块清单|模块列表", text) or (
+        execute_all and "模块" in text and "用例" not in text
+    ):
+        goal.counts["modules"] = "all"
 
     explain_marker = bool(_EXPLAIN_ONLY_RE.search(text))
     do_not_execute = bool(_DO_NOT_EXECUTE_RE.search(text) or explain_marker)
@@ -987,8 +1000,15 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
         goal.readonly_scope = readonly_scope
         actions: List[GoalAction] = []
         if readonly_scope in {"modules", "modules_list", "modules_detail", "three_step"}:
+            module_count = (goal.counts or {}).get("modules")
             actions.append(
-                GoalAction(action=ACTION_QUERY_MODULES, object="module", filters=action_filters)
+                GoalAction(
+                    action=ACTION_QUERY_MODULES,
+                    object="module",
+                    filters=action_filters,
+                    count=module_count if isinstance(module_count, int) else None,
+                    count_all=module_count == "all" or module_count is None,
+                )
             )
         if readonly_scope in {"list", "modules_list", "list_detail", "three_step"}:
             actions.append(

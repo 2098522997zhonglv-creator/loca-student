@@ -363,6 +363,7 @@ class GoalAndDeliveryTests(SimpleTestCase):
         modules = parse_task_goal("列出前 20 个模块")
         self.assertEqual(modules.readonly_scope, "modules")
         self.assertIsNone(modules.list_count)
+        self.assertEqual((modules.counts or {}).get("modules"), 20)
 
     def test_which_cases_is_list_not_modules(self):
         for msg in (
