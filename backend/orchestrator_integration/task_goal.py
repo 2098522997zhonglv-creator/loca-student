@@ -38,14 +38,15 @@ _CN_NUM = {
     "九": 9,
     "十": 10,
 }
+_COUNT_TOKEN = r"(?:[二三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九]|\d+)"
 
 _FIRST_N_RE = re.compile(
-    r"前\s*([一二两三四五六七八九十]|\d+)(?!\d)(?:\s*条)?(?!\s*个?\s*模块)"
+    rf"前\s*({_COUNT_TOKEN})(?!\d)(?:\s*条)?(?!\s*个?\s*模块)"
 )
 _N_DETAIL_RE = re.compile(
-    r"(?:核验|核对|读取|查看|查|读)\s*(?:前\s*)?([一二两三四五六七八九十]|\d+)\s*条"
+    rf"(?:核验|核对|读取|查看|查|读)\s*(?:前\s*)?({_COUNT_TOKEN})\s*条"
     r".{0,8}详情"
-    r"|([一二两三四五六七八九十]|\d+)\s*条.{0,6}详情"
+    rf"|({_COUNT_TOKEN})\s*条.{{0,6}}详情"
 )
 _MODULE_ID_RE = re.compile(r"模块\s*(\d+)")
 _PROJECT_ID_RE = re.compile(r"项目\s*(\d+)")
@@ -145,7 +146,7 @@ _REQUIREMENT_PLATFORM_RE = re.compile(
     re.IGNORECASE,
 )
 _ANSWER_ITEM_COUNT_RE = re.compile(
-    r"列出\s*([一二两三四五六七八九十]|\d+)\s*(?:项|点|条)"
+    rf"列出\s*({_COUNT_TOKEN})\s*(?:项|点|条)"
 )
 _LIST_VERB_RE = re.compile(
     r"列出|列一下|列前|列\s*前|用例列表|用例清单|查询用例|查用例|拉取用例|"
@@ -169,7 +170,14 @@ def _parse_count_token(tok: str) -> int:
     raw = (tok or "").strip()
     if raw.isdigit():
         return max(1, int(raw))
-    return max(1, int(_CN_NUM.get(raw, 1)))
+    if raw in _CN_NUM:
+        return max(1, int(_CN_NUM[raw]))
+    if "十" in raw:
+        left, _, right = raw.partition("十")
+        tens = _CN_NUM.get(left, 1) if left else 1
+        ones = _CN_NUM.get(right, 0) if right else 0
+        return max(1, tens * 10 + ones)
+    return 1
 
 
 def _assign_action_counts(text: str) -> Tuple[Optional[int], Optional[int], bool]:
@@ -198,7 +206,7 @@ def _assign_action_counts(text: str) -> Tuple[Optional[int], Optional[int], bool
             or _parse_ordering(text)
             or any(k in text for k in ("列", "列表", "用例", "条", "筛选"))
             or re.fullmatch(
-                r"(?:要|列|列出)?\s*前\s*(?:[一二两三四五六七八九十]|\d+)",
+                rf"(?:要|列|列出)?\s*前\s*(?:{_COUNT_TOKEN})",
                 text.strip(),
             )
         ):
@@ -226,7 +234,7 @@ def _assign_action_counts(text: str) -> Tuple[Optional[int], Optional[int], bool
         and re.fullmatch(r".{0,12}(?:从小到大|从大到小|升序|降序).{0,8}", text.strip())
     ):
         list_count = 3
-    recent = re.search(r"最近\s*([一二两三四五六七八九十]|\d+)\s*条", text)
+    recent = re.search(rf"最近\s*({_COUNT_TOKEN})\s*条", text)
     if recent and list_count is None:
         list_count = _parse_count_token(recent.group(1))
     execute_all = bool(
@@ -329,14 +337,14 @@ def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
     ):
         wants_list = False
     if re.search(
-        r"列\s*前\s*(?:[一二两三四五六七八九十]|\d+)(?!\d)(?:\s*条)?(?!\s*个?\s*模块)",
+        rf"列\s*前\s*(?:{_COUNT_TOKEN})(?!\d)(?:\s*条)?(?!\s*个?\s*模块)",
         text,
     ):
         wants_list = True
     # 原型验收里的「前 20」「前 21 条」「要前 25」是列表数量，不是空计划。
     if (
         re.search(
-            r"(?:要)?前\s*(?:[一二两三四五六七八九十]|\d+)(?!\d)(?:\s*条)?(?!\s*个?\s*模块)",
+            rf"(?:要)?前\s*(?:{_COUNT_TOKEN})(?!\d)(?:\s*条)?(?!\s*个?\s*模块)",
             text,
         )
         and "详情" not in text
@@ -360,7 +368,7 @@ def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
         or re.search(r"(?:读取|查看|查询)用例\s*\d*\s*详情", text)
         or re.search(r"用例\s*\d+\s*详情", text)
         or (
-            re.search(r"前\s*[一二三四五六七八九十\d]+(?:\s*条)?", text)
+            re.search(rf"前\s*(?:{_COUNT_TOKEN})(?:\s*条)?", text)
             and "详情" in text
         )
         or (
@@ -373,7 +381,7 @@ def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
             and re.search(r"用例|核对|核验|读取|查看|查询", text)
         )
         or (
-            re.search(r"前\s*[一二三四五六七八九十\d]+(?:\s*条)?", text)
+            re.search(rf"前\s*(?:{_COUNT_TOKEN})(?:\s*条)?", text)
             and re.search(r"步骤|预期", text)
         )
     )
@@ -383,7 +391,7 @@ def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
         wants_detail
         and re.search(r"用例\s*(?:ID|id|编号)?\s*\d+", text)
         and not re.search(r"用例列表|列出用例|列前|列\s*前", text)
-        and not re.search(r"前\s*[一二三四五六七八九十\d]+(?:\s*条)?", text)
+        and not re.search(rf"前\s*(?:{_COUNT_TOKEN})(?:\s*条)?", text)
     ):
         wants_list = False
     if (

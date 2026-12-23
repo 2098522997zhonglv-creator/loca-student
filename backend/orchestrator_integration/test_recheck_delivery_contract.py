@@ -340,6 +340,12 @@ class GoalAndDeliveryTests(SimpleTestCase):
             ("列前 21", 21),
             ("P0筛选前20", 20),
             ("升序前3", 3),
+            ("前二十五条", 25),
+            ("前二十五", 25),
+            ("要前二十五", 25),
+            ("前三十条", 30),
+            ("前十条", 10),
+            ("前十一条", 11),
         ):
             goal = parse_task_goal(msg)
             self.assertEqual(goal.readonly_scope, "list", msg)
@@ -349,6 +355,9 @@ class GoalAndDeliveryTests(SimpleTestCase):
                 msg, classify_user_intent(msg, task_goal=goal), task_goal=goal
             )
             self.assertEqual([n.node_id for n in plan.nodes], ["query_case_list"], msg)
+        history = parse_task_goal("查询最近二十五条执行记录")
+        self.assertEqual(history.readonly_scope, "history")
+        self.assertEqual(history.list_count, 25)
         p0 = parse_task_goal("P0筛选前20条")
         self.assertEqual((p0.filters or {}).get("level"), "P0")
         modules = parse_task_goal("列出前 20 个模块")

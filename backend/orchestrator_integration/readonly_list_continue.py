@@ -485,9 +485,19 @@ def format_readonly_list_reply(task) -> str:
         shown = "、".join(str(x) for x in shown_ids)
         extra = "…" if len(ids) > len(shown_ids) else ""
         delivered = len(shown_ids)
+        missing = ""
+        if list_count is not None and not deliver_all:
+            try:
+                need_n = int(list_count)
+            except (TypeError, ValueError):
+                need_n = delivered
+            if count_i:
+                need_n = min(need_n, count_i)
+            if delivered < need_n:
+                missing = f"还缺 {need_n - delivered} 条。"
         return (
             f"{prefix}用例共 {count_i} 条，已取 {len(ids)} 条，已交付 {delivered} 条。"
-            f"列表：{shown}{extra}。"
+            f"{missing}列表：{shown}{extra}。"
         )
     return f"{prefix}用例共 {count_i} 条。"
 
