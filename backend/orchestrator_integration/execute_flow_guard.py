@@ -1345,6 +1345,10 @@ def _extract_modules_from_blob(blob: str) -> Dict[str, Any]:
                     except (TypeError, ValueError):
                         pass
             rows = (
+                data.get("index")
+                if data.get("_compacted") and isinstance(data.get("index"), list)
+                else None
+            ) or (
                 data.get("modules")
                 or data.get("data")
                 or data.get("items")
@@ -1383,13 +1387,13 @@ def _extract_modules_from_blob(blob: str) -> Dict[str, Any]:
                 r'(?i)"(?:module_id|moduleId|id)"\s*:\s*(\d+)',
                 text,
             ),
-            limit=200,
+            limit=500,
         )
     else:
         extra = _uniq_ints(
             [g for m in _MODULE_ID_RE.finditer(text) for g in m.groups() if g]
             + re.findall(r'(?i)"(?:id)"\s*:\s*(\d+)', text),
-            limit=200,
+            limit=500,
         )
         # 合并：以 JSON 列表为主，补充正则漏网
         seen = set(ids)
@@ -1397,7 +1401,7 @@ def _extract_modules_from_blob(blob: str) -> Dict[str, Any]:
             if n not in seen:
                 ids.append(n)
                 seen.add(n)
-    ids = _uniq_ints(ids, limit=200)
+    ids = _uniq_ints(ids, limit=500)
     if total is None:
         tm = re.search(
             r'(?i)"(?:total|count|total_count|module_count)"\s*:\s*(\d+)',
@@ -2720,7 +2724,7 @@ def sync_structured_results(
         "modules_echo_truncated": bool(d.get("modules_echo_truncated")),
         "case_ids": case_ids_now[:500] if list_observed else [],
         "first_case_id": first_case if list_observed else None,
-        "module_ids": module_ids_now[:50] if modules_op else [],
+        "module_ids": module_ids_now[:500] if modules_op else [],
         "module_count": module_count_reportable,
         "module_list_total": module_count_reportable,
         "module_list_sampled": (
@@ -2728,7 +2732,7 @@ def sync_structured_results(
             if modules_op
             else 0
         ),
-        "module_list_ids": module_list_ids[:50] if modules_op else [],
+        "module_list_ids": module_list_ids[:500] if modules_op else [],
         "detail_reads": detail_reads_now[:50],
         "detail_read_count": len(detail_reads_now) if detail_ops_now else 0,
         "required_detail_count": int(required_details),
@@ -3425,7 +3429,7 @@ def align_single_step_readonly_ledger(
                 "modules_operation_id": disc.get("modules_operation_id"),
                 "module_count": total,
                 "module_list_total": total,
-                "module_ids": list(disc.get("module_list_ids") or [])[:20],
+                "module_ids": list(disc.get("module_list_ids") or [])[:500],
                 "summary": f"模块列表成功，共 {total} 个",
             },
             reason="single_step_modules_aligned",
@@ -4376,9 +4380,9 @@ def absorb_discovery_into_facts(
             elif mod_ids:
                 total_m = max(authoritative_total, len(mod_ids))
                 if compact_with_total:
-                    # 预览截断但 total 权威 → 卡片用 total，检查点可通过
-                    disc["modules_echo_truncated"] = False
+                    # 预览截断但 total 权威：总数可上卡，是否通过看已解析 ID 是否盖住交付数量
                     total_m = authoritative_total
+                    disc["modules_echo_truncated"] = len(mod_ids) < int(authoritative_total)
                 elif truncated_mods and total_m <= len(mod_ids):
                     # 截断且无平台 total：总数未确认
                     disc["modules_echo_truncated"] = True
@@ -4400,12 +4404,27 @@ def absorb_discovery_into_facts(
                         reportable_total = sampled_m
                 elif authoritative_total > sampled_m:
                     reportable_total = authoritative_total
-                    disc["modules_echo_truncated"] = False
-                disc["module_list_ids"] = mod_ids[:200]
+                goal_now = dict(out.get("task_goal") or {})
+                module_need = (goal_now.get("counts") or {}).get("modules")
+                requested_m = None
+                if module_need not in (None, "", "all"):
+                    try:
+                        requested_m = int(module_need)
+                    except (TypeError, ValueError):
+                        requested_m = None
+                if requested_m is not None:
+                    need_m = requested_m
+                    if reportable_total:
+                        need_m = min(requested_m, int(reportable_total))
+                    if sampled_m < need_m:
+                        disc["modules_echo_truncated"] = True
+                elif reportable_total > sampled_m:
+                    disc["modules_echo_truncated"] = True
+                disc["module_list_ids"] = mod_ids[:500]
                 disc["module_list_sampled"] = sampled_m
                 disc["module_list_total"] = int(reportable_total)
                 disc["module_list_count"] = int(reportable_total)
-                disc["module_ids"] = mod_ids[:50]
+                disc["module_ids"] = mod_ids[:500]
                 if cmd_ctx.get("project_id") is not None:
                     disc["modules_project_id"] = cmd_ctx.get("project_id")
                 if op_id:
@@ -4430,7 +4449,7 @@ def absorb_discovery_into_facts(
                         "module_count": int(reportable_total),
                         "module_list_total": int(reportable_total),
                         "module_list_sampled": sampled_m,
-                        "module_ids": mod_ids[:20],
+                        "module_ids": mod_ids[:500],
                         "echo_truncated": bool(disc.get("modules_echo_truncated")),
                         "summary": (
                             f"模块列表成功，共 {reportable_total} 个"
@@ -4982,7 +5001,7 @@ def absorb_discovery_into_facts(
         if module_ids != list(disc.get("module_ids") or []):
             # 保留 module_list_ids 权威
             if disc.get("module_list_ids"):
-                disc["module_ids"] = list(disc.get("module_list_ids") or [])[:50]
+                disc["module_ids"] = list(disc.get("module_list_ids") or [])[:500]
             else:
                 disc["module_ids"] = module_ids
             changed = True
@@ -5916,12 +5935,12 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
             or len(disc.get("detail_reads") or [])
         ),
         "module_ids": (
-            (module_ids or list(disc.get("module_ids") or []))[:10]
+            (module_ids or list(disc.get("module_ids") or []))[:500]
             if mop
             else []
         ),
         "module_count": module_n if mop else 0,
-        "module_names": list(disc.get("module_names") or [])[:10],
+        "module_names": list(disc.get("module_names") or [])[:500],
         "list_query_ok": list_ok,
         "list_query_failed": list_failed,
         "kb_grade": kb.get("grade") or "",

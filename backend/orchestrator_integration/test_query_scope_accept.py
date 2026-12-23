@@ -770,3 +770,157 @@ class AbsorbScopeTests(SimpleTestCase):
         )
         self.assertTrue(public_progress_view(short_200_task).get("incomplete"))
         self.assertIn("还缺 180 条", format_readonly_list_reply(short_200_task))
+
+    def test_module_list_pages_and_keeps_requested_delivery(self):
+        from types import SimpleNamespace
+
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+            sync_structured_results,
+        )
+        from orchestrator_integration.query_contract import apply_goal_query_contract
+        from orchestrator_integration.readonly_list_continue import (
+            format_readonly_modules_reply,
+            readonly_modules_unfinished,
+        )
+        from orchestrator_integration.task_goal import (
+            parse_task_goal,
+            persist_task_goal_into_facts,
+        )
+        from orchestrator_integration.task_state_closure import public_progress_view
+
+        tools = _load_tools()
+        rows = [{"id": i, "name": f"m{i}"} for i in range(1, 46)]
+
+        def _get(url, headers=None):
+            page = 1
+            size = 20
+            match = __import__("re").search(r"page=(\d+)", url or "")
+            if match:
+                page = int(match.group(1))
+            size_match = __import__("re").search(r"page_size=(\d+)", url or "")
+            if size_match:
+                size = int(size_match.group(1))
+            start = (page - 1) * size
+            resp = MagicMock()
+            resp.json.return_value = {
+                "data": {"count": 45, "results": rows[start : start + size]}
+            }
+            resp.raise_for_status.return_value = None
+            return resp
+
+        with patch.object(tools.requests, "get", side_effect=_get) as mocked:
+            full = tools.get_modules(1, fetch_all=True)
+        self.assertEqual(full["total"], 45)
+        self.assertEqual(full["returned_ids"], list(range(1, 46)))
+        self.assertFalse(full["truncated"])
+        self.assertGreaterEqual(mocked.call_count, 1)
+
+        with patch.object(tools.requests, "get", side_effect=_get):
+            first = tools.get_modules(1, limit=20)
+        self.assertEqual(first["total"], 45)
+        self.assertEqual(first["returned_ids"], list(range(1, 21)))
+        self.assertFalse(first["truncated"])
+
+        with patch.object(tools.requests, "get", side_effect=_get):
+            twenty_one = tools.get_modules(1, limit=21)
+        self.assertEqual(twenty_one["returned_ids"], list(range(1, 22)))
+        self.assertEqual(twenty_one["total"], 45)
+
+        goal = parse_task_goal("列出前 20 个模块")
+        self.assertEqual((goal.counts or {}).get("modules"), 20)
+        cmd = apply_goal_query_contract(
+            "python loca_stude_tools.py --action get_modules --project_id 1",
+            {"task_goal": goal.to_dict()},
+        )
+        self.assertIn("--limit 20", cmd)
+        all_goal = parse_task_goal("列出当前项目的模块")
+        all_cmd = apply_goal_query_contract(
+            "python loca_stude_tools.py --action get_modules --project_id 1",
+            {"task_goal": all_goal.to_dict()},
+        )
+        self.assertIn("--all", all_cmd)
+
+        facts = persist_task_goal_into_facts(
+            {
+                "readonly_verify": True,
+                "task_plan": {"nodes": [{"node_id": "query_modules"}]},
+            },
+            parse_task_goal("列出当前项目的模块"),
+        )
+        facts = absorb_discovery_into_facts(
+            facts,
+            json.dumps(
+                {
+                    "total": 45,
+                    "modules": [{"module_id": i, "module_name": f"m{i}"} for i in range(1, 46)],
+                }
+            ),
+            command="python loca_stude_tools.py --action get_modules --project_id 1 --all",
+            tool_succeeded=True,
+            operation_id="op-mods-45",
+            stage_id="query_modules",
+        )
+        facts = sync_structured_results(facts)
+        ckpt = (facts.get("checkpoint_evidence") or {}).get("query_modules") or {}
+        self.assertEqual(ckpt.get("status"), "passed")
+        self.assertEqual(len((ckpt.get("evidence") or {}).get("module_ids") or []), 45)
+        self.assertEqual(
+            len((facts.get("structured_results") or {}).get("module_list_ids") or []),
+            45,
+        )
+        task = SimpleNamespace(
+            facts=facts,
+            status="running",
+            current_stage="query_modules",
+            budget={},
+            auth_scope={"readonly_verify": True},
+        )
+        view = public_progress_view(task)
+        self.assertFalse(view.get("incomplete"))
+        self.assertEqual(
+            len((view.get("evidence_summary") or {}).get("module_ids") or []),
+            45,
+        )
+        reply = format_readonly_modules_reply(task)
+        self.assertIn("已交付 45 个", reply)
+        self.assertNotIn("…", reply)
+        self.assertIn("45", reply)
+        self.assertFalse(readonly_modules_unfinished(task))
+
+        short = persist_task_goal_into_facts(
+            {
+                "readonly_verify": True,
+                "task_plan": {"nodes": [{"node_id": "query_modules"}]},
+            },
+            parse_task_goal("列出当前项目的模块"),
+        )
+        short = absorb_discovery_into_facts(
+            short,
+            json.dumps(
+                {
+                    "total": 45,
+                    "modules": [{"module_id": i, "module_name": f"m{i}"} for i in range(1, 21)],
+                }
+            ),
+            command="python loca_stude_tools.py --action get_modules --project_id 1",
+            tool_succeeded=True,
+            operation_id="op-mods-short",
+            stage_id="query_modules",
+        )
+        short = sync_structured_results(short)
+        self.assertIn(
+            "query_modules",
+            (short.get("structured_results") or {}).get("checkpoint_missing_evidence")
+            or [],
+        )
+        short_task = SimpleNamespace(
+            facts=short,
+            status="blocked",
+            current_stage="query_modules",
+            budget={},
+            auth_scope={"readonly_verify": True},
+        )
+        self.assertTrue(public_progress_view(short_task).get("incomplete"))
+        self.assertIn("还缺 25 个", format_readonly_modules_reply(short_task))
+        self.assertTrue(readonly_modules_unfinished(short_task))
