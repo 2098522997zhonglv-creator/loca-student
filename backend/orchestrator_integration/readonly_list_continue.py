@@ -852,7 +852,7 @@ def try_server_readonly_case_details(
     outputs = []
     commands = []
     seen = set()
-    for case_id in unread[:32]:
+    for case_id in unread[:500]:
         try:
             cid = int(case_id)
         except (TypeError, ValueError):

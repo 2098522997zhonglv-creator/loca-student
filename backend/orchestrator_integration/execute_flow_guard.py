@@ -2258,7 +2258,7 @@ def absorb_batch_sub_results_into_facts(
 
 # 跨续跑硬限：同一任务最多读取 N 条用例详情
 MAX_CASE_DETAIL_READS = 3
-MAX_EXEC_CASE_DETAIL_READS = 50
+MAX_EXEC_CASE_DETAIL_READS = 500
 
 
 def detail_read_cap(
@@ -2750,12 +2750,12 @@ def sync_structured_results(
             else 0
         ),
         "module_list_ids": module_list_ids[:500] if modules_op else [],
-        "detail_reads": detail_reads_now[:50],
+        "detail_reads": detail_reads_now[:500],
         "detail_read_count": len(detail_reads_now) if detail_ops_now else 0,
         "required_detail_count": int(required_details),
         "detail_fields": detail_fields_now,
         "detail_fields_ok": bool(detail_fields_now.get("complete", True)),
-        "detail_objects": list(detail_agg.get("objects") or [])[:50],
+        "detail_objects": list(detail_agg.get("objects") or [])[:500],
         "detail_batch_size": int(d.get("detail_batch_size") or DEFAULT_DETAIL_BATCH_SIZE),
         "detail_cursor": int(d.get("detail_cursor") or 0),
         "detail_next_ids": list(d.get("detail_next_ids") or [])[:10],
@@ -2766,7 +2766,7 @@ def sync_structured_results(
         "list_query_ok": list_ok,
         "list_query_failed": bool(d.get("list_query_failed")),
         "list_operation_id": d.get("list_operation_id") or "",
-        "detail_operation_ids": detail_ops_now[:50],
+        "detail_operation_ids": detail_ops_now[:500],
         "modules_operation_id": modules_op,
         "kb_grade": kb.get("grade") or "",
         "kb_satisfies_checkpoint": bool(kb.get("satisfies_checkpoint")),
@@ -3166,6 +3166,8 @@ def plan_query_targets(facts: Optional[Dict[str, Any]] = None, goal: str = "") -
     from orchestrator_integration.task_goal import resolve_task_goal
 
     parsed = resolve_task_goal(text, facts=facts, plan=plan)
+    if not text:
+        text = str(parsed.raw or "").strip()
     list_count = parsed.list_count
     detail_count = parsed.detail_count
     scope = str(parsed.readonly_scope or "")
@@ -3184,6 +3186,25 @@ def plan_query_targets(facts: Optional[Dict[str, Any]] = None, goal: str = "") -
         try:
             required_details = max(1, int(detail_count))
         except (TypeError, ValueError):
+            required_details = 1
+    elif re.search(r"全部详情|所有详情|每条.{0,6}详情|全部用例详情", text):
+        disc = (
+            facts.get("discovery_evidence")
+            if isinstance(facts.get("discovery_evidence"), dict)
+            else {}
+        )
+        listed_n = len(
+            [
+                x
+                for x in (disc.get("list_case_ids") or [])
+                if str(x) != "browser_fallback"
+            ]
+        )
+        if listed_n:
+            required_details = listed_n
+        elif list_count is not None:
+            required_details = max(1, int(list_count))
+        else:
             required_details = 1
     elif list_count is not None:
         required_details = 1
@@ -4008,7 +4029,7 @@ def absorb_discovery_into_facts(
                             dop.append(op_id)
                     elif op_id not in dop:
                         dop.append(op_id)
-                    disc["detail_operation_ids"] = dop[-50:]
+                    disc["detail_operation_ids"] = dop[-500:]
                 aff = extract_case_affiliation(blob, cid)
                 records_now[str(cid)] = {
                     "case_id": cid,
@@ -4055,7 +4076,7 @@ def absorb_discovery_into_facts(
                     "detail_operation_ids": list(
                         disc.get("detail_operation_ids")
                         or ([op_id] if op_id else [])
-                    )[:50],
+                    )[:500],
                     "list_operation_id": disc.get("list_operation_id") or "",
                     "summary": (
                         f"已核详情 {agg.get('complete_count')}/{required_n}（op={op_id}）"
@@ -4067,7 +4088,7 @@ def absorb_discovery_into_facts(
                             else f"详情缺 operation_id，不得标通过 case_id={cid}"
                         )
                     ),
-                    "detail_reads": detail_ids[:50],
+                    "detail_reads": detail_ids[:500],
                     "detail_fields": disc["detail_fields"],
                     "detail_objects": list(agg.get("objects") or []),
                     "detail_affiliation": disc.get("detail_affiliation") or aff,
@@ -5006,7 +5027,7 @@ def absorb_discovery_into_facts(
         dop = list(disc.get("detail_operation_ids") or [])
         if op_id not in dop:
             dop.append(op_id)
-        disc["detail_operation_ids"] = dop[-50:]
+        disc["detail_operation_ids"] = dop[-500:]
         changed = True
 
     # 模块 id：仅 get_modules 路径写入 module_list；其它路径不覆盖列表计数
