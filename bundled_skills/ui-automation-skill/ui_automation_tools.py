@@ -246,13 +246,124 @@ def delete_ui_module(module_id: int):
 
 # ==================== 页面管理 ====================
 
-def get_ui_pages(project_id: int, module_id: int = None):
-    """获取页面列表"""
+def _cli_limit_explicit():
+    return any(
+        item == "--limit" or str(item).startswith("--limit=")
+        for item in sys.argv[1:]
+    )
+
+
+def _paged_get(
+    endpoint,
+    params=None,
+    *,
+    page_key="page",
+    page_size=200,
+    limit=None,
+    fetch_all=True,
+):
+    """按接口上限翻页。保留平台总数，默认取回当前筛选下的全部行。"""
+    try:
+        page_size = int(page_size or 200)
+    except (TypeError, ValueError):
+        page_size = 200
+    page_size = max(1, min(page_size, 200))
+    if fetch_all:
+        limit = None
+    elif limit not in (None, ""):
+        try:
+            limit = max(1, int(limit))
+        except (TypeError, ValueError):
+            limit = None
+    else:
+        limit = None
+
+    collected = []
+    seen = set()
+    total = None
+    page_no = 1
+    size = page_size if (fetch_all or not limit or limit > page_size) else min(page_size, limit)
+    last_error = None
+    while True:
+        query = dict(params or {})
+        query[page_key] = page_no
+        query["page_size"] = size
+        result = _request("GET", endpoint, params=query)
+        if not isinstance(result, dict):
+            return result
+        if str(result.get("status") or "").lower() in {"error", "failed", "rejected"}:
+            last_error = result
+            break
+        data = result.get("data", result)
+        if isinstance(data, list):
+            rows = [row for row in data if isinstance(row, dict)]
+            page_total = len(rows) if page_no == 1 else None
+        elif isinstance(data, dict):
+            rows = []
+            page_total = data.get("count", data.get("total"))
+            for key in ("results", "items", "list", "data"):
+                value = data.get(key)
+                if isinstance(value, list):
+                    rows = [row for row in value if isinstance(row, dict)]
+                    break
+        else:
+            rows, page_total = [], None
+        if page_total is not None and str(page_total).isdigit():
+            total = int(page_total)
+        if not rows:
+            break
+        for row in rows:
+            rid = row.get("id", row.get("key"))
+            key = rid if rid not in (None, "") else id(row)
+            if key in seen:
+                continue
+            seen.add(key)
+            collected.append(row)
+            if limit and len(collected) >= limit:
+                break
+        if limit and len(collected) >= limit:
+            break
+        if total is not None and len(collected) >= total:
+            break
+        if len(rows) < size:
+            break
+        page_no += 1
+        if page_no > 50:
+            break
+    if last_error and not collected:
+        return last_error
+    if limit:
+        collected = collected[:limit]
+    total_n = int(total) if total is not None else len(collected)
+    need = total_n if fetch_all or limit is None else min(limit, total_n)
+    return {
+        "count": total_n,
+        "total": total_n,
+        "results": collected,
+        "returned_count": len(collected),
+        "truncated": len(collected) < need,
+    }
+
+
+def get_ui_pages(
+    project_id: int,
+    module_id: int = None,
+    limit: int = None,
+    fetch_all: bool = True,
+    page_size: int = 200,
+):
+    """获取页面列表。默认翻页取回当前筛选下的全部页面。"""
     params = {"project": project_id}
     if module_id:
         params["module"] = module_id
-    result = _request("GET", "pages/", params=params)
-    return result.get("data", result)
+    return _paged_get(
+        "pages/",
+        params,
+        page_key="page",
+        page_size=page_size,
+        limit=limit,
+        fetch_all=fetch_all,
+    )
 
 
 def get_ui_page(page_id: int):
@@ -297,10 +408,21 @@ def delete_ui_page(page_id: int):
 
 # ==================== 元素管理 ====================
 
-def get_elements(page_id: int):
-    """获取页面元素列表"""
-    result = _request("GET", "elements/", params={"page": page_id})
-    return result.get("data", result)
+def get_elements(
+    page_id: int,
+    limit: int = None,
+    fetch_all: bool = True,
+    page_size: int = 200,
+):
+    """获取页面元素列表。分页走 page_num，避免和页面 ID 冲突。"""
+    return _paged_get(
+        "elements/",
+        {"page": page_id},
+        page_key="page_num",
+        page_size=page_size,
+        limit=limit,
+        fetch_all=fetch_all,
+    )
 
 
 def create_element(page_id: int, name: str, locator_type: str, locator_value: str,
@@ -426,15 +548,28 @@ def reindex_element_vectors(project_id: int, limit: int = 5000):
 
 # ==================== 页面步骤管理 ====================
 
-def get_page_steps(project_id: int, page_id: int = None, module_id: int = None):
-    """获取页面步骤列表"""
+def get_page_steps(
+    project_id: int,
+    page_id: int = None,
+    module_id: int = None,
+    limit: int = None,
+    fetch_all: bool = True,
+    page_size: int = 200,
+):
+    """获取页面步骤列表。分页走 page_num，避免和页面 ID 冲突。"""
     params = {"project": project_id}
     if page_id:
         params["page"] = page_id
     if module_id:
         params["module"] = module_id
-    result = _request("GET", "page-steps/", params=params)
-    return result.get("data", result)
+    return _paged_get(
+        "page-steps/",
+        params,
+        page_key="page_num",
+        page_size=page_size,
+        limit=limit,
+        fetch_all=fetch_all,
+    )
 
 
 def get_page_step(step_id: int):
@@ -756,10 +891,21 @@ def set_case_steps(testcase_id: int, page_step_ids: list):
 
 # ==================== 公共数据管理 ====================
 
-def get_public_data(project_id: int):
-    """获取公共数据列表"""
-    result = _request("GET", "public-data/", params={"project": project_id})
-    return result.get("data", result)
+def get_public_data(
+    project_id: int,
+    limit: int = None,
+    fetch_all: bool = True,
+    page_size: int = 200,
+):
+    """获取公共数据列表。默认翻页取回项目下的全部公共数据。"""
+    return _paged_get(
+        "public-data/",
+        {"project": project_id},
+        page_key="page",
+        page_size=page_size,
+        limit=limit,
+        fetch_all=fetch_all,
+    )
 
 
 def create_public_data(project_id: int, key: str, value: str, data_type: int = 0, description: str = None, is_enabled: bool = True):
@@ -1056,15 +1202,36 @@ def delete_batch_record(batch_id: int):
 
 # ==================== 环境配置管理 ====================
 
-def get_env_configs(project_id: int, branch: str = None, module: str = None):
+def get_env_configs(
+    project_id: int,
+    branch: str = None,
+    module: str = None,
+    limit: int = None,
+    fetch_all: bool = True,
+    page_size: int = 200,
+):
     """按项目、分支名和模块返回后台地址、预览规则和账号引用。"""
-    result = _request("GET", "env-configs/", params={"project": project_id})
-    if isinstance(result, dict) and result.get("status") == "error":
-        return result
-    data = result.get("data", result) if isinstance(result, dict) else result
-    items = data if isinstance(data, list) else []
-    if isinstance(data, dict):
-        items = data.get("results") or data.get("items") or []
+    paged = _paged_get(
+        "env-configs/",
+        {"project": project_id},
+        page_key="page",
+        page_size=page_size,
+        limit=None,
+        fetch_all=True,
+    )
+    if isinstance(paged, dict) and str(paged.get("status") or "").lower() in {
+        "error",
+        "failed",
+        "rejected",
+    }:
+        return paged
+    items = []
+    platform_total = None
+    if isinstance(paged, list):
+        items = paged
+    elif isinstance(paged, dict):
+        items = paged.get("results") or paged.get("items") or []
+        platform_total = paged.get("total", paged.get("count"))
     branch_text = str(branch or "").strip()
     module_text = str(module or "").strip()
     slim = []
@@ -1119,12 +1286,29 @@ def get_env_configs(project_id: int, branch: str = None, module: str = None):
             "不要去 #/dashboard 扒域名，也不要猜前台 URL。"
             "商品预览从「常规品」行的「预览」进入。"
         )
+    if fetch_all:
+        limit = None
+    elif limit not in (None, ""):
+        try:
+            limit = max(1, int(limit))
+        except (TypeError, ValueError):
+            limit = None
+    matched = len(slim)
+    if limit:
+        slim = slim[:limit]
+    try:
+        platform_n = int(platform_total) if platform_total is not None else matched
+    except (TypeError, ValueError):
+        platform_n = matched
     return {
         "status": "success",
-        "count": len(slim),
+        "count": matched,
+        "total": platform_n,
+        "returned_count": len(slim),
         "branch": branch_text,
         "module": module_text,
         "items": slim,
+        "truncated": len(slim) < matched,
         "note": note,
     }
 
@@ -1577,7 +1761,7 @@ def main():
     parser.add_argument(
         "--all",
         action="store_true",
-        help="翻页取回全部用例、执行记录或批量执行记录",
+        help="翻页取回全部用例、执行记录、批量执行记录或 UI 列表",
     )
     parser.add_argument("--refresh", action="store_true", help="强制刷新")
     
@@ -1597,6 +1781,8 @@ def main():
     
     args = parser.parse_args()
     action = args.action
+    list_fetch_all = bool(getattr(args, "all", False)) or not _cli_limit_explicit()
+    list_limit = None if list_fetch_all else args.limit
     
     # 动作路由
     actions = {
@@ -1606,13 +1792,20 @@ def main():
         "update_ui_module": lambda: update_ui_module(args.module_id, args.name),
         "delete_ui_module": lambda: delete_ui_module(args.module_id),
         # 页面
-        "get_ui_pages": lambda: get_ui_pages(args.project_id, args.module_id),
+        "get_ui_pages": lambda: get_ui_pages(
+            args.project_id,
+            args.module_id,
+            limit=list_limit,
+            fetch_all=list_fetch_all,
+        ),
         "get_ui_page": lambda: get_ui_page(args.page_id),
         "create_ui_page": lambda: create_ui_page(args.project_id, args.module_id, args.name, args.url, args.description),
         "update_ui_page": lambda: update_ui_page(args.page_id, args.name, args.url, args.description),
         "delete_ui_page": lambda: delete_ui_page(args.page_id),
         # 元素
-        "get_elements": lambda: get_elements(args.page_id),
+        "get_elements": lambda: get_elements(
+            args.page_id, limit=list_limit, fetch_all=list_fetch_all
+        ),
         "create_element": lambda: create_element(
             args.page_id, args.name, args.locator_type, args.locator_value,
             args.locator_type_2, args.locator_value_2,
@@ -1641,7 +1834,13 @@ def main():
             args.project_id, args.limit or 5000
         ),
         # 页面步骤
-        "get_page_steps": lambda: get_page_steps(args.project_id, args.page_id, args.module_id),
+        "get_page_steps": lambda: get_page_steps(
+            args.project_id,
+            args.page_id,
+            args.module_id,
+            limit=list_limit,
+            fetch_all=list_fetch_all,
+        ),
         "get_page_step": lambda: get_page_step(args.step_id),
         "create_page_step": lambda: create_page_step(args.project_id, args.page_id, args.module_id, args.name, args.description),
         "update_page_step": lambda: update_page_step(args.step_id, args.name, args.description),
@@ -1681,7 +1880,9 @@ def main():
         "delete_testcase": lambda: delete_testcase(args.testcase_id),
         "set_case_steps": lambda: set_case_steps(args.testcase_id, [int(x) for x in args.page_step_ids.split(",")]),
         # 公共数据
-        "get_public_data": lambda: get_public_data(args.project_id),
+        "get_public_data": lambda: get_public_data(
+            args.project_id, limit=list_limit, fetch_all=list_fetch_all
+        ),
         "create_public_data": lambda: create_public_data(args.project_id, args.key, args.value, args.type, args.description),
         "update_public_data": lambda: update_public_data(args.data_id, key=args.key, value=args.value, is_enabled=args.is_enabled),
         "delete_public_data": lambda: delete_public_data(args.data_id),
@@ -1705,7 +1906,11 @@ def main():
         "delete_batch_record": lambda: delete_batch_record(args.batch_id),
         # 环境配置
         "get_env_configs": lambda: get_env_configs(
-            args.project_id, getattr(args, "branch", None), getattr(args, "module_name", None)
+            args.project_id,
+            getattr(args, "branch", None),
+            getattr(args, "module_name", None),
+            limit=list_limit,
+            fetch_all=list_fetch_all,
         ),
         "create_env_config": lambda: create_env_config(
             args.project_id, args.name, args.base_url, args.browser or "chromium",
