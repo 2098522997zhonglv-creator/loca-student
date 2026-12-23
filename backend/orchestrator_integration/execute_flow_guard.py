@@ -3163,10 +3163,10 @@ def plan_query_targets(facts: Optional[Dict[str, Any]] = None, goal: str = "") -
     actions = {getattr(a, "action", "") for a in (parsed.actions or [])}
     if scope == "detail" or (
         "read_detail" in actions
-        and scope not in {"list", "modules", "list_detail", "three_step"}
+        and scope not in {"list", "modules", "modules_list", "list_detail", "three_step"}
     ):
         purpose = "detail"
-    elif scope in {"list", "modules"} or (
+    elif scope in {"list", "modules", "modules_list"} or (
         list_count is not None and detail_count is None and "read_detail" not in actions
     ):
         purpose = "quantity"
@@ -3308,7 +3308,7 @@ def resolve_single_step_checkpoint(facts: Optional[Dict[str, Any]]) -> str:
         if isinstance(n, dict)
         and is_business_checkpoint_stage(str(n.get("node_id") or ""))
     ]
-    if scope in {"three_step", "list_detail"}:
+    if scope in {"three_step", "list_detail", "modules_list"}:
         return ""
     # 单步目标：即使错误计划带了 query_cases 等多余节点也强制收敛
     if scope == "modules":

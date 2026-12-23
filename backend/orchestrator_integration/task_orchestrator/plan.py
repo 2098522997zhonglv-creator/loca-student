@@ -365,7 +365,7 @@ def classify_readonly_query_scope(
     task_goal: Optional[TaskGoal] = None,
     facts: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """按用户目标判定只读查询范围：none / modules / list / detail / three_step。
+    """按用户目标判定只读查询范围：none / modules / list / modules_list / detail / three_step。
 
     单步「查询模块」不得升格为三检查点；仅明确多步/验收口径才返回 three_step。
     执行路径与知识问答不占用只读范围；模块号只作为过滤条件。
@@ -435,22 +435,10 @@ def classify_readonly_query_scope(
         and "用例" not in t
     )
     # 「查询模块2的用例…」：模块号是列表过滤，不算独立 get_modules 检查点
-    if list_with_module_filter and not any(
-        k in t
-        for k in (
-            "模块列表",
-            "get_modules",
-            "有哪些模块",
-            "模块总数",
-            "模块有哪些",
-            "列出模块",
-            "当前项目模块",
-            "全部模块",
-        )
-    ):
-        # 仅「查询模块N…用例」话术时关掉 wants_modules
-        if re.search(r"查询模块\s*\d+", t) and "用例" in t:
-            wants_modules = False
+    from orchestrator_integration.task_goal import _explicit_module_listing
+
+    if list_with_module_filter and "用例" in t and not _explicit_module_listing(t):
+        wants_modules = False
     wants_list = any(
         k in t
         for k in (
@@ -501,12 +489,9 @@ def classify_readonly_query_scope(
         return "list_detail"
     if wants_list and wants_detail and not wants_modules:
         return "list_detail"
-    if list_with_module_filter and not wants_detail and not three_explicit:
-        return "list"
     if wants_modules and wants_list and not wants_detail:
-        # 「查模块」+「用例列表」若非「模块N的用例」过滤，视为多步验收
-        if not list_with_module_filter:
-            return "three_step"
+        return "modules_list"
+    if list_with_module_filter and not wants_detail and not three_explicit:
         return "list"
     if wants_detail and not wants_modules and not (
         wants_list and "列表" in t and "详情" not in t
@@ -657,6 +642,11 @@ def build_readonly_query_nodes(scope: str) -> List[PlanNode]:
         return [
             _node_query_case_list(depends_on=[]),
             _node_query_case_detail(depends_on=["query_case_list"]),
+        ]
+    if s == "modules_list":
+        return [
+            _node_query_modules(depends_on=[]),
+            _node_query_case_list(depends_on=["query_modules"]),
         ]
     # three_step：模块 → 列表 → 详情
     return [
