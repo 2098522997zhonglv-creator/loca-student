@@ -258,11 +258,12 @@ def _explicit_module_listing(text: str) -> bool:
             "有哪些模块",
             "模块总数",
             "模块有哪些",
-            "列出模块",
             "当前项目模块",
             "全部模块",
         )
     ):
+        return True
+    if re.search(r"列出模块(?!\s*\d)", query_text):
         return True
     return bool(re.search(r"(?:查询|查一下|查|列出|统计).{0,8}模块(?!\s*\d)", query_text))
 
@@ -318,6 +319,14 @@ def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
             and re.search(r"用例|归属|列表", text)
         )
     )
+    # 「查询用例18详情」是指定对象的详情，不是先列列表再读详情。
+    if (
+        wants_detail
+        and re.search(r"用例\s*(?:ID|id|编号)?\s*\d+", text)
+        and not re.search(r"列表|列出|列前|列\s*前", text)
+        and not re.search(r"前\s*[一二三四五六七八九十\d]+\s*条", text)
+    ):
+        wants_list = False
     return wants_modules, wants_list, wants_detail
 
 
