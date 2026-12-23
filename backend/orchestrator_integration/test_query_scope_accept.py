@@ -1897,3 +1897,69 @@ class AbsorbScopeTests(SimpleTestCase):
         self.assertEqual(short_files["total"], 257)
         self.assertTrue(short_files["truncated"])
 
+    def test_requirement_lists_page_beyond_first_page(self):
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "bundled_skills"
+            / "requirement-review-skill"
+            / "requirement_tools.py"
+        )
+        spec = importlib.util.spec_from_file_location("requirement_tools_lists", path)
+        tools = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tools)
+        docs = [{"id": f"d{i}", "title": f"doc{i}", "status": "ready"} for i in range(1, 26)]
+        modules = [{"id": i, "title": f"m{i}"} for i in range(1, 121)]
+        issues = [{"id": i, "title": f"i{i}", "priority": "high"} for i in range(1, 61)]
+        results = [{"id": i, "module_name": f"m{i}", "analysis_content": "ok"} for i in range(1, 121)]
+
+        class _Resp:
+            def __init__(self, payload):
+                self._payload = payload
+                self.status_code = 200
+                self.text = ""
+
+            def json(self):
+                return self._payload
+
+        def _get(url, headers=None, params=None, timeout=None):
+            params = dict(params or {})
+            page = int(params.get("page") or 1)
+            size = min(int(params.get("page_size") or 20), 200)
+            if str(url).endswith("/documents/"):
+                rows, total = docs, 25
+            elif str(url).endswith("/modules/"):
+                rows, total = modules, 120
+            elif str(url).endswith("/issues/"):
+                rows, total = issues, 60
+            elif str(url).endswith("/module-results/"):
+                rows, total = results, 120
+            else:
+                raise AssertionError(url)
+            start = (page - 1) * size
+            return _Resp({
+                "status": "success",
+                "data": {"count": total, "results": rows[start : start + size]},
+            })
+
+        with patch.object(tools.requests, "get", side_effect=_get):
+            documents = tools.list_documents(1)
+            limited_docs = tools.list_documents(1, limit=21)
+            short_docs = tools.list_documents(1, page=1, page_size=20, fetch_all=False)
+            module_list = tools.list_modules(1, "doc")
+            issue_list = tools.list_issues(1, report_id="r1")
+            module_results = tools.list_module_results(1, report_id="r1")
+        self.assertEqual(documents["total"], 25)
+        self.assertEqual(documents["returned_count"], 25)
+        self.assertEqual(documents["documents"][-1]["document_id"], "d25")
+        self.assertFalse(documents["truncated"])
+        self.assertEqual(limited_docs["returned_count"], 21)
+        self.assertEqual(limited_docs["total"], 25)
+        self.assertEqual(short_docs["returned_count"], 20)
+        self.assertTrue(short_docs["truncated"])
+        self.assertEqual(module_list["total"], 120)
+        self.assertEqual(module_list["returned_count"], 120)
+        self.assertEqual(issue_list["total"], 60)
+        self.assertEqual(issue_list["returned_count"], 60)
+        self.assertEqual(module_results["total"], 120)
+        self.assertEqual(module_results["returned_count"], 120)
+
