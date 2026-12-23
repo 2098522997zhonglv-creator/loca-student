@@ -1849,3 +1849,51 @@ class AbsorbScopeTests(SimpleTestCase):
         self.assertIn(1, kept)
         self.assertIn(257, kept)
 
+    def test_project_and_file_lists_page_beyond_first_page(self):
+        tools = _load_tools()
+        projects = [{"id": i, "name": f"p{i}"} for i in range(1, 26)]
+        files = [{"id": i, "original_name": f"f{i}.txt"} for i in range(1, 258)]
+
+        def _get(url, headers=None, params=None, **kwargs):
+            params = dict(params or {})
+            page = int(params.get("page") or 1)
+            size = min(int(params.get("page_size") or 20), 200)
+            start = (page - 1) * size
+            if str(url).rstrip("/").endswith("/api/projects"):
+                rows, total = projects, 25
+            else:
+                rows, total = files, 257
+            resp = MagicMock()
+            resp.raise_for_status.return_value = None
+            resp.json.return_value = {
+                "status": "success",
+                "data": {"count": total, "results": rows[start : start + size]},
+            }
+            return resp
+
+        with patch.object(tools.requests, "get", side_effect=_get):
+            listed = tools.get_projects()
+            limited_projects = tools.get_projects(limit=21)
+            file_list = tools.list_files(1)
+            limited_files = tools.list_files(1, limit=25)
+            short_files = tools.list_files(1, page=1, page_size=20, fetch_all=False)
+        self.assertEqual(listed["total"], 25)
+        self.assertEqual(listed["returned_count"], 25)
+        self.assertEqual(
+            [row["project_id"] for row in listed["projects"]],
+            list(range(1, 26)),
+        )
+        self.assertFalse(listed["truncated"])
+        self.assertEqual(limited_projects["returned_count"], 21)
+        self.assertEqual(limited_projects["total"], 25)
+        self.assertEqual(file_list["total"], 257)
+        self.assertEqual(file_list["returned_count"], 257)
+        self.assertEqual(file_list["results"][0]["id"], 1)
+        self.assertEqual(file_list["results"][-1]["id"], 257)
+        self.assertFalse(file_list["truncated"])
+        self.assertEqual(limited_files["returned_count"], 25)
+        self.assertEqual(limited_files["total"], 257)
+        self.assertEqual(short_files["returned_count"], 20)
+        self.assertEqual(short_files["total"], 257)
+        self.assertTrue(short_files["truncated"])
+
