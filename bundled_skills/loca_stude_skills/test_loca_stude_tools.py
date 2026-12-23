@@ -306,6 +306,77 @@ class LocaStudeToolsListPagingTests(unittest.TestCase):
         self.assertEqual(result["returned_ids"][0], 32)
         self.assertEqual(result["returned_ids"][-1], 12)
 
+    def _paged_get(self, rows, page_size=20):
+        def _get(url, headers=None):
+            page = 1
+            match = __import__("re").search(r"page=(\d+)", url or "")
+            if match:
+                page = int(match.group(1))
+            start = (page - 1) * page_size
+            chunk = rows[start : start + page_size]
+            return _JsonResponse({"count": len(rows), "results": chunk})
+
+        return _get
+
+    def test_size_and_order_matrix(self):
+        asc = [{"id": i, "name": f"c{i}"} for i in range(1, 33)]
+        desc = list(reversed(asc))
+        with patch.object(
+            loca_stude_tools.requests, "get", side_effect=self._paged_get([])
+        ):
+            empty = loca_stude_tools.get_testcases(
+                1, 2, page_size=20, ordering="id", limit=3
+            )
+        self.assertEqual(empty["cases"], [])
+        self.assertEqual(empty["total"], 0)
+
+        cases = (
+            (2, "id", asc, [1, 2]),
+            (20, "-id", desc, list(range(32, 12, -1))),
+            (21, "id", asc, list(range(1, 22))),
+            (25, "-id", desc, list(range(32, 7, -1))),
+        )
+        for limit, ordering, rows, expect in cases:
+            with self.subTest(limit=limit, ordering=ordering):
+                with patch.object(
+                    loca_stude_tools.requests, "get", side_effect=self._paged_get(rows)
+                ):
+                    result = loca_stude_tools.get_testcases(
+                        1, 2, page_size=20, ordering=ordering, limit=limit
+                    )
+                self.assertEqual(result["returned_ids"], expect)
+                self.assertEqual(result["total"], 32)
+                self.assertFalse(result["truncated"])
+
+    def test_level_filter_is_sent_before_paging(self):
+        seen = []
+
+        def _get(url, headers=None):
+            seen.append(url)
+            return _JsonResponse(
+                {"count": 1, "results": [{"id": 4, "name": "p0", "level": "P0"}]}
+            )
+
+        with patch.object(loca_stude_tools.requests, "get", side_effect=_get):
+            result = loca_stude_tools.get_testcases(
+                1, 2, level="P0", ordering="id", limit=20
+            )
+        self.assertTrue(any("level=P0" in url for url in seen))
+        self.assertEqual(result["returned_ids"], [4])
+
+    def test_fetch_all_covers_257(self):
+        rows = [{"id": i, "name": f"c{i}", "level": "P0"} for i in range(1, 258)]
+        with patch.object(
+            loca_stude_tools.requests, "get", side_effect=self._paged_get(rows)
+        ):
+            result = loca_stude_tools.get_testcases(
+                1, 2, page_size=200, ordering="id", fetch_all=True
+            )
+        self.assertEqual(len(result["cases"]), 257)
+        self.assertEqual(result["returned_ids"][0], 1)
+        self.assertEqual(result["returned_ids"][-1], 257)
+        self.assertFalse(result["truncated"])
+
 
 if __name__ == "__main__":
     unittest.main()

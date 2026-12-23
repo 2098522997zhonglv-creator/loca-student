@@ -2953,6 +2953,7 @@ READONLY_BUSINESS_STAGES = (
     "query_modules",
     "query_case_list",
     "query_case_detail",
+    "query_execution_history",
 )
 NON_BUSINESS_CHECKPOINT_STAGES = frozenset(
     {
@@ -3251,6 +3252,7 @@ def business_checkpoint_ids_from_facts(facts: Optional[Dict[str, Any]]) -> List[
                 "query_modules",
                 "query_case_list",
                 "query_case_detail",
+                "query_execution_history",
                 "query_cases",
             ]
             out = [k for k in preferred if k in keys] or keys
@@ -3290,12 +3292,13 @@ def resolve_single_step_checkpoint(facts: Optional[Dict[str, Any]]) -> str:
     if (
         pinned
         and is_business_checkpoint_stage(pinned)
-        and scope in {"modules", "list", "detail", "none"}
+        and scope in {"modules", "list", "detail", "history", "none"}
     ):
         if scope == "none" or {
             "modules": "query_modules",
             "list": "query_case_list",
             "detail": "query_case_detail",
+            "history": "query_execution_history",
         }.get(scope) == pinned:
             return pinned
     plan = facts.get("task_plan") if isinstance(facts.get("task_plan"), dict) else {}
@@ -3312,6 +3315,8 @@ def resolve_single_step_checkpoint(facts: Optional[Dict[str, Any]]) -> str:
         return "query_modules"
     if scope == "list":
         return "query_case_list"
+    if scope == "history":
+        return "query_execution_history"
     if scope == "detail":
         return "query_case_detail"
     # 无单步话术：尊重已有多步计划，避免三步中途被收成一步
@@ -3348,6 +3353,7 @@ def align_single_step_readonly_ledger(
         "query_modules": "modules",
         "query_case_list": "list",
         "query_case_detail": "detail",
+        "query_execution_history": "history",
     }.get(target, "single")
 
     # 计划节点收敛为唯一业务检查点
@@ -3495,12 +3501,15 @@ def canonical_checkpoint_stage(
         and not re.search(r"(?i)get_testcases|list_testcases", cmd)
     ):
         return "query_case_detail"
+    if re.search(r"(?i)get_execution_records", cmd):
+        return "query_execution_history"
     sid = str(stage_id or "").strip()
     if sid in {
         "kb_rules",
         "query_modules",
         "query_case_list",
         "query_case_detail",
+        "query_execution_history",
         "query_cases",
         "verify_ui_coverage",
     }:
@@ -5927,3 +5936,46 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
         "last_batch_summary": batch if isinstance(batch, dict) else None,
         "updated_at": disc.get("updated_at") or struct.get("updated_at") or "",
     }
+
+
+def absorb_execution_history(
+    facts: Optional[Dict[str, Any]],
+    text: str,
+    *,
+    command: str = "",
+    operation_id: str = "",
+    tool_succeeded: bool = False,
+) -> Dict[str, Any]:
+    """执行记录查询入账。成功结果写入 history 检查点，不改用例列表范围。"""
+    out = dict(facts or {})
+    if not re.search(r"(?i)get_execution_records", command or ""):
+        return out
+    blob = text or ""
+    ids = [int(x) for x in re.findall(r'"id"\s*:\s*(\d+)', blob)]
+    if not ids:
+        ids = [int(x) for x in re.findall(r'"record_id"\s*:\s*(\d+)', blob)]
+    returned = None
+    m_count = re.search(r'"returned_count"\s*:\s*(\d+)', blob)
+    if m_count:
+        returned = int(m_count.group(1))
+    elif ids:
+        returned = len(ids)
+    disc = dict(out.get("discovery_evidence") or {})
+    disc["history_record_ids"] = ids
+    disc["history_returned_count"] = returned
+    disc["history_operation_id"] = operation_id or disc.get("history_operation_id") or ""
+    disc["history_query_ok"] = bool(tool_succeeded)
+    out["discovery_evidence"] = disc
+    if tool_succeeded and operation_id:
+        out = update_checkpoint_evidence(
+            out,
+            stage_id="query_execution_history",
+            status="passed",
+            evidence={
+                "operation_id": operation_id,
+                "record_ids": ids[:50],
+                "returned_count": returned,
+                "op_kind": "execution_history",
+            },
+        )
+    return out

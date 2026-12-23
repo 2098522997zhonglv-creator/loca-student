@@ -624,9 +624,29 @@ def _node_query_case_detail(*, depends_on: Optional[List[str]] = None) -> PlanNo
     )
 
 
+def _node_query_execution_history(*, depends_on: Optional[List[str]] = None) -> PlanNode:
+    deps = list(depends_on) if depends_on is not None else []
+    return PlanNode(
+        node_id="query_execution_history",
+        goal=(
+            "只读：查询执行记录 get_execution_records；"
+            "按用例 ID 和最近条数裁剪；禁止 execute_testcase"
+        ),
+        depends_on=deps,
+        primary_candidates=["ui-automation", "execute_skill_script", "loca-stude"],
+        fallback_candidates=["report_task_blocked"],
+        output_keys=["history_record_ids", "history_operation_id", "structured_results"],
+        completion_checks=[
+            "执行记录已入账（含 operation_id 与返回条数）；空记录标明未发现，不得改去执行用例"
+        ],
+    )
+
+
 def build_readonly_query_nodes(scope: str) -> List[PlanNode]:
     """按范围生成只读查询计划节点（1～3 个），检查点与目标一致。"""
     s = (scope or "").strip() or "three_step"
+    if s == "history":
+        return [_node_query_execution_history(depends_on=[])]
     if s == "modules":
         return [_node_query_modules(depends_on=[])]
     if s == "list":
@@ -858,6 +878,9 @@ def _build_nodes(
                     ],
                 )
             )
+        if any(a.action == "query_history" for a in (goal_struct.actions or [])):
+            tail = nodes[-1].node_id if nodes else "assert_and_deliver"
+            nodes.append(_node_query_execution_history(depends_on=[tail]))
         return nodes
 
     # 浏览器下单参考路径（需求 §5）

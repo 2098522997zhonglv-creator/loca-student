@@ -1809,6 +1809,20 @@ def _finalize_skill_result(
                                         getattr(tr, "operation_id", "") or ""
                                     ),
                                 )
+                                from orchestrator_integration.execute_flow_guard import (
+                                    absorb_execution_history,
+                                )
+
+                                facts = absorb_execution_history(
+                                    facts,
+                                    absorb_blob,
+                                    command=command or "",
+                                    operation_id=str(
+                                        getattr(tr, "operation_id", "") or ""
+                                    ),
+                                    tool_succeeded=tr.status
+                                    in {"succeeded", "success", "ok"},
+                                )
                                 try:
                                     from orchestrator_integration.execute_step_ledger import (
                                         absorb_command_into_ledger,
@@ -3700,6 +3714,23 @@ def get_skill_tools(
         except Exception as cred_err:
             logger.debug("credential ref resolve skipped: %s", cred_err)
 
+        try:
+            from orchestrator_integration.models import AgentTask as _ATContract
+            from orchestrator_integration.query_contract import apply_goal_query_contract
+            from orchestrator_integration.telemetry_context import get_telemetry_context
+
+            _ctx_contract = get_telemetry_context()
+            if getattr(_ctx_contract, "runtime_task_id", None):
+                _task_contract = _ATContract.objects.filter(
+                    pk=_ctx_contract.runtime_task_id
+                ).first()
+                if _task_contract is not None:
+                    command = apply_goal_query_contract(
+                        command or "", dict(_task_contract.facts or {})
+                    )
+        except Exception as contract_err:
+            logger.debug("query contract rewrite skipped: %s", contract_err)
+
         logger.info(
             "[execute_skill_script] skill_name=%s, command=%s",
             skill_name,
@@ -5347,6 +5378,26 @@ def get_skill_tools(
                 ref_err, resolved_cmd = resolve_output_refs(
                     str(cmd_command), outputs_by_step
                 )
+                try:
+                    from orchestrator_integration.models import AgentTask as _ATBatchContract
+                    from orchestrator_integration.query_contract import (
+                        apply_goal_query_contract,
+                    )
+                    from orchestrator_integration.telemetry_context import (
+                        get_telemetry_context as _gtc_batch_contract,
+                    )
+
+                    _ctx_bc = _gtc_batch_contract()
+                    if getattr(_ctx_bc, "runtime_task_id", None):
+                        _task_bc = _ATBatchContract.objects.filter(
+                            pk=_ctx_bc.runtime_task_id
+                        ).first()
+                        if _task_bc is not None:
+                            resolved_cmd = apply_goal_query_contract(
+                                resolved_cmd or "", dict(_task_bc.facts or {})
+                            )
+                except Exception:
+                    pass
                 if ref_err:
                     return {
                         "index": idx,
@@ -5936,6 +5987,14 @@ def get_skill_tools(
                 _taskp = _ATPre.objects.filter(pk=_ctxp.runtime_task_id).first()
             if _taskp is not None:
                 _facts_p = dict(_taskp.facts or {})
+                try:
+                    from orchestrator_integration.query_contract import (
+                        apply_goal_query_contract,
+                    )
+
+                    command = apply_goal_query_contract(command or "", _facts_p)
+                except Exception:
+                    pass
                 _cmd_ctx = _extract_cmd_context(command or "")
                 # 绑定任务项目身份
                 bound_pid = getattr(_taskp, "project_id", None)

@@ -115,6 +115,11 @@ def try_claim_execution(
         task.lease_generation = next_generation
         task.version = row.version + 1
         task.status = new_status
+        facts = dict(getattr(task, "facts", None) or getattr(row, "facts", None) or {})
+        facts["claim_lease_generation"] = next_generation
+        facts["claim_lease_owner"] = owner
+        AgentTask.objects.filter(pk=row.pk).update(facts=facts)
+        task.facts = facts
         claimed = {
             "acquired": True,
             "status": new_status,
