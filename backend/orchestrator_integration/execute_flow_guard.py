@@ -2718,7 +2718,7 @@ def sync_structured_results(
         if list_observed
         else False,
         "modules_echo_truncated": bool(d.get("modules_echo_truncated")),
-        "case_ids": case_ids_now[:50] if list_observed else [],
+        "case_ids": case_ids_now[:500] if list_observed else [],
         "first_case_id": first_case if list_observed else None,
         "module_ids": module_ids_now[:50] if modules_op else [],
         "module_count": module_count_reportable,
@@ -4604,7 +4604,7 @@ def absorb_discovery_into_facts(
                 records[list_query_scope_key(current_scope)] = {
                     "scope": current_scope,
                     "operation_id": op_id,
-                    "case_ids": list(list_cases)[:50],
+                    "case_ids": list(list_cases)[:500],
                     "status": "succeeded",
                     "at": _utcnow_iso(),
                 }
@@ -4962,7 +4962,7 @@ def absorb_discovery_into_facts(
                     merged.append(cid)
                     seen.add(str(cid))
             if merged != list(disc.get("case_ids") or []):
-                disc["case_ids"] = merged[:50]
+                disc["case_ids"] = merged[:500]
                 changed = True
 
     # 详情成功：记录 operation_id
@@ -5894,7 +5894,7 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
     return {
         "text": text_out,
         "case_ids": (
-            real_cases[:50]
+            real_cases[:500]
             if real_cases and not list_failed and (list_ok or list_display)
             else []
         ),
