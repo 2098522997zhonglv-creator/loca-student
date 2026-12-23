@@ -263,6 +263,8 @@ def _start_call_once(task_id, call_id, name, args):
         "idempotency_key": idem_key,
         "target": task.current_stage or "",
         "approved_action": write_call,
+        "lease_owner": str(getattr(task, "lease_owner", "") or ""),
+        "lease_generation": int(getattr(task, "lease_generation", 0) or 0),
     }
     AgentStep.objects.create(
         task=task,
@@ -670,8 +672,16 @@ def _persist_finished_step(
             finalize=False,
             persist_steps=False,
             emit_events=False,
-            lease_owner=str(getattr(task, "lease_owner", "") or ""),
-            lease_generation=getattr(task, "lease_generation", None),
+            lease_owner=str(
+                (step.evidence or {}).get("lease_owner")
+                or getattr(task, "lease_owner", "")
+                or ""
+            ),
+            lease_generation=(
+                (step.evidence or {}).get("lease_generation")
+                if (step.evidence or {}).get("lease_generation") is not None
+                else getattr(task, "lease_generation", None)
+            ),
         )
         task.refresh_from_db()
     except Exception:

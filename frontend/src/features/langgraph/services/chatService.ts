@@ -131,6 +131,7 @@ interface StreamState {
   acceptance?: Record<string, unknown>;
   taskEvents?: Array<Record<string, unknown>>;
   lastEventSequence?: number;
+  lastEventId?: string;
   /** D04/RC06：业务检查点 vs 工具调用双计数 */
   effectiveConfig?: {
     expected_business_steps?: number;
@@ -673,6 +674,7 @@ export async function sendChatMessageStream(
               taskId: stream.taskId != null ? String(stream.taskId) : undefined,
               sessionId: streamSessionId,
               afterSequence: Number(stream.lastEventSequence || 0) || undefined,
+              afterEventId: stream.lastEventId || undefined,
             });
             if (snap) {
               applyTaskSnapshotToStream(streamSessionId, snap);
@@ -713,9 +715,15 @@ export async function sendChatMessageStream(
           if (streamSessionId && activeStreams.value[streamSessionId]) {
             projectRuntimeProgress(activeStreams.value[streamSessionId], parsed);
             const seq = Number(parsed.sequence || parsed.event?.sequence || 0);
-            if (seq > 0) {
+            const eventId = String(parsed.event_id || parsed.event?.event_id || '');
+            if (seq > 0 || eventId) {
               const stream = activeStreams.value[streamSessionId];
-              stream.lastEventSequence = Math.max(Number(stream.lastEventSequence || 0), seq);
+              if (seq > 0) {
+                stream.lastEventSequence = Math.max(Number(stream.lastEventSequence || 0), seq);
+              }
+              if (eventId) {
+                stream.lastEventId = eventId;
+              }
             }
           }
 
@@ -1464,10 +1472,11 @@ export async function fetchTaskSnapshot(options: {
   const params = new URLSearchParams();
   if (options.taskId) params.set('task_id', options.taskId);
   if (options.sessionId) params.set('session_id', options.sessionId);
+  if (options.afterEventId) {
+    params.set('after_event_id', options.afterEventId);
+  }
   if (options.afterSequence && options.afterSequence > 0) {
     params.set('after_sequence', String(options.afterSequence));
-  } else if (options.afterEventId) {
-    params.set('after_event_id', options.afterEventId);
   }
   try {
     const response = await fetch(

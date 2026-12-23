@@ -1567,6 +1567,7 @@ class AgentLoopStreamAPIView(View):
         config_overrides: Optional[Dict[str, Any]] = None,
         resume_task_id: str = "",
         after_sequence: int = 0,
+        after_event_id: str = "",
     ):
         """聊天入口仅受理并按事件序号订阅；执行由后台执行者领取。"""
         from orchestrator_integration.long_task_executor import dispatch_long_task
@@ -1617,6 +1618,12 @@ class AgentLoopStreamAPIView(View):
         await sync_to_async(dispatch_long_task, thread_sensitive=False)(task.pk)
 
         last_seq = int(after_sequence or 0)
+        if last_seq <= 0 and after_event_id:
+            from orchestrator_integration.agent_runtime import sequence_after_event_id
+
+            last_seq = await sync_to_async(sequence_after_event_id, thread_sensitive=False)(
+                task, after_event_id
+            )
         idle_rounds = 0
         while True:
             def _poll():
@@ -7006,7 +7013,8 @@ class AgentLoopStreamAPIView(View):
                             )
                         if sess is not None:
                             sess.commission = task_commission
-                            sess.final_response = original_final_ai_text
+                            sess.final_response = final_ai_text or original_final_ai_text
+                            sess.model_final_raw = original_final_ai_text
                             sess.executor_mounted = executor_mounted
                             sess.pure_knowledge_qa = _pure_kb_turn
                             acceptance, fin_events = await sync_to_async(
@@ -7382,17 +7390,20 @@ class AgentLoopStreamAPIView(View):
                             already_sent = event_type in already or (
                                 bool(event_id) and event_id in already
                             )
-                            if not already_sent:
+                            if not already_sent and persisted_event is not None:
                                 payload = {
                                     "type": event_type,
                                     "task_id": _c_tid,
                                     "status": _c_status,
                                     "acceptance": acceptance,
                                     "closure": closure_result,
+                                    "event_id": persisted_event.event_id,
+                                    "sequence": persisted_event.sequence,
+                                    "final_response": str(
+                                        getattr(_closure_task, "final_response", "")
+                                        or ""
+                                    ),
                                 }
-                                if persisted_event is not None:
-                                    payload["event_id"] = persisted_event.event_id
-                                    payload["sequence"] = persisted_event.sequence
                                 yield create_sse_data(payload)
                         elif _c_status == "waiting_approval":
                             yield create_sse_data(
@@ -7734,14 +7745,14 @@ class AgentLoopStreamAPIView(View):
                                 )
                                 if raw_model:
                                     facts_final["model_final_raw"] = raw_model[:8000]
-                                _closure_task.facts = facts_final
-                                _closure_task.final_response = str(_delivery_text)[:8000]
-                                await sync_to_async(_closure_task.save)(
-                                    update_fields=[
-                                        "final_response",
-                                        "facts",
-                                        "updated_at",
-                                    ]
+                                from orchestrator_integration.agent_runtime import (
+                                    commit_user_delivery,
+                                )
+
+                                await sync_to_async(commit_user_delivery)(
+                                    _closure_task,
+                                    str(_delivery_text)[:8000],
+                                    model_final_raw=raw_model,
                                 )
                             except Exception as _final_persist_err:
                                 logger.debug(
@@ -8271,6 +8282,11 @@ class AgentLoopStreamAPIView(View):
             after_sequence = int(body_data.get("after_sequence") or 0)
         except (TypeError, ValueError):
             after_sequence = 0
+        after_event_id = str(
+            body_data.get("after_event_id")
+            or request.META.get("HTTP_LAST_EVENT_ID")
+            or ""
+        ).strip()
 
         # 兜底：如果前端没传 test_case_id，尝试从消息中解析
         # 勿在本函数内再 import re（会遮蔽模块级名）
@@ -8378,6 +8394,7 @@ class AgentLoopStreamAPIView(View):
                         config_overrides,
                         resume_task_id,
                         after_sequence,
+                        after_event_id,
                     ):
                         yield chunk
 

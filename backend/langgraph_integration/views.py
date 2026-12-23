@@ -428,6 +428,11 @@ def create_sse_data(data_dict):
     创建SSE格式的数据，确保中文字符正确编码
     """
     json_str = json.dumps(data_dict, ensure_ascii=False)
+    event_id = ""
+    if isinstance(data_dict, dict):
+        event_id = str(data_dict.get("event_id") or "").strip()
+    if event_id:
+        return f"id: {event_id}\ndata: {json_str}\n\n"
     return f"data: {json_str}\n\n"
 
 

@@ -70,6 +70,18 @@ class EventSequenceReplayTests(TestCase):
         self.assertTrue(min(seqs2) > max(seqs1))
         self.assertFalse(set(seqs1) & set(seqs2))
 
+    def test_reconnect_after_event_id_skips_seen_events(self):
+        from orchestrator_integration.agent_runtime import sequence_after_event_id
+
+        first = append_event(self.task, "step_result", status="running", payload={"i": 1})
+        append_event(self.task, "step_result", status="running", payload={"i": 2})
+        cursor = sequence_after_event_id(self.task, first["event_id"])
+        self.assertEqual(cursor, first["sequence"])
+        snap = task_snapshot(self.task, after_event_id=first["event_id"])
+        ids = [item["event_id"] for item in snap["events"]]
+        self.assertNotIn(first["event_id"], ids)
+        self.assertTrue(ids)
+
 
 class ConcurrentEventSequenceTests(TransactionTestCase):
     def setUp(self):
