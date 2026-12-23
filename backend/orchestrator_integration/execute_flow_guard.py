@@ -2431,7 +2431,7 @@ def sync_structured_results(
                 "op_kind": "query_cases",
                 "operation_id": disc_ready.get("list_operation_id") or "",
                 "list_operation_id": disc_ready.get("list_operation_id") or "",
-                "ids": list(disc_ready.get("list_case_ids") or [])[:20],
+                "ids": list(disc_ready.get("list_case_ids") or [])[:500],
                 "object_id": str(
                     disc_ready.get("first_case_id")
                     or (
@@ -3446,7 +3446,7 @@ def align_single_step_readonly_ledger(
                 "operation_id": disc.get("list_operation_id"),
                 "list_operation_id": disc.get("list_operation_id"),
                 "case_count": parsed,
-                "ids": list(disc.get("list_case_ids") or [])[:20],
+                "ids": list(disc.get("list_case_ids") or [])[:500],
                 "first_case_id": disc.get("first_case_id"),
                 "summary": f"用例列表成功，回显解析 {parsed} 条",
             },
@@ -4076,7 +4076,7 @@ def absorb_discovery_into_facts(
                         evidence={
                             **detail_ev,
                             "list_operation_id": disc.get("list_operation_id") or "",
-                            "ids": list(disc.get("list_case_ids") or [])[:20],
+                            "ids": list(disc.get("list_case_ids") or [])[:500],
                             "summary": (
                                 f"列表+详情齐备 first={disc.get('first_case_id')} "
                                 f"detail_op={op_id}"
@@ -4139,7 +4139,7 @@ def absorb_discovery_into_facts(
         ):
             disc["list_replay_reused"] = {
                 "operation_id": op_id,
-                "case_ids": list(disc.get("list_case_ids") or [])[:20],
+                "case_ids": list(disc.get("list_case_ids") or [])[:500],
                 "at": _utcnow_iso(),
             }
             out["discovery_evidence"] = disc
@@ -4735,7 +4735,7 @@ def absorb_discovery_into_facts(
                         "operation_id": op_id,
                         "list_operation_id": op_id,
                         "object_id": str(first),
-                        "ids": list_cases[:20],
+                        "ids": list_cases[:500],
                         "case_count": count_for_card,
                         "case_count_parsed": parsed_n,
                         "case_count_platform": platform_total,

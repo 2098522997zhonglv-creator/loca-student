@@ -31,6 +31,7 @@ from orchestrator_integration.task_goal import (
     PATH_QA,
     PATH_READONLY,
     TaskGoal,
+    _COUNT_TOKEN,
     readonly_scope_from_goal,
     resolve_task_goal,
     task_goal_is_execute,
@@ -451,7 +452,7 @@ def classify_readonly_query_scope(
             "用例清单",
         )
     ) or list_with_module_filter or bool(
-        re.search(r"(?:要)?前\s*(?:[一二两三四五六七八九十]|\d+)\s*条", t)
+        re.search(rf"(?:要)?前\s*(?:{_COUNT_TOKEN})(?:\s*条)?", t)
         and "详情" not in t
     )
     wants_detail = any(

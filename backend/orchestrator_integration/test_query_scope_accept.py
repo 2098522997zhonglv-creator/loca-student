@@ -521,3 +521,241 @@ class AbsorbScopeTests(SimpleTestCase):
             (facts.get("structured_results") or {}).get("checkpoint_missing_evidence")
             or [],
         )
+
+    def test_requested_list_sizes_match_card_and_reply(self):
+        from types import SimpleNamespace
+
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+            sync_structured_results,
+        )
+        from orchestrator_integration.readonly_list_continue import (
+            format_readonly_list_reply,
+        )
+        from orchestrator_integration.task_goal import (
+            parse_task_goal,
+            persist_task_goal_into_facts,
+        )
+        from orchestrator_integration.task_state_closure import public_progress_view
+
+        cases = (
+            ("前 20", 20, "-id", None, 32),
+            ("前 21", 21, "id", None, 32),
+            ("前 25", 25, "-id", None, 32),
+            ("前二十五条", 25, "-id", None, 32),
+            ("P0筛选前20", 20, "id", "P0", 24),
+            ("前 2 条", 2, "id", None, 32),
+            ("升序前三条", 3, "id", None, 32),
+            ("从小到大", 3, "id", None, 32),
+            ("前 200", 200, "id", None, 257),
+            ("前 257", 257, "-id", None, 257),
+        )
+        for msg, need, ordering, level, total in cases:
+            ids = (
+                list(range(total, total - need, -1))
+                if ordering == "-id"
+                else list(range(1, need + 1))
+            )
+            facts = persist_task_goal_into_facts(
+                {
+                    "readonly_verify": True,
+                    "task_plan": {"nodes": [{"node_id": "query_case_list"}]},
+                    "query_context": {"module_id": 2, "project_id": 1},
+                },
+                parse_task_goal(msg),
+            )
+            self.assertEqual(facts["task_goal"]["list_count"], need, msg)
+            if level:
+                self.assertEqual((facts["task_goal"].get("filters") or {}).get("level"), level)
+            if msg in {"升序前三条", "从小到大"}:
+                self.assertEqual(
+                    (facts["task_goal"].get("filters") or {}).get("ordering"),
+                    "id",
+                    msg,
+                )
+            facts = absorb_discovery_into_facts(
+                facts,
+                json.dumps(
+                    {
+                        "module_id": 2,
+                        "total": total,
+                        "cases": [{"case_id": i, "module_id": 2} for i in ids],
+                    }
+                ),
+                command=(
+                    "python loca_stude_tools.py --action get_testcases "
+                    f"--module_id 2 --limit {need} --ordering {ordering}"
+                    + (f" --level {level}" if level else "")
+                ),
+                tool_succeeded=True,
+                operation_id=f"op-{need}-{ordering}",
+                stage_id="query_case_list",
+            )
+            facts = sync_structured_results(facts)
+            ckpt = (facts.get("checkpoint_evidence") or {}).get("query_case_list") or {}
+            self.assertEqual(ckpt.get("status"), "passed", msg)
+            self.assertEqual(len((ckpt.get("evidence") or {}).get("ids") or []), need, msg)
+            self.assertEqual(
+                (facts.get("structured_results") or {}).get("case_count"),
+                total,
+                msg,
+            )
+            task = SimpleNamespace(
+                facts=facts,
+                status="running",
+                current_stage="query_case_list",
+                budget={},
+                auth_scope={"readonly_verify": True},
+            )
+            view = public_progress_view(task)
+            self.assertFalse(view.get("incomplete"), msg)
+            reply = format_readonly_list_reply(task)
+            self.assertIn(f"用例共 {total} 条", reply, msg)
+            self.assertIn(f"已交付 {need} 条", reply, msg)
+            self.assertNotIn("还缺", reply, msg)
+            self.assertNotIn("…", reply, msg)
+            for cid in ids:
+                self.assertIn(str(cid), reply, msg)
+            if msg in {"升序前三条", "从小到大"}:
+                self.assertIn("1、2、3", reply, msg)
+                self.assertNotIn("32、31、30", reply, msg)
+
+        short = persist_task_goal_into_facts(
+            {
+                "readonly_verify": True,
+                "task_plan": {"nodes": [{"node_id": "query_case_list"}]},
+            },
+            parse_task_goal("前 21"),
+        )
+        short = absorb_discovery_into_facts(
+            short,
+            json.dumps(
+                {
+                    "module_id": 2,
+                    "total": 32,
+                    "cases": [{"case_id": i, "module_id": 2} for i in range(32, 12, -1)],
+                }
+            ),
+            command="python loca_stude_tools.py --action get_testcases --module_id 2 --limit 21 --ordering -id",
+            tool_succeeded=True,
+            operation_id="op-short-21",
+            stage_id="query_case_list",
+        )
+        short = sync_structured_results(short)
+        self.assertIn(
+            "query_case_list",
+            (short.get("structured_results") or {}).get("checkpoint_missing_evidence")
+            or [],
+        )
+        short_task = SimpleNamespace(
+            facts=short,
+            status="blocked",
+            current_stage="query_case_list",
+            budget={},
+            auth_scope={"readonly_verify": True},
+        )
+        self.assertTrue(public_progress_view(short_task).get("incomplete"))
+        self.assertIn("还缺 1 条", format_readonly_list_reply(short_task))
+
+        empty = persist_task_goal_into_facts(
+            {
+                "readonly_verify": True,
+                "task_plan": {"nodes": [{"node_id": "query_case_list"}]},
+            },
+            parse_task_goal("查询模块2用例列表和总数"),
+        )
+        empty = absorb_discovery_into_facts(
+            empty,
+            json.dumps({"module_id": 2, "total": 0, "cases": []}),
+            command="python loca_stude_tools.py --action get_testcases --module_id 2",
+            tool_succeeded=True,
+            operation_id="op-empty",
+            stage_id="query_case_list",
+        )
+        empty = sync_structured_results(empty)
+        empty_task = SimpleNamespace(
+            facts=empty,
+            status="running",
+            current_stage="query_case_list",
+            budget={},
+            auth_scope={"readonly_verify": True},
+        )
+        self.assertEqual((empty.get("structured_results") or {}).get("case_count"), 0)
+        self.assertFalse(public_progress_view(empty_task).get("incomplete"))
+        self.assertIn("用例共 0 条", format_readonly_list_reply(empty_task))
+
+        all_ids = list(range(1, 258))
+        full = persist_task_goal_into_facts(
+            {
+                "readonly_verify": True,
+                "task_plan": {"nodes": [{"node_id": "query_case_list"}]},
+            },
+            parse_task_goal("逐条列出所有 ID"),
+        )
+        full = absorb_discovery_into_facts(
+            full,
+            json.dumps(
+                {
+                    "module_id": 2,
+                    "total": 257,
+                    "cases": [{"case_id": i, "module_id": 2} for i in all_ids],
+                }
+            ),
+            command="python loca_stude_tools.py --action get_testcases --module_id 2 --all",
+            tool_succeeded=True,
+            operation_id="op-all-257",
+            stage_id="query_case_list",
+        )
+        full = sync_structured_results(full)
+        full_ckpt = (full.get("checkpoint_evidence") or {}).get("query_case_list") or {}
+        self.assertEqual(full_ckpt.get("status"), "passed")
+        self.assertEqual(len((full_ckpt.get("evidence") or {}).get("ids") or []), 257)
+        full_task = SimpleNamespace(
+            facts=full,
+            status="running",
+            current_stage="query_case_list",
+            budget={},
+            auth_scope={"readonly_verify": True},
+        )
+        self.assertFalse(public_progress_view(full_task).get("incomplete"))
+        full_reply = format_readonly_list_reply(full_task)
+        self.assertIn("已交付 257 条", full_reply)
+        self.assertNotIn("…", full_reply)
+        self.assertIn("257", full_reply)
+
+        short_200 = persist_task_goal_into_facts(
+            {
+                "readonly_verify": True,
+                "task_plan": {"nodes": [{"node_id": "query_case_list"}]},
+            },
+            parse_task_goal("前 200"),
+        )
+        short_200 = absorb_discovery_into_facts(
+            short_200,
+            json.dumps(
+                {
+                    "module_id": 2,
+                    "total": 257,
+                    "cases": [{"case_id": i, "module_id": 2} for i in range(1, 21)],
+                }
+            ),
+            command="python loca_stude_tools.py --action get_testcases --module_id 2 --limit 200 --ordering id",
+            tool_succeeded=True,
+            operation_id="op-short-200",
+            stage_id="query_case_list",
+        )
+        short_200 = sync_structured_results(short_200)
+        self.assertIn(
+            "query_case_list",
+            (short_200.get("structured_results") or {}).get("checkpoint_missing_evidence")
+            or [],
+        )
+        short_200_task = SimpleNamespace(
+            facts=short_200,
+            status="blocked",
+            current_stage="query_case_list",
+            budget={},
+            auth_scope={"readonly_verify": True},
+        )
+        self.assertTrue(public_progress_view(short_200_task).get("incomplete"))
+        self.assertIn("还缺 180 条", format_readonly_list_reply(short_200_task))
