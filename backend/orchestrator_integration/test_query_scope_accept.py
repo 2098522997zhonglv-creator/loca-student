@@ -2028,3 +2028,69 @@ class AbsorbScopeTests(SimpleTestCase):
         self.assertEqual(work_listed["results"][0]["id"], 1)
         self.assertEqual(found["id"], 55)
 
+    def test_api_lists_page_beyond_first_page(self):
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "bundled_skills"
+            / "api-automation-skill"
+            / "api_automation_tools.py"
+        )
+        spec = importlib.util.spec_from_file_location("api_automation_lists", path)
+        tools = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tools)
+        interfaces = [{"id": i, "name": f"api-{i}"} for i in range(1, 26)]
+        cases = [{"id": i, "name": f"case-{i}"} for i in range(1, 258)]
+        group_cases = [{"id": i, "name": f"g-{i}"} for i in range(1, 46)]
+        available = [{"id": i, "name": f"avail-{i}"} for i in range(1, 121)]
+
+        def _request(method, url, payload=None, params=None):
+            params = dict(params or {})
+            page = int(params.get("page") or 1)
+            size = min(int(params.get("page_size") or 20), 200)
+            if str(url).endswith("/api-interfaces/"):
+                rows, total = interfaces, 25
+            elif str(url).endswith("/api-testcases/"):
+                rows, total = cases, 257
+            elif "api-testcase-groups" in str(url) and str(url).endswith("/testcases/"):
+                rows, total = group_cases, 45
+            elif str(url).endswith("/available_interfaces/"):
+                rows, total = available, 120
+            elif str(url).endswith("/api-modules/tree/"):
+                return {"status": "success", "data": [{"id": 1, "name": "root"}]}
+            else:
+                raise AssertionError(url)
+            start = (page - 1) * size
+            return {
+                "status": "success",
+                "data": {"count": total, "results": rows[start : start + size]},
+            }
+
+        args = SimpleNamespace(project_id=1, params_obj={}, group_id=9, testcase_id=1)
+        page_args = SimpleNamespace(
+            project_id=1, params_obj={"page": 1, "page_size": 20}, group_id=9, testcase_id=1
+        )
+        limit_args = SimpleNamespace(
+            project_id=1, params_obj={}, group_id=9, testcase_id=1, limit=21
+        )
+        with patch.object(tools, "_request", side_effect=_request):
+            listed = tools.ACTIONS["list_interfaces"](args)
+            case_list = tools.ACTIONS["list_testcases"](args)
+            short_list = tools.ACTIONS["list_interfaces"](page_args)
+            limited = tools.ACTIONS["list_testcases"](limit_args)
+            grouped = tools.ACTIONS["get_group_testcases"](args)
+            available_list = tools.ACTIONS["get_available_interfaces"](args)
+            tree = tools.ACTIONS["get_module_tree"](args)
+        self.assertEqual(listed["data"]["total"], 25)
+        self.assertEqual(listed["data"]["returned_count"], 25)
+        self.assertEqual(listed["data"]["results"][-1]["id"], 25)
+        self.assertFalse(listed["data"]["truncated"])
+        self.assertEqual(case_list["data"]["total"], 257)
+        self.assertEqual(case_list["data"]["returned_count"], 257)
+        self.assertEqual(short_list["data"]["returned_count"], 20)
+        self.assertTrue(short_list["data"]["truncated"])
+        self.assertEqual(limited["data"]["returned_count"], 21)
+        self.assertEqual(limited["data"]["total"], 257)
+        self.assertEqual(grouped["data"]["returned_count"], 45)
+        self.assertEqual(available_list["data"]["returned_count"], 120)
+        self.assertEqual(tree["data"][0]["id"], 1)
+
