@@ -40,6 +40,11 @@ RELEASE_TEST_LABELS = [
     "orchestrator_integration.test_list_object_delivery",
     "orchestrator_integration.test_approval_write_interrupt",
     "orchestrator_integration.test_readonly_card_ledger_sync",
+    "orchestrator_integration.test_phase5_observability",
+    "orchestrator_integration.test_context_summarization",
+    "orchestrator_integration.test_screenshot_relpath_screen_dir",
+    "orchestrator_integration.test_ledger_facts_save_stall",
+    "orchestrator_integration.test_section3_independent_recheck",
 ]
 
 

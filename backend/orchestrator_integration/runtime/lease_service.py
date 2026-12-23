@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import time
 from datetime import timedelta
 from typing import Any, Dict, Optional
 
-from django.db import transaction
+from django.db import OperationalError, transaction
 from django.utils import timezone
 
 
@@ -21,7 +22,44 @@ def try_claim_execution(
 
     领取时核对当前持有者与版本。调用方传入领取前看到的持有者和版本时，
     任一已变化都拒绝，避免按过期快照抢走仍有效的租约。
+    SQLite 并发锁冲突时重试，仍失败则返回 db_busy，不向外抛锁库异常。
     """
+    last_locked = None
+    for attempt in range(8):
+        try:
+            return _try_claim_execution_once(
+                task,
+                owner,
+                ttl_minutes=ttl_minutes,
+                expected_version=expected_version,
+                expected_holder=expected_holder,
+            )
+        except OperationalError as exc:
+            msg = str(exc).lower()
+            if "locked" not in msg and "busy" not in msg:
+                raise
+            last_locked = exc
+            time.sleep(0.04 * (attempt + 1))
+            try:
+                task.refresh_from_db()
+            except Exception:
+                pass
+    return {
+        "acquired": False,
+        "error_code": "db_busy",
+        "task_id": getattr(task, "public_task_id", None) or str(getattr(task, "id", "")),
+        "detail": str(last_locked or "database is locked"),
+    }
+
+
+def _try_claim_execution_once(
+    task,
+    owner: str,
+    ttl_minutes: int = 15,
+    *,
+    expected_version: Optional[int] = None,
+    expected_holder: Optional[str] = None,
+) -> Dict[str, Any]:
     from orchestrator_integration.models import AgentTask
 
     now = timezone.now()

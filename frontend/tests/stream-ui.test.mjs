@@ -199,3 +199,12 @@ test('refresh snapshot restores business progress from progress_view', () => {
   assert.equal(cfg.business_progress.text, '2/3');
   assert.equal(cfg.progress_phase, 'business_exec');
 });
+
+test('project hydrate after refresh does not clear stored session id', async () => {
+  const view = await readFile(new URL('../src/features/langgraph/views/LangGraphChatView.vue', import.meta.url), 'utf8');
+  assert.match(view, /newProjectId && oldProjectId && newProjectId !== oldProjectId/);
+  assert.doesNotMatch(
+    view,
+    /if \(newProjectId && newProjectId !== oldProjectId\) \{\s*\/\/ 项目切换时清空当前状态/,
+  );
+});
