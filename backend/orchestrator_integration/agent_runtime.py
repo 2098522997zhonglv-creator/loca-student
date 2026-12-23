@@ -2490,6 +2490,7 @@ class AgentRuntime:
 
     def __init__(self, *, lease_owner: str = ""):
         self.lease_owner = lease_owner or f"worker-{uuid.uuid4().hex[:8]}"
+        self.lease_generation = 0
         self.task = None
 
     def start(
@@ -2523,7 +2524,10 @@ class AgentRuntime:
 
     def claim(self, task) -> Dict[str, Any]:
         self.task = task
-        return try_claim_execution(task, self.lease_owner)
+        claimed = try_claim_execution(task, self.lease_owner)
+        if claimed.get("acquired"):
+            self.lease_generation = int(claimed.get("lease_generation") or 0)
+        return claimed
 
     def heartbeat(self) -> bool:
         if self.task is None:

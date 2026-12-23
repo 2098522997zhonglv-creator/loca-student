@@ -662,6 +662,7 @@ def apply_action_receipts(
     finalize: bool = False,
     persist_steps: bool = True,
     lease_owner: str = "",
+    lease_generation: Optional[int] = None,
     interrupt_id: str = "",
     release_lease_on_exit: bool = False,
     emit_events: bool = True,
@@ -717,9 +718,62 @@ def apply_action_receipts(
                 "status": row.status,
                 "lease_owner": held,
             }
+        current_generation = int(getattr(row, "lease_generation", 0) or 0)
+        if lease_generation is not None and int(lease_generation) != current_generation:
+            return {
+                "ok": False,
+                "error_code": "stale_generation",
+                "status": row.status,
+                "lease_owner": held,
+                "lease_generation": current_generation,
+            }
 
         facts = dict(row.facts or {})
         ledger = dict(facts.get("action_receipts") or {})
+        if str(row.status or "") == "completed":
+            conflict = False
+            for item in normalized:
+                key = str(item.get("idempotency_key") or "")
+                prev = ledger.get(key) if key else None
+                if isinstance(prev, dict) and _norm_status(prev.get("status")) not in {
+                    "",
+                    item["status"],
+                }:
+                    conflict = True
+                    break
+            same_terminal = (not conflict) and bool(outcome.get("can_complete"))
+            audit = list(facts.get("receipt_terminal_conflicts") or [])
+            if not same_terminal:
+                audit.append(
+                    {
+                        "status": row.status,
+                        "incoming_can_complete": bool(outcome.get("can_complete")),
+                        "lease_owner": lease_owner or "",
+                        "lease_generation": lease_generation,
+                        "at": timezone.now().isoformat(),
+                    }
+                )
+                facts["receipt_terminal_conflicts"] = audit[-20:]
+                AgentTask.objects.filter(pk=row.pk).update(
+                    facts=facts, updated_at=timezone.now()
+                )
+                return {
+                    "ok": False,
+                    "error_code": "already_terminal",
+                    "status": row.status,
+                    "idempotent": False,
+                }
+            return {
+                "ok": True,
+                "error_code": "",
+                "status": row.status,
+                "idempotent": True,
+                "task_status": row.status,
+                "can_complete": row.status == "completed",
+                "report": row.final_response or "",
+                "events": [],
+            }
+
         persisted_steps: List[Dict[str, Any]] = []
 
         if persist_steps:
@@ -1006,6 +1060,8 @@ def apply_action_receipts(
         cas_qs = AgentTask.objects.filter(pk=row.pk, version=int(row.version or 0))
         if lease_owner:
             cas_qs = cas_qs.filter(lease_owner__in=["", str(lease_owner)])
+        if lease_generation is not None:
+            cas_qs = cas_qs.filter(lease_generation=int(lease_generation))
         updated = cas_qs.update(**update_fields)
         if not updated:
             transaction.set_rollback(True)

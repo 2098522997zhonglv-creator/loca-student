@@ -314,7 +314,7 @@ def get_testcases(
             limit = max(1, int(limit))
         except (TypeError, ValueError):
             limit = None
-    if limit and not fetch_all:
+    if limit and not fetch_all and limit <= page_size:
         page_size = min(page_size, limit)
     level = str(level or "").strip().upper() or None
     ordering = str(ordering or "").strip() or None
@@ -373,9 +373,53 @@ def get_testcases(
                 "returned_ids": [row.get("case_id") for row in cases],
                 "truncated": len(cases) < int(total or 0),
             }
+        if limit and limit > page_size:
+            collected = []
+            seen = set()
+            total = 0
+            page_no = page
+            size = page_size
+            while len(collected) < limit:
+                rows, total, url = _fetch(page_no, size)
+                if not rows:
+                    break
+                for row in rows:
+                    cid = row.get("case_id")
+                    if cid in seen:
+                        continue
+                    seen.add(cid)
+                    collected.append(row)
+                    if len(collected) >= limit:
+                        break
+                if len(collected) >= int(total or 0):
+                    break
+                page_no += 1
+                if page_no > 50:
+                    break
+            cases = collected[:limit]
+            need = min(limit, int(total or 0)) if total else limit
+            return {
+                "project_id": project_id,
+                "module_id": module_id,
+                "total": int(total or 0),
+                "count": int(total or 0),
+                "page": page,
+                "page_size": size,
+                "level": level or "",
+                "ordering": ordering or "",
+                "fetch_all": False,
+                "limit": limit,
+                "cases": cases,
+                "returned_ids": [row.get("case_id") for row in cases],
+                "returned_count": len(cases),
+                "truncated": len(cases) < need,
+            }
         rows, total, url = _fetch(page, page_size)
         if limit:
             rows = rows[:limit]
+        need = None
+        if limit:
+            need = min(limit, int(total or 0)) if total else limit
         return {
             "project_id": project_id,
             "module_id": module_id,
@@ -386,10 +430,16 @@ def get_testcases(
             "level": level or "",
             "ordering": ordering or "",
             "fetch_all": False,
+            "limit": limit,
             "cases": rows,
             "returned_ids": [row.get("case_id") for row in rows],
+            "returned_count": len(rows),
             "truncated": bool(
-                limit is None and (page - 1) * page_size + len(rows) < int(total or 0)
+                (need is not None and len(rows) < need)
+                or (
+                    limit is None
+                    and (page - 1) * page_size + len(rows) < int(total or 0)
+                )
             ),
         }
     except Exception as e:

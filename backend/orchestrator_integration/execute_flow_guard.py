@@ -1211,32 +1211,64 @@ def build_absorb_text_from_tool_result(
         limit = 200000 if discovery else 8000
         if len(dump) > limit:
             dump = dump[:limit] + "\n/* truncated_absorb_dump */"
+        # 摘要只用于展示。发现类入账只保留结构化 JSON，避免摘要里的半条花括号把完整列表判成截断。
+        if discovery:
+            return dump
         return (summary + "\n" + dump).strip()
     if payload not in (None, ""):
         blob = str(payload)
         limit = 200000 if discovery else 8000
         if len(blob) > limit:
             blob = blob[:limit] + "\n/* truncated_absorb_dump */"
+        if discovery:
+            primary = _primary_json_slice(blob)
+            return primary or blob
         return (summary + "\n" + blob).strip()
     return summary
 
 
 def _primary_json_slice(blob: str) -> str:
-    """取首个可解析的主 JSON 对象切片；解析失败返回空串。"""
+    """取可解析的主 JSON。优先带 cases/modules/详情字段的对象，避免摘要里的半条花括号抢先。"""
     text = blob or ""
-    start = text.find("{")
-    if start < 0:
-        return ""
-    # 从首个 { 向后找可 json.loads 的最长闭合片段，避免散文/样例里多余 { 误判截断
     decoder = json.JSONDecoder()
-    try:
-        _obj, end = decoder.raw_decode(text[start:])
-        if isinstance(_obj, (dict, list)):
-            return text[start : start + end]
-    except Exception:
-        pass
+    preferred_keys = {
+        "cases",
+        "modules",
+        "items",
+        "list",
+        "total",
+        "count",
+        "case_id",
+        "steps",
+        "expected_result",
+        "returned_ids",
+    }
+    idx = 0
+    fallback = ""
+    while True:
+        starts = [pos for pos in (text.find("{", idx), text.find("[", idx)) if pos >= 0]
+        if not starts:
+            break
+        start = min(starts)
+        try:
+            obj, end = decoder.raw_decode(text[start:])
+        except Exception:
+            idx = start + 1
+            continue
+        if isinstance(obj, (dict, list)):
+            sliced = text[start : start + end]
+            if isinstance(obj, dict) and preferred_keys.intersection(obj.keys()):
+                return sliced
+            if isinstance(obj, list) and obj and isinstance(obj[0], dict):
+                return sliced
+            if not fallback:
+                fallback = sliced
+        idx = start + 1
+    if fallback:
+        return fallback
     end = text.rfind("}")
-    if end > start:
+    start = text.find("{")
+    if start >= 0 and end > start:
         raw = text[start : end + 1]
         try:
             json.loads(raw)
@@ -1250,12 +1282,14 @@ def _looks_like_truncated_json(blob: str) -> bool:
     text = (blob or "").strip()
     if not text:
         return False
-    if "/* truncated_absorb_dump */" in text or text.endswith("…"):
+    if "/* truncated_absorb_dump */" in text:
         return True
-    # 主 JSON 能完整解析 → 不因周边散文多余括号误判截断
+    # 主 JSON 能完整解析 → 不因摘要省略号或周边散文多余括号误判截断
     primary = _primary_json_slice(text)
     if primary:
         return False
+    if text.endswith("…"):
+        return True
     # 仅当存在明显 JSON 开头却无法解析，且括号不闭合时才判截断
     if "{" in text or "[" in text:
         if text.count("{") > text.count("}") or text.count("[") > text.count("]"):
@@ -2448,6 +2482,14 @@ def sync_structured_results(
         and not d.get("list_query_failed")
     )
     list_ok = bool(list_observed and d.get("list_operation_id"))
+    target_module = plan_query_targets(target).get("module_id")
+    if (
+        list_ok
+        and target_module is not None
+        and d.get("list_module_id") not in (None, "")
+        and int(d.get("list_module_id")) != int(target_module)
+    ):
+        list_ok = False
     list_case_count = 0
     if list_observed:
         # 未复核的平台 total 不得作为卡片/终报主口径
@@ -2836,7 +2878,16 @@ def aggregate_detail_object_results(
         for x in (disc.get("list_case_ids") or [])
         if str(x) != "browser_fallback"
     ]
-    required_ids = [str(x) for x in (listed[:required_n] if listed else list(records.keys())[:required_n])]
+    explicit_ids = [
+        str(x) for x in (targets.get("explicit_case_ids") or []) if x not in (None, "")
+    ]
+    if explicit_ids:
+        required_ids = explicit_ids
+    else:
+        required_ids = [
+            str(x)
+            for x in (listed[:required_n] if listed else list(records.keys())[:required_n])
+        ]
     if not required_ids:
         required_ids = [str(x) for x in (disc.get("detail_reads") or [])][:required_n]
     objects = []
@@ -3130,9 +3181,16 @@ def plan_query_targets(facts: Optional[Dict[str, Any]] = None, goal: str = "") -
         "explicit_case_ids": explicit_ids,
         "count_all": bool(parsed.execute_all),
         "level": (filters.get("level") or ""),
+        "ordering": (filters.get("ordering") or ""),
+        "deliver_all": bool(
+            parsed.execute_all
+            or (parsed.counts or {}).get("list") == "all"
+            or filters.get("deliver_all")
+        ),
         "batch_size": DEFAULT_DETAIL_BATCH_SIZE,
         "readonly_scope": scope or "none",
         "module_id": module_id,
+        "project_id": parsed.project_id,
         "purpose": purpose,
         "task_goal": parsed.to_dict(),
     }
@@ -4058,6 +4116,21 @@ def absorb_discovery_into_facts(
         out["discovery_evidence"] = disc
         changed = True
 
+    # 同一操作回放：完整列表不得被较短摘要或截断回显降级。
+    if is_list_cases and op_id and str(disc.get("list_operation_id") or "") == str(op_id):
+        if (
+            disc.get("list_query_ok")
+            and not disc.get("list_echo_truncated")
+            and not disc.get("list_query_failed")
+        ):
+            disc["list_replay_reused"] = {
+                "operation_id": op_id,
+                "case_ids": list(disc.get("list_case_ids") or [])[:20],
+                "at": _utcnow_iso(),
+            }
+            out["discovery_evidence"] = disc
+            return sync_structured_results(out, op_kind=op_kind)
+
     # 父范围失败后，子模块或其它筛选的结果单独记账，不清父错误，也不改冻结目标。
     if is_list_cases and disc.get("list_query_failed") and disc.get("list_failed_scope"):
         current_scope = list_query_scope_from_command(
@@ -4473,6 +4546,39 @@ def absorb_discovery_into_facts(
             current_scope = list_query_scope_from_command(
                 command, cmd_ctx=cmd_ctx, blob=blob
             )
+            targets_scope = plan_query_targets(out)
+            target_module = targets_scope.get("module_id")
+            if target_module is None:
+                target_module = ctx.get("frozen_module_id") or ctx.get("module_id")
+            cmd_module = current_scope.get("module_id")
+            if cmd_module is None:
+                cmd_module = cmd_ctx.get("module_id")
+            # 子模块或其它范围的列表单独保存，不能覆盖或冒充父模块主查询。
+            if (
+                target_module is not None
+                and cmd_module is not None
+                and int(target_module) != int(cmd_module)
+            ):
+                records = dict(disc.get("list_scope_records") or {})
+                records[list_query_scope_key(current_scope)] = {
+                    "scope": current_scope,
+                    "operation_id": op_id,
+                    "case_ids": list(list_cases)[:500],
+                    "status": "succeeded",
+                    "at": _utcnow_iso(),
+                }
+                disc["list_scope_records"] = records
+                disc["last_subtree_verify"] = {
+                    "soft": True,
+                    "target_module_id": int(target_module),
+                    "attempted_module_id": int(cmd_module),
+                    "case_count": len(list_cases),
+                    "operation_id": op_id,
+                    "note": "子范围列表已单独记账，父模块主查询结果保持不变",
+                }
+                out["discovery_evidence"] = disc
+                out["query_context"] = ctx
+                return sync_structured_results(out, op_kind=op_kind)
             failed_scope = disc.get("list_failed_scope")
             if (
                 disc.get("list_query_failed")

@@ -4116,12 +4116,18 @@ class AgentLoopStreamAPIView(View):
                                     plan_node,
                                     getattr(runtime_task, "public_task_id", ""),
                                 )
+                            next_plan_version = int(
+                                facts.get("plan_version")
+                                or getattr(runtime_task, "plan_version", 1)
+                                or 1
+                            )
                             cas_update_task(
                                 runtime_task,
                                 holder=agent_runtime.lease_owner,
                                 require_holder=True,
                                 facts=facts,
                                 current_stage=runtime_task.current_stage,
+                                plan_version=next_plan_version,
                             )
 
                         await sync_to_async(_persist_orch_plan)()
@@ -6757,34 +6763,36 @@ class AgentLoopStreamAPIView(View):
                     try:
                         from orchestrator_integration.readonly_list_continue import (
                             format_readonly_list_reply,
+                            readonly_detail_unfinished,
                             readonly_list_unfinished,
+                            try_server_readonly_case_details,
                             try_server_readonly_case_list,
                         )
 
                         await sync_to_async(runtime_task.refresh_from_db)(
                             fields=["facts", "budget", "status", "current_stage", "auth_scope"]
                         )
-                        if readonly_list_unfinished(runtime_task):
-                            def _invoke_readonly_list_tool(sk: str, cmd: str) -> str:
-                                for _t in tools or []:
-                                    if getattr(_t, "name", "") != "execute_skill_script":
-                                        continue
-                                    try:
-                                        return _t.invoke(
-                                            {
-                                                "skill_name": sk,
-                                                "command": cmd,
-                                                "user_confirmed": False,
-                                            }
-                                        )
-                                    except TypeError:
-                                        return _t.invoke(
-                                            {"skill_name": sk, "command": cmd}
-                                        )
-                                    except Exception as _inv_err:
-                                        return f"status=error message={_inv_err}"
-                                return ""
+                        def _invoke_readonly_list_tool(sk: str, cmd: str) -> str:
+                            for _t in tools or []:
+                                if getattr(_t, "name", "") != "execute_skill_script":
+                                    continue
+                                try:
+                                    return _t.invoke(
+                                        {
+                                            "skill_name": sk,
+                                            "command": cmd,
+                                            "user_confirmed": False,
+                                        }
+                                    )
+                                except TypeError:
+                                    return _t.invoke(
+                                        {"skill_name": sk, "command": cmd}
+                                    )
+                                except Exception as _inv_err:
+                                    return f"status=error message={_inv_err}"
+                            return ""
 
+                        if readonly_list_unfinished(runtime_task):
                             _listed = await sync_to_async(
                                 try_server_readonly_case_list
                             )(
@@ -6824,6 +6832,33 @@ class AgentLoopStreamAPIView(View):
                             "AgentLoopStreamAPI: server readonly list failed session=%s: %s",
                             session_id,
                             _ro_list_err,
+                            exc_info=True,
+                        )
+                    try:
+                        await sync_to_async(runtime_task.refresh_from_db)(
+                            fields=["facts", "budget", "status", "current_stage", "auth_scope"]
+                        )
+                        if readonly_detail_unfinished(runtime_task):
+                            _detailed = await sync_to_async(
+                                try_server_readonly_case_details
+                            )(
+                                runtime_task,
+                                invoke_tool=_invoke_readonly_list_tool,
+                            )
+                            if _detailed.get("ok") or _detailed.get("commands"):
+                                deferred_execution_recovered = True
+                                checkpoint_continue_attempted = True
+                                logger.info(
+                                    "AgentLoopStreamAPI: server readonly detail continue "
+                                    "public_task_id=%s commands=%s",
+                                    getattr(runtime_task, "public_task_id", ""),
+                                    len(_detailed.get("commands") or []),
+                                )
+                    except Exception as _ro_detail_err:
+                        logger.warning(
+                            "AgentLoopStreamAPI: server readonly detail failed session=%s: %s",
+                            session_id,
+                            _ro_detail_err,
                             exc_info=True,
                         )
 
@@ -6945,7 +6980,17 @@ class AgentLoopStreamAPIView(View):
                             acceptance, fin_events = await sync_to_async(
                                 finalize_task_acceptance
                             )(sess)
+                            published_terminal_events = set()
                             for fe in fin_events:
+                                if isinstance(fe, dict) and fe.get("type") in {
+                                    "task_completed",
+                                    "task_blocked",
+                                }:
+                                    published_terminal_events.add(str(fe.get("type")))
+                                    if fe.get("event_id"):
+                                        published_terminal_events.add(
+                                            str(fe.get("event_id"))
+                                        )
                                 yield create_sse_data(fe)
                     except Exception as acc_err:
                         logger.warning(
@@ -7275,26 +7320,48 @@ class AgentLoopStreamAPIView(View):
                                         "AgentLoopStreamAPI: factual block reply failed: %s",
                                         _fact_err,
                                     )
-                        if _c_status == "blocked":
-                            yield create_sse_data(
-                                {
-                                    "type": "task_blocked",
+                        if _c_status in {"blocked", "completed"}:
+                            already = set()
+                            if "published_terminal_events" in locals():
+                                already = set(published_terminal_events or [])
+                            event_type = (
+                                "task_completed"
+                                if _c_status == "completed"
+                                else "task_blocked"
+                            )
+                            persisted_event = None
+                            try:
+                                from orchestrator_integration.models import TaskEvent
+
+                                if _closure_task is not None:
+                                    persisted_event = await sync_to_async(
+                                        lambda: TaskEvent.objects.filter(
+                                            task_id=_closure_task.pk,
+                                            event_type=event_type,
+                                        )
+                                        .order_by("-sequence")
+                                        .first()
+                                    )()
+                            except Exception:
+                                persisted_event = None
+                            event_id = str(
+                                getattr(persisted_event, "event_id", "") or ""
+                            )
+                            already_sent = event_type in already or (
+                                bool(event_id) and event_id in already
+                            )
+                            if not already_sent:
+                                payload = {
+                                    "type": event_type,
                                     "task_id": _c_tid,
-                                    "status": "blocked",
+                                    "status": _c_status,
                                     "acceptance": acceptance,
                                     "closure": closure_result,
                                 }
-                            )
-                        elif _c_status == "completed":
-                            yield create_sse_data(
-                                {
-                                    "type": "task_completed",
-                                    "task_id": _c_tid,
-                                    "status": "completed",
-                                    "acceptance": acceptance,
-                                    "closure": closure_result,
-                                }
-                            )
+                                if persisted_event is not None:
+                                    payload["event_id"] = persisted_event.event_id
+                                    payload["sequence"] = persisted_event.sequence
+                                yield create_sse_data(payload)
                         elif _c_status == "waiting_approval":
                             yield create_sse_data(
                                 {
@@ -7623,6 +7690,32 @@ class AgentLoopStreamAPIView(View):
                                     }
                         except Exception:
                             _struct_payload = {}
+                        if _closure_task is not None and _delivery_text:
+                            try:
+                                raw_model = str(
+                                    original_final_ai_text
+                                    if "original_final_ai_text" in locals()
+                                    else ""
+                                )
+                                facts_final = dict(
+                                    getattr(_closure_task, "facts", None) or {}
+                                )
+                                if raw_model:
+                                    facts_final["model_final_raw"] = raw_model[:8000]
+                                _closure_task.facts = facts_final
+                                _closure_task.final_response = str(_delivery_text)[:8000]
+                                await sync_to_async(_closure_task.save)(
+                                    update_fields=[
+                                        "final_response",
+                                        "facts",
+                                        "updated_at",
+                                    ]
+                                )
+                            except Exception as _final_persist_err:
+                                logger.debug(
+                                    "persist final_response skipped: %s",
+                                    _final_persist_err,
+                                )
                         yield create_sse_data(
                             {
                                 "type": "final_answer",
@@ -9112,17 +9205,29 @@ class AgentLoopResumeAPIView(View):
                     return
                 claim = await sync_to_async(agent_runtime.claim)(runtime_task)
                 if not claim.get("acquired"):
+                    claim_code = str(claim.get("error_code") or "lease_held")
                     yield create_sse_data(
                         {
                             "type": "task_status",
-                            "error_code": claim.get("error_code"),
+                            "error_code": claim_code,
                             "task_id": claim.get("task_id"),
                             "status": claim.get("status"),
-                            "message": "任务正由其他执行者处理，已返回现有状态",
+                            "message": (
+                                "任务已结束，不能再次认领"
+                                if claim_code == "task_terminal"
+                                else "任务正由其他执行者处理，已返回现有状态"
+                            ),
                             "payload": claim,
                         }
                     )
-                    yield create_sse_data({"type": "complete", "status": "lease_held"})
+                    yield create_sse_data(
+                        {
+                            "type": "complete",
+                            "status": claim_code,
+                            "task_status": claim.get("status"),
+                            "error_code": claim_code,
+                        }
+                    )
                     return
                 preflight = await sync_to_async(agent_runtime.preflight)()
                 if preflight.get("must_reconcile") and not write_confirm_resume:
@@ -9293,6 +9398,40 @@ class AgentLoopResumeAPIView(View):
                         except Exception:
                             consumed_recovery = False
                     if not consumed.get("ok") and not consumed_recovery:
+                        consume_code = str(consumed.get("error_code") or "")
+                        if consume_code == "approval_expired" and runtime_task is not None:
+                            try:
+                                from orchestrator_integration.runtime.lease_service import (
+                                    block_expired_approval,
+                                )
+
+                                expired = await sync_to_async(block_expired_approval)(
+                                    runtime_task,
+                                    getattr(agent_runtime, "lease_owner", "") or "",
+                                    interrupt_id=interrupt_id,
+                                )
+                            except Exception:
+                                expired = {"error_code": "approval_expired"}
+                            yield create_sse_data(
+                                {
+                                    "type": "task_blocked",
+                                    "error_code": "approval_expired",
+                                    "status": "blocked",
+                                    "task_id": getattr(runtime_task, "public_task_id", "")
+                                    or str(getattr(runtime_task, "id", "")),
+                                    "message": "审批已过期，未派发写入。请重新发起写入确认。",
+                                    "payload": expired,
+                                }
+                            )
+                            yield create_sse_data(
+                                {
+                                    "type": "complete",
+                                    "status": "blocked",
+                                    "error_code": "approval_expired",
+                                    "task_status": "blocked",
+                                }
+                            )
+                            return
                         try:
                             from orchestrator_integration.runtime.lease_service import (
                                 release_lease,
@@ -9308,12 +9447,16 @@ class AgentLoopResumeAPIView(View):
                         yield create_sse_data(
                             {
                                 "type": "error",
-                                "error_code": consumed.get("error_code"),
-                                "message": f"审批无法消费: {consumed.get('error_code')}",
+                                "error_code": consume_code,
+                                "message": f"审批无法消费: {consume_code}",
                             }
                         )
                         yield create_sse_data(
-                            {"type": "complete", "status": "blocked"}
+                            {
+                                "type": "complete",
+                                "status": "blocked",
+                                "error_code": consume_code or "blocked",
+                            }
                         )
                         return
             except Exception as consume_err:

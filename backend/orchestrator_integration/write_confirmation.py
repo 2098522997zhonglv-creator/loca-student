@@ -964,6 +964,7 @@ def run_approval_write_flow(
         finalize=True,
         persist_steps=True,
         lease_owner=lease_owner,
+        lease_generation=getattr(task, "lease_generation", None),
         interrupt_id=interrupt_id,
         release_lease_on_exit=True,
     )

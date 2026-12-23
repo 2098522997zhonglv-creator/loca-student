@@ -277,5 +277,35 @@ class LocaStudeToolsFileManagementTests(unittest.TestCase):
         )
 
 
+class LocaStudeToolsListPagingTests(unittest.TestCase):
+    def test_limit_above_page_size_fetches_next_page(self):
+        pages = {
+            1: {
+                "count": 32,
+                "results": [{"id": i, "name": f"c{i}"} for i in range(32, 12, -1)],
+            },
+            2: {
+                "count": 32,
+                "results": [{"id": i, "name": f"c{i}"} for i in range(12, 0, -1)],
+            },
+        }
+
+        def _get(url, headers=None):
+            page = 1
+            if "page=2" in url:
+                page = 2
+            return _JsonResponse(pages[page])
+
+        with patch.object(loca_stude_tools.requests, "get", side_effect=_get):
+            result = loca_stude_tools.get_testcases(
+                1, 2, page_size=20, ordering="-id", limit=21
+            )
+        self.assertEqual(len(result["cases"]), 21)
+        self.assertEqual(result["total"], 32)
+        self.assertFalse(result["truncated"])
+        self.assertEqual(result["returned_ids"][0], 32)
+        self.assertEqual(result["returned_ids"][-1], 12)
+
+
 if __name__ == "__main__":
     unittest.main()

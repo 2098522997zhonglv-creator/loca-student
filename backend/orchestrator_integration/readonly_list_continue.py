@@ -207,8 +207,18 @@ def format_readonly_list_reply(task) -> str:
     except (TypeError, ValueError):
         count_i = len(ids)
     list_count = goal.get("list_count")
+    deliver_all = bool(
+        goal.get("execute_all")
+        or (goal.get("counts") or {}).get("list") == "all"
+        or (goal.get("filters") or {}).get("deliver_all")
+    )
     try:
-        show_n = int(list_count) if list_count is not None else 20
+        if deliver_all:
+            show_n = len(ids)
+        elif list_count is not None:
+            show_n = int(list_count)
+        else:
+            show_n = 20
     except (TypeError, ValueError):
         show_n = 20
     module = _module_name(facts)
@@ -217,7 +227,11 @@ def format_readonly_list_reply(task) -> str:
         shown_ids = ids[: max(1, show_n)]
         shown = "、".join(str(x) for x in shown_ids)
         extra = "…" if len(ids) > len(shown_ids) else ""
-        return f"{prefix}用例共 {count_i} 条。列表：{shown}{extra}。"
+        delivered = len(shown_ids)
+        return (
+            f"{prefix}用例共 {count_i} 条，已取 {len(ids)} 条，已交付 {delivered} 条。"
+            f"列表：{shown}{extra}。"
+        )
     return f"{prefix}用例共 {count_i} 条。"
 
 
@@ -282,6 +296,9 @@ def try_server_readonly_case_list(
     level = filters.get("level") or goal.get("level")
     if level:
         cmd += f" --level {level}"
+    ordering = filters.get("ordering") or goal.get("ordering")
+    if ordering:
+        cmd += f" --ordering {ordering}"
     try:
         raw = invoke_tool("loca-stude", cmd)
     except Exception as exc:
@@ -300,5 +317,92 @@ def try_server_readonly_case_list(
         "module_id": module_id,
         "project_id": project_id,
         "command": cmd,
+        "output": "\n".join(outputs)[:800],
+    }
+
+
+def readonly_detail_unfinished(task) -> bool:
+    if task is None:
+        return False
+    facts = _as_dict(getattr(task, "facts", None))
+    goal = _as_dict(facts.get("task_goal"))
+    scope = str(goal.get("readonly_scope") or "")
+    stage = str(getattr(task, "current_stage", "") or "")
+    wants_detail = stage in {"query_case_detail", "query_cases"} or scope in {
+        "detail",
+        "list_detail",
+        "three_step",
+    }
+    if not wants_detail:
+        return False
+    if not readonly_query_forbids_execute(
+        facts,
+        auth_scope=_as_dict(getattr(task, "auth_scope", None)),
+        stage=stage,
+    ):
+        return False
+    if str(getattr(task, "status", "") or "") in {
+        "cancelled",
+        "cancelling",
+        "awaiting_approval",
+        "waiting_approval",
+    }:
+        return False
+    try:
+        from orchestrator_integration.execute_flow_guard import next_detail_batch
+
+        batch = next_detail_batch(facts)
+    except Exception:
+        return False
+    unread = list(batch.get("unread_ids") or batch.get("next_ids") or [])
+    return bool(unread)
+
+
+def try_server_readonly_case_details(
+    task,
+    *,
+    invoke_tool: Optional[InvokeTool] = None,
+) -> Dict[str, Any]:
+    """列表已齐、详情未齐时，按剩余对象清单补读，不重复已完成动作。"""
+    if not readonly_detail_unfinished(task):
+        return {"ok": False, "skipped": True, "reason": "not_pending"}
+    if invoke_tool is None:
+        return {"ok": False, "skipped": True, "reason": "tool_not_bound"}
+    facts = _as_dict(getattr(task, "facts", None))
+    project_id = _project_id(task, facts)
+    if project_id is None:
+        return {"ok": False, "skipped": True, "reason": "no_project"}
+    from orchestrator_integration.execute_flow_guard import next_detail_batch
+
+    batch = next_detail_batch(facts)
+    unread = list(batch.get("next_ids") or batch.get("unread_ids") or [])
+    outputs = []
+    commands = []
+    for case_id in unread[:8]:
+        cmd = (
+            "python loca_stude_tools.py --action get_testcase_detail "
+            f"--project_id {project_id} --case_id {int(case_id)}"
+        )
+        commands.append(cmd)
+        try:
+            raw = invoke_tool("loca-stude", cmd)
+        except Exception as exc:
+            logger.warning("readonly detail read failed: %s", exc, exc_info=True)
+            return {
+                "ok": False,
+                "reason": "get_testcase_detail_failed",
+                "error": str(exc)[:400],
+                "case_id": case_id,
+            }
+        outputs.append((raw if isinstance(raw, str) else str(raw))[:300])
+        try:
+            task.refresh_from_db(fields=["facts"])
+        except Exception:
+            pass
+    still = readonly_detail_unfinished(task)
+    return {
+        "ok": not still,
+        "project_id": project_id,
+        "commands": commands,
         "output": "\n".join(outputs)[:800],
     }

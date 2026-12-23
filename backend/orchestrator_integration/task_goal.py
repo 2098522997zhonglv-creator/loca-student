@@ -20,6 +20,7 @@ ACTION_RETRIEVE = "retrieve"
 ACTION_QUERY_MODULES = "query_modules"
 ACTION_LIST = "list"
 ACTION_READ_DETAIL = "read_detail"
+ACTION_QUERY_HISTORY = "query_history"
 ACTION_EXECUTE = "execute"
 ACTION_WRITE = "write"
 ACTION_BROWSE = "browse"
@@ -89,6 +90,21 @@ _IMPERATIVE_EXECUTE_RE = re.compile(
 )
 _QUERY_ONLY_RE = re.compile(
     r"查询|查一下|查下|列出|列一下|列前|列\s*前|读取|查看|核对|核验|有哪些|详情|列表"
+)
+_HISTORY_QUERY_RE = re.compile(
+    r"执行历史|执行记录|运行历史|运行记录|测试结果|返回历史|最近.{0,8}(?:条)?(?:执行)?记录"
+)
+_REAL_EXECUTE_RE = re.compile(
+    r"(?:帮我|请你|确认|开始|直接)?(?:执行|运行|跑)(?:一?下)?(?:测试)?用例"
+    r"|执行(?:ID为|id\s*=?\s*|编号)?\s*\d+"
+    r"|execute_testcase|run_testcase|batch_run"
+    r"|帮我(?:执行|跑|运行)"
+)
+_KB_ONLY_RE = re.compile(r"知识库|只按知识|仅按知识|只查知识")
+_SORT_ASC_RE = re.compile(r"升序|从小到大|从低到高|ID\s*升序|按\s*ID\s*升")
+_SORT_DESC_RE = re.compile(r"降序|从大到小|从高到低|ID\s*降序|按\s*ID\s*降")
+_DELIVER_ALL_RE = re.compile(
+    r"逐条列出|列出所有|所有\s*ID|全部\s*ID|完整列出|全部用例\s*ID|所有用例编号"
 )
 _REGRESSION_EXECUTE_RE = re.compile(
     r"全量回归|功能回归|分支\s*回归|模块回归|做\s*回归|开展回归"
@@ -176,8 +192,21 @@ def _assign_action_counts(text: str) -> Tuple[Optional[int], Optional[int], bool
                 detail_count = _parse_count_token(tok)
     if detail_count is None and any(k in text for k in ("核对前", "核验前", "前三条", "前三详")):
         detail_count = 3
-    execute_all = bool(re.search(r"(?:全部|所有)(?:测试)?用例", text))
+    recent = re.search(r"最近\s*([一二两三四五六七八九十]|\d+)\s*条", text)
+    if recent and list_count is None:
+        list_count = _parse_count_token(recent.group(1))
+    execute_all = bool(
+        re.search(r"(?:全部|所有)(?:测试)?用例", text) or _DELIVER_ALL_RE.search(text)
+    )
     return list_count, detail_count, execute_all
+
+
+def _parse_ordering(text: str) -> str:
+    if _SORT_ASC_RE.search(text or ""):
+        return "id"
+    if _SORT_DESC_RE.search(text or ""):
+        return "-id"
+    return ""
 
 
 def _has_requirement_document_object(text: str) -> bool:
@@ -501,19 +530,33 @@ def _collect_filters(text: str) -> Dict[str, Any]:
     ver = _VERSION_RE.search(text)
     if ver:
         filters["version"] = ver.group(0)
+    ordering = _parse_ordering(text)
+    if ordering:
+        filters["ordering"] = ordering
+    if _DELIVER_ALL_RE.search(text):
+        filters["deliver_all"] = True
     return filters
 
 
 def _looks_like_execute(text: str) -> bool:
     if _DIAGNOSIS_RE.search(text):
         return False
+    history_query = bool(_HISTORY_QUERY_RE.search(text))
+    real_execute = bool(_REAL_EXECUTE_RE.search(text))
+    # 查历史、查记录是只读信息，不是发起执行。
+    if history_query and not real_execute:
+        return False
     # 模块号只限定范围：没有执行动词的「模块N + 用例」是查询，不是执行。
     if _IMPERATIVE_EXECUTE_RE.search(text):
+        if history_query and not real_execute:
+            return False
         if _QUERY_ONLY_RE.search(text) and not re.search(
             r"执行|运行|跑一?下|跑一下|跑下|启动|确认执行|execute_testcase|run_testcase|batch_run",
             text,
         ):
             return False
+        if history_query and real_execute:
+            return True
         return True
     regression_ask = bool(
         re.search(r"有哪些|是什么|什么标准|怎么写|如何写|如何定义|文档在哪|标准是", text)
@@ -546,6 +589,12 @@ def _looks_like_execute(text: str) -> bool:
     if any(k in text for k in ("商品中心", "goods-list", "编辑展示", "定制设置", "定制价格")) and re.search(
         r"检查点|截图|复测|验证|商品ID|商品\s*id", text, re.I
     ):
+        # 只问检查点或要求按知识库回答，不是发起浏览器执行。
+        if _KB_ONLY_RE.search(text) or (
+            re.search(r"有哪些|是什么|什么是", text)
+            and not re.search(r"帮我|请你|开始|执行|复测|截图|验证一下", text)
+        ):
+            return False
         return True
     return False
 
@@ -720,6 +769,14 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
                 count_all=exec_all,
             )
         ]
+        if _HISTORY_QUERY_RE.search(text):
+            goal.actions.append(
+                GoalAction(
+                    action=ACTION_QUERY_HISTORY,
+                    object="execution_record",
+                    filters=action_filters,
+                )
+            )
         return goal
 
     # 浏览器/写入/网页任务优先于只读查询，避免「详情页」被当成用例详情。
@@ -741,6 +798,23 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
     if goal.path != PATH_READONLY and _WEB_RE.search(text):
         goal.path = PATH_WEB
         goal.actions = [GoalAction(action=ACTION_RETRIEVE, object="web", filters=action_filters)]
+        return goal
+
+    if _HISTORY_QUERY_RE.search(text) and not _looks_like_execute(text):
+        goal.path = PATH_READONLY
+        goal.readonly_scope = "list"
+        goal.do_not_execute = True
+        if "do_not_execute" not in goal.prohibitions:
+            goal.prohibitions.append("do_not_execute")
+            goal.prohibitions.append("execute_testcase")
+        goal.actions = [
+            GoalAction(
+                action=ACTION_QUERY_HISTORY,
+                object="execution_record",
+                filters=action_filters,
+                count=list_count,
+            )
+        ]
         return goal
 
     if (
@@ -1381,6 +1455,7 @@ def goal_record_identity(goal: Optional[TaskGoal]) -> Tuple[Any, ...]:
         goal.list_count,
         goal.detail_count,
         case_ids,
+        str((goal.filters or {}).get("ordering") or ""),
     )
 
 
@@ -1412,7 +1487,15 @@ def persist_task_goal_into_facts(
 
     新模块目标不得继续共用原任务目标下互相矛盾的检查点、发现结果和范围记录。
     """
+    stored = stored_task_goal(facts)
     out = isolate_conflicting_goal_records(facts, goal)
+    if stored is not None and not goals_share_query_records(stored, goal):
+        out["plan_version"] = int(out.get("plan_version") or 1) + 1
+        out["plan_scope_change"] = {
+            "from": stored.to_dict(),
+            "to": goal.to_dict(),
+            "plan_version": out["plan_version"],
+        }
     payload = goal.to_dict()
     out["task_goal"] = payload
     plan = out.get("task_plan")

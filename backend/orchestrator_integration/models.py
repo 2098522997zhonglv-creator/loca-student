@@ -135,6 +135,7 @@ class AgentTask(models.Model):
     version = models.IntegerField(default=0, verbose_name='乐观锁版本')
     lease_owner = models.CharField(max_length=64, blank=True, default='', verbose_name='执行租约持有者')
     lease_expires_at = models.DateTimeField(null=True, blank=True, verbose_name='租约到期')
+    lease_generation = models.IntegerField(default=0, verbose_name='执行租约代次')
     deadline_at = models.DateTimeField(null=True, blank=True, verbose_name='截止时间')
     
     created_at = models.DateTimeField(auto_now_add=True)

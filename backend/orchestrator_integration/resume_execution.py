@@ -1067,6 +1067,7 @@ def recover_unresolved_writes(
         finalize=False,
         persist_steps=True,
         lease_owner=lease_owner or "",
+        lease_generation=getattr(task, "lease_generation", None),
         release_lease_on_exit=False,
     )
     try:

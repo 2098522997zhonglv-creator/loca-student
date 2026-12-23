@@ -690,15 +690,51 @@ def delete_public_data(data_id: int):
 
 # ==================== 执行记录管理 ====================
 
+def _execution_record_rows(data):
+    if isinstance(data, list):
+        return [row for row in data if isinstance(row, dict)], None
+    if isinstance(data, dict):
+        for key in ("results", "records", "items", "data", "list"):
+            rows = data.get(key)
+            if isinstance(rows, list):
+                total = data.get("count", data.get("total"))
+                return [row for row in rows if isinstance(row, dict)], total
+    return [], None
+
+
+def _execution_record_sort_key(row):
+    return str(
+        row.get("completed_at")
+        or row.get("started_at")
+        or row.get("created_at")
+        or row.get("id")
+        or ""
+    )
+
+
 def get_execution_records(testcase_id: int = None, status: int = None, limit: int = 20):
-    """获取执行记录列表（过滤图片数据）"""
+    """获取执行记录列表（过滤图片数据）。分页对象按最近优先裁剪到 limit。"""
     params = {}
     if testcase_id:
         params["test_case"] = testcase_id
     if status is not None:
         params["status"] = status
+    if limit:
+        params["page_size"] = max(int(limit), 1)
     result = _request("GET", "execution-records/", params=params)
     data = result.get("data", result)
+    rows, total = _execution_record_rows(data)
+    if rows:
+        rows = sorted(rows, key=_execution_record_sort_key, reverse=True)
+        if limit:
+            rows = rows[: max(1, int(limit))]
+        payload = {
+            "results": rows,
+            "returned_count": len(rows),
+            "total": int(total) if str(total or "").isdigit() else len(rows),
+            "limit": int(limit or 0),
+        }
+        return _filter_images(payload)
     if isinstance(data, list):
         data = data[:limit]
     return _filter_images(data)
