@@ -275,9 +275,19 @@ def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
             )
         )
     )
-    if "模块" in text and "用例" not in text and _READ_VERB_RE.search(text):
+    query_text = _DO_NOT_EXECUTE_RE.sub(" ", text)
+    if "模块" in query_text and "用例" not in query_text and _READ_VERB_RE.search(text):
         wants_modules = True
     wants_list = bool(_LIST_VERB_RE.search(text) or list_with_module_filter)
+    # 「列出当前项目的模块」里的「列出」是模块查询，不是用例列表。
+    # 「不要跑用例」里的「用例」只是禁止项，不改变查询对象。
+    if (
+        wants_list
+        and wants_modules
+        and "用例" not in query_text
+        and not list_with_module_filter
+    ):
+        wants_list = False
     if re.search(r"列\s*前\s*(?:[一二两三四五六七八九十]|\d+)\s*条", text):
         wants_list = True
     if (_SORT_ASC_RE.search(text) or _SORT_DESC_RE.search(text)) and (
