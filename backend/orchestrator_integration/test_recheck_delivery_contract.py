@@ -334,6 +334,12 @@ class GoalAndDeliveryTests(SimpleTestCase):
             ("前 25 条", 25),
             ("只读列出前21条用例", 21),
             ("P0筛选前20条", 20),
+            ("前 20", 20),
+            ("前 21", 21),
+            ("要前21", 21),
+            ("列前 21", 21),
+            ("P0筛选前20", 20),
+            ("升序前3", 3),
         ):
             goal = parse_task_goal(msg)
             self.assertEqual(goal.readonly_scope, "list", msg)
@@ -345,6 +351,9 @@ class GoalAndDeliveryTests(SimpleTestCase):
             self.assertEqual([n.node_id for n in plan.nodes], ["query_case_list"], msg)
         p0 = parse_task_goal("P0筛选前20条")
         self.assertEqual((p0.filters or {}).get("level"), "P0")
+        modules = parse_task_goal("列出前 20 个模块")
+        self.assertEqual(modules.readonly_scope, "modules")
+        self.assertIsNone(modules.list_count)
 
     def test_which_cases_is_list_not_modules(self):
         for msg in (
@@ -376,6 +385,10 @@ class GoalAndDeliveryTests(SimpleTestCase):
         named = parse_task_goal("读取用例18")
         self.assertEqual(named.readonly_scope, "detail")
         self.assertEqual([a.action for a in named.actions], ["read_detail"])
+        queried = parse_task_goal("查询用例18")
+        self.assertEqual(queried.readonly_scope, "detail")
+        self.assertEqual([a.action for a in queried.actions], ["read_detail"])
+        self.assertEqual((queried.filters or {}).get("case_ids"), [18])
 
     def test_history_continue_formats_requested_records(self):
         from types import SimpleNamespace
@@ -508,6 +521,27 @@ class GoalAndDeliveryTests(SimpleTestCase):
         self.assertNotIn("…", text)
         for i in range(1, 33):
             self.assertIn(str(i), text)
+
+    def test_bare_all_listing_requires_full_delivery(self):
+        from orchestrator_integration.query_contract import apply_goal_query_contract
+
+        for msg in (
+            "全部用例ID",
+            "把模块2的用例全部列出来",
+            "列出模块2全部用例",
+        ):
+            goal = parse_task_goal(msg)
+            self.assertEqual(goal.readonly_scope, "list", msg)
+            self.assertTrue(goal.execute_all, msg)
+            self.assertTrue((goal.filters or {}).get("deliver_all"), msg)
+            self.assertEqual([a.action for a in goal.actions], ["list"], msg)
+            cmd = apply_goal_query_contract(
+                "python loca_stude_tools.py --action get_testcases --module_id 2",
+                {"task_goal": goal.to_dict()},
+            )
+            self.assertIn("--all", cmd, msg)
+        execute = parse_task_goal("执行模块2的全部用例")
+        self.assertEqual(execute.path, "execute")
 
 
 class SafetyTests(TestCase):

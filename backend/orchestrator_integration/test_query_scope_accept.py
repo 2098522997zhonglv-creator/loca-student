@@ -95,6 +95,30 @@ class GetTestcasesScopeTests(SimpleTestCase):
         self.assertFalse(out["truncated"])
         self.assertEqual(mocked.call_count, 2)
 
+    def test_limit_200_pages_past_default_page(self):
+        tools = _load_tools()
+        rows = list(range(1, 258))
+
+        def _get(url, headers=None):
+            page = 1
+            match = __import__("re").search(r"page=(\d+)", url or "")
+            if match:
+                page = int(match.group(1))
+            start = (page - 1) * 20
+            return MagicMock(
+                **{
+                    "json.return_value": self._payload(rows[start : start + 20], 257),
+                    "raise_for_status.return_value": None,
+                }
+            )
+
+        with patch.object(tools.requests, "get", side_effect=_get) as mocked:
+            out = tools.get_testcases(1, 2, page_size=20, ordering="id", limit=200)
+        self.assertEqual(out["total"], 257)
+        self.assertEqual(out["returned_ids"], list(range(1, 201)))
+        self.assertFalse(out["truncated"])
+        self.assertGreaterEqual(mocked.call_count, 10)
+
 
 class GoalScopeTests(SimpleTestCase):
     def test_first_two_and_p0_and_explicit_id(self):
@@ -457,3 +481,43 @@ class AbsorbScopeTests(SimpleTestCase):
         facts = sync_structured_results(facts)
         struct = facts.get("structured_results") or {}
         self.assertIn("query_case_detail", struct.get("checkpoint_missing_evidence") or [])
+
+    def test_short_all_listing_does_not_pass(self):
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+            sync_structured_results,
+        )
+        from orchestrator_integration.task_goal import (
+            parse_task_goal,
+            persist_task_goal_into_facts,
+        )
+
+        facts = persist_task_goal_into_facts(
+            {
+                "readonly_verify": True,
+                "task_plan": {"nodes": [{"node_id": "query_case_list"}]},
+            },
+            parse_task_goal("把模块2的用例全部列出来"),
+        )
+        facts = absorb_discovery_into_facts(
+            facts,
+            json.dumps(
+                {
+                    "module_id": 2,
+                    "total": 32,
+                    "cases": [{"case_id": i, "module_id": 2} for i in range(1, 21)],
+                }
+            ),
+            command="python loca_stude_tools.py --action get_testcases --project_id 1 --module_id 2",
+            tool_succeeded=True,
+            operation_id="op-short-all",
+            stage_id="query_case_list",
+        )
+        facts = sync_structured_results(facts)
+        disc = facts.get("discovery_evidence") or {}
+        self.assertTrue(disc.get("list_echo_truncated"))
+        self.assertIn(
+            "query_case_list",
+            (facts.get("structured_results") or {}).get("checkpoint_missing_evidence")
+            or [],
+        )

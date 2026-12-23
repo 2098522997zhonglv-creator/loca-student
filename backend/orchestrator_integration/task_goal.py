@@ -39,7 +39,9 @@ _CN_NUM = {
     "十": 10,
 }
 
-_FIRST_N_RE = re.compile(r"前\s*([一二两三四五六七八九十]|\d+)\s*条")
+_FIRST_N_RE = re.compile(
+    r"前\s*([一二两三四五六七八九十]|\d+)(?!\d)(?:\s*条)?(?!\s*个?\s*模块)"
+)
 _N_DETAIL_RE = re.compile(
     r"(?:核验|核对|读取|查看|查|读)\s*(?:前\s*)?([一二两三四五六七八九十]|\d+)\s*条"
     r".{0,8}详情"
@@ -105,7 +107,8 @@ _KB_ONLY_RE = re.compile(r"知识库|只按知识|仅按知识|只查知识")
 _SORT_ASC_RE = re.compile(r"升序|从小到大|从低到高|ID\s*升序|按\s*ID\s*升")
 _SORT_DESC_RE = re.compile(r"降序|从大到小|从高到低|ID\s*降序|按\s*ID\s*降")
 _DELIVER_ALL_RE = re.compile(
-    r"逐条列出|列出所有|所有\s*ID|全部\s*ID|完整列出|全部用例\s*ID|所有用例编号"
+    r"逐条列出|列出所有|所有\s*ID|全部\s*ID|完整列出|全部用例\s*ID|所有用例编号|"
+    r"全部列出|全部列出来|列出全部|用例全部列出|用例全部列出来"
 )
 _REGRESSION_EXECUTE_RE = re.compile(
     r"全量回归|功能回归|分支\s*回归|模块回归|做\s*回归|开展回归"
@@ -187,10 +190,17 @@ def _assign_action_counts(text: str) -> Tuple[Optional[int], Optional[int], bool
             re.search(r"读取|核对|核验|读前|读\s*前|(?<!只)读", before)
         )
         listish = any(v in before for v in ("列", "列出", "列表")) or "列表" in after_clause
+        module_only = "模块" in text and "用例" not in text and "列表" not in text
         if detailish:
             detail_count = n
-        elif listish or _parse_ordering(text) or any(
-            k in text for k in ("列", "列表", "用例", "条")
+        elif not module_only and (
+            listish
+            or _parse_ordering(text)
+            or any(k in text for k in ("列", "列表", "用例", "条", "筛选"))
+            or re.fullmatch(
+                r"(?:要|列|列出)?\s*前\s*(?:[一二两三四五六七八九十]|\d+)",
+                text.strip(),
+            )
         ):
             list_count = n if list_count is None else list_count
     if detail_count is None:
@@ -220,7 +230,9 @@ def _assign_action_counts(text: str) -> Tuple[Optional[int], Optional[int], bool
     if recent and list_count is None:
         list_count = _parse_count_token(recent.group(1))
     execute_all = bool(
-        re.search(r"(?:全部|所有)(?:测试)?用例", text) or _DELIVER_ALL_RE.search(text)
+        re.search(r"(?:全部|所有)(?:测试)?用例", text)
+        or re.search(r"(?:测试)?用例.{0,8}全部", text)
+        or _DELIVER_ALL_RE.search(text)
     )
     return list_count, detail_count, execute_all
 
@@ -316,13 +328,24 @@ def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
         and not list_with_module_filter
     ):
         wants_list = False
-    if re.search(r"列\s*前\s*(?:[一二两三四五六七八九十]|\d+)\s*条", text):
+    if re.search(
+        r"列\s*前\s*(?:[一二两三四五六七八九十]|\d+)(?!\d)(?:\s*条)?(?!\s*个?\s*模块)",
+        text,
+    ):
         wants_list = True
-    # 原型验收里的「前 21 条」「要前 25 条」是列表数量，不是空计划。
+    # 原型验收里的「前 20」「前 21 条」「要前 25」是列表数量，不是空计划。
     if (
-        re.search(r"(?:要)?前\s*(?:[一二两三四五六七八九十]|\d+)\s*条", text)
+        re.search(
+            r"(?:要)?前\s*(?:[一二两三四五六七八九十]|\d+)(?!\d)(?:\s*条)?(?!\s*个?\s*模块)",
+            text,
+        )
         and "详情" not in text
         and not re.search(r"步骤|预期", text)
+        and not ("模块" in text and "用例" not in text and "列表" not in text)
+    ):
+        wants_list = True
+    if _DELIVER_ALL_RE.search(text) or re.search(
+        r"(?:全部|所有)(?:测试)?用例|(?:测试)?用例.{0,8}全部", text
     ):
         wants_list = True
     if (_SORT_ASC_RE.search(text) or _SORT_DESC_RE.search(text)) and (
@@ -337,7 +360,7 @@ def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
         or re.search(r"(?:读取|查看|查询)用例\s*\d*\s*详情", text)
         or re.search(r"用例\s*\d+\s*详情", text)
         or (
-            re.search(r"前\s*[一二三四五六七八九十\d]+\s*条", text)
+            re.search(r"前\s*[一二三四五六七八九十\d]+(?:\s*条)?", text)
             and "详情" in text
         )
         or (
@@ -350,7 +373,7 @@ def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
             and re.search(r"用例|核对|核验|读取|查看|查询", text)
         )
         or (
-            re.search(r"前\s*[一二三四五六七八九十\d]+\s*条", text)
+            re.search(r"前\s*[一二三四五六七八九十\d]+(?:\s*条)?", text)
             and re.search(r"步骤|预期", text)
         )
     )
@@ -360,11 +383,11 @@ def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
         wants_detail
         and re.search(r"用例\s*(?:ID|id|编号)?\s*\d+", text)
         and not re.search(r"用例列表|列出用例|列前|列\s*前", text)
-        and not re.search(r"前\s*[一二三四五六七八九十\d]+\s*条", text)
+        and not re.search(r"前\s*[一二三四五六七八九十\d]+(?:\s*条)?", text)
     ):
         wants_list = False
     if (
-        re.search(r"(?:读取|查看)用例\s*\d+", text)
+        re.search(r"(?:读取|查看|查询|查)用例\s*\d+", text)
         and "列表" not in text
         and not re.search(r"执行历史|执行记录|运行历史|运行记录", text)
     ):
@@ -627,7 +650,9 @@ def _collect_filters(text: str) -> Dict[str, Any]:
     ordering = _parse_ordering(text)
     if ordering:
         filters["ordering"] = ordering
-    if _DELIVER_ALL_RE.search(text):
+    if _DELIVER_ALL_RE.search(text) or re.search(
+        r"(?:全部|所有)(?:测试)?用例|(?:测试)?用例.{0,8}全部", text
+    ):
         filters["deliver_all"] = True
     return filters
 
