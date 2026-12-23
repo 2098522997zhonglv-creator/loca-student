@@ -251,6 +251,54 @@ class GoalAndDeliveryTests(SimpleTestCase):
         self.assertEqual(parse_task_goal(three).readonly_scope, "three_step")
         listed = parse_task_goal("查询模块2的用例列表")
         self.assertEqual(listed.readonly_scope, "list")
+        for msg in (
+            "列出模块2全部用例",
+            "列出模块2的用例",
+            "列出模块2用例列表",
+        ):
+            goal = parse_task_goal(msg)
+            self.assertEqual(goal.readonly_scope, "list", msg)
+            self.assertEqual([a.action for a in goal.actions], ["list"], msg)
+
+    def test_named_case_detail_stays_detail_only(self):
+        from orchestrator_integration.intent_router import classify_user_intent
+        from orchestrator_integration.task_orchestrator.plan import build_task_plan
+
+        for msg in (
+            "查询用例18详情；不要跑用例",
+            "查询用例 ID 18 的详情；不要跑用例",
+            "读取用例18详情；不要跑用例",
+        ):
+            goal = parse_task_goal(msg)
+            self.assertEqual(goal.readonly_scope, "detail", msg)
+            self.assertEqual([a.action for a in goal.actions], ["read_detail"], msg)
+            plan = build_task_plan(
+                msg, classify_user_intent(msg, task_goal=goal), task_goal=goal
+            )
+            self.assertEqual(
+                [n.node_id for n in plan.nodes], ["query_case_detail"], msg
+            )
+
+    def test_history_continue_formats_requested_records(self):
+        from types import SimpleNamespace
+
+        from orchestrator_integration.readonly_list_continue import (
+            format_readonly_history_reply,
+        )
+
+        task = SimpleNamespace(
+            facts={
+                "task_goal": parse_task_goal("查询最近2条执行记录").to_dict(),
+                "discovery_evidence": {
+                    "history_record_ids": [9, 8, 7],
+                    "history_returned_count": 3,
+                },
+            }
+        )
+        text = format_readonly_history_reply(task)
+        self.assertIn("已交付 2 条", text)
+        self.assertIn("9、8", text)
+        self.assertNotIn("7", text)
 
     def test_history_plan_queries_records(self):
         from orchestrator_integration.intent_router import classify_user_intent

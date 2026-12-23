@@ -452,6 +452,38 @@ def format_readonly_list_reply(task) -> str:
     return f"{prefix}用例共 {count_i} 条。"
 
 
+def format_readonly_history_reply(task) -> str:
+    facts = _as_dict(getattr(task, "facts", None))
+    disc = _as_dict(facts.get("discovery_evidence"))
+    goal = _as_dict(facts.get("task_goal"))
+    ids = []
+    for item in disc.get("history_record_ids") or []:
+        try:
+            ids.append(int(item))
+        except (TypeError, ValueError):
+            continue
+    count = disc.get("history_returned_count")
+    if count is None:
+        count = len(ids)
+    try:
+        count_i = int(count)
+    except (TypeError, ValueError):
+        count_i = len(ids)
+    need = goal.get("list_count")
+    try:
+        show_n = int(need) if need not in (None, "") else (len(ids) or count_i)
+    except (TypeError, ValueError):
+        show_n = len(ids) or count_i
+    if ids:
+        shown_ids = ids[: max(1, show_n)]
+        shown = "、".join(str(x) for x in shown_ids)
+        extra = "…" if len(ids) > len(shown_ids) else ""
+        return f"执行记录共 {count_i} 条，已交付 {len(shown_ids)} 条。记录：{shown}{extra}。"
+    if count_i == 0:
+        return "未查到执行记录。"
+    return f"执行记录共 {count_i} 条。"
+
+
 def format_readonly_modules_list_reply(task) -> str:
     """模块和列表都齐时，用同一份证据生成终答。"""
     return f"{format_readonly_modules_reply(task)}{format_readonly_list_reply(task)}"

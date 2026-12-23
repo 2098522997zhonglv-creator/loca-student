@@ -6791,6 +6791,7 @@ class AgentLoopStreamAPIView(View):
                 ):
                     try:
                         from orchestrator_integration.readonly_list_continue import (
+                            format_readonly_history_reply,
                             format_readonly_list_reply,
                             format_readonly_modules_list_reply,
                             format_readonly_modules_reply,
@@ -6847,6 +6848,9 @@ class AgentLoopStreamAPIView(View):
                             if _hist.get("ok"):
                                 deferred_execution_recovered = True
                                 checkpoint_continue_attempted = True
+                                final_ai_text = format_readonly_history_reply(
+                                    runtime_task
+                                )
                             else:
                                 logger.info(
                                     "AgentLoopStreamAPI: server readonly history skipped "
