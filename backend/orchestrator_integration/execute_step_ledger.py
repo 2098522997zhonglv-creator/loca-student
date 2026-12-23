@@ -40,7 +40,7 @@ _EXECUTE_CASE_RE = re.compile(
 )
 _DISCOVERY_NOISE_RE = re.compile(
     r"(?i)(--action\s+)?(get_ui_pages|get_actuators|get_execution_records|"
-    r"get_env|list_files|list_task_suites|list_interface_cases|"
+    r"get_batch_records|get_env|list_files|list_task_suites|list_interface_cases|"
     r"list_api.?testcases)\b"
 )
 # 详情读单独匹配：run_cases 时对 pending 用例放行（取步骤供浏览器实测）
@@ -57,7 +57,7 @@ _CASE_ID_RE = re.compile(
 _LONG_EXPLORE_RE = re.compile(
     r"(?i)page\.goto\s*\(|page\.request\.|PRODUCT_LINKS|"
     r"list_files|get_env\b|get_actuators|"
-    r"get_execution_records|knowledge_search|get_modules|get_testcases"
+    r"get_execution_records|get_batch_records|knowledge_search|get_modules|get_testcases"
 )
 _LOGIN_HELPER_RE = re.compile(
     r"(?i)loginWithPassword|loginAdminViaUC|helpers\.login|/login"

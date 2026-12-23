@@ -1467,3 +1467,195 @@ class AbsorbScopeTests(SimpleTestCase):
         )
         self.assertTrue(public_progress_view(short_task).get("incomplete"))
         self.assertIn("还缺", format_readonly_list_reply(short_task))
+
+    def test_batch_records_page_route_and_keep_requested_delivery(self):
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_execution_history,
+            sync_structured_results,
+        )
+        from orchestrator_integration.query_contract import apply_goal_query_contract
+        from orchestrator_integration.readonly_list_continue import (
+            format_readonly_history_reply,
+            readonly_history_unfinished,
+        )
+        from orchestrator_integration.task_goal import (
+            parse_task_goal,
+            persist_task_goal_into_facts,
+        )
+        from orchestrator_integration.task_state_closure import public_progress_view
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "bundled_skills"
+            / "ui-automation-skill"
+            / "ui_automation_tools.py"
+        )
+        spec = importlib.util.spec_from_file_location("ui_automation_tools_batch", path)
+        tools = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tools)
+        rows = [
+            {
+                "id": i,
+                "created_at": f"2026-12-{(i % 28) + 1:02d}T00:00:{i % 60:02d}",
+                "total_cases": 3,
+            }
+            for i in range(1, 258)
+        ]
+        calls = []
+
+        def _request(method, endpoint, data=None, params=None):
+            params = params or {}
+            calls.append((endpoint, dict(params)))
+            page = int(params.get("page") or 1)
+            size = min(int(params.get("page_size") or 20), 200)
+            start = (page - 1) * size
+            return {
+                "status": "success",
+                "data": {"count": 257, "results": rows[start : start + size]},
+            }
+
+        with patch.object(tools, "_request", side_effect=_request) as mocked:
+            two = tools.get_batch_records(limit=2)
+        self.assertEqual(calls[0][0], "batch-records/")
+        self.assertEqual(two["total"], 257)
+        self.assertEqual(two["returned_count"], 2)
+        self.assertFalse(two["truncated"])
+        self.assertGreaterEqual(mocked.call_count, 1)
+
+        with patch.object(tools, "_request", side_effect=_request):
+            twenty_five = tools.get_batch_records(limit=25)
+            two_hundred = tools.get_batch_records(limit=200)
+        self.assertEqual(twenty_five["returned_count"], 25)
+        self.assertEqual(two_hundred["returned_count"], 200)
+
+        with patch.object(tools, "_request", side_effect=_request):
+            full = tools.get_batch_records(limit=257)
+            all_rows = tools.get_batch_records(fetch_all=True)
+        self.assertEqual(full["returned_count"], 257)
+        self.assertEqual(full["total"], 257)
+        self.assertFalse(full["truncated"])
+        self.assertEqual(all_rows["returned_count"], 257)
+
+        goal = parse_task_goal("查询最近25条批量执行记录")
+        self.assertEqual(goal.readonly_scope, "history")
+        self.assertEqual(goal.list_count, 25)
+        cmd = apply_goal_query_contract(
+            "python ui_automation_tools.py --action get_batch_records",
+            {"task_goal": goal.to_dict()},
+        )
+        self.assertIn("get_batch_records", cmd)
+        self.assertIn("--limit 25", cmd)
+        rewritten = apply_goal_query_contract(
+            "python ui_automation_tools.py --action get_execution_records --limit 20",
+            {"task_goal": goal.to_dict()},
+        )
+        self.assertIn("get_batch_records", rewritten)
+        self.assertNotIn("get_execution_records", rewritten)
+        self.assertIn("--limit 25", rewritten)
+
+        all_goal = parse_task_goal("列出全部批量执行记录")
+        self.assertEqual(all_goal.readonly_scope, "history")
+        all_cmd = apply_goal_query_contract(
+            "python ui_automation_tools.py --action get_batch_records --limit 20",
+            {"task_goal": all_goal.to_dict()},
+        )
+        self.assertIn("--all", all_cmd)
+        self.assertNotIn("--limit", all_cmd)
+
+        ordinary = parse_task_goal("查询最近25条执行记录")
+        ordinary_cmd = apply_goal_query_contract(
+            "python ui_automation_tools.py --action get_batch_records --limit 20",
+            {"task_goal": ordinary.to_dict()},
+        )
+        self.assertIn("get_execution_records", ordinary_cmd)
+        self.assertNotIn("get_batch_records", ordinary_cmd)
+        self.assertIn("--limit 25", ordinary_cmd)
+
+        facts = persist_task_goal_into_facts(
+            {
+                "readonly_verify": True,
+                "task_plan": {"nodes": [{"node_id": "query_execution_history"}]},
+            },
+            parse_task_goal("列出全部批量执行记录"),
+        )
+        facts = absorb_execution_history(
+            facts,
+            json.dumps(
+                {
+                    "total": 257,
+                    "returned_count": 257,
+                    "results": [{"id": i} for i in range(257, 0, -1)],
+                    "returned_ids": list(range(257, 0, -1)),
+                }
+            ),
+            command="python ui_automation_tools.py --action get_batch_records --all",
+            operation_id="op-batch-257",
+            tool_succeeded=True,
+        )
+        facts = sync_structured_results(facts)
+        ckpt = (facts.get("checkpoint_evidence") or {}).get(
+            "query_execution_history"
+        ) or {}
+        self.assertEqual(ckpt.get("status"), "passed")
+        self.assertEqual(
+            len((ckpt.get("evidence") or {}).get("record_ids") or []),
+            257,
+        )
+        self.assertEqual(
+            (facts.get("discovery_evidence") or {}).get("history_kind"),
+            "batch",
+        )
+        task = SimpleNamespace(
+            facts=facts,
+            status="running",
+            current_stage="query_execution_history",
+            budget={},
+            auth_scope={"readonly_verify": True},
+        )
+        view = public_progress_view(task)
+        self.assertFalse(view.get("incomplete"))
+        reply = format_readonly_history_reply(task)
+        self.assertIn("批量执行记录共 257 条", reply)
+        self.assertIn("已交付 257 条", reply)
+        self.assertFalse(readonly_history_unfinished(task))
+
+        short = persist_task_goal_into_facts(
+            {
+                "readonly_verify": True,
+                "task_plan": {"nodes": [{"node_id": "query_execution_history"}]},
+            },
+            parse_task_goal("查询最近25条批量执行记录"),
+        )
+        short = absorb_execution_history(
+            short,
+            json.dumps(
+                {
+                    "total": 25,
+                    "returned_count": 20,
+                    "results": [{"id": i} for i in range(25, 5, -1)],
+                }
+            ),
+            command=(
+                "python ui_automation_tools.py --action get_batch_records "
+                "--limit 25"
+            ),
+            operation_id="op-batch-short",
+            tool_succeeded=True,
+        )
+        short = sync_structured_results(short)
+        self.assertIn(
+            "query_execution_history",
+            (short.get("structured_results") or {}).get("checkpoint_missing_evidence")
+            or [],
+        )
+        short_task = SimpleNamespace(
+            facts=short,
+            status="blocked",
+            current_stage="query_execution_history",
+            budget={},
+            auth_scope={"readonly_verify": True},
+        )
+        self.assertTrue(public_progress_view(short_task).get("incomplete"))
+        self.assertIn("还缺 5 条", format_readonly_history_reply(short_task))
+        self.assertTrue(readonly_history_unfinished(short_task))
+

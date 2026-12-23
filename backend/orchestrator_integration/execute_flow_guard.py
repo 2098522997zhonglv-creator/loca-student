@@ -20,11 +20,11 @@ _DISCOVERY_RE = re.compile(
     r"(?i)--action\s+(?:"
     r"get_modules|get_testcases|get_testcase(?:_detail)?|get_ui_modules|"
     r"get_ui_pages|get_page_steps|get_env_configs|get_public_data|"
-    r"get_actuators|get_execution_records?|list_files|list_testcases|"
+    r"get_actuators|get_execution_records?|get_batch_records|list_files|list_testcases|"
     r"list_environments|get_module_tree"
     r")|"
     r"\b(?:get_modules|get_testcases|get_testcase_detail|get_env_configs|"
-    r"list_files|get_execution_records)\b"
+    r"list_files|get_execution_records|get_batch_records)\b"
 )
 
 _RUN_RE = re.compile(
@@ -3549,7 +3549,7 @@ def canonical_checkpoint_stage(
         and not re.search(r"(?i)get_testcases|list_testcases", cmd)
     ):
         return "query_case_detail"
-    if re.search(r"(?i)get_execution_records", cmd):
+    if re.search(r"(?i)get_execution_records|get_batch_records", cmd):
         return "query_execution_history"
     sid = str(stage_id or "").strip()
     if sid in {
@@ -6182,7 +6182,7 @@ def absorb_execution_history(
 ) -> Dict[str, Any]:
     """执行记录查询入账。成功结果写入 history 检查点，不改用例列表范围。"""
     out = dict(facts or {})
-    if not re.search(r"(?i)get_execution_records", command or ""):
+    if not re.search(r"(?i)get_execution_records|get_batch_records", command or ""):
         return out
     parsed = _parse_history_blob(text or "")
     ids = list(parsed.get("ids") or [])
@@ -6216,6 +6216,9 @@ def absorb_execution_history(
     disc["history_record_ids"] = ids[:500]
     disc["history_returned_count"] = returned
     disc["history_sampled"] = sampled
+    disc["history_kind"] = (
+        "batch" if re.search(r"(?i)get_batch_records", command or "") else "execution"
+    )
     if total is not None:
         disc["history_total"] = int(total)
     disc["history_echo_truncated"] = truncated
