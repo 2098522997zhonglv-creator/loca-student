@@ -1,0 +1,339 @@
+"""复验方案：结果可信度、查询契约和执行安全。"""
+
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+
+from django.contrib.auth import get_user_model
+from django.test import SimpleTestCase, TestCase
+from django.utils import timezone
+
+from langgraph_integration.models import ChatSession
+from orchestrator_integration.action_receipt import apply_action_receipts
+from orchestrator_integration.execute_flow_guard import (
+    absorb_discovery_into_facts,
+    aggregate_detail_object_results,
+    build_absorb_text_from_tool_result,
+)
+from orchestrator_integration.execution_loop_control import reconcile_matches_pending
+from orchestrator_integration.models import AgentTask
+from orchestrator_integration.readonly_list_continue import format_readonly_list_reply
+from orchestrator_integration.runtime.lease_service import (
+    block_expired_approval,
+    release_lease,
+    try_claim_execution,
+)
+from orchestrator_integration.task_goal import parse_task_goal
+from orchestrator_integration.task_orchestrator.env_readiness import (
+    probe_required_capabilities,
+)
+from projects.models import Project
+
+
+def _cases(ids):
+    return [{"id": i, "case_id": i, "title": f"c{i}"} for i in ids]
+
+
+def _list_facts(goal, module_id=2):
+    parsed = parse_task_goal(goal)
+    return {
+        "goal": goal,
+        "readonly_verify": True,
+        "task_goal": parsed.to_dict(),
+        "task_plan": {
+            "goal": goal,
+            "task_goal": parsed.to_dict(),
+            "nodes": [
+                {"node_id": "query_modules"},
+                {"node_id": "query_case_list"},
+                {"node_id": "query_case_detail"},
+            ],
+        },
+        "query_context": {"module_id": module_id, "frozen_module_id": module_id},
+        "checkpoint_evidence": {
+            "query_modules": {"status": "passed", "evidence": {"operation_id": "mod"}},
+            "query_case_list": {"status": "pending"},
+            "query_case_detail": {"status": "pending"},
+        },
+    }
+
+
+class AbsorbReplayTests(SimpleTestCase):
+    goal = "定位模块2，按ID降序列前20条和总数，再核对前4条的步骤与预期；不要跑用例"
+
+    def _absorb_list(self, facts, ids, op, summary=""):
+        payload = {"cases": _cases(ids), "total": 32, "count": 32}
+        text = build_absorb_text_from_tool_result(
+            summary=summary,
+            data=payload,
+            command="python loca_stude_tools.py --action get_testcases --module_id 2 --limit 20 --ordering -id",
+        )
+        if summary:
+            text = summary + "\n" + text
+        return absorb_discovery_into_facts(
+            facts,
+            text,
+            command="python loca_stude_tools.py --action get_testcases --module_id 2 --limit 20 --ordering -id",
+            tool_succeeded=True,
+            operation_id=op,
+        )
+
+    def test_summary_prefix_does_not_mark_complete_list_truncated(self):
+        facts = _list_facts(self.goal)
+        summary = '列表摘要 cases:[{"id":32,"title":"半条'
+        facts = self._absorb_list(facts, list(range(32, 12, -1)), "op-list", summary="")
+        facts = self._absorb_list(facts, list(range(32, 12, -1)), "op-list", summary=summary)
+        disc = facts.get("discovery_evidence") or {}
+        self.assertEqual(len(disc.get("list_case_ids") or []), 20)
+        self.assertFalse(disc.get("list_echo_truncated"))
+        self.assertTrue(disc.get("list_replay_reused"))
+
+    def test_replay_twice_keeps_evidence(self):
+        facts = _list_facts(self.goal)
+        ids = list(range(32, 12, -1))
+        facts = self._absorb_list(facts, ids, "op-same")
+        before = list((facts.get("discovery_evidence") or {}).get("list_case_ids") or [])
+        facts = self._absorb_list(facts, ids, "op-same", summary="再次摘要 {")
+        after = list((facts.get("discovery_evidence") or {}).get("list_case_ids") or [])
+        self.assertEqual(before, after)
+        self.assertFalse((facts.get("discovery_evidence") or {}).get("list_echo_truncated"))
+
+    def test_explicit_case_18_is_required_detail(self):
+        goal = "查询用例 ID 18 的详情；不要跑用例"
+        facts = _list_facts(goal)
+        facts["task_goal"] = parse_task_goal(goal).to_dict()
+        facts["discovery_evidence"] = {
+            "list_query_ok": True,
+            "list_operation_id": "op-list",
+            "list_case_ids": [32, 31, 30, 18],
+            "detail_reads": [18],
+            "detail_operation_ids": ["op-18"],
+            "detail_records": {
+                "18": {
+                    "case_id": 18,
+                    "operation_id": "op-18",
+                    "has_steps": True,
+                    "has_expected": True,
+                    "complete": True,
+                    "missing": [],
+                }
+            },
+        }
+        agg = aggregate_detail_object_results(facts)
+        self.assertEqual([str(x) for x in (agg.get("required_ids") or [])], ["18"])
+        self.assertTrue(agg.get("complete"))
+
+        facts["discovery_evidence"]["detail_reads"] = [32]
+        facts["discovery_evidence"]["detail_records"] = {
+            "32": {
+                "case_id": 32,
+                "operation_id": "op-32",
+                "has_steps": True,
+                "has_expected": True,
+                "complete": True,
+                "missing": [],
+            }
+        }
+        wrong = aggregate_detail_object_results(facts)
+        self.assertFalse(wrong.get("complete"))
+        self.assertIn("18", [str(x) for x in (wrong.get("missing_ids") or [])])
+
+    def test_child_list_does_not_replace_parent(self):
+        goal = "查询模块2的用例列表和总数；不要跑用例"
+        facts = _list_facts(goal, module_id=2)
+        parent_ids = list(range(1, 11))
+        facts = absorb_discovery_into_facts(
+            facts,
+            json.dumps({"cases": _cases(parent_ids), "total": 10}, ensure_ascii=False),
+            command="python loca_stude_tools.py --action get_testcases --module_id 2",
+            tool_succeeded=True,
+            operation_id="op-parent",
+        )
+        facts = absorb_discovery_into_facts(
+            facts,
+            json.dumps({"cases": _cases([101, 102]), "total": 2}, ensure_ascii=False),
+            command="python loca_stude_tools.py --action get_testcases --module_id 9",
+            tool_succeeded=True,
+            operation_id="op-child",
+        )
+        disc = facts.get("discovery_evidence") or {}
+        self.assertEqual(list(disc.get("list_case_ids") or []), parent_ids)
+        self.assertEqual(int(disc.get("list_module_id")), 2)
+        records = disc.get("list_scope_records") or {}
+        self.assertTrue(records)
+
+    def test_child_only_does_not_complete_parent(self):
+        goal = "查询模块2的用例列表和总数；不要跑用例"
+        facts = _list_facts(goal, module_id=2)
+        facts = absorb_discovery_into_facts(
+            facts,
+            json.dumps({"cases": _cases([101, 102]), "total": 2}, ensure_ascii=False),
+            command="python loca_stude_tools.py --action get_testcases --module_id 9",
+            tool_succeeded=True,
+            operation_id="op-child-only",
+        )
+        disc = facts.get("discovery_evidence") or {}
+        self.assertFalse(disc.get("list_query_ok"))
+        missing = (facts.get("structured_results") or {}).get(
+            "checkpoint_missing_evidence"
+        ) or []
+        self.assertIn("query_case_list", missing)
+
+
+class GoalAndDeliveryTests(SimpleTestCase):
+    def test_ascending_sort_parsed(self):
+        for msg in ("按ID升序列前三条用例", "把用例按从小到大列出前3条"):
+            goal = parse_task_goal(msg)
+            self.assertEqual((goal.filters or {}).get("ordering"), "id", msg)
+            self.assertEqual(goal.list_count, 3)
+
+    def test_history_query_is_not_execute(self):
+        goal = parse_task_goal("查询用例18的执行历史")
+        self.assertNotEqual(goal.path, "execute")
+        self.assertTrue(goal.do_not_execute)
+        self.assertEqual(goal.actions[0].action, "query_history")
+
+    def test_execute_and_history_are_split(self):
+        goal = parse_task_goal("执行用例18并返回历史")
+        self.assertEqual(goal.path, "execute")
+        actions = [a.action for a in goal.actions]
+        self.assertIn("execute", actions)
+        self.assertIn("query_history", actions)
+
+    def test_checkpoint_question_stays_knowledge(self):
+        goal = parse_task_goal("商品中心的检查点有哪些？请只按知识库回答")
+        self.assertEqual(goal.path, "qa")
+        self.assertFalse(goal.path == "execute")
+
+    def test_full_id_delivery_lists_every_id(self):
+        class _Task:
+            facts = {
+                "task_goal": parse_task_goal("逐条列出所有用例 ID").to_dict(),
+                "discovery_evidence": {
+                    "list_case_ids": list(range(1, 33)),
+                    "list_case_count_platform": 32,
+                },
+            }
+
+        text = format_readonly_list_reply(_Task())
+        self.assertNotIn("…", text)
+        for i in range(1, 33):
+            self.assertIn(str(i), text)
+
+
+class SafetyTests(TestCase):
+    def setUp(self):
+        user_model = get_user_model()
+        self.user = user_model.objects.create_user(username="recheck", password="x")
+        self.project = Project.objects.create(name="recheck", creator=self.user)
+        self.session = ChatSession.objects.create(
+            user=self.user,
+            project=self.project,
+            session_id="sess-recheck",
+            title="recheck",
+        )
+        self.task = AgentTask.objects.create(
+            session=self.session,
+            user=self.user,
+            project=self.project,
+            public_task_id="recheck001",
+            goal="写入",
+            status="running",
+            facts={},
+        )
+
+    def test_late_receipt_cannot_rewrite_completed_task(self):
+        first = try_claim_execution(self.task, "executor-a")
+        self.assertTrue(first.get("acquired"))
+        gen_a = int(first.get("lease_generation") or 0)
+        AgentTask.objects.filter(pk=self.task.pk).update(
+            lease_expires_at=timezone.now() - timedelta(seconds=5)
+        )
+        self.task.refresh_from_db()
+        second = try_claim_execution(self.task, "executor-b")
+        self.assertTrue(second.get("acquired"))
+        gen_b = int(second.get("lease_generation") or 0)
+        self.assertGreater(gen_b, gen_a)
+        self.task.refresh_from_db()
+        done = apply_action_receipts(
+            self.task,
+            [
+                {
+                    "status": "success",
+                    "idempotency_key": "write-1",
+                    "operation_id": "op-b",
+                    "summary": "保存成功",
+                }
+            ],
+            finalize=True,
+            lease_owner="executor-b",
+            lease_generation=gen_b,
+            release_lease_on_exit=True,
+        )
+        self.assertTrue(done.get("ok"))
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.status, "completed")
+        late = apply_action_receipts(
+            self.task,
+            [
+                {
+                    "status": "failed",
+                    "idempotency_key": "write-1",
+                    "operation_id": "op-a",
+                    "summary": "旧执行者失败",
+                }
+            ],
+            finalize=True,
+            lease_owner="executor-a",
+            lease_generation=gen_a,
+        )
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.status, "completed")
+        self.assertFalse(late.get("ok"))
+
+    def test_expired_approval_blocks_without_lease(self):
+        self.task.status = "awaiting_approval"
+        self.task.save(update_fields=["status"])
+        claimed = try_claim_execution(self.task, "resume-1")
+        self.assertTrue(claimed.get("acquired"))
+        out = block_expired_approval(self.task, "resume-1", interrupt_id="ap-1")
+        self.task.refresh_from_db()
+        self.assertEqual(out.get("error_code"), "approval_expired")
+        self.assertEqual(self.task.status, "blocked")
+        self.assertEqual(self.task.lease_owner, "")
+        self.assertEqual(
+            ((self.task.facts or {}).get("unique_blocker") or {}).get("blocker_code"),
+            "approval_expired",
+        )
+
+    def test_unrelated_title_does_not_clear_timeout(self):
+        pending = {
+            "command_preview": "await page.goto('https://shop.example/#/goods-preview/609'); click submit",
+            "object_id": "609",
+            "url": "shop.example",
+        }
+        self.assertFalse(
+            reconcile_matches_pending(
+                pending,
+                command="console.log(await page.title())",
+                summary="商品列表",
+            )
+        )
+
+    def test_required_skill_not_callable_blocks(self):
+        probe = probe_required_capabilities(
+            required_skills=["missing-dir-skill"],
+            skill_names_available=["missing-dir-skill"],
+            project_id=self.project.id,
+            mount_execute=True,
+            executor_mounted=True,
+        )
+        self.assertFalse(probe.get("ok"))
+        reasons = {m.get("reason") for m in (probe.get("missing") or [])}
+        self.assertTrue(reasons)
+
+
+class ReleaseLeaseImportGuard(SimpleTestCase):
+    def test_release_lease_symbol_exists(self):
+        self.assertTrue(callable(release_lease))

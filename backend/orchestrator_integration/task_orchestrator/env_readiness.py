@@ -68,6 +68,7 @@ def probe_required_capabilities(
         n = str(name or "").strip()
         if not n:
             continue
+        rec = tool_records.get(n) if isinstance(tool_records, dict) else None
         if n not in available:
             missing.append(
                 {
@@ -77,6 +78,24 @@ def probe_required_capabilities(
                 }
             )
             recovery.append(f"在项目 Skills 中启用或安装「{n}」后发送「继续」。")
+        elif isinstance(rec, dict) and rec.get("callable") is False and str(
+            rec.get("reason") or ""
+        ) in {
+            "skill_dir_missing",
+            "skill_missing",
+            "skill_inactive",
+            "executor_not_mounted",
+        }:
+            missing.append(
+                {
+                    "capability": n,
+                    "kind": "skill",
+                    "reason": str(rec.get("reason") or "not_callable"),
+                }
+            )
+            recovery.append(
+                f"「{n}」已登记但当前不可调用（{rec.get('reason') or 'not_callable'}），修复目录或挂载后发送「继续」。"
+            )
 
     for name in optional_skills or []:
         n = str(name or "").strip()

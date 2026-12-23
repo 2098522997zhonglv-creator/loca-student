@@ -92,9 +92,18 @@ def try_claim_execution(
             in ("pending", "queued", "blocked", "paused", "awaiting_approval")
             else row.status
         )
+        current_generation = int(getattr(row, "lease_generation", 0) or 0)
+        same_holder_live = bool(
+            current_holder
+            and current_holder == owner
+            and row.lease_expires_at
+            and row.lease_expires_at > now
+        )
+        next_generation = current_generation if same_holder_live else current_generation + 1
         updated = AgentTask.objects.filter(pk=row.pk, version=row.version).update(
             lease_owner=owner,
             lease_expires_at=expires,
+            lease_generation=next_generation,
             version=row.version + 1,
             status=new_status,
             updated_at=now,
@@ -103,6 +112,7 @@ def try_claim_execution(
             return {"acquired": False, "error_code": "version_conflict"}
         task.lease_owner = owner
         task.lease_expires_at = expires
+        task.lease_generation = next_generation
         task.version = row.version + 1
         task.status = new_status
         claimed = {
@@ -111,6 +121,7 @@ def try_claim_execution(
             "task_id": row.public_task_id or str(row.id),
             "version": task.version,
             "lease_owner": owner,
+            "lease_generation": next_generation,
         }
     if was_awaiting and claimed.get("acquired"):
         try:
@@ -161,6 +172,80 @@ def heartbeat_lease(task, owner: str, ttl_minutes: int = 15) -> bool:
     if n:
         task.lease_expires_at = expires
     return bool(n)
+
+
+def block_expired_approval(task, owner: str = "", *, interrupt_id: str = "") -> Dict[str, Any]:
+    """审批过期后收口为 blocked，释放租约，并留下重新申请入口。"""
+    from orchestrator_integration.agent_runtime import create_task_event
+    from orchestrator_integration.models import AgentTask
+
+    if task is None:
+        return {"ok": False, "error_code": "task_missing"}
+    now = timezone.now()
+    with transaction.atomic():
+        row = AgentTask.objects.select_for_update().filter(pk=task.pk).first()
+        if row is None:
+            return {"ok": False, "error_code": "task_missing"}
+        if str(row.status or "") in {"completed", "failed", "cancelled"}:
+            return {
+                "ok": False,
+                "error_code": "task_terminal",
+                "status": row.status,
+            }
+        facts = dict(row.facts or {})
+        facts["unique_blocker"] = {
+            "blocker_code": "approval_expired",
+            "role": "root_cause",
+            "reasons": ["审批已过期，未派发写入。请重新发起写入确认。"],
+            "reapply_entry": "重新发起写入确认",
+        }
+        facts["approval_expired"] = {
+            "interrupt_id": interrupt_id or "",
+            "at": now.isoformat(),
+        }
+        acceptance = dict(row.acceptance or {})
+        acceptance.update(
+            {
+                "ok": False,
+                "root_cause": "approval_expired",
+                "unique_blocker_code": "approval_expired",
+                "reasons": ["审批已过期，未派发写入。请重新发起写入确认。"],
+            }
+        )
+        AgentTask.objects.filter(pk=row.pk).update(
+            status="blocked",
+            lease_owner="",
+            lease_expires_at=None,
+            facts=facts,
+            acceptance=acceptance,
+            error_message="审批已过期，未派发写入。请重新发起写入确认。",
+            version=int(row.version or 0) + 1,
+            updated_at=now,
+        )
+        row.status = "blocked"
+        row.facts = facts
+        row.acceptance = acceptance
+        ev = create_task_event(
+            row,
+            "task_blocked",
+            status="blocked",
+            payload={
+                "blocker_code": "approval_expired",
+                "interrupt_id": interrupt_id or "",
+                "reapply_entry": "重新发起写入确认",
+            },
+        )
+    task.status = "blocked"
+    task.lease_owner = ""
+    task.lease_expires_at = None
+    task.facts = facts
+    return {
+        "ok": True,
+        "status": "blocked",
+        "error_code": "approval_expired",
+        "event_id": getattr(ev, "event_id", ""),
+        "sequence": getattr(ev, "sequence", None),
+    }
 
 
 def release_lease(task, owner: str = "") -> None:

@@ -1512,7 +1512,10 @@ def note_tool_outcome(
         facts["same_call_no_evidence"] = {}
         facts = reset_case_tool_counters(facts)
         _clear_pending_timeout_if_matched(
-            facts, command=command or "", summary=summary or ""
+            facts,
+            command=command or "",
+            summary=summary or "",
+            status=st,
         )
         facts = snapshot_progress_window(task, facts)
         _save_facts(task, facts)
@@ -1791,9 +1794,12 @@ def note_tool_outcome(
                     task.error_message = ""
             except Exception:
                 pass
-        if st in {"succeeded", "skipped"}:
+        if st in {"succeeded", "success"}:
             _clear_pending_timeout_if_matched(
-                facts, command=command or "", summary=summary or ""
+                facts,
+                command=command or "",
+                summary=summary or "",
+                status=st,
             )
         if st == "succeeded" and (
             category == "business" and _PLATFORM_WRITE_CALL_RE.search(command or "")
@@ -2243,10 +2249,17 @@ def reconcile_matches_pending(
     if pending.get("object_id"):
         want_ids.add(str(pending.get("object_id")))
     got_ids, got_hosts = _reconcile_identity(f"{command or ''}\n{summary or ''}")
+    # 身份缺失时保留未知，禁止用无关 page.title 放行。
+    if not want_ids and not want_hosts:
+        return False
     if want_ids and not (want_ids & got_ids):
         return False
     if want_hosts and not (want_hosts & got_hosts):
         return False
+    blob = (command or "").lower()
+    if "page.title" in blob or blob.strip().endswith("title()"):
+        if not (want_ids & got_ids or want_hosts & got_hosts):
+            return False
     return True
 
 
@@ -2255,11 +2268,15 @@ def _clear_pending_timeout_if_matched(
     *,
     command: str = "",
     summary: str = "",
+    status: str = "",
 ) -> bool:
     pending = facts.get("pending_timeout_reconcile")
     if not isinstance(pending, dict) or not pending:
         facts.pop("pending_timeout_reconcile", None)
         return True
+    st = str(status or "").strip().lower()
+    if st and st not in {"succeeded", "success", "ok"}:
+        return False
     if reconcile_matches_pending(pending, command=command, summary=summary):
         facts.pop("pending_timeout_reconcile", None)
         return True
@@ -2400,7 +2417,10 @@ def clear_timeout_reconcile_if_inspect(
         return
     facts = _facts(task)
     if _clear_pending_timeout_if_matched(
-        facts, command=command or "", summary=summary or ""
+        facts,
+        command=command or "",
+        summary=summary or "",
+        status="succeeded",
     ):
         _save_facts(task, facts)
 

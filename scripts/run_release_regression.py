@@ -34,6 +34,8 @@ RELEASE_TEST_LABELS = [
     "orchestrator_integration.test_quality_metrics_api",
     "orchestrator_integration.test_phase2_resume_idempotency",
     "orchestrator_integration.test_phase4_result_evidence",
+    "orchestrator_integration.test_recheck_delivery_contract",
+    "orchestrator_integration.test_page_target_identity",
 ]
 
 
