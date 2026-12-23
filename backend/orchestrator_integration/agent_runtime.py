@@ -2917,6 +2917,7 @@ def quality_metrics(*, user_id: Optional[int] = None, limit: int = 200) -> Dict[
             "remote_confirmed_duplicate_write_count"
         ),
         "by_task_type": ops.get("by_task_type") or {},
+        "by_stage": ops.get("by_stage") or {},
         "avg_wait_user_ms": ops.get("avg_wait_user_ms"),
         "avg_active_execution_ms": ops.get("avg_active_execution_ms"),
         "avg_duration_ms": ops.get("avg_duration_ms"),

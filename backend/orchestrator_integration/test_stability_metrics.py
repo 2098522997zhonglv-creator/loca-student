@@ -372,3 +372,55 @@ class StabilityMetricsTests(TestCase):
         metrics = compute_ops_metrics(user_id=self.user.id, limit=20)
         execute = (metrics.get("by_task_type") or {}).get("execute") or {}
         self.assertGreaterEqual(execute.get("human_intervention_count") or 0, 1)
+
+    def test_stage_metrics_count_progress_duration_and_failure_reasons(self):
+        task = self._task("stab-stage-1", READONLY_GOAL, current_stage="query_case_list")
+        AgentStep.objects.create(
+            task=task,
+            step_number=1,
+            step_id="list-ok",
+            stage_id="query_case_list",
+            status="succeeded",
+            tool_name="execute_skill_script",
+            duration_ms=80,
+        )
+        AgentStep.objects.create(
+            task=task,
+            step_number=2,
+            step_id="detail-fail",
+            stage_id="query_case_detail",
+            status="failed",
+            tool_name="execute_skill_script",
+            duration_ms=40,
+            structured_result={"error_code": "detail_read_failed"},
+        )
+        self._event(
+            task,
+            "e-stage-block",
+            "task_blocked",
+            {
+                "blocker_code": "missing_evidence",
+                "current_stage": "query_case_detail",
+            },
+            status="blocked",
+        )
+        metrics = compute_ops_metrics(user_id=self.user.id, limit=20)
+        by_stage = metrics.get("by_stage") or {}
+        listed = by_stage.get("query_case_list") or {}
+        detail = by_stage.get("query_case_detail") or {}
+        self.assertEqual(listed.get("progress_steps"), 1)
+        self.assertEqual(listed.get("progress_ms"), 80)
+        self.assertEqual(listed.get("avg_progress_ms"), 80)
+        self.assertEqual(detail.get("failed_steps"), 1)
+        self.assertEqual(detail.get("failed_ms"), 40)
+        self.assertEqual((detail.get("failure_reasons") or {}).get("detail_read_failed"), 1)
+        self.assertEqual((detail.get("failure_reasons") or {}).get("missing_evidence"), 1)
+        quality = __import__(
+            "orchestrator_integration.agent_runtime", fromlist=["quality_metrics"]
+        ).quality_metrics(user_id=self.user.id)
+        self.assertEqual(
+            ((quality.get("by_stage") or {}).get("query_case_list") or {}).get(
+                "progress_ms"
+            ),
+            80,
+        )

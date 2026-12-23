@@ -576,6 +576,88 @@ def compute_task_type_metrics(
     return buckets
 
 
+def _step_failure_reason(step: Dict[str, Any]) -> str:
+    structured = _step_structured(step)
+    evidence = _step_evidence(step)
+    for blob in (structured, evidence):
+        for key in ("error_code", "reason", "blocker_code", "error"):
+            value = str(blob.get(key) or "").strip()
+            if value:
+                return value[:80]
+    summary = str(step.get("tool_output_summary") or "").strip()
+    if summary:
+        return summary[:80]
+    return str(step.get("status") or "failed")
+
+
+def compute_stage_metrics(
+    steps: Sequence[Dict[str, Any]],
+    events: Sequence[Dict[str, Any]] = (),
+) -> Dict[str, Any]:
+    """按业务阶段汇总有效推进耗时和失败原因。"""
+    buckets: Dict[str, Dict[str, Any]] = {}
+
+    def _bucket(stage_id: str) -> Dict[str, Any]:
+        key = str(stage_id or "").strip() or "unknown"
+        return buckets.setdefault(
+            key,
+            {
+                "steps": 0,
+                "progress_steps": 0,
+                "failed_steps": 0,
+                "progress_ms": 0.0,
+                "failed_ms": 0.0,
+                "failure_reasons": {},
+            },
+        )
+
+    for step in steps:
+        bucket = _bucket(str(step.get("stage_id") or ""))
+        bucket["steps"] += 1
+        status = str(step.get("status") or "")
+        duration = max(0.0, float(step.get("duration_ms") or 0))
+        if status in PROGRESS_STEP_STATUSES:
+            bucket["progress_steps"] += 1
+            bucket["progress_ms"] += duration
+        elif status in {"failed", "unknown"}:
+            bucket["failed_steps"] += 1
+            bucket["failed_ms"] += duration
+            reason = _step_failure_reason(step)
+            reasons = bucket["failure_reasons"]
+            reasons[reason] = int(reasons.get(reason) or 0) + 1
+
+    for event in events:
+        if str(event.get("event_type") or "") != "task_blocked":
+            continue
+        payload = _event_payload(event)
+        stage_id = str(
+            payload.get("stage_id")
+            or payload.get("current_stage")
+            or payload.get("step")
+            or ""
+        )
+        reason = str(
+            payload.get("blocker_code")
+            or payload.get("reason")
+            or payload.get("error_code")
+            or ""
+        ).strip()
+        if not reason:
+            continue
+        bucket = _bucket(stage_id)
+        reasons = bucket["failure_reasons"]
+        reasons[reason] = int(reasons.get(reason) or 0) + 1
+
+    for bucket in buckets.values():
+        progress_n = int(bucket["progress_steps"] or 0)
+        bucket["progress_ms"] = round(float(bucket["progress_ms"]), 2)
+        bucket["failed_ms"] = round(float(bucket["failed_ms"]), 2)
+        bucket["avg_progress_ms"] = (
+            round(bucket["progress_ms"] / progress_n, 2) if progress_n else None
+        )
+    return buckets
+
+
 def compute_stability_metrics(
     tasks: Sequence[Any],
     *,
@@ -590,6 +672,7 @@ def compute_stability_metrics(
         steps=steps,
         approval_counts=approval_counts,
     )
+    by_stage = compute_stage_metrics(steps, events)
     tool_steps = len(list(steps)) or 1
     intercepts = int(signals["successful_intercept_count"])
     remote_writes = int(signals["remote_confirmed_duplicate_write_count"])
@@ -613,6 +696,7 @@ def compute_stability_metrics(
         "duplicate_op_events": intercepts,
         "duplicate_op_rate": round(remote_writes / tool_steps, 4),
         "by_task_type": by_type,
+        "by_stage": by_stage,
         "avg_wait_user_ms": (
             round(sum(wait_vals) / len(wait_vals), 2) if wait_vals else None
         ),

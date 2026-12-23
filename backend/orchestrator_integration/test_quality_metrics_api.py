@@ -34,3 +34,4 @@ class AgentQualityMetricsAPITests(TestCase):
         self.assertEqual(body["status"], "success")
         self.assertIn("tasks_sampled", body["data"])
         self.assertIn("telemetry", body["data"])
+        self.assertIn("by_stage", body["data"])
