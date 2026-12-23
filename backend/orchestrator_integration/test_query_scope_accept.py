@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from django.test import SimpleTestCase
@@ -1106,3 +1107,203 @@ class AbsorbScopeTests(SimpleTestCase):
         self.assertTrue(public_progress_view(short_task).get("incomplete"))
         self.assertIn("还缺 57 条", format_readonly_history_reply(short_task))
         self.assertTrue(readonly_history_unfinished(short_task))
+
+    def _detail_facts(self, message, *, nodes=None):
+        from orchestrator_integration.task_goal import (
+            parse_task_goal,
+            persist_task_goal_into_facts,
+        )
+
+        return persist_task_goal_into_facts(
+            {
+                "readonly_verify": True,
+                "query_context": {"project_id": 1, "module_id": 2},
+                "task_plan": {
+                    "nodes": nodes
+                    or [
+                        {"node_id": "query_case_list"},
+                        {"node_id": "query_case_detail"},
+                    ]
+                },
+            },
+            parse_task_goal(message),
+        )
+
+    def _absorb_list_ids(self, facts, ids, op_id="op-list-details"):
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+        )
+
+        return absorb_discovery_into_facts(
+            facts,
+            json.dumps(
+                {
+                    "total": len(ids),
+                    "cases": [{"case_id": i, "module_id": 2} for i in ids],
+                }
+            ),
+            command="--action get_testcases --module_id 2",
+            tool_succeeded=True,
+            operation_id=op_id,
+            stage_id="query_case_list",
+        )
+
+    def _absorb_detail_ids(self, facts, ids):
+        from orchestrator_integration.execute_flow_guard import (
+            absorb_discovery_into_facts,
+            sync_structured_results,
+        )
+
+        for cid in ids:
+            facts = absorb_discovery_into_facts(
+                facts,
+                json.dumps(
+                    {
+                        "case_id": cid,
+                        "module_id": 2,
+                        "project_id": 1,
+                        "steps": [{"n": 1, "action": "打开"}],
+                        "expected_result": "可见",
+                    }
+                ),
+                command=f"--action get_testcase_detail --case_id {cid}",
+                tool_succeeded=True,
+                operation_id=f"op-detail-{cid}",
+                stage_id="query_case_detail",
+            )
+            self.assertFalse(facts.get("detail_read_limit"), cid)
+        return sync_structured_results(facts)
+
+    def test_fifty_one_details_are_read_and_kept_on_the_card(self):
+        from orchestrator_integration.execute_flow_guard import (
+            detail_read_cap,
+            required_detail_count_from_goal,
+            sync_structured_results,
+        )
+        from orchestrator_integration.readonly_list_continue import (
+            format_readonly_query_reply,
+            readonly_detail_unfinished,
+        )
+        from orchestrator_integration.task_state_closure import public_progress_view
+
+        for message in (
+            "读取五十一条详情",
+            "核对前51条详情",
+            "读取 51 条详情",
+            "列前51条并核对前51条详情",
+        ):
+            self.assertEqual(required_detail_count_from_goal(message), 51, message)
+
+        ids = list(range(1, 52))
+        facts = self._detail_facts("读取 51 条详情")
+        facts = self._absorb_list_ids(facts, ids, "op-list-51")
+        self.assertEqual(detail_read_cap(facts, 51), 51)
+
+        short = self._absorb_detail_ids(facts, ids[:50])
+        short_struct = short.get("structured_results") or {}
+        self.assertIn(
+            "query_case_detail",
+            short_struct.get("checkpoint_missing_evidence") or [],
+        )
+        short_task = SimpleNamespace(
+            facts=short,
+            status="blocked",
+            current_stage="query_case_detail",
+            budget={},
+            auth_scope={"readonly_verify": True},
+            project_id=1,
+        )
+        self.assertTrue(public_progress_view(short_task).get("incomplete"))
+        self.assertIn("详情尚缺", format_readonly_query_reply(short_task))
+        self.assertTrue(readonly_detail_unfinished(short_task))
+
+        facts = self._absorb_detail_ids(facts, ids)
+        facts = sync_structured_results(facts)
+        struct = facts.get("structured_results") or {}
+        reads = list((facts.get("discovery_evidence") or {}).get("detail_reads") or [])
+        self.assertEqual(reads, ids)
+        self.assertEqual(struct.get("detail_read_count"), 51)
+        self.assertEqual(struct.get("required_detail_count"), 51)
+        self.assertEqual(len(struct.get("detail_reads") or []), 51)
+        self.assertEqual(len(struct.get("detail_operation_ids") or []), 51)
+        self.assertEqual(len(struct.get("detail_objects") or []), 51)
+        ckpt = (facts.get("checkpoint_evidence") or {}).get("query_case_detail") or {}
+        self.assertEqual(ckpt.get("status"), "passed")
+        self.assertEqual(len((ckpt.get("evidence") or {}).get("detail_reads") or []), 51)
+        self.assertNotIn(
+            "query_case_detail",
+            struct.get("checkpoint_missing_evidence") or [],
+        )
+        done_task = SimpleNamespace(
+            facts=facts,
+            status="completed",
+            current_stage="query_case_detail",
+            budget={},
+            auth_scope={"readonly_verify": True},
+            project_id=1,
+        )
+        reply = format_readonly_query_reply(done_task)
+        self.assertIn("已核详情 51 条", reply)
+        self.assertIn("51", reply)
+        self.assertFalse(readonly_detail_unfinished(done_task))
+
+    def test_all_listed_details_are_required_when_goal_asks_for_all(self):
+        from orchestrator_integration.execute_flow_guard import (
+            next_detail_batch,
+            required_detail_count_from_facts,
+            required_detail_count_from_goal,
+        )
+
+        message = "逐条列出所有用例并核对全部详情"
+        self.assertEqual(required_detail_count_from_goal(message), 1)
+        ids = [11, 12, 13, 14, 15]
+        facts = self._detail_facts(message)
+        facts = self._absorb_list_ids(facts, ids, "op-list-all-details")
+        self.assertEqual(required_detail_count_from_facts(facts), 5)
+        batch = next_detail_batch(facts)
+        self.assertEqual(batch["required_detail_count"], 5)
+        self.assertEqual(batch["unread_ids"], ids)
+
+        short = self._absorb_detail_ids(facts, ids[:1])
+        self.assertIn(
+            "query_case_detail",
+            (short.get("structured_results") or {}).get("checkpoint_missing_evidence")
+            or [],
+        )
+
+        facts = self._absorb_detail_ids(facts, ids)
+        struct = facts.get("structured_results") or {}
+        self.assertEqual(struct.get("required_detail_count"), 5)
+        self.assertEqual(struct.get("detail_read_count"), 5)
+        self.assertNotIn(
+            "query_case_detail",
+            struct.get("checkpoint_missing_evidence") or [],
+        )
+
+    def test_server_detail_continue_reads_past_thirty_two(self):
+        from orchestrator_integration.readonly_list_continue import (
+            try_server_readonly_case_details,
+        )
+
+        ids = list(range(1, 52))
+        facts = self._detail_facts("读取 51 条详情")
+        facts = self._absorb_list_ids(facts, ids, "op-list-continue-51")
+        seen = []
+
+        def invoke(_skill, command):
+            seen.append(command)
+            return json.dumps({"case_id": 1, "steps": [], "expected_result": "可见"})
+
+        task = SimpleNamespace(
+            facts=facts,
+            status="running",
+            current_stage="query_case_detail",
+            budget={},
+            auth_scope={"readonly_verify": True},
+            project_id=1,
+            refresh_from_db=lambda fields=None: None,
+        )
+        try_server_readonly_case_details(task, invoke_tool=invoke)
+        self.assertEqual(len(seen), 51)
+        for cid in ids:
+            self.assertTrue(any(f"--case_id {cid}" in cmd for cmd in seen), cid)

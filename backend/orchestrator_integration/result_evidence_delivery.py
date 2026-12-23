@@ -1083,7 +1083,7 @@ def build_delivery_report(
             "case_count": struct.get("case_count"),
             "detail_read_count": struct.get("detail_read_count"),
             "required_detail_count": struct.get("required_detail_count"),
-            "detail_objects": list(struct.get("detail_objects") or [])[:50],
+            "detail_objects": list(struct.get("detail_objects") or [])[:500],
             "list_empty_confirmed": struct.get("list_empty_confirmed"),
             "updated_at": struct.get("updated_at") or "",
         },
