@@ -144,7 +144,7 @@ _REQUIREMENT_CONTENT_RE = re.compile(
 _REQUIREMENT_PLATFORM_RE = re.compile(
     r"用例|模块|项目|套件|执行记录|执行历史|测试结果|评审|缺陷|页面步骤|元素|"
     r"自动化|截图|附件|文件|平台|"
-    r"需求\s*(?:id|编号|详情)|需求列表|有哪些需求|"
+    r"需求\s*(?:id|编号|详情)|需求列表|需求文档列表|有哪些需求|列出需求|"
     r"(?:创建|添加|新建|删除|更新)用例",
     re.IGNORECASE,
 )
@@ -266,6 +266,13 @@ def _is_requirement_content_query(text: str) -> bool:
     if not _has_requirement_document_object(text):
         return False
     if _REQUIREMENT_PLATFORM_RE.search(text):
+        return False
+    from orchestrator_integration.list_objects import (
+        OBJECT_REQUIREMENT,
+        detect_list_object,
+    )
+
+    if detect_list_object(text) == OBJECT_REQUIREMENT:
         return False
     if _WRITE_RE.search(text) or _looks_like_execute(text):
         return False
@@ -404,6 +411,15 @@ def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
     ):
         wants_detail = True
         wants_list = False
+    from orchestrator_integration.list_objects import detect_list_object, is_generic_list_object
+
+    listed_object = detect_list_object(text)
+    if is_generic_list_object(listed_object) and not (
+        "详情" in text and "列表" not in text
+    ):
+        wants_list = True
+        if listed_object != "testcase":
+            wants_detail = False
     return wants_modules, wants_list, wants_detail
 
 
@@ -810,7 +826,15 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
         objects.append("requirement_doc")
     if not requirement_doc_only and (wants_modules or ("模块" in text and not executeish)):
         objects.append("module")
-    if not requirement_doc_only and (
+    from orchestrator_integration.list_objects import (
+        detect_list_object,
+        is_generic_list_object,
+    )
+
+    listed_object = detect_list_object(text)
+    if not requirement_doc_only and is_generic_list_object(listed_object):
+        objects.append(listed_object)
+    elif not requirement_doc_only and (
         wants_list or wants_detail or "用例" in text or executeish
     ):
         objects.append("testcase")
@@ -966,12 +990,18 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
         if "do_not_execute" not in goal.prohibitions:
             goal.prohibitions.append("do_not_execute")
             goal.prohibitions.append("execute_testcase")
+        if list_count is None:
+            filters["deliver_all"] = True
+            goal.filters = filters
+            goal.counts["list"] = "all"
+            action_filters = dict(filters)
         goal.actions = [
             GoalAction(
                 action=ACTION_QUERY_HISTORY,
                 object="execution_record",
                 filters=action_filters,
                 count=list_count,
+                count_all=list_count is None,
             )
         ]
         return goal
@@ -1018,10 +1048,11 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
                 )
             )
         if readonly_scope in {"list", "modules_list", "list_detail", "three_step"}:
+            list_object = listed_object if is_generic_list_object(listed_object) else "testcase"
             actions.append(
                 GoalAction(
                     action=ACTION_LIST,
-                    object="testcase",
+                    object=list_object,
                     filters=action_filters,
                     count=list_count,
                     count_all=bool(
@@ -1641,6 +1672,14 @@ def goal_record_identity(goal: Optional[TaskGoal]) -> Tuple[Any, ...]:
         goal.detail_count,
         case_ids,
         str((goal.filters or {}).get("ordering") or ""),
+        next(
+            (
+                str(action.object or "")
+                for action in (goal.actions or [])
+                if action.action == ACTION_LIST
+            ),
+            "",
+        ),
     )
 
 
