@@ -6792,13 +6792,16 @@ class AgentLoopStreamAPIView(View):
                     try:
                         from orchestrator_integration.readonly_list_continue import (
                             format_readonly_list_reply,
+                            format_readonly_modules_reply,
                             format_readonly_query_reply,
                             readonly_detail_unfinished,
                             readonly_list_unfinished,
                             readonly_history_unfinished,
+                            readonly_modules_unfinished,
                             try_server_readonly_case_details,
                             try_server_readonly_case_list,
                             try_server_readonly_history,
+                            try_server_readonly_modules,
                         )
 
                         await sync_to_async(runtime_task.refresh_from_db)(
@@ -6849,6 +6852,46 @@ class AgentLoopStreamAPIView(View):
                                     "public_task_id=%s reason=%s",
                                     getattr(runtime_task, "public_task_id", ""),
                                     _hist.get("reason") or "",
+                                )
+                        if readonly_modules_unfinished(runtime_task):
+                            _modules = await sync_to_async(
+                                try_server_readonly_modules
+                            )(
+                                runtime_task,
+                                invoke_tool=_invoke_readonly_list_tool,
+                            )
+                            await sync_to_async(runtime_task.refresh_from_db)(
+                                fields=[
+                                    "facts",
+                                    "budget",
+                                    "status",
+                                    "current_stage",
+                                    "public_task_id",
+                                ]
+                            )
+                            if _modules.get("ok"):
+                                deferred_execution_recovered = True
+                                checkpoint_continue_attempted = True
+                                _goal_now = (
+                                    (runtime_task.facts or {}).get("task_goal")
+                                    if isinstance(runtime_task.facts, dict)
+                                    else {}
+                                ) or {}
+                                if str(_goal_now.get("readonly_scope") or "") == "modules":
+                                    final_ai_text = format_readonly_modules_reply(
+                                        runtime_task
+                                    )
+                                logger.info(
+                                    "AgentLoopStreamAPI: server readonly modules ok "
+                                    "public_task_id=%s",
+                                    getattr(runtime_task, "public_task_id", ""),
+                                )
+                            else:
+                                logger.info(
+                                    "AgentLoopStreamAPI: server readonly modules skipped "
+                                    "public_task_id=%s reason=%s",
+                                    getattr(runtime_task, "public_task_id", ""),
+                                    _modules.get("reason") or "",
                                 )
                         if readonly_list_unfinished(runtime_task):
                             _listed = await sync_to_async(

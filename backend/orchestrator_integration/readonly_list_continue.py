@@ -15,6 +15,16 @@ def _as_dict(value: Any) -> Dict[str, Any]:
     return dict(value) if isinstance(value, dict) else {}
 
 
+def _listed_ids(disc: Dict[str, Any]) -> list:
+    out = []
+    for item in disc.get("list_case_ids") or []:
+        try:
+            out.append(int(item))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def readonly_query_forbids_execute(
     facts: Optional[Dict[str, Any]] = None,
     *,
@@ -174,18 +184,123 @@ def readonly_list_unfinished(task) -> bool:
     disc = _as_dict(facts.get("discovery_evidence"))
     ckpt = _as_dict(_as_dict(facts.get("checkpoint_evidence")).get("query_case_list"))
     list_passed = str(ckpt.get("status") or "") == "passed"
+    listed = _listed_ids(disc)
     if (
         list_passed
         and disc.get("list_query_ok")
         and not disc.get("list_query_failed")
+        and not disc.get("list_echo_truncated")
         and (
-            disc.get("list_case_ids")
+            listed
             or disc.get("list_empty_confirmed")
             or disc.get("list_case_count_parsed") is not None
         )
     ):
+        need = goal.get("list_count")
+        if need in (None, ""):
+            return False
+        try:
+            need_n = int(need)
+        except (TypeError, ValueError):
+            return False
+        platform = disc.get("list_case_count_platform")
+        try:
+            platform_n = int(platform)
+        except (TypeError, ValueError):
+            platform_n = None
+        if platform_n is not None:
+            need_n = min(need_n, platform_n)
+        return len(listed) < need_n
+    return True
+
+
+def readonly_modules_unfinished(task) -> bool:
+    if task is None:
+        return False
+    facts = _as_dict(getattr(task, "facts", None))
+    goal = _as_dict(facts.get("task_goal"))
+    scope = str(goal.get("readonly_scope") or "")
+    stage = str(getattr(task, "current_stage", "") or "")
+    wants_modules = scope == "modules" or (
+        stage == "query_modules" and scope in {"modules", "three_step"}
+    )
+    if not wants_modules:
+        return False
+    if not readonly_query_forbids_execute(
+        facts,
+        auth_scope=_as_dict(getattr(task, "auth_scope", None)),
+        stage=stage,
+    ):
+        return False
+    if str(getattr(task, "status", "") or "") in {
+        "cancelled",
+        "cancelling",
+        "awaiting_approval",
+        "waiting_approval",
+    }:
+        return False
+    disc = _as_dict(facts.get("discovery_evidence"))
+    ckpt = _as_dict(_as_dict(facts.get("checkpoint_evidence")).get("query_modules"))
+    if (
+        str(ckpt.get("status") or "") == "passed"
+        and not disc.get("modules_echo_truncated")
+        and (disc.get("module_ids") or disc.get("module_list_ids"))
+    ):
         return False
     return True
+
+
+def format_readonly_modules_reply(task) -> str:
+    facts = _as_dict(getattr(task, "facts", None))
+    disc = _as_dict(facts.get("discovery_evidence"))
+    ids = list(disc.get("module_ids") or disc.get("module_list_ids") or [])
+    total = disc.get("module_list_total") or disc.get("module_list_count") or len(ids)
+    try:
+        total_i = int(total)
+    except (TypeError, ValueError):
+        total_i = len(ids)
+    if ids:
+        shown = "、".join(str(x) for x in ids[:40])
+        extra = "…" if len(ids) > 40 else ""
+        return f"当前项目模块共 {total_i} 个。模块：{shown}{extra}。"
+    return f"当前项目模块共 {total_i} 个。"
+
+
+def try_server_readonly_modules(
+    task,
+    *,
+    invoke_tool: Optional[InvokeTool] = None,
+) -> Dict[str, Any]:
+    """只查模块且提前结束时，服务端继续查出模块列表。"""
+    if not readonly_modules_unfinished(task):
+        return {"ok": False, "skipped": True, "reason": "not_pending"}
+    if invoke_tool is None:
+        return {"ok": False, "skipped": True, "reason": "tool_not_bound"}
+    if not readonly_continue_env_ok(task, "loca-stude"):
+        return {"ok": False, "reason": "env_not_ready"}
+    facts = _as_dict(getattr(task, "facts", None))
+    project_id = _project_id(task, facts)
+    if project_id is None:
+        return {"ok": False, "skipped": True, "reason": "no_project"}
+    cmd = (
+        "python loca_stude_tools.py --action get_modules "
+        f"--project_id {project_id}"
+    )
+    try:
+        raw = invoke_tool("loca-stude", cmd)
+    except Exception as exc:
+        logger.warning("readonly modules failed: %s", exc, exc_info=True)
+        return {"ok": False, "reason": "get_modules_failed", "error": str(exc)[:400]}
+    try:
+        task.refresh_from_db(fields=["facts"])
+    except Exception:
+        pass
+    return {
+        "ok": not readonly_modules_unfinished(task),
+        "project_id": project_id,
+        "command": cmd,
+        "output": (raw if isinstance(raw, str) else str(raw))[:800],
+    }
 
 
 def _project_id(task, facts: Dict[str, Any]) -> Optional[int]:
@@ -290,24 +405,7 @@ def _list_ready(task) -> bool:
         task.refresh_from_db(fields=["facts", "budget", "status", "current_stage"])
     except Exception:
         pass
-    facts = _as_dict(getattr(task, "facts", None))
-    disc = _as_dict(facts.get("discovery_evidence"))
-    ckpt = _as_dict(_as_dict(facts.get("checkpoint_evidence")).get("query_case_list"))
-    if (
-        str(ckpt.get("status") or "") == "passed"
-        and disc.get("list_query_ok")
-        and not disc.get("list_query_failed")
-        and (
-            disc.get("list_case_ids")
-            or disc.get("list_empty_confirmed")
-            or disc.get("list_case_count_parsed") is not None
-        )
-    ):
-        return True
-    budget = _as_dict(getattr(task, "budget", None))
-    expected = int(budget.get("expected_business_steps") or 0)
-    completed = int(budget.get("completed_business_steps") or 0)
-    return expected > 0 and completed >= expected
+    return not readonly_list_unfinished(task)
 
 
 def format_readonly_list_reply(task) -> str:

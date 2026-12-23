@@ -195,6 +195,28 @@ class GoalAndDeliveryTests(SimpleTestCase):
             self.assertIsNone(goal.detail_count, msg)
             self.assertEqual(goal.readonly_scope, "list", msg)
 
+    def test_list_modules_without_cases_stays_modules_only(self):
+        from orchestrator_integration.intent_router import classify_user_intent
+        from orchestrator_integration.task_orchestrator.plan import (
+            build_task_plan,
+            classify_readonly_query_scope,
+        )
+
+        for msg in (
+            "列出当前项目的模块",
+            "列出当前项目的模块；不要跑用例",
+            "列出模块",
+        ):
+            goal = parse_task_goal(msg)
+            self.assertEqual(goal.readonly_scope, "modules", msg)
+            self.assertEqual(classify_readonly_query_scope(msg), "modules", msg)
+            plan = build_task_plan(
+                msg, classify_user_intent(msg, task_goal=goal), task_goal=goal
+            )
+            self.assertEqual(
+                [n.node_id for n in plan.nodes], ["query_modules"], msg
+            )
+
     def test_history_plan_queries_records(self):
         from orchestrator_integration.intent_router import classify_user_intent
         from orchestrator_integration.task_orchestrator.plan import build_task_plan
@@ -537,6 +559,102 @@ class ReadonlyRemainContinueTests(SimpleTestCase):
             status="running",
         )
         self.assertFalse(readonly_list_unfinished(task))
+
+    def test_modules_only_query_stays_unfinished_until_modules_pass(self):
+        from types import SimpleNamespace
+
+        from orchestrator_integration.readonly_list_continue import (
+            readonly_modules_unfinished,
+        )
+
+        task = SimpleNamespace(
+            facts={
+                "readonly_verify": True,
+                "task_goal": {
+                    "path": "readonly",
+                    "readonly_scope": "modules",
+                    "do_not_execute": True,
+                },
+            },
+            current_stage="query_modules",
+            auth_scope={"readonly_verify": True},
+            status="running",
+        )
+        self.assertTrue(readonly_modules_unfinished(task))
+        task.facts["checkpoint_evidence"] = {"query_modules": {"status": "passed"}}
+        task.facts["discovery_evidence"] = {"module_ids": [2, 35]}
+        self.assertFalse(readonly_modules_unfinished(task))
+
+    def test_short_list_stays_unfinished_until_requested_count(self):
+        from types import SimpleNamespace
+
+        from orchestrator_integration.readonly_list_continue import (
+            readonly_list_unfinished,
+        )
+
+        task = SimpleNamespace(
+            facts={
+                "readonly_verify": True,
+                "task_goal": {
+                    "path": "readonly",
+                    "readonly_scope": "list",
+                    "list_count": 25,
+                    "do_not_execute": True,
+                },
+                "checkpoint_evidence": {"query_case_list": {"status": "passed"}},
+                "discovery_evidence": {
+                    "list_query_ok": True,
+                    "list_case_ids": list(range(1, 21)),
+                    "list_case_count_platform": 32,
+                },
+            },
+            current_stage="query_case_list",
+            auth_scope={"readonly_verify": True},
+            status="running",
+        )
+        self.assertTrue(readonly_list_unfinished(task))
+        task.refresh_from_db = lambda fields=None: None
+        from orchestrator_integration.readonly_list_continue import _list_ready
+
+        self.assertFalse(_list_ready(task))
+        task.facts["discovery_evidence"]["list_case_ids"] = list(range(1, 26))
+        self.assertFalse(readonly_list_unfinished(task))
+        self.assertTrue(_list_ready(task))
+        task.facts["discovery_evidence"]["list_echo_truncated"] = True
+        self.assertTrue(readonly_list_unfinished(task))
+
+    def test_modules_continue_calls_get_modules(self):
+        from types import SimpleNamespace
+
+        from orchestrator_integration.readonly_list_continue import (
+            try_server_readonly_modules,
+        )
+
+        seen = []
+
+        def invoke(_skill, command):
+            seen.append(command)
+            return json.dumps({"modules": [{"id": 2, "name": "模块2"}]})
+
+        task = SimpleNamespace(
+            facts={
+                "readonly_verify": True,
+                "task_goal": {
+                    "path": "readonly",
+                    "readonly_scope": "modules",
+                    "do_not_execute": True,
+                },
+                "query_context": {"project_id": 1},
+            },
+            current_stage="query_modules",
+            project_id=1,
+            auth_scope={"readonly_verify": True},
+            status="running",
+            refresh_from_db=lambda fields=None: None,
+        )
+        result = try_server_readonly_modules(task, invoke_tool=invoke)
+        self.assertTrue(any("get_modules" in cmd for cmd in seen))
+        self.assertFalse(result.get("ok"))
 
     def test_three_step_uses_goal_module_for_list_command(self):
         from types import SimpleNamespace
