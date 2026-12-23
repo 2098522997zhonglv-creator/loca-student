@@ -627,6 +627,21 @@ def _node_query_execution_history(*, depends_on: Optional[List[str]] = None) -> 
     )
 
 
+def _readonly_nodes_with_history(goal_struct: TaskGoal, scope: str) -> List[PlanNode]:
+    nodes = build_readonly_query_nodes(scope)
+    wants_history = any(
+        getattr(a, "action", "") == "query_history"
+        or (isinstance(a, dict) and a.get("action") == "query_history")
+        for a in (goal_struct.actions or [])
+    )
+    if wants_history and not any(n.node_id == "query_execution_history" for n in nodes):
+        tail = nodes[-1].node_id if nodes else ""
+        nodes.append(
+            _node_query_execution_history(depends_on=[tail] if tail else [])
+        )
+    return nodes
+
+
 def build_readonly_query_nodes(scope: str) -> List[PlanNode]:
     """按范围生成只读查询计划节点（1～3 个），检查点与目标一致。"""
     s = (scope or "").strip() or "three_step"
@@ -679,7 +694,7 @@ def _build_nodes(
     if goal_struct.path == PATH_READONLY:
         scope = readonly_scope_from_goal(goal_struct)
         if scope and scope != "none":
-            return build_readonly_query_nodes(scope)
+            return _readonly_nodes_with_history(goal_struct, scope)
     browserish = (
         goal_struct.path == PATH_BROWSER or INTENT_BROWSER in decision.intents
     )
@@ -703,7 +718,7 @@ def _build_nodes(
             goal_struct.readonly_scope if goal_struct.readonly_scope != "none" else "none"
         )
         if scope != "none":
-            return build_readonly_query_nodes(scope)
+            return _readonly_nodes_with_history(goal_struct, scope)
 
     # 用例执行路径优先：即使话术带「浏览器实测」，也走执行计划（浏览器在二层备用）
     # P1/R12：prepare → 标识登记 → run → assert → cleanup（主流程失败仍清理）

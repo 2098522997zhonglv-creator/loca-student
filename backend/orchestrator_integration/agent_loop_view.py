@@ -6922,8 +6922,13 @@ class AgentLoopStreamAPIView(View):
                                     if isinstance(runtime_task.facts, dict)
                                     else {}
                                 ) or {}
-                                if str(_goal_now.get("readonly_scope") or "") == "modules_list":
+                                _scope_now = str(_goal_now.get("readonly_scope") or "")
+                                if _scope_now == "modules_list":
                                     final_ai_text = format_readonly_modules_list_reply(
+                                        runtime_task
+                                    )
+                                elif _scope_now in {"list_detail", "three_step"}:
+                                    final_ai_text = format_readonly_query_reply(
                                         runtime_task
                                     )
                                 else:

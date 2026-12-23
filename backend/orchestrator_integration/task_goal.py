@@ -92,7 +92,8 @@ _QUERY_ONLY_RE = re.compile(
     r"查询|查一下|查下|列出|列一下|列前|列\s*前|读取|查看|核对|核验|有哪些|详情|列表"
 )
 _HISTORY_QUERY_RE = re.compile(
-    r"执行历史|执行记录|运行历史|运行记录|测试结果|返回历史|最近.{0,8}(?:条)?(?:执行)?记录"
+    r"执行历史|执行记录|运行历史|运行记录|测试结果|返回历史|最近.{0,8}(?:条)?(?:执行)?记录|"
+    r"(?:查询|查一下|查下|查)历史"
 )
 _REAL_EXECUTE_RE = re.compile(
     r"(?:帮我|请你|确认|开始|直接)?(?:执行|运行|跑)(?:一?下)?(?:测试)?用例"
@@ -173,16 +174,19 @@ def _assign_action_counts(text: str) -> Tuple[Optional[int], Optional[int], bool
         n = _parse_count_token(m.group(1))
         before = text[max(0, m.start() - 8) : m.start()]
         after = text[m.end() : min(len(text), m.end() + 8)]
-        after_clause = re.split(r"[，,。；;]", after, maxsplit=1)[0]
-        detailish = "详情" in after_clause or any(
+        # 后一分句里的「详情/步骤」不属于当前这个「前 N 条」。
+        after_clause = re.split(
+            r"[，,。；;]|并且|并|再|然后|以及|和", after, maxsplit=1
+        )[0]
+        detailish = any(k in after_clause for k in ("详情", "步骤", "预期")) or any(
             v in before for v in ("读", "读取", "核对", "核验")
         )
         listish = any(v in before for v in ("列", "列出", "列表")) or "列表" in after_clause
-        if listish and not detailish:
-            list_count = n
-        elif detailish:
+        if detailish:
             detail_count = n
-        elif any(k in text for k in ("列", "列表", "用例")) and "详情" not in after_clause:
+        elif listish or _parse_ordering(text) or any(
+            k in text for k in ("列", "列表", "用例", "条")
+        ):
             list_count = n if list_count is None else list_count
     if detail_count is None:
         m_detail = _N_DETAIL_RE.search(text)
@@ -317,6 +321,15 @@ def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
         or (
             re.search(r"(?<!页)详情(?!页)", text)
             and re.search(r"用例|归属|列表", text)
+        )
+        or re.search(r"用例\s*(?:ID|id|编号)?\s*\d+.{0,16}(?:步骤|预期)", text)
+        or (
+            re.search(r"(?:步骤与预期|步骤和预期|步骤及预期)", text)
+            and re.search(r"用例|核对|核验|读取|查看|查询", text)
+        )
+        or (
+            re.search(r"前\s*[一二三四五六七八九十\d]+\s*条", text)
+            and re.search(r"步骤|预期", text)
         )
     )
     # 「查询用例18详情」是指定对象的详情，不是先列列表再读详情。
@@ -849,7 +862,18 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
         goal.actions = [GoalAction(action=ACTION_RETRIEVE, object="web", filters=action_filters)]
         return goal
 
-    if _HISTORY_QUERY_RE.search(text) and not _looks_like_execute(text):
+    history_query = bool(
+        _HISTORY_QUERY_RE.search(text) and not _looks_like_execute(text)
+    )
+    mixed_history = bool(
+        history_query
+        and (
+            wants_detail
+            or wants_modules
+            or bool(re.search(r"列表|列出|列前|列\s*前", text))
+        )
+    )
+    if history_query and not mixed_history:
         goal.path = PATH_READONLY
         goal.readonly_scope = "history"
         goal.do_not_execute = True
@@ -916,6 +940,18 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
                     count=detail_count if detail_count is not None else 1,
                 )
             )
+        if history_query:
+            actions.append(
+                GoalAction(
+                    action=ACTION_QUERY_HISTORY,
+                    object="execution_record",
+                    filters=action_filters,
+                    count=list_count,
+                )
+            )
+            if readonly_scope == "none":
+                readonly_scope = "history"
+                goal.readonly_scope = "history"
         goal.actions = actions
         if "do_not_execute" not in goal.prohibitions:
             goal.prohibitions.append("do_not_execute")
