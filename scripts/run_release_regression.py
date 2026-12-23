@@ -36,6 +36,7 @@ RELEASE_TEST_LABELS = [
     "orchestrator_integration.test_phase4_result_evidence",
     "orchestrator_integration.test_recheck_delivery_contract",
     "orchestrator_integration.test_page_target_identity",
+    "orchestrator_integration.test_query_scope_accept",
 ]
 
 
