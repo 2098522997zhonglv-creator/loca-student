@@ -472,6 +472,111 @@ class SafetyTests(TestCase):
         self.assertTrue(reasons)
 
 
+class ReadonlyRemainContinueTests(SimpleTestCase):
+    def test_three_step_early_stop_still_needs_list(self):
+        from types import SimpleNamespace
+
+        from orchestrator_integration.readonly_list_continue import (
+            readonly_list_unfinished,
+        )
+        from orchestrator_integration.task_goal import parse_task_goal
+
+        goal = parse_task_goal(
+            "全面真实只读验收：查模块、查模块2用例列表、读取前三条用例详情；不要跑用例"
+        )
+        self.assertEqual(goal.readonly_scope, "three_step")
+        task = SimpleNamespace(
+            facts={
+                "readonly_verify": True,
+                "task_goal": goal.to_dict(),
+            },
+            current_stage="query_modules",
+            auth_scope={"readonly_verify": True},
+            status="running",
+        )
+        self.assertTrue(readonly_list_unfinished(task))
+
+    def test_modules_only_query_does_not_start_list_continue(self):
+        from types import SimpleNamespace
+
+        from orchestrator_integration.readonly_list_continue import (
+            readonly_list_unfinished,
+        )
+
+        task = SimpleNamespace(
+            facts={
+                "readonly_verify": True,
+                "task_goal": {
+                    "path": "readonly",
+                    "readonly_scope": "modules",
+                    "do_not_execute": True,
+                },
+            },
+            current_stage="query_modules",
+            auth_scope={"readonly_verify": True},
+            status="running",
+        )
+        self.assertFalse(readonly_list_unfinished(task))
+
+    def test_three_step_uses_goal_module_for_list_command(self):
+        from types import SimpleNamespace
+
+        from orchestrator_integration.readonly_list_continue import (
+            try_server_readonly_case_list,
+        )
+
+        seen = []
+
+        def invoke(_skill, command):
+            seen.append(command)
+            return json.dumps({"total": 3, "cases": [{"case_id": 1, "module_id": 2}]})
+
+        task = SimpleNamespace(
+            facts={
+                "readonly_verify": True,
+                "task_goal": {
+                    "path": "readonly",
+                    "readonly_scope": "three_step",
+                    "module_id": 2,
+                    "detail_count": 3,
+                    "do_not_execute": True,
+                },
+                "query_context": {"project_id": 1},
+            },
+            current_stage="query_modules",
+            project_id=1,
+            auth_scope={"readonly_verify": True},
+            budget={},
+            status="running",
+            refresh_from_db=lambda fields=None: None,
+        )
+        try_server_readonly_case_list(task, invoke_tool=invoke)
+        self.assertTrue(any("--module_id 2" in cmd for cmd in seen))
+        self.assertFalse(any("get_modules" in cmd for cmd in seen))
+
+    def test_query_reply_includes_verified_details(self):
+        from types import SimpleNamespace
+
+        from orchestrator_integration.readonly_list_continue import (
+            format_readonly_query_reply,
+        )
+
+        task = SimpleNamespace(
+            facts={
+                "task_goal": {"list_count": 3, "readonly_scope": "three_step"},
+                "discovery_evidence": {
+                    "list_case_ids": [11, 12, 13],
+                    "list_case_count_platform": 3,
+                    "detail_reads": [{"case_id": 11}, {"case_id": 12}, {"case_id": 13}],
+                },
+            }
+        )
+        text = format_readonly_query_reply(task)
+        self.assertIn("已交付 3 条", text)
+        self.assertIn("已核详情 3 条", text)
+        self.assertIn("11、12、13", text)
+
+
 class ReleaseLeaseImportGuard(SimpleTestCase):
     def test_release_lease_symbol_exists(self):
         self.assertTrue(callable(release_lease))
