@@ -2501,6 +2501,18 @@ def sync_structured_results(
         and not d.get("list_query_failed")
     )
     list_ok = bool(list_observed and d.get("list_operation_id"))
+    from orchestrator_integration.list_objects import (
+        goal_list_object,
+        is_generic_list_object,
+        object_list_ready,
+    )
+
+    goal_now = target.get("task_goal") if isinstance(target.get("task_goal"), dict) else {}
+    generic_list = is_generic_list_object(goal_list_object(goal_now))
+    if generic_list:
+        list_ok = object_list_ready(target)
+        list_observed = list_ok
+        d["list_echo_truncated"] = not list_ok
     target_module = plan_query_targets(target).get("module_id")
     if (
         list_ok
@@ -2668,7 +2680,7 @@ def sync_structured_results(
             missing_ev.append("query_modules")
     if "query_case_list" in expected_ids and (
         not list_ok
-        or d.get("list_echo_truncated")
+        or (not generic_list and d.get("list_echo_truncated"))
         or d.get("list_query_failed")
     ):
         if "query_case_list" not in missing_ev:
@@ -3549,6 +3561,8 @@ def canonical_checkpoint_stage(
         )
     ):
         return "query_case_list"
+    if kind == "list_object":
+        return "query_case_list"
     if kind == "detail_case" or (
         re.search(
             r"(?i)get_testcase_detail|get_case_detail|"
@@ -3758,6 +3772,64 @@ def absorb_discovery_into_facts(
         op_kind=op_kind,
     )
     op_id = str(operation_id or "").strip()
+    from orchestrator_integration.list_objects import (
+        absorb_object_list,
+        command_list_object,
+        goal_list_object,
+        object_list_complete,
+    )
+
+    listed_cmd_object = command_list_object(command or "")
+    goal_now = out.get("task_goal") if isinstance(out.get("task_goal"), dict) else {}
+    if not goal_now:
+        plan_goal = (
+            (out.get("task_plan") or {}).get("task_goal")
+            if isinstance(out.get("task_plan"), dict)
+            else {}
+        )
+        goal_now = plan_goal if isinstance(plan_goal, dict) else {}
+    if listed_cmd_object and goal_list_object(goal_now) == listed_cmd_object:
+        out = absorb_object_list(
+            out,
+            blob,
+            command=command or "",
+            operation_id=op_id,
+            tool_succeeded=tool_succeeded is not False and not (
+                tool_succeeded is None and _blob_looks_like_business_failure(blob)
+            ),
+        )
+        disc = dict(out.get("discovery_evidence") or {})
+        record = dict(disc.get("object_list") or {})
+        complete = object_list_complete(record, goal_now)
+        goal_object = goal_list_object(goal_now)
+        if (
+            record.get("ok")
+            and record.get("operation_id")
+            and goal_object == listed_cmd_object
+        ):
+            status = "passed" if complete else "pending"
+            out = update_checkpoint_evidence(
+                out,
+                stage_id="query_case_list",
+                status=status,
+                evidence={
+                    "op_kind": "list_object",
+                    "operation_id": record.get("operation_id"),
+                    "list_operation_id": record.get("operation_id"),
+                    "object": listed_cmd_object,
+                    "ids": list(record.get("ids") or [])[:500],
+                    "returned_count": record.get("returned"),
+                    "total": record.get("total"),
+                    "echo_truncated": not complete,
+                    "summary": (
+                        f"{record.get('label') or listed_cmd_object}列表"
+                        f"共 {record.get('total')} 条，已取 {record.get('returned')} 条"
+                    ),
+                },
+                reason="object_list_ok" if complete else "object_list_incomplete",
+            )
+        out["discovery_evidence"] = disc
+        return sync_structured_results(out, op_kind="list_object")
     biz_failed = (
         tool_succeeded is False
         or (tool_succeeded is None and _blob_looks_like_business_failure(blob))
@@ -6073,8 +6145,12 @@ def _history_requested_count(
         re.search(r"(?i)(?:^|\s)--all(?:\s|$)", command or "")
         or (
             history_only
-            and (goal.get("execute_all") or filters.get("deliver_all"))
             and goal.get("list_count") in (None, "")
+            and (
+                goal.get("execute_all")
+                or filters.get("deliver_all")
+                or str(goal.get("path") or "") == "readonly"
+            )
         )
     )
     need = goal.get("list_count")

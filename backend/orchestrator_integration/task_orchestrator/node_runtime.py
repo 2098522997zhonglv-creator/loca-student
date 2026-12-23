@@ -636,6 +636,38 @@ def orch_node_acceptance(
             if isinstance(facts, dict)
             else {}
         )
+        from orchestrator_integration.list_objects import (
+            goal_list_object,
+            is_generic_list_object,
+            object_list_ready,
+        )
+
+        goal_now = (
+            (facts or {}).get("task_goal")
+            if isinstance(facts, dict)
+            else {}
+        )
+        if is_generic_list_object(goal_list_object(goal_now if isinstance(goal_now, dict) else {})):
+            if object_list_ready(facts if isinstance(facts, dict) else {}):
+                record = (
+                    ((facts or {}).get("discovery_evidence") or {}).get("object_list")
+                    if isinstance(facts, dict)
+                    else {}
+                ) or {}
+                return {
+                    "ok": True,
+                    "reason": "readonly_list_ok",
+                    "stage_id": sid,
+                    "ids": ids,
+                    "list_operation_id": record.get("operation_id") or "",
+                }
+            return {
+                "ok": False,
+                "reason": "readonly_list_required",
+                "stage_id": sid,
+                "ids": ids,
+                "hint": "缺少成功的目标对象列表",
+            }
         list_ok = bool(
             (
                 isinstance(disc, dict)

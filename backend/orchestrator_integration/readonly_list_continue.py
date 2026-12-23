@@ -138,9 +138,11 @@ def readonly_history_unfinished(task) -> bool:
         ]
         deliver_all = bool(
             "list" not in actions
+            and goal.get("list_count") in (None, "")
             and (
                 goal.get("execute_all")
                 or filters.get("deliver_all")
+                or str(goal.get("path") or "") == "readonly"
             )
         )
         if deliver_all:
@@ -240,6 +242,36 @@ def readonly_list_unfinished(task) -> bool:
     facts = _as_dict(getattr(task, "facts", None))
     stage = str(getattr(task, "current_stage", "") or "")
     goal = _as_dict(facts.get("task_goal"))
+    from orchestrator_integration.list_objects import (
+        goal_list_object,
+        is_generic_list_object,
+        object_list_ready,
+    )
+
+    if is_generic_list_object(goal_list_object(goal)):
+        scope = str(goal.get("readonly_scope") or "")
+        wants_list = stage in {"query_case_list", "query_cases"} or scope in {
+            "list",
+            "modules_list",
+            "list_detail",
+            "three_step",
+        }
+        if not wants_list:
+            return False
+        if str(getattr(task, "status", "") or "") in {
+            "cancelled",
+            "cancelling",
+            "awaiting_approval",
+            "waiting_approval",
+        }:
+            return False
+        if not readonly_query_forbids_execute(
+            facts,
+            auth_scope=_as_dict(getattr(task, "auth_scope", None)),
+            stage=stage,
+        ):
+            return False
+        return not object_list_ready(facts)
     scope = str(goal.get("readonly_scope") or "")
     wants_list = stage in {"query_case_list", "query_cases"} or scope in {
         "list",
@@ -539,6 +571,14 @@ def format_readonly_list_reply(task) -> str:
     facts = _as_dict(getattr(task, "facts", None))
     disc = _as_dict(facts.get("discovery_evidence"))
     goal = _as_dict(facts.get("task_goal"))
+    from orchestrator_integration.list_objects import (
+        format_object_list_reply,
+        goal_list_object,
+        is_generic_list_object,
+    )
+
+    if is_generic_list_object(goal_list_object(goal)):
+        return format_object_list_reply(facts)
     ids = list(disc.get("list_case_ids") or [])
     count = disc.get("list_case_count_platform")
     if (
@@ -631,8 +671,12 @@ def format_readonly_history_reply(task) -> str:
     ]
     deliver_all = bool(
         "list" not in actions
-        and (goal.get("execute_all") or filters.get("deliver_all"))
         and need in (None, "")
+        and (
+            goal.get("execute_all")
+            or filters.get("deliver_all")
+            or str(goal.get("path") or "") == "readonly"
+        )
     )
     try:
         if deliver_all:
@@ -731,10 +775,68 @@ def try_server_readonly_case_list(
         return {"ok": False, "skipped": True, "reason": "not_pending"}
     if invoke_tool is None:
         return {"ok": False, "skipped": True, "reason": "tool_not_bound"}
+
+    facts = _as_dict(getattr(task, "facts", None))
+    goal = _as_dict(facts.get("task_goal"))
+    from orchestrator_integration.list_objects import (
+        build_object_list_command,
+        goal_list_object,
+        is_generic_list_object,
+        spec_for_object,
+    )
+
+    listed_object = goal_list_object(goal)
+    if is_generic_list_object(listed_object):
+        spec = spec_for_object(listed_object) or {}
+        skill = str(spec.get("skill") or "loca-stude")
+        if not readonly_continue_env_ok(task, skill):
+            return {"ok": False, "reason": "env_not_ready"}
+        project_id = _project_id(task, facts)
+        ctx = _as_dict(facts.get("query_context"))
+        page_id = ctx.get("page_id") or goal.get("page_id")
+        try:
+            page_id = int(page_id) if page_id not in (None, "") else None
+        except (TypeError, ValueError):
+            page_id = None
+        list_count = goal.get("list_count")
+        deliver_all = bool(
+            goal.get("execute_all")
+            or (goal.get("counts") or {}).get("list") == "all"
+            or (goal.get("filters") or {}).get("deliver_all")
+            or list_count in (None, "")
+        )
+        cmd = build_object_list_command(
+            listed_object,
+            project_id=project_id,
+            module_id=_module_id(facts),
+            page_id=page_id,
+            list_count=int(list_count) if list_count not in (None, "") else None,
+            deliver_all=deliver_all,
+        )
+        if not cmd:
+            return {"ok": False, "skipped": True, "reason": "object_scope_unresolved"}
+        try:
+            from orchestrator_integration.query_contract import apply_goal_query_contract
+
+            cmd = apply_goal_query_contract(cmd, facts)
+        except Exception:
+            pass
+        try:
+            raw = invoke_tool(skill, cmd)
+        except Exception as exc:
+            logger.warning("readonly object list failed: %s", exc, exc_info=True)
+            return {"ok": False, "reason": "object_list_failed", "error": str(exc)[:400]}
+        ok = _list_ready(task)
+        return {
+            "ok": bool(ok),
+            "project_id": project_id,
+            "command": cmd,
+            "output": (raw if isinstance(raw, str) else str(raw))[:800],
+        }
+
     if not readonly_continue_env_ok(task, "loca-stude"):
         return {"ok": False, "reason": "env_not_ready"}
 
-    facts = _as_dict(getattr(task, "facts", None))
     project_id = _project_id(task, facts)
     if project_id is None:
         return {"ok": False, "skipped": True, "reason": "no_project"}

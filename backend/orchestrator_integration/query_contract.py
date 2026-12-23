@@ -36,7 +36,14 @@ def batch_history(goal: Dict[str, Any]) -> bool:
 
 def history_list_command(goal: Dict[str, Any], case_id: str = "") -> str:
     action = "get_batch_records" if batch_history(goal) else "get_execution_records"
-    history_all = bool(goal.get("execute_all") or (goal.get("filters") or {}).get("deliver_all"))
+    history_all = bool(
+        goal.get("execute_all")
+        or (goal.get("filters") or {}).get("deliver_all")
+        or (
+            goal.get("list_count") in (None, "")
+            and str(goal.get("path") or "") == "readonly"
+        )
+    )
     if history_all and goal.get("list_count") in (None, ""):
         cmd = f"python ui_automation_tools.py --action {action} --all"
     else:
@@ -95,7 +102,12 @@ def apply_goal_query_contract(command: str, facts: Optional[Dict[str, Any]] = No
             if case_ids and not re.search(r"(?i)--testcase_id\s+\d+", cmd):
                 cmd = _set_flag(cmd, "--testcase_id", str(int(case_ids[0])))
         history_all = history_only(goal) and bool(
-            goal.get("execute_all") or filters.get("deliver_all")
+            goal.get("execute_all")
+            or filters.get("deliver_all")
+            or (
+                goal.get("list_count") in (None, "")
+                and str(goal.get("path") or "") == "readonly"
+            )
         )
         limit = goal.get("list_count")
         if history_all:
@@ -121,6 +133,17 @@ def apply_goal_query_contract(command: str, facts: Optional[Dict[str, Any]] = No
             if not re.search(r"(?i)(?:^|\s)--all(?:\s|$)", cmd):
                 cmd = cmd.rstrip() + " --all"
         return cmd
+
+    from orchestrator_integration.list_objects import (
+        apply_object_list_contract,
+        command_list_object,
+        goal_list_object,
+    )
+
+
+    listed = command_list_object(cmd)
+    if listed and goal_list_object(goal) == listed:
+        return apply_object_list_contract(cmd, goal)
 
     if not re.search(r"(?i)get_testcases|list_testcases", cmd):
         return cmd
