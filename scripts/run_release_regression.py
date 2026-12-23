@@ -38,6 +38,7 @@ RELEASE_TEST_LABELS = [
     "orchestrator_integration.test_page_target_identity",
     "orchestrator_integration.test_query_scope_accept",
     "orchestrator_integration.test_approval_write_interrupt",
+    "orchestrator_integration.test_readonly_card_ledger_sync",
 ]
 
 
