@@ -280,17 +280,19 @@ def readonly_list_unfinished(task) -> bool:
         )
     ):
         need = goal.get("list_count")
-        if need in (None, ""):
-            return False
-        try:
-            need_n = int(need)
-        except (TypeError, ValueError):
-            return False
         platform = disc.get("list_case_count_platform")
         try:
             platform_n = int(platform)
         except (TypeError, ValueError):
             platform_n = None
+        if need in (None, ""):
+            if platform_n is None:
+                return False
+            return len(listed) < platform_n
+        try:
+            need_n = int(need)
+        except (TypeError, ValueError):
+            return False
         if platform_n is not None:
             need_n = min(need_n, platform_n)
         return len(listed) < need_n
@@ -559,6 +561,7 @@ def format_readonly_list_reply(task) -> str:
         goal.get("execute_all")
         or (goal.get("counts") or {}).get("list") == "all"
         or (goal.get("filters") or {}).get("deliver_all")
+        or list_count in (None, "")
     )
     try:
         if deliver_all:
@@ -577,7 +580,11 @@ def format_readonly_list_reply(task) -> str:
         extra = "…" if len(ids) > len(shown_ids) else ""
         delivered = len(shown_ids)
         missing = ""
-        if list_count is not None and not deliver_all:
+        if deliver_all:
+            need_n = count_i or delivered
+            if delivered < need_n:
+                missing = f"还缺 {need_n - delivered} 条。"
+        elif list_count is not None:
             try:
                 need_n = int(list_count)
             except (TypeError, ValueError):
@@ -768,7 +775,12 @@ def try_server_readonly_case_list(
     )
     detail_count = goal.get("detail_count")
     list_count = goal.get("list_count")
-    if goal.get("execute_all") or goal.get("counts", {}).get("list") == "all":
+    if (
+        goal.get("execute_all")
+        or goal.get("counts", {}).get("list") == "all"
+        or (goal.get("filters") or {}).get("deliver_all")
+        or list_count in (None, "")
+    ):
         cmd += " --all"
     elif list_count not in (None, ""):
         cmd += f" --limit {int(list_count)}"

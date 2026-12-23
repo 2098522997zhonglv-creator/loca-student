@@ -378,6 +378,16 @@ class LocaStudeToolsListPagingTests(unittest.TestCase):
         self.assertEqual(result["returned_ids"][-1], 257)
         self.assertFalse(result["truncated"])
 
+    def test_default_pages_past_twenty(self):
+        rows = [{"id": i, "name": f"c{i}"} for i in range(1, 33)]
+        with patch.object(
+            loca_stude_tools.requests, "get", side_effect=self._paged_get(rows)
+        ):
+            result = loca_stude_tools.get_testcases(1, 2, page_size=20)
+        self.assertEqual(result["total"], 32)
+        self.assertEqual(result["returned_ids"], list(range(1, 33)))
+        self.assertFalse(result["truncated"])
+
 
 class LocaStudeToolsModulePagingTests(unittest.TestCase):
     def _paged_get(self, rows, page_size=20):

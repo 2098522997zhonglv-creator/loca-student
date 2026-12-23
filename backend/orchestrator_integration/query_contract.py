@@ -131,12 +131,16 @@ def apply_goal_query_contract(command: str, facts: Optional[Dict[str, Any]] = No
     level = str(filters.get("level") or goal.get("level") or "").strip()
     if level:
         cmd = _set_flag(cmd, "--level", level)
+    list_count = goal.get("list_count")
     deliver_all = bool(
         goal.get("execute_all")
         or filters.get("deliver_all")
         or (goal.get("counts") or {}).get("list") == "all"
+        or (
+            list_count in (None, "")
+            and str(goal.get("path") or "") == "readonly"
+        )
     )
-    list_count = goal.get("list_count")
     if deliver_all:
         cmd = _drop_flag(cmd, "--limit")
         if not re.search(r"(?i)(?:^|\s)--all(?:\s|$)", cmd):

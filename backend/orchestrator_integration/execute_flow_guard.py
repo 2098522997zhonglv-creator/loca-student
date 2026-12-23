@@ -3228,7 +3228,16 @@ def plan_query_targets(facts: Optional[Dict[str, Any]] = None, goal: str = "") -
         "detail_count": required_details,
         "required_detail_count": required_details,
         "explicit_case_ids": explicit_ids,
-        "count_all": bool(parsed.execute_all),
+        "count_all": bool(
+            parsed.execute_all
+            or filters.get("deliver_all")
+            or (parsed.counts or {}).get("list") == "all"
+            or (
+                list_count is None
+                and str(parsed.path or "") == "readonly"
+                and scope in {"list", "modules_list", "list_detail", "three_step"}
+            )
+        ),
         "level": (filters.get("level") or ""),
         "ordering": (filters.get("ordering") or ""),
         "deliver_all": bool(

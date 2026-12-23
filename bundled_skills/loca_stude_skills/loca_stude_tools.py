@@ -511,13 +511,13 @@ def get_testcases(
     page_size: int = 20,
     level: str = None,
     ordering: str = None,
-    fetch_all: bool = False,
+    fetch_all: bool = True,
     limit: int = None,
 ):
     """获取用例列表。module_id 必填；不确定时先 get_modules。
 
     保留平台 count、当前页和已返回 ID。筛选在分页前交给接口。
-    只要前 N 条时用 limit；明确要求全部时 fetch_all 翻页。20 只是默认页大小。
+    默认翻页取全量。只要前 N 条时用 limit；单页预览时 fetch_all=False。
     """
     if module_id is None:
         return {
@@ -537,6 +537,8 @@ def get_testcases(
             limit = max(1, int(limit))
         except (TypeError, ValueError):
             limit = None
+    if limit:
+        fetch_all = False
     if limit and not fetch_all and limit <= page_size:
         page_size = min(page_size, limit)
     level = str(level or "").strip().upper() or None
@@ -1305,7 +1307,8 @@ ACTIONS = {
         page_size=args.page_size,
         level=args.level,
         ordering=args.ordering,
-        fetch_all=bool(getattr(args, "all", False)),
+        fetch_all=bool(getattr(args, "all", False))
+        or getattr(args, "limit", None) in (None, ""),
         limit=getattr(args, "limit", None),
     ),
     "get_testcase_detail": lambda args: get_testcase_detail(args.project_id, args.case_id),
