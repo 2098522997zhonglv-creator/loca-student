@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -34,6 +35,53 @@ from projects.models import Project, ProjectMember
 
 FINAL_TEXT = "已列出模块 2 条，终答与任务卡一致。"
 GOAL = "查询当前项目模块列表"
+
+
+def find_chrome_binary() -> str:
+    for name in (
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+        "chrome",
+        "chrome.exe",
+        "msedge",
+        "msedge.exe",
+    ):
+        found = shutil.which(name)
+        if found:
+            return found
+    if sys.platform == "win32":
+        for candidate in (
+            os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"),
+            os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
+        ):
+            if candidate and os.path.isfile(candidate):
+                return candidate
+    return ""
+
+
+def stop_browser_process(proc) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt" or not hasattr(os, "killpg"):
+        proc.terminate()
+    else:
+        try:
+            os.killpg(proc.pid, 15)
+        except OSError:
+            proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
 
 
 def _token(user) -> str:
@@ -217,11 +265,7 @@ class Section3ScreenshotDiskTests(TestCase):
             )
 
     def test_real_chrome_writes_png_and_absorb_confirms(self):
-        chrome = (
-            shutil.which("google-chrome")
-            or shutil.which("google-chrome-stable")
-            or shutil.which("chromium")
-        )
+        chrome = find_chrome_binary()
         if not chrome:
             self.skipTest("chrome not installed")
         with tempfile.TemporaryDirectory() as td:
@@ -247,11 +291,7 @@ class Section3ScreenshotDiskTests(TestCase):
                 shot.is_file() and shot.stat().st_size > 100
             ):
                 time.sleep(0.2)
-            try:
-                os.killpg(proc.pid, 15)
-            except OSError:
-                proc.kill()
-            proc.wait(timeout=5)
+            stop_browser_process(proc)
             self.assertTrue(shot.is_file(), "chrome did not write screenshot")
             self.assertGreater(shot.stat().st_size, 100)
             header = shot.read_bytes()[:8]

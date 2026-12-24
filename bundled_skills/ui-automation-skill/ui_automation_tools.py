@@ -5,11 +5,17 @@ loca_stude UI 自动化管理工具
 管理 UI 自动化测试的完整生命周期：模块 → 页面 → 元素 → 页面步骤 → 测试用例
 """
 import sys
-import io
 
-# Windows 终端 UTF-8 输出
-if sys.platform == 'win32':
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
+# Windows 终端 UTF-8 输出。只用 reconfigure，避免二次包装关掉 stdout。
+if sys.platform == "win32":
+    for _stream_name in ("stdout", "stderr"):
+        _stream = getattr(sys, _stream_name, None)
+        _reconfigure = getattr(_stream, "reconfigure", None)
+        if callable(_reconfigure):
+            try:
+                _reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError, ValueError):
+                pass
 
 import argparse
 import json
