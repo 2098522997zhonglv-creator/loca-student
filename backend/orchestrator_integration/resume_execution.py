@@ -1240,10 +1240,20 @@ def resume_preflight_v2(task) -> Dict[str, Any]:
     hint = plan.get("hint") or ""
     if must and VERIFICATION_RECOVERY not in hint:
         hint = (hint + "\n" if hint else "") + VERIFICATION_RECOVERY
+    resume_policy = {}
+    try:
+        from orchestrator_integration.runtime.resume_policy import (
+            evaluate_resume_execution,
+        )
+
+        resume_policy = evaluate_resume_execution(task, user_continue=True)
+    except Exception:
+        resume_policy = {}
     return {
         "must_reconcile": must,
         "uncertain_steps": merged or uncertain,
         "resume_plan": plan,
+        "resume_policy": resume_policy,
         "hint": hint,
         "verification_entry": (
             (merged[0].get("verification_entry") if merged else None)

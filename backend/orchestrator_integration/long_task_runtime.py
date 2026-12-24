@@ -112,9 +112,14 @@ def remaining_checkpoints(task) -> List[str]:
             if isinstance(node, dict) and node.get("node_id")
         ]
     evidence = dict(facts.get("checkpoint_evidence") or {})
+    current_version = int(facts.get("plan_version") or getattr(task, "plan_version", 1) or 1)
     remaining: List[str] = []
     for cid in ids:
         entry = evidence.get(cid) if isinstance(evidence.get(cid), dict) else {}
+        stamped = entry.get("plan_version")
+        if stamped not in (None, "") and int(stamped) != current_version:
+            remaining.append(cid)
+            continue
         status = str((entry or {}).get("status") or "")
         if status in PASSED_STATUSES:
             continue
@@ -497,8 +502,26 @@ def requeue_independent_task(task, *, reason: str = "process_interrupted") -> bo
         return False
     if has_unknown_writes(task):
         return False
-    remaining = remaining_checkpoints(task)
     facts = dict(task.facts or {})
+    if str(task.status or "") == "blocked":
+        from orchestrator_integration.runtime.resume_policy import (
+            evaluate_resume_execution,
+        )
+
+        policy = evaluate_resume_execution(task, user_continue=False)
+        facts["resume_policy"] = policy
+        if not policy.get("allow"):
+            AgentTask.objects.filter(pk=task.pk, status="blocked").update(
+                facts=facts,
+                updated_at=timezone.now(),
+            )
+            task.facts = facts
+            return False
+        budget = dict(getattr(task, "budget", None) or {})
+        budget["resume_count"] = int(budget.get("resume_count") or 0) + 1
+        facts["resume_count"] = budget["resume_count"]
+        task.budget = budget
+    remaining = remaining_checkpoints(task)
     facts[CLAIMED_CHECKPOINT_FACT] = remaining[0] if remaining else facts.get(
         CLAIMED_CHECKPOINT_FACT
     )
@@ -514,6 +537,7 @@ def requeue_independent_task(task, *, reason: str = "process_interrupted") -> bo
         lease_owner="",
         lease_expires_at=None,
         facts=facts,
+        budget=task.budget,
         current_stage=remaining[0] if remaining else task.current_stage,
         updated_at=timezone.now(),
     )

@@ -596,6 +596,21 @@ class TaskStore:
             )
         except Exception:
             pass
+        try:
+            from orchestrator_integration.runtime.resume_policy import (
+                evaluate_resume_execution,
+            )
+
+            facts = dict(task.facts or {})
+            policy = evaluate_resume_execution(task, user_continue=True)
+            facts["resume_policy"] = policy
+            budget = dict(task.budget or {})
+            budget["resume_count"] = int(budget.get("resume_count") or 0) + 1
+            task.budget = budget
+            facts["resume_count"] = budget["resume_count"]
+            task.facts = facts
+        except Exception:
+            pass
         from orchestrator_integration.runtime.execution_ownership import cas_update_task
 
         owner = str(getattr(task, "lease_owner", "") or "")

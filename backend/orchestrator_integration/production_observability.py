@@ -426,6 +426,15 @@ def compute_ops_metrics(
         round(sum(durations) / len(durations), 2) if durations else None
     )
 
+    reconcile = {}
+    try:
+        from orchestrator_integration.terminal_reconcile import reconcile_terminal_tasks
+
+        reconcile = reconcile_terminal_tasks(recent)
+    except Exception as reconcile_err:
+        logger.debug("terminal reconcile skipped: %s", reconcile_err)
+        reconcile = {}
+
     return {
         "tasks_sampled": len(recent),
         "status_counts": by_status,
@@ -434,6 +443,10 @@ def compute_ops_metrics(
         "resume_attempts": resume_total,
         "resume_success_count": len(resume_success),
         "resume_success_rate": resume_success_rate,
+        "final_consistency_rate": reconcile.get("final_consistency_rate"),
+        "duplicate_terminal_event": reconcile.get("duplicate_terminal_event"),
+        "stale_receipt_rejection_rate": reconcile.get("stale_receipt_rejection_rate"),
+        "terminal_reconcile": reconcile,
         "duplicate_op_events": dup_events,
         "duplicate_idempotency_keys": dup_keys,
         "duplicate_op_rate": duplicate_op_rate,

@@ -2065,6 +2065,7 @@ def update_checkpoint_evidence(
             "reason": reason or prev.get("reason") or "",
             "evidence": merged_ev,
             "updated_at": _utcnow_iso(),
+            "plan_version": int(out.get("plan_version") or prev.get("plan_version") or 1),
         }
     ledger[sid] = entry
     out["checkpoint_evidence"] = ledger
