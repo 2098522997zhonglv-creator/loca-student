@@ -4925,6 +4925,8 @@ def get_skill_tools(
         user_confirmed: bool = False,
         script: Optional[str] = None,
         browser_plan: Optional[dict] = None,
+        action: Optional[str] = None,
+        params: Optional[Union[dict, str]] = None,
     ) -> str:
         """
         执行 Skill 脚本命令（单个或批量）。由模型按意图决定是否调用。
@@ -4942,16 +4944,18 @@ def get_skill_tools(
         含 add/create/update/delete/save 等落库 action 时，必须先征得用户明确同意，
         再以 user_confirmed=true 调用；未确认会返回 needs_confirmation 且不执行。
 
-        **单个执行模式**：传入 skill_name 和 command
+        **单个执行模式**：传入 skill_name，以及 command，或结构化 action + params
         **批量执行模式**：传入 commands 列表
 
         Args:
             skill_name: Skill 名称（单个执行时必填，如 loca-stude、url-reader）
-            command: shell 命令，如 "python loca_stude_tools.py --action get_projects"（单个执行时必填）
+            command: 兼容旧调用的命令字符串。平台查询优先改用 action 和 params，不要手写 --ordering -id 或 shell 拼接
+            action: 结构化动作名，如 get_testcases。与 params 一起使用时由服务端编译命令
+            params: 结构化参数对象，如 {"module_id": 2, "ordering": "-id", "limit": 3}
             session_id: 可选会话ID，用于 playwright-skill 保持浏览器会话
-            commands: 批量命令列表，每个元素包含 skill_name、command、session_id（可选）
+            commands: 批量命令列表，每个元素包含 skill_name，以及 command 或结构化 action + params，另可带 session_id
                 示例: [
-                    {"skill_name": "loca-stude", "command": "python loca_stude_tools.py --action add_testcase ..."},
+                    {"skill_name": "loca-stude", "action": "get_testcases", "params": {"module_id": 2, "limit": 3}},
                     {"skill_name": "loca-stude", "command": "python loca_stude_tools.py --action add_testcase ..."}
                 ]
             parallel: 批量是否并发；默认 False（串行）。含写入时即使传 True 也会强制串行。
@@ -4959,6 +4963,7 @@ def get_skill_tools(
             user_confirmed: 写入类命令是否已获用户明确同意；未同意不得为 true
             browser_plan: 浏览器表单计划，非空时优先于兼容 command/script 字段；commands 空列表按未提供处理。登录后台或前台不要使用 browser_plan 的 inspect_form，直接传 script 调用 helpers.loginAdminViaUC(page, adminUrl, username, password)。inspect_form 只用于已登录后的前台商品定制页：{action:"inspect_form",url, screenshots:true}，返回页面结构；绑定由 Runtime 持有，无需回传；run_form_test: {action:"run_form_test",url,binding_ref:"current_dom",rows:[{key,value,color,quantity}],empty_check:true,no_extras:true,screenshots:true}，连续执行必填检查、精确选色、文本预览、各行加购、购物车回读并截图。用已查询的规则判断适用性；未知控件返回 needs_binding 后只修复剩余步骤。使用同一 session_id。无需 shell 或固定等待。
             script: playwright-skill 原始 JavaScript。非空时优先于兼容 command，无需 shell 引号；空字符串按未提供处理，不能和 commands 批次混用。
+            平台 Skill 的结构化调用示例: execute_skill_script(skill_name="loca-stude", action="get_testcases", params={"module_id": 2, "ordering": "-id", "limit": 3})
 
         Returns:
             单个模式返回命令输出；如执行中生成了文件，会追加可下载附件信息。
@@ -5085,10 +5090,67 @@ def get_skill_tools(
                 ensure_ascii=False,
             )
 
+        if str(action or "").strip() and not commands and script is None and browser_plan is None:
+            try:
+                from orchestrator_integration.skill_command_guard import (
+                    resolve_skill_invocation,
+                )
+
+                _resolved = resolve_skill_invocation(
+                    skill_name or "",
+                    command=command,
+                    action=action,
+                    params=params,
+                )
+            except Exception as resolve_err:
+                return json.dumps(
+                    {
+                        "status": "failed",
+                        "error_kind": "structured_compile_failed",
+                        "error": str(resolve_err),
+                    },
+                    ensure_ascii=False,
+                )
+            if not _resolved.get("ok"):
+                return json.dumps(_resolved, ensure_ascii=False)
+            command = str(_resolved.get("command") or "")
+
         # 批量执行模式（单个模式预算改到门禁通过后再扣，避免拒权空耗）
         if commands:
             if not commands:
                 return json.dumps({"error": "命令列表为空"}, ensure_ascii=False)
+            try:
+                from orchestrator_integration.skill_command_guard import (
+                    resolve_skill_invocation,
+                )
+
+                compiled_commands = []
+                for item in commands:
+                    if not isinstance(item, dict):
+                        compiled_commands.append(item)
+                        continue
+                    row = dict(item)
+                    if str(row.get("action") or "").strip():
+                        resolved = resolve_skill_invocation(
+                            str(row.get("skill_name") or ""),
+                            command=row.get("command"),
+                            action=row.get("action"),
+                            params=row.get("params"),
+                        )
+                        if not resolved.get("ok"):
+                            return json.dumps(resolved, ensure_ascii=False)
+                        row["command"] = str(resolved.get("command") or "")
+                    compiled_commands.append(row)
+                commands = compiled_commands
+            except Exception as batch_resolve_err:
+                return json.dumps(
+                    {
+                        "status": "failed",
+                        "error_kind": "structured_compile_failed",
+                        "error": str(batch_resolve_err),
+                    },
+                    ensure_ascii=False,
+                )
 
             cross = reject_cross_skill_batch(commands)
             if cross:
@@ -5987,7 +6049,7 @@ def get_skill_tools(
 
         # 单个执行模式
         if not skill_name or not command:
-            return "错误: 单个执行模式需要提供 skill_name 和 command 参数"
+            return "错误: 单个执行模式需要提供 skill_name，以及 command 或结构化 action + params"
 
         # 详情读取硬限 / 项目漂移：执行前拦截
         try:

@@ -7,6 +7,14 @@ description: loca_stude测试管理平台工具集。用于管理项目、模块
 
 ## 快速开始
 
+通过 `execute_skill_script` 调用时，优先传结构化 `action` 和 `params`，由服务端编译命令。降序写 `params.ordering="-id"`，不要手写 `--ordering -id` 或 shell 拼接。
+
+```text
+execute_skill_script(skill_name="loca-stude", action="get_testcases", params={"module_id": 2, "ordering": "-id", "limit": 3})
+```
+
+兼容旧命令字符串时：
+
 ```bash
 # 设置环境变量
 export LOCA_STUDE_BACKEND_URL="http://your-backend:8000"

@@ -32,7 +32,7 @@ _BUILTIN_CAPS: Dict[str, Dict[str, Any]] = {
     "execute_skill_script": {
         "purpose": "执行已挂载 Skill 脚本/命令",
         "when": "当前节点一层/二层候选已授权",
-        "inputs": ["skill_name", "command"],
+        "inputs": ["skill_name", "command", "action", "params"],
         "outputs": "脚本 stdout/stderr 与退出码",
         "side_effect": "unknown",
         "idempotent": False,

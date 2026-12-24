@@ -22,6 +22,15 @@ description: loca_stude 接口自动化管理工具。用于按真实后端接�
 
 ## CLI 用法
 
+通过 `execute_skill_script` 调用时，优先传结构化 `action` 和 `params`。CLI 的 `--params` 查询对象放在 `params.params` 里。
+
+```text
+execute_skill_script(skill_name="api-automation", action="list_interfaces", params={"project_id": 1})
+execute_skill_script(skill_name="api-automation", action="list_interfaces", params={"project_id": 1, "params": {"page": 1, "page_size": 50}})
+```
+
+兼容旧命令字符串时：
+
 ```bash
 python api_automation_tools.py --action <action_name> --project_id <project_id>
 python api_automation_tools.py --action create_interface --project_id 1 --payload "@interface.json"
