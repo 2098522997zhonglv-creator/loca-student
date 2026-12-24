@@ -91,7 +91,7 @@ _KB_PRIORITY_HINT = """
 ## 怎么选
 - 业务事实 / 环境地址 / 规则 / 流程 / 接口设计「文档里怎么写」：优先下方「知识库预检索结果」；不足时再调 knowledge_search。预检索已够用时不要重复 knowledge_search。
 - 需要副作用时再调 Skill：读网页、浏览器自动化、保存/写入用例与模块等。
-  正确路径：read_skill_content(skill_name) → execute_skill_script(skill_name, command=…)。
+  正确路径：read_skill_content(skill_name) → execute_skill_script。平台查询优先传 action 和 params，例如 action="get_testcases", params={"module_id": 2, "ordering": "-id"}；不要手写 --ordering -id 或 shell 拼接。
 - 无副作用的纯问答：直接依据预检索回答并标注来源；不必为了「显得在干活」去调 Skill。
 
 ## 多工具顺序与组合

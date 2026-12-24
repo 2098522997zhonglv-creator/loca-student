@@ -65,6 +65,15 @@ description: loca_stude UI 自动化管理工具。用于创建、编辑、删�
 
 ## 快速开始
 
+通过 `execute_skill_script` 调用时，优先传结构化 `action` 和 `params`。列表降序写 `params.ordering="-id"`；`--wait_result` / `--all` 这类开关在 params 里用布尔值。
+
+```text
+execute_skill_script(skill_name="ui-automation", action="get_execution_records", params={"testcase_id": 18, "limit": 2})
+execute_skill_script(skill_name="ui-automation", action="execute_testcase", params={"testcase_id": 18, "wait_result": true})
+```
+
+兼容旧命令字符串时：
+
 ```bash
 # 执行操作
 python ui_automation_tools.py --action <action_name> [--参数名 参数值]
