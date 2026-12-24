@@ -155,7 +155,7 @@ class PreserveIncompleteLedgerTests(SimpleTestCase):
             stage_plan=[{"stage_id": "run_or_browser"}],
             goal="验证商品264370是否翻译与翻译标识联动",
         )
-        for msg in ("是否翻译是什么意思", "翻译标识必填吗？"):
+        for msg in ("是否翻译是什么意思", "翻译标识必填吗？", "166站点地址是什么"):
             with self.subTest(msg=msg):
                 self.assertTrue(is_domain_knowledge_qa(msg), msg)
                 rel = classify_turn_relation(msg, prior, open_count=1)
