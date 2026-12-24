@@ -72,6 +72,7 @@ def should_inject_idempotency(skill_name: str, command: str = "") -> bool:
             "--action list_",
             "--action search",
             "--action preview",
+            "get_execution_record",
             "get_execution_records",
         )
     ):
