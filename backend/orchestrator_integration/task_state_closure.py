@@ -470,20 +470,8 @@ def public_progress_view(task) -> Dict[str, Any]:
         if chk.get("checkpoint_total")
         else snap["completed_business_steps"]
     )
-    # 未完全完成时禁止展示满分（避免 2/2 +「未完全完成」并存）
-    if (
-        not success_visible
-        and (
-            chk.get("incomplete")
-            or st == "blocked"
-            or facts.get("data_conflict")
-        )
-        and biz_exp > 0
-        and biz_done_raw >= biz_exp
-    ):
-        biz_done = max(0, biz_exp - 1)
-    else:
-        biz_done = biz_done_raw
+    # 进度数字与检查点台账同源；阻塞态用文案标明未完成，不再把 1/1 改成 0/1
+    biz_done = biz_done_raw
     # 模块用例覆盖：卡面主进度优先 executed/listed（工具预算降为次级）
     progress_source = "structured_results_checkpoint"
     case_coverage: Dict[str, Any] = {}
@@ -1014,6 +1002,11 @@ def close_task_after_stream(
             )
             task.status = "running"
             st = "running"
+            from orchestrator_integration.terminal_reconcile import (
+                supersede_live_terminal_events,
+            )
+
+            supersede_live_terminal_events(task)
         except Exception:
             pass
 
@@ -1143,6 +1136,20 @@ def close_task_after_stream(
                 task.refresh_from_db()
             except Exception:
                 pass
+            if str(getattr(task, "status", "") or "") == "blocked":
+                type(task).objects.filter(pk=task.pk, status="blocked").update(
+                    status="running",
+                    updated_at=timezone.now(),
+                )
+                task.status = "running"
+                try:
+                    from orchestrator_integration.terminal_reconcile import (
+                        supersede_live_terminal_events,
+                    )
+
+                    supersede_live_terminal_events(task)
+                except Exception:
+                    pass
             from orchestrator_integration.execution_loop_control import (
                 mark_kb_qa_budget_complete,
             )
@@ -1235,6 +1242,20 @@ def close_task_after_stream(
                     task.refresh_from_db()
                 except Exception:
                     pass
+                if str(getattr(task, "status", "") or "") == "blocked":
+                    type(task).objects.filter(pk=task.pk, status="blocked").update(
+                        status="running",
+                        updated_at=timezone.now(),
+                    )
+                    task.status = "running"
+                    try:
+                        from orchestrator_integration.terminal_reconcile import (
+                            supersede_live_terminal_events,
+                        )
+
+                        supersede_live_terminal_events(task)
+                    except Exception:
+                        pass
                 # 知识命中已在 dismiss 条件中校验；直接 completed，避免缺检查点再卡纯问答
                 from orchestrator_integration.execution_loop_control import (
                     mark_kb_qa_budget_complete,
@@ -1653,7 +1674,6 @@ def close_task_after_stream(
                         # 门禁仍拦：保持 running，勿标 acceptance_failed
                         if str(getattr(task, "status", "") or "") in OPEN_STATUSES | {
                             "running",
-                            "blocked",
                         }:
                             try:
                                 type(task).objects.filter(pk=task.pk).update(

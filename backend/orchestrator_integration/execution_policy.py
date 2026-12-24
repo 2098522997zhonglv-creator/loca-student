@@ -1340,18 +1340,39 @@ def evaluate_post_condition(
                     # 有结构化失败信号但未见写入尝试：勿冒充「写入路径」结论
                     reasons.append("工具返回失败且未产生可确认的写入草稿")
     elif playbook_id == "platform_read":
-        # 只读查模块/用例数：有列表或模块查询证据即可，禁止套用 test_result=passed
+        # 只读查询按 scope_contract 验收：指定详情只认详情证据，不回退要求模块/列表
         fx_r = dict(facts or {})
         try:
             from orchestrator_integration.execute_flow_guard import (
+                business_checkpoint_ids_from_facts,
                 sync_structured_results,
             )
 
             fx_r = sync_structured_results(fx_r)
         except Exception:
-            pass
+            business_checkpoint_ids_from_facts = None  # type: ignore
         disc_r = dict(fx_r.get("discovery_evidence") or {})
         struct_r = dict(fx_r.get("structured_results") or {})
+        contract = fx_r.get("scope_contract")
+        if not isinstance(contract, dict):
+            plan_blob = (
+                fx_r.get("task_plan") if isinstance(fx_r.get("task_plan"), dict) else {}
+            )
+            contract = (
+                plan_blob.get("scope_contract")
+                if isinstance(plan_blob.get("scope_contract"), dict)
+                else {}
+            )
+        required = [
+            str(item).strip()
+            for item in (contract.get("required_checkpoints") or [])
+            if str(item).strip()
+        ]
+        if not required and business_checkpoint_ids_from_facts is not None:
+            try:
+                required = list(business_checkpoint_ids_from_facts(fx_r) or [])
+            except Exception:
+                required = []
         list_ok = bool(
             disc_r.get("list_query_ok")
             or struct_r.get("list_query_ok")
@@ -1367,22 +1388,60 @@ def evaluate_post_condition(
             or disc_r.get("module_list_ids")
             or re.search(r"(?i)get_modules\b", joined)
         )
-        read_hit = bool(
-            list_ok
-            or modules_ok
+        detail_ok = bool(
+            disc_r.get("detail_operation_ids")
+            or struct_r.get("detail_operation_ids")
+            or disc_r.get("detail_reads")
+            or struct_r.get("detail_reads")
+            or disc_r.get("detail_fields")
+            or struct_r.get("detail_fields")
+            or disc_r.get("detail_operation_id")
+            or struct_r.get("detail_operation_id")
             or re.search(
-                r"(?i)\"(?:total|count|total_count)\"\s*:\s*\d+|共\s*\d+\s*条",
+                r"(?i)get_testcase_detail|get_case_detail|"
+                r"(?:--action\s+)?get_testcase(?:\s|$)",
                 joined,
             )
         )
+        need_modules = "query_modules" in required
+        need_list = bool({"query_case_list", "query_cases"} & set(required))
+        need_detail = bool({"query_case_detail", "query_cases"} & set(required))
+        if required:
+            read_hit = True
+            missing_bits = []
+            if need_modules and not modules_ok:
+                read_hit = False
+                missing_bits.append("get_modules")
+            if need_list and not list_ok:
+                read_hit = False
+                missing_bits.append("get_testcases")
+            if need_detail and not detail_ok:
+                read_hit = False
+                missing_bits.append("get_testcase_detail")
+            if not (need_modules or need_list or need_detail):
+                read_hit = bool(list_ok or modules_ok or detail_ok)
+            miss_reason = (
+                "平台只读查询缺少 "
+                + "/".join(missing_bits or ["真实查询结果"])
+                + " 等真实查询结果"
+            )
+        else:
+            read_hit = bool(
+                list_ok
+                or modules_ok
+                or detail_ok
+                or re.search(
+                    r"(?i)\"(?:total|count|total_count)\"\s*:\s*\d+|共\s*\d+\s*条",
+                    joined,
+                )
+            )
+            miss_reason = "平台只读查询缺少 get_modules/get_testcases 等真实查询结果"
         if not joined.strip():
             ok = False
             reasons.append("平台只读查询无工具结果")
         elif not read_hit:
             ok = False
-            reasons.append(
-                "平台只读查询缺少 get_modules/get_testcases 等真实查询结果"
-            )
+            reasons.append(miss_reason)
         else:
             # 标记只读查询已满足，供后续弱断言跳过
             extra["platform_read_ok"] = True

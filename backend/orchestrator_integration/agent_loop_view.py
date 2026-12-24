@@ -7445,6 +7445,27 @@ class AgentLoopStreamAPIView(View):
                                             final_ai_text,
                                             "AgentLoopStreamAPI",
                                         )
+                                        if _closure_task is not None and final_ai_text:
+                                            try:
+                                                from orchestrator_integration.agent_runtime import (
+                                                    commit_user_delivery,
+                                                )
+
+                                                await sync_to_async(commit_user_delivery)(
+                                                    _closure_task,
+                                                    str(final_ai_text)[:8000],
+                                                    model_final_raw=str(
+                                                        original_final_ai_text or ""
+                                                    ),
+                                                )
+                                                await sync_to_async(
+                                                    _closure_task.refresh_from_db
+                                                )()
+                                            except Exception as _corr_commit_err:
+                                                logger.debug(
+                                                    "corrected delivery persist skipped: %s",
+                                                    _corr_commit_err,
+                                                )
                                         yield create_sse_data(
                                             {
                                                 "type": "final_answer",
@@ -7748,6 +7769,30 @@ class AgentLoopStreamAPIView(View):
                                 "AgentLoopStreamAPI",
                             )
                         if final_response_corrected and final_ai_text:
+                            if (
+                                "_closure_task" in locals()
+                                and _closure_task is not None
+                            ):
+                                try:
+                                    from orchestrator_integration.agent_runtime import (
+                                        commit_user_delivery,
+                                    )
+
+                                    await sync_to_async(commit_user_delivery)(
+                                        _closure_task,
+                                        str(final_ai_text)[:8000],
+                                        model_final_raw=str(
+                                            original_final_ai_text or ""
+                                        ),
+                                    )
+                                    await sync_to_async(
+                                        _closure_task.refresh_from_db
+                                    )()
+                                except Exception as _corr_commit_err:
+                                    logger.debug(
+                                        "corrected delivery persist skipped: %s",
+                                        _corr_commit_err,
+                                    )
                             yield create_sse_data(
                                 {
                                     "type": "final_answer",
