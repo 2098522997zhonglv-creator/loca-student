@@ -149,7 +149,8 @@ def incomplete_checkpoints(task) -> Dict[str, Any]:
     missing_evidence: List[str] = list(
         struct.get("checkpoint_missing_evidence") or []
     )
-    if not missing_evidence:
+    # 台账已同步时以 structured_results 为准；空列表表示没有缺证据，不能再按 dict 口径误判截图列表
+    if "checkpoint_missing_evidence" not in struct:
         for sid in stage_ids:
             if not sid:
                 continue
@@ -157,7 +158,11 @@ def incomplete_checkpoints(task) -> Dict[str, Any]:
             if not entry or entry.get("status") != "passed":
                 missing_evidence.append(sid)
                 continue
-            ev = entry.get("evidence") if isinstance(entry.get("evidence"), dict) else {}
+            raw_ev = entry.get("evidence")
+            ev = raw_ev if isinstance(raw_ev, dict) else {}
+            shot_ok = isinstance(raw_ev, list) and any(
+                isinstance(item, dict) and item.get("exists") for item in raw_ev
+            )
             has_ref = bool(
                 ev.get("operation_id")
                 or ev.get("object_id")
@@ -165,6 +170,7 @@ def incomplete_checkpoints(task) -> Dict[str, Any]:
                 or ev.get("modules_operation_id")
                 or ev.get("detail_operation_ids")
                 or ev.get("ids")
+                or shot_ok
             )
             if not has_ref:
                 missing_evidence.append(sid)
@@ -389,8 +395,23 @@ def public_progress_view(task) -> Dict[str, Any]:
     elif wait_kind == "platform_executor_unavailable":
         wait_label = "平台执行器不可用（改 Playwright）"
         label = wait_label
+    elif wait_kind in {
+        "acceptance_without_checkpoints",
+        "tool_error_incomplete",
+        "budget_exhausted",
+        "budget_exhausted_no_business_progress",
+        "last_stage_pending_evidence",
+    }:
+        wait_label = {
+            "acceptance_without_checkpoints": "未完全完成",
+            "tool_error_incomplete": "未完全完成",
+            "budget_exhausted": "未完全完成",
+            "budget_exhausted_no_business_progress": "无业务进展已停工具",
+            "last_stage_pending_evidence": "证据门禁未通过",
+        }[wait_kind]
+        label = wait_label
     elif st == "blocked" and unique.get("blocker_code"):
-        wait_label = str(unique.get("blocker_code"))
+        wait_label = "未完全完成"
         label = wait_label
     evidence_summary: Dict[str, Any] = {}
     try:

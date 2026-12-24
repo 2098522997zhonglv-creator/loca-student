@@ -22,17 +22,57 @@ class TaskStateClosureTests(TestCase):
             user=user, session_id=f"sess-c-{AgentTask.objects.count()}", title="t"
         )
         stage_plan = [
-            {"stage_id": "query_cases"},
-            {"stage_id": "run_or_browser"},
-            {"stage_id": "assert_and_deliver"},
+            {"stage_id": "query_cases", "node_id": "query_cases"},
+            {"stage_id": "run_or_browser", "node_id": "run_or_browser"},
+            {"stage_id": "assert_and_deliver", "node_id": "assert_and_deliver"},
         ][:stages]
+        done_ids = [s["stage_id"] for s in stage_plan[:completed]]
+        checkpoint_evidence = {}
+        discovery = {}
+        if "query_cases" in done_ids:
+            checkpoint_evidence["query_cases"] = {
+                "status": "passed",
+                "evidence": {
+                    "operation_id": "op-query-cases",
+                    "list_operation_id": "op-query-cases",
+                    "ids": [80],
+                    "summary": "已绑定用例",
+                },
+            }
+            discovery.update(
+                {
+                    "list_query_ok": True,
+                    "list_operation_id": "op-query-cases",
+                    "list_case_ids": [80],
+                }
+            )
+        if "run_or_browser" in done_ids:
+            checkpoint_evidence["run_or_browser"] = {
+                "status": "passed",
+                "evidence": [
+                    {
+                        "path": "/tmp/closure-run.png",
+                        "exists": True,
+                    }
+                ],
+            }
+            discovery["screenshot_paths"] = [
+                {"path": "/tmp/closure-run.png", "exists": True}
+            ]
+        if "assert_and_deliver" in done_ids:
+            checkpoint_evidence["assert_and_deliver"] = {
+                "status": "passed",
+                "evidence": {"summary": "已交付", "operation_id": "op-assert"},
+            }
         task = AgentTask.objects.create(
             session=chat,
             user=user,
             public_task_id=f"t{AgentTask.objects.count():08d}",
             goal="三步验收任务",
             status=status,
-            current_stage=stage_plan[0]["stage_id"] if stage_plan else "",
+            current_stage=stage_plan[min(completed, len(stage_plan) - 1)]["stage_id"]
+            if stage_plan
+            else "",
             stage_plan=stage_plan,
             budget={
                 "expected_business_steps": stages,
@@ -41,9 +81,10 @@ class TaskStateClosureTests(TestCase):
                 "max_tool_actions": max_actions,
             },
             facts={
-                "completed_stage_ids": [
-                    s["stage_id"] for s in stage_plan[:completed]
-                ]
+                "completed_stage_ids": done_ids,
+                "task_plan": {"nodes": list(stage_plan)},
+                "checkpoint_evidence": checkpoint_evidence,
+                "discovery_evidence": discovery,
             },
         )
         return task

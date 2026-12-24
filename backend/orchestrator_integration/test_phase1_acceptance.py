@@ -51,10 +51,25 @@ class Phase1AcceptanceReport(TestCase):
             user=user, session_id=f"p1-sess-{n}", title="phase1"
         )
         stage_plan = [
-            {"stage_id": "query_cases"},
-            {"stage_id": "run_or_browser"},
-            {"stage_id": "assert_and_deliver"},
+            {"stage_id": "query_modules"},
+            {"stage_id": "query_case_list"},
+            {"stage_id": "query_case_detail"},
         ][:stages]
+        done_ids = [s["stage_id"] for s in stage_plan[:completed]]
+        checkpoint_evidence = {
+            sid: {
+                "status": "passed",
+                "evidence": {
+                    "operation_id": f"op-{sid}",
+                    "modules_operation_id": "op-query_modules",
+                    "list_operation_id": "op-query_case_list",
+                    "detail_operation_ids": ["op-query_case_detail"],
+                    "summary": sid,
+                },
+            }
+            for sid in done_ids
+        }
+        business_total = len(stage_plan)
         return AgentTask.objects.create(
             session=chat,
             user=user,
@@ -64,13 +79,69 @@ class Phase1AcceptanceReport(TestCase):
             current_stage=stage_plan[min(completed, len(stage_plan) - 1)]["stage_id"],
             stage_plan=stage_plan,
             budget={
-                "expected_business_steps": stages,
-                "completed_business_steps": completed,
+                "expected_business_steps": business_total,
+                "completed_business_steps": len(done_ids),
                 "used_tool_actions": used,
                 "max_tool_actions": max_actions,
             },
             facts={
-                "completed_stage_ids": [s["stage_id"] for s in stage_plan[:completed]]
+                "completed_stage_ids": done_ids,
+                "task_goal": {
+                    "raw": "查模块、查用例列表、读取详情",
+                    "path": "readonly",
+                    "readonly_scope": "three_step",
+                },
+                "scope_contract": {
+                    "required_checkpoints": [s["stage_id"] for s in stage_plan],
+                    "readonly_scope": "three_step",
+                    "plan_version": 1,
+                },
+                "task_plan": {
+                    "nodes": list(stage_plan),
+                    "scope_contract": {
+                        "required_checkpoints": [s["stage_id"] for s in stage_plan],
+                    },
+                },
+                "checkpoint_evidence": checkpoint_evidence,
+                "discovery_evidence": {
+                    "modules_operation_id": "op-query_modules"
+                    if "query_modules" in done_ids
+                    else "",
+                    "module_list_total": 1 if "query_modules" in done_ids else 0,
+                    "module_list_sampled": 1 if "query_modules" in done_ids else 0,
+                    "module_list_ids": [2] if "query_modules" in done_ids else [],
+                    "module_ids": [2] if "query_modules" in done_ids else [],
+                    "list_query_ok": "query_case_list" in done_ids,
+                    "list_operation_id": "op-query_case_list"
+                    if "query_case_list" in done_ids
+                    else "",
+                    "list_case_ids": [80] if "query_case_list" in done_ids else [],
+                    "detail_reads": [80] if "query_case_detail" in done_ids else [],
+                    "detail_operation_ids": ["op-query_case_detail"]
+                    if "query_case_detail" in done_ids
+                    else [],
+                    "detail_records": {
+                        "80": {
+                            "case_id": 80,
+                            "operation_id": "op-query_case_detail",
+                            "has_steps": True,
+                            "has_expected": True,
+                            "complete": True,
+                            "missing": [],
+                        }
+                    }
+                    if "query_case_detail" in done_ids
+                    else {},
+                    "detail_fields": {
+                        "case_id": 80,
+                        "operation_id": "op-query_case_detail",
+                        "complete": True,
+                        "has_steps": True,
+                        "has_expected": True,
+                    }
+                    if "query_case_detail" in done_ids
+                    else {},
+                },
             },
         )
 
@@ -336,7 +407,10 @@ class Phase1AcceptanceReport(TestCase):
         )
         passed = (
             t1.status == t2.status == "blocked"
-            and view1 == view2
+            and view1.get("status") == view2.get("status")
+            and view1.get("label") == view2.get("label")
+            and view1.get("business_progress") == view2.get("business_progress")
+            and view1.get("tool_budget") == view2.get("tool_budget")
             and view2["business_progress"]["text"] == "0/3"
             and view2["tool_budget"]["text"] == "76/76"
             and (

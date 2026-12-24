@@ -2763,8 +2763,20 @@ def sync_structured_results(
             missing_ev.append(sid)
     # 分步硬要求：模块须 op；列表须成功+op；详情须 reads+ops+字段
     # 截断回显 → 对应检查点不得计入通过（待补证）
+    module_total_known = int(
+        d.get("module_list_total") or d.get("module_count") or 0
+    ) > 0
+    module_goal = (
+        target.get("task_goal") if isinstance(target.get("task_goal"), dict) else {}
+    )
+    module_need = (module_goal.get("counts") or {}).get("modules")
+    module_deliver_all = bool(module_goal) and module_need in (None, "", "all")
     if "query_modules" in expected_ids and (
-        not modules_op or d.get("modules_echo_truncated")
+        not modules_op
+        or (
+            d.get("modules_echo_truncated")
+            and (module_deliver_all or not module_total_known)
+        )
     ):
         if "query_modules" not in missing_ev:
             missing_ev.append("query_modules")
@@ -4652,8 +4664,21 @@ def absorb_discovery_into_facts(
                 modules_status = "passed" if op_id and not disc.get(
                     "modules_echo_truncated"
                 ) else ("pending" if op_id else "pending")
-                # 有 op 且未截断才通过；截断则 pending 待补证
+                module_goal = dict(out.get("task_goal") or {})
+                module_need = (module_goal.get("counts") or {}).get("modules")
+                module_deliver_all = bool(module_goal) and module_need in (
+                    None,
+                    "",
+                    "all",
+                )
+                # 有 op 且未截断可通过；仅要总数时，权威 total 也可通过。全量交付仍待补页。
                 if op_id and not disc.get("modules_echo_truncated"):
+                    modules_status = "passed"
+                elif (
+                    op_id
+                    and int(reportable_total or 0) > 0
+                    and not module_deliver_all
+                ):
                     modules_status = "passed"
                 elif op_id:
                     modules_status = "pending"
@@ -4673,10 +4698,12 @@ def absorb_discovery_into_facts(
                         "echo_truncated": bool(disc.get("modules_echo_truncated")),
                         "summary": (
                             f"模块列表成功，共 {reportable_total} 个"
-                            if not disc.get("modules_echo_truncated")
+                            if modules_status == "passed"
                             else (
                                 f"模块回显截断，已解析 {sampled_m} 个 ID，"
                                 f"总数待补证（op={op_id or '-'}）"
+                                if disc.get("modules_echo_truncated")
+                                else f"模块列表未通过（op={op_id or '-'}）"
                             )
                         ),
                     },
@@ -5882,7 +5909,12 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
     mop = struct.get("modules_operation_id") or disc.get(
         "modules_operation_id"
     )
-    if mop and disc.get("modules_echo_truncated"):
+    module_goal = facts.get("task_goal") if isinstance(facts.get("task_goal"), dict) else {}
+    module_need = (module_goal.get("counts") or {}).get("modules")
+    module_deliver_all = bool(module_goal) and module_need in (None, "", "all")
+    if mop and disc.get("modules_echo_truncated") and (
+        module_deliver_all or not module_n
+    ):
         parts.append(
             f"模块回显截断，已解析 {module_sampled or module_n} 个，总数待补证"
         )
@@ -5968,34 +6000,33 @@ def summarize_discovery_evidence(facts: Optional[Dict[str, Any]]) -> Dict[str, A
             parts.append(f"执行记录已取 {sampled_h} 条")
         if hop:
             parts.append(f"执行记录 op={hop}")
-        lop = struct.get("list_operation_id") or disc.get("list_operation_id")
-        if lop:
-            parts.append(f"列表 op={lop}")
-        elif not list_ok:
-            parts.append("列表缺 list_operation_id，不计本轮终报")
-        first_case = struct.get("first_case_id") or disc.get("first_case_id")
-        if first_case not in (None, ""):
-            parts.append(f"首条用例 ID {first_case}")
-        dops = list(
-            struct.get("detail_operation_ids")
-            or disc.get("detail_operation_ids")
-            or []
+    lop = struct.get("list_operation_id") or disc.get("list_operation_id")
+    if lop:
+        parts.append(f"列表 op={lop}")
+    elif list_display and not list_ok:
+        parts.append("列表缺 list_operation_id，不计本轮终报")
+    first_case = struct.get("first_case_id") or disc.get("first_case_id")
+    if first_case not in (None, "") and list_display:
+        parts.append(f"首条用例 ID {first_case}")
+    dops = list(
+        struct.get("detail_operation_ids")
+        or disc.get("detail_operation_ids")
+        or []
+    )
+    detail_n = int(
+        struct.get("detail_read_count")
+        or (len(disc.get("detail_reads") or []) if dops else 0)
+    )
+    if struct.get("detail_failed") or disc.get("detail_read_failures"):
+        parts.append("详情读取失败（未完成）")
+    elif detail_n and dops:
+        parts.append(f"已核详情 {detail_n} 条（op={dops[-1]}）")
+    elif detail_n and not dops:
+        parts.append(
+            f"详情引用 {detail_n} 条但缺 detail_operation_id，不计通过"
         )
-        detail_n = int(
-            struct.get("detail_read_count")
-            or (len(disc.get("detail_reads") or []) if dops else 0)
-        )
-        if struct.get("detail_failed") or disc.get("detail_read_failures"):
-            parts.append("详情读取失败（未完成）")
-        elif detail_n and dops:
-            bit = f"已核详情 {detail_n} 条（op={dops[-1]}）"
-            parts.append(bit)
-        elif detail_n and not dops:
-            parts.append(
-                f"详情引用 {detail_n} 条但缺 detail_operation_id，不计通过"
-            )
-        else:
-            parts.append("详情尚未抽样核验")
+    elif list_display or disc.get("detail_reads") or dops:
+        parts.append("详情尚未抽样核验")
     if disc.get("ui_cases_empty") or facts.get("query_outcome") in {
         "browser_fallback",
         "temp_browser_script",

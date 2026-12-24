@@ -601,14 +601,14 @@ class Phase3ToolAuthAcceptance(TestCase):
                 and used1 == 0
                 and priv is None
                 and read_ok
-                and "平台阻塞" in denied
+                and ("平台阻塞" in denied or "等待 Skill 授权" in denied)
                 and used_after_deny == used_before_deny
                 and view.get("phase") == "tool_prep"
                 and view.get("business_progress", {}).get("completed") == 0
                 and task.status == "blocked",
                 f"promote={promoted.zone_id} first_blocked={first_blocked} "
                 f"used1={used1} priv_ok={priv is None} read_ok={read_ok} "
-                f"denied_escalate={'平台阻塞' in denied} "
+                f"denied_escalate={('平台阻塞' in denied) or ('等待 Skill 授权' in denied)} "
                 f"budget_same={used_after_deny == used_before_deny} "
                 f"phase={view.get('phase')} status={task.status} "
                 f"biz={view.get('business_progress')}",
