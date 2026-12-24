@@ -48,6 +48,7 @@ RELEASE_TEST_LABELS = [
     "orchestrator_integration.test_section3_independent_recheck",
     "orchestrator_integration.test_windows_skill_stdout",
     "orchestrator_integration.test_kb_qa_short_not_exec",
+    "orchestrator_integration.test_login_captcha_screenshot_resume",
 ]
 
 
