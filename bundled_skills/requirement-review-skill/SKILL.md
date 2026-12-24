@@ -17,6 +17,8 @@ description: 需求评审数据查询工具集。用于查询项目下的需求�
 
 ```bash
 python requirement_tools.py --action <action_name> --project_id <项目ID> [其他参数]
+
+execute_skill_script 优先传 action 和 params，例如 action="list_documents", params={"project_id": 1}。工具会拆成 argv 执行，不要用 &、;、| 拼接。
 ```
 
 **`--project_id` 是所有操作的必填参数**，缺失或不匹配会返回 403。项目 ID 是整数，可用 `loca-stude` 的 `get_projects` 查到。文档、报告、模块的 ID 都是 UUID。

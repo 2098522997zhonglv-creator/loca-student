@@ -21,6 +21,14 @@ _SKILL_CLI = {
     "ui-automation-skill": "python ui_automation_tools.py",
     "api-automation": "python api_automation_tools.py",
     "api-automation-skill": "python api_automation_tools.py",
+    "requirement-review": "python requirement_tools.py",
+    "requirement-review-skill": "python requirement_tools.py",
+    "prototype-vision": "python prototype_vision_tools.py",
+    "prototype-vision-skill": "python prototype_vision_tools.py",
+    "workorder-knowledge": "python workorder_knowledge_tools.py",
+    "workorder-knowledge-skill": "python workorder_knowledge_tools.py",
+    "weknora-kb": "python weknora_kb.py",
+    "weknora-kb-skill": "python weknora_kb.py",
 }
 _STORE_TRUE_FLAGS = frozenset(
     {
@@ -42,6 +50,14 @@ _PLATFORM_SKILL_SCRIPT = {
     "ui-automation-skill": "ui_automation_tools.py",
     "api-automation": "api_automation_tools.py",
     "api-automation-skill": "api_automation_tools.py",
+    "requirement-review": "requirement_tools.py",
+    "requirement-review-skill": "requirement_tools.py",
+    "prototype-vision": "prototype_vision_tools.py",
+    "prototype-vision-skill": "prototype_vision_tools.py",
+    "workorder-knowledge": "workorder_knowledge_tools.py",
+    "workorder-knowledge-skill": "workorder_knowledge_tools.py",
+    "weknora-kb": "weknora_kb.py",
+    "weknora-kb-skill": "weknora_kb.py",
 }
 _PLATFORM_SCRIPTS = frozenset(_PLATFORM_SKILL_SCRIPT.values())
 _PYTHON_NAMES = frozenset({"python", "python3", "py"})
@@ -202,11 +218,7 @@ def _cli_prefix(skill_name: str = "", command: str = "") -> str:
     if skill in _SKILL_CLI:
         return _SKILL_CLI[skill]
     cmd = str(command or "")
-    for prefix in (
-        "python loca_stude_tools.py",
-        "python ui_automation_tools.py",
-        "python api_automation_tools.py",
-    ):
+    for prefix in dict.fromkeys(_SKILL_CLI.values()):
         if prefix in cmd:
             return prefix
     return ""
@@ -268,8 +280,8 @@ def compile_structured_skill_command(
             "status": "failed",
             "error_kind": "structured_skill_unsupported",
             "error": (
-                "结构化 action/params 目前用于 loca-stude、ui-automation、"
-                "api-automation。浏览器交互请继续用 script 或 browser_plan。"
+                "结构化 action/params 用于带 --action 的平台 Python Skill。"
+                "浏览器交互请继续用 script 或 browser_plan。"
             ),
             "recoverable": True,
         }
