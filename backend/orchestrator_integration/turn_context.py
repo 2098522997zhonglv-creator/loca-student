@@ -532,8 +532,25 @@ def executable_open_tasks(
     return out
 
 
+_CONTINUE_QUEUE_EXECUTE_RE = re.compile(
+    r"^(?:请)?(?:继续|接着).{0,16}"
+    r"(?:队首用例|当前用例|(?:测试)?用例\s*[#＃]?\s*\d+)"
+    r"\s*$"
+)
+
+
+def looks_like_continue_queue_execute(text: str) -> bool:
+    """「继续执行队首用例 683」是续跑未完成执行，不是另开一轮模块执行。"""
+    t = (text or "").strip()
+    if not t:
+        return False
+    return bool(_CONTINUE_QUEUE_EXECUTE_RE.search(t))
+
+
 def looks_like_new_execute_command(text: str) -> bool:
     """完整「执行…用例/模块」指令：即使含「继续推进」也是新任务，不是续跑旧任务。"""
+    if looks_like_continue_queue_execute(text):
+        return False
     try:
         from orchestrator_integration.intent_router import (
             looks_like_execution_diagnosis_ask,
@@ -574,6 +591,8 @@ def is_bare_continue_phrase(text: str) -> bool:
         return False
     if t in _CONTINUE_CUES or t in ("继续。", "继续吧", "请继续", "接着做", "接着干", "继续呀"):
         return True
+    if looks_like_continue_queue_execute(t):
+        return False
     # 极短且以继续类词为主
     if len(t) <= 10 and any(k in t for k in _CONTINUE_CUES):
         return True
@@ -711,6 +730,20 @@ def classify_turn_relation(
         and prior.has_incomplete_execute_ledger
         and _REDISCOVERY_CUES.search(text)
         and not any(k in text for k in _NEW_QUESTION_MARKERS)
+    ):
+        return TURN_CONTINUE
+    # 「继续执行队首用例 683」绑回未完成执行，禁止因含「执行…用例」开新单
+    if looks_like_continue_queue_execute(text) and prior and (
+        prior.is_executable_stage
+        or prior.has_incomplete_execute_ledger
+        or prior.waiting_captcha
+        or prior.status
+        in {
+            "paused",
+            "blocked",
+            "running",
+            "awaiting_approval",
+        }
     ):
         return TURN_CONTINUE
     # 完整执行用例指令优先：不因含「继续」被当成续跑/消歧

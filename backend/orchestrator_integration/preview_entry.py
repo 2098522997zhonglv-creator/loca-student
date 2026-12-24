@@ -44,10 +44,16 @@ _WORK_URL_RE = re.compile(
     r"(?:FINAL_URL|ACT_URL|page_url)\s*[:\"']+\s*(https?://[^\s\"'\\]+)",
     re.I,
 )
+# 商品中心后台主机：ps-local-test1.a.callie.cc 根路径是后台入口，不是前台猜测
+_ADMIN_SITE_HOST_RE = re.compile(
+    r"(?:^|://)(ps-[^/\s\"']+)",
+    re.I,
+)
 # 臆造前台域名/路径：未走商品行「预览」时禁止 page.goto / page.request
+# ps-* 商品中心后台不得因 callie.cc 且路径里没有 admin 就被当成前台
 _STOREFRONT_GUESS_RE = re.compile(
     r"product-produce|custom-test-product|nf-custom|"
-    r"(?:^|://)[^/\s]*callie\.cc(?![^\s]*admin)|"
+    r"(?:^|://)(?!ps-)[^/\s]*callie\.cc(?![^\s]*admin)|"
     r"/products?/|"
     r"storefront|shop\.example",
     re.I,
@@ -386,6 +392,37 @@ def _preview_entry_host(facts: Dict[str, Any]) -> str:
         return ""
 
 
+def _looks_like_storefront_guess(text: str) -> bool:
+    """前台猜测：ps-* 商品中心后台主机即使分支名含 product-produce 也不算。"""
+    blob = text or ""
+    if not blob:
+        return False
+    if _ADMIN_SITE_HOST_RE.search(blob) and not re.search(
+        r"(?:^|://)(?!ps-)[^/\s]*callie\.cc|nf-custom|storefront|shop\.example",
+        blob,
+        re.I,
+    ):
+        return False
+    return bool(_STOREFRONT_GUESS_RE.search(blob))
+
+
+def _is_goods_center_admin_url(url: str) -> bool:
+    """商品中心后台：ps-* 根路径或 /public/admin|custom，不是销售站前台。"""
+    text = url or ""
+    if not _ADMIN_SITE_HOST_RE.search(text):
+        return False
+    try:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(text if "://" in text else "https://" + text)
+        path = parsed.path or "/"
+    except Exception:
+        path = "/"
+    if path in {"", "/"}:
+        return True
+    return bool(re.search(r"/public/(?:admin|custom)(?:/|$)", path, re.I))
+
+
 def _allowed_goto(url: str, facts: Dict[str, Any]) -> bool:
     entry = facts.get("preview_entry") if isinstance(facts.get("preview_entry"), dict) else {}
     product_id = str((entry or {}).get("product_id") or "")
@@ -393,6 +430,8 @@ def _allowed_goto(url: str, facts: Dict[str, Any]) -> bool:
     if product_id and "goods-preview" in text and f"id={product_id}" in text:
         return True
     if _ADMIN_LIST_RE.search(text):
+        return True
+    if _is_goods_center_admin_url(text):
         return True
     # 已知预览入口同主机：允许根路径 / public/admin / public/custom，禁止臆造异域前台
     entry_host = _preview_entry_host(facts)
@@ -428,9 +467,9 @@ def _is_forbidden_preview_probe(url: str, facts: Dict[str, Any]) -> bool:
     if "goods-preview" in (url or ""):
         entry = facts.get("preview_entry") if isinstance(facts.get("preview_entry"), dict) else {}
         if not entry:
-            return bool(_STOREFRONT_GUESS_RE.search(url or ""))
+            return bool(_looks_like_storefront_guess(url or ""))
         return True
-    return bool(_STOREFRONT_GUESS_RE.search(url or ""))
+    return bool(_looks_like_storefront_guess(url or ""))
 
 
 def _is_login_or_admin_script(command: str) -> bool:
@@ -456,7 +495,7 @@ def _looks_like_storefront_explore(
             return False
         # 仅当脚本还 goto/request 了非白名单前台 URL 时才算探索
         return any(
-            _STOREFRONT_GUESS_RE.search(u or "") and not _ADMIN_LIST_RE.search(u or "")
+            _looks_like_storefront_guess(u or "") and not _ADMIN_LIST_RE.search(u or "")
             for u in probes
         )
     return True
@@ -777,8 +816,8 @@ def absorb_navigation_facts(
     probe_urls = _extract_probe_urls(command or "")
     probed = bool(probe_urls)
     storefrontish = bool(
-        _STOREFRONT_GUESS_RE.search(command or "")
-        or any(_STOREFRONT_GUESS_RE.search(u) for u in probe_urls)
+        any(_looks_like_storefront_guess(u) for u in probe_urls)
+        or (not probe_urls and _looks_like_storefront_guess(command or ""))
     )
     already_blocked = bool(
         facts.get("navigation_guess_blocked") or facts.get("forced_next_action")
