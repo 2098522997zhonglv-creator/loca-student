@@ -902,7 +902,10 @@ def try_server_readonly_case_list(
         cmd += f" --level {level}"
     ordering = filters.get("ordering") or goal.get("ordering")
     if ordering:
-        cmd += f" --ordering {ordering}"
+        if str(ordering).startswith("-"):
+            cmd += f" --ordering={ordering}"
+        else:
+            cmd += f" --ordering {ordering}"
     try:
         raw = invoke_tool("loca-stude", cmd)
     except Exception as exc:

@@ -961,6 +961,16 @@ def run_approval_write_flow(
     if task is None:
         executed["transition"] = None
         return executed
+    try:
+        from orchestrator_integration.runtime.lease_service import (
+            reopen_generation_for_resume,
+        )
+
+        reopen_generation_for_resume(task)
+        task.refresh_from_db()
+        claimed_generation = getattr(task, "lease_generation", claimed_generation)
+    except Exception:
+        pass
     transition = apply_action_receipts(
         task,
         items,

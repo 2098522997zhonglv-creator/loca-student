@@ -281,7 +281,7 @@ def _is_requirement_content_query(text: str) -> bool:
 
     if detect_list_object(text) == OBJECT_REQUIREMENT:
         return False
-    if _WRITE_RE.search(text) or _looks_like_execute(text):
+    if _write_intent(text) or _looks_like_execute(text):
         return False
     return True
 
@@ -322,7 +322,32 @@ def _explicit_module_listing(text: str) -> bool:
     )
 
 
+_EXCLUSION_CLAUSE_RE = re.compile(
+    r"^(?:请)?(?:不要|禁止|勿|别|不用|无需|不得|不可)"
+)
+
+
+def positive_intent_text(text: str) -> str:
+    """去掉「不要查询列表 / 不要写入 / 不要执行」这类排除句，只保留正向目标。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    kept: List[str] = []
+    for part in re.split(r"[；;。\n]", raw):
+        for sub in re.split(r"[，,]", part):
+            clause = sub.strip()
+            if not clause or _EXCLUSION_CLAUSE_RE.match(clause):
+                continue
+            kept.append(clause)
+    return "，".join(kept) if kept else raw
+
+
+def _write_intent(text: str) -> bool:
+    return bool(_WRITE_RE.search(positive_intent_text(text) or text or ""))
+
+
 def _readonly_flags(text: str) -> Tuple[bool, bool, bool]:
+    text = positive_intent_text(text) or (text or "")
     if _is_requirement_content_query(text):
         # 「列出两项」在文档问答里是输出格式，不是用例列表查询。
         return False, False, False
@@ -692,6 +717,7 @@ def _collect_filters(text: str) -> Dict[str, Any]:
 
 
 def _looks_like_execute(text: str) -> bool:
+    text = positive_intent_text(text) or (text or "")
     if _DIAGNOSIS_RE.search(text):
         return False
     history_query = bool(_HISTORY_QUERY_RE.search(text))
@@ -878,7 +904,9 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
         acceptance.append(f"scope_module_{goal.module_id}")
     goal.acceptance = acceptance
 
-    readonly_scope = _readonly_scope(text, wants_modules, wants_list, wants_detail)
+    readonly_scope = _readonly_scope(
+        positive_intent_text(text) or text, wants_modules, wants_list, wants_detail
+    )
     action_filters = dict(filters)
 
     # 先识别文档对象和只查知识库的意图，再解释「列出两项」这类输出格式。
@@ -975,7 +1003,7 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
         goal.path = PATH_BROWSER
         goal.actions = [GoalAction(action=ACTION_BROWSE, object="site", filters=action_filters)]
         return goal
-    if goal.path != PATH_READONLY and _WRITE_RE.search(text):
+    if goal.path != PATH_READONLY and _write_intent(text):
         goal.path = PATH_WRITE
         goal.actions = [GoalAction(action=ACTION_WRITE, object="testcase", filters=action_filters)]
         return goal
@@ -1035,7 +1063,7 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
                 or bool(re.search(r"(?<!页)详情(?!页)", text))
             )
         )
-    ) and not _is_requirement_content_query(text) and not _WRITE_RE.search(text):
+    ) and not _is_requirement_content_query(text) and not _write_intent(text):
         if readonly_scope == "none":
             if wants_list and wants_detail:
                 readonly_scope = "list_detail"
@@ -1104,7 +1132,7 @@ def _parse_task_goal_body(message: str) -> TaskGoal:
             goal.do_not_execute = True
         return goal
 
-    if _WRITE_RE.search(text):
+    if _write_intent(text):
         goal.path = PATH_WRITE
         goal.actions = [GoalAction(action=ACTION_WRITE, object="testcase", filters=action_filters)]
         return goal
@@ -1898,10 +1926,16 @@ def persist_task_goal_into_facts(
         }
     payload = goal.to_dict()
     out["task_goal"] = payload
+    plan_version = int(out.get("plan_version") or 1)
+    contract = scope_contract_from_goal(goal, plan_version=plan_version)
+    if contract:
+        out["scope_contract"] = contract
     plan = out.get("task_plan")
     if isinstance(plan, dict):
         plan = dict(plan)
         plan["task_goal"] = payload
+        if contract:
+            plan["scope_contract"] = contract
         out["task_plan"] = plan
     return out
 
@@ -1928,6 +1962,50 @@ def readonly_scope_from_goal(goal: TaskGoal) -> str:
     if scope == "history":
         return "history"
     return scope
+
+
+_SCOPE_CHECKPOINTS = {
+    "modules": ["query_modules"],
+    "list": ["query_case_list"],
+    "detail": ["query_case_detail"],
+    "history": ["query_execution_history"],
+    "modules_list": ["query_modules", "query_case_list"],
+    "list_detail": ["query_case_list", "query_case_detail"],
+    "modules_detail": ["query_modules", "query_case_detail"],
+    "three_step": ["query_modules", "query_case_list", "query_case_detail"],
+}
+
+
+def scope_contract_from_goal(
+    goal: Optional[TaskGoal], *, plan_version: int = 1
+) -> Dict[str, Any]:
+    """计划、检查点和验收共用的范围契约。排除动作不会进入必需检查点。"""
+    if goal is None:
+        return {}
+    scope = readonly_scope_from_goal(goal) if goal.path == PATH_READONLY else "none"
+    required = list(_SCOPE_CHECKPOINTS.get(scope) or [])
+    excluded: List[str] = []
+    raw = str(goal.raw or "")
+    positive = positive_intent_text(raw)
+    if re.search(r"不要|禁止|勿|别", raw):
+        if "模块" in raw and "模块" not in positive and "query_modules" not in required:
+            excluded.append("query_modules")
+        if re.search(r"列表|列出用例", raw) and "query_case_list" not in required:
+            if not re.search(r"列表|列出用例|用例列表", positive):
+                excluded.append("query_case_list")
+        if re.search(r"执行|跑用例", raw) and goal.do_not_execute:
+            excluded.append("execute_testcase")
+        if re.search(r"写入|保存|落库", raw):
+            excluded.append("write")
+    case_ids = list((goal.filters or {}).get("case_ids") or [])
+    return {
+        "target_case_ids": [int(x) for x in case_ids if str(x).isdigit() or isinstance(x, int)],
+        "actions": [a.action for a in (goal.actions or [])],
+        "excluded_actions": excluded,
+        "required_checkpoints": required,
+        "readonly_scope": scope,
+        "plan_version": int(plan_version or 1),
+    }
 
 
 def detail_count_from_goal(goal: TaskGoal, *, default: int = 1, cap: int = 0) -> int:

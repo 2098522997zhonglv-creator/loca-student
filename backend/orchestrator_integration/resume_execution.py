@@ -1061,6 +1061,15 @@ def recover_unresolved_writes(
             "hint": "",
         }
 
+    try:
+        from orchestrator_integration.runtime.lease_service import (
+            reopen_generation_for_resume,
+        )
+
+        reopen_generation_for_resume(task)
+        task.refresh_from_db()
+    except Exception:
+        pass
     transition = apply_action_receipts(
         task,
         items,

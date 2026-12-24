@@ -1282,7 +1282,8 @@ def close_task_after_stream(
                     or acceptance.get("summary")
                     or ""
                 ).strip()
-                if report:
+                sealed = facts.get("terminal_delivery") if isinstance(facts.get("terminal_delivery"), dict) else {}
+                if report and not str(sealed.get("final_response") or "").strip():
                     facts["last_final_report"] = report[:8000]
             try:
                 type(task).objects.filter(pk=task.pk).update(
