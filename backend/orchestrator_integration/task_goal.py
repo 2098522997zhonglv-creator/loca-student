@@ -1915,6 +1915,7 @@ def persist_task_goal_into_facts(
     新模块目标不得继续共用原任务目标下互相矛盾的检查点、发现结果和范围记录。
     """
     stored = stored_task_goal(facts)
+    original_ckpt = dict((facts or {}).get("checkpoint_evidence") or {})
     out = isolate_conflicting_goal_records(facts, goal)
     if stored is not None and not goals_share_query_records(stored, goal):
         out["plan_version"] = int(out.get("plan_version") or 1) + 1
@@ -1930,6 +1931,27 @@ def persist_task_goal_into_facts(
     contract = scope_contract_from_goal(goal, plan_version=plan_version)
     if contract:
         out["scope_contract"] = contract
+    if stored is not None and not goals_share_query_records(stored, goal):
+        if original_ckpt:
+            history = list(out.get("checkpoint_evidence_history") or [])
+            history.append(
+                {
+                    "plan_version": int((facts or {}).get("plan_version") or 1),
+                    "checkpoint_evidence": original_ckpt,
+                }
+            )
+            out["checkpoint_evidence_history"] = history[-8:]
+        required = set((contract or {}).get("required_checkpoints") or [])
+        current_ckpt = dict(out.get("checkpoint_evidence") or {})
+        kept = {
+            key: value
+            for key, value in current_ckpt.items()
+            if not required or key in required
+        }
+        if kept:
+            out["checkpoint_evidence"] = kept
+        else:
+            out.pop("checkpoint_evidence", None)
     plan = out.get("task_plan")
     if isinstance(plan, dict):
         plan = dict(plan)

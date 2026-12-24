@@ -3469,8 +3469,17 @@ class AgentLoopStreamAPIView(View):
                                 )
                                 if _fx_goal != dict(runtime_task.facts or {}):
                                     runtime_task.facts = _fx_goal
+                                    runtime_task.plan_version = int(
+                                        _fx_goal.get("plan_version")
+                                        or runtime_task.plan_version
+                                        or 1
+                                    )
                                     await sync_to_async(runtime_task.save)(
-                                        update_fields=["facts", "updated_at"]
+                                        update_fields=[
+                                            "facts",
+                                            "plan_version",
+                                            "updated_at",
+                                        ]
                                     )
                     except Exception:
                         pass
