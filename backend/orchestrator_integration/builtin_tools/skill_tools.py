@@ -4479,10 +4479,10 @@ def get_skill_tools(
             platform_argv = None
             try:
                 from orchestrator_integration.skill_command_guard import (
-                    parse_platform_argv,
+                    parse_skill_argv,
                 )
 
-                _parsed_argv = parse_platform_argv(
+                _parsed_argv = parse_skill_argv(
                     skill_name or "", exec_command or ""
                 )
                 if not _parsed_argv.get("ok"):
@@ -4502,10 +4502,10 @@ def get_skill_tools(
                     exec_command = platform_argv
             except Exception as argv_err:
                 from orchestrator_integration.skill_command_guard import (
-                    looks_like_platform_tools_command,
+                    looks_like_argv_skill_command,
                 )
 
-                if looks_like_platform_tools_command(skill_name or "", exec_command or ""):
+                if looks_like_argv_skill_command(skill_name or "", exec_command or ""):
                     return _finalize_skill_result(
                         json.dumps(
                             {
@@ -5006,8 +5006,8 @@ def get_skill_tools(
         Args:
             skill_name: Skill 名称（单个执行时必填，如 loca-stude、url-reader）
             command: 兼容旧调用的命令字符串。平台查询优先改用 action 和 params，不要手写 --ordering -id 或 shell 拼接
-            action: 结构化动作名，如 get_testcases。与 params 一起使用时由服务端编译命令
-            params: 结构化参数对象，如 {"module_id": 2, "ordering": "-id", "limit": 3}
+            action: 结构化动作名，如 get_testcases 或 url-reader 的 read。与 params 一起使用时由服务端编译命令
+            params: 结构化参数对象，如 {"module_id": 2, "ordering": "-id", "limit": 3} 或 {"url": "https://example.com"}
             session_id: 可选会话ID，用于 playwright-skill 保持浏览器会话
             commands: 批量命令列表，每个元素包含 skill_name，以及 command 或结构化 action + params，另可带 session_id
                 示例: [
