@@ -304,6 +304,15 @@ _CAPTCHA_LABELED_RE = re.compile(
     r"^(?:验证码|captcha)\s*[:：]?\s*([A-Za-z0-9]{3,8})$",
     re.I,
 )
+# 登录时要验证码截图：这是让执行环去登录并交付截图，不是「美站」这类补参
+_LOGIN_CAPTCHA_SHOT_RE = re.compile(
+    r"(?:"
+    r"(?:登录|登陆).{0,40}(?:验证码|captcha).{0,16}(?:截图|截一张|给我|发我)|"
+    r"(?:验证码|captcha).{0,16}(?:截图|截一张|给我|发我)|"
+    r"(?:截图|截一张).{0,16}(?:验证码|captcha)"
+    r")",
+    re.I,
+)
 
 
 def looks_like_captcha_reply(message: str) -> bool:
@@ -314,6 +323,18 @@ def looks_like_captcha_reply(message: str) -> bool:
     if _CAPTCHA_REPLY_RE.fullmatch(text):
         return True
     return bool(_CAPTCHA_LABELED_RE.fullmatch(text))
+
+
+def looks_like_login_captcha_screenshot_ask(message: str) -> bool:
+    """用户要求登录时把验证码截图交出来。须续跑执行环，不得 keep_blocked 短路。"""
+    text = (message or "").strip()
+    if not text or len(text) > 80:
+        return False
+    if looks_like_captcha_reply(text):
+        return False
+    if is_domain_knowledge_qa(text):
+        return False
+    return bool(_LOGIN_CAPTCHA_SHOT_RE.search(text))
 
 
 def captcha_resume_target(
@@ -758,6 +779,14 @@ def classify_turn_relation(
         if prior.has_incomplete_execute_ledger and _TASK_META_QA_RE.search(text):
             return TURN_CONTINUE
         return TURN_NEW
+    # 登录验证码截图是执行动作，绑回未完成任务并真正续跑
+    if looks_like_login_captcha_screenshot_ask(text) and (
+        prior.has_incomplete_execute_ledger
+        or prior.is_executable_stage
+        or prior.waiting_captcha
+        or prior.status in {"paused", "blocked", "running", "awaiting_approval"}
+    ):
+        return TURN_CONTINUE
     if supplement_hit:
         return TURN_SUPPLEMENT
     # 短补参、无新目标动词 → 视为对原任务的约束补充（不必含「继续」）

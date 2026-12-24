@@ -4216,9 +4216,22 @@ class AgentLoopStreamAPIView(View):
                             yield _sub_evt
                         return
                 # 续跑仍 blocked 且未真实推进：直接吐出任务卡事实，禁止再进模型编造「预算门控」
+                # 登录验证码截图请求必须进执行环，不能把任务卡当成截图交付
+                _keep_shot_ask = False
+                try:
+                    from orchestrator_integration.turn_context import (
+                        looks_like_login_captcha_screenshot_ask,
+                    )
+
+                    _keep_shot_ask = looks_like_login_captcha_screenshot_ask(
+                        user_message or ""
+                    )
+                except Exception:
+                    _keep_shot_ask = False
                 if (
                     runtime_task is not None
                     and str(getattr(runtime_task, "status", "") or "") == "blocked"
+                    and not _keep_shot_ask
                 ):
                     _facts_keep = dict(getattr(runtime_task, "facts", None) or {})
                     _rec_keep = dict(_facts_keep.get("last_blocker_recovery") or {})

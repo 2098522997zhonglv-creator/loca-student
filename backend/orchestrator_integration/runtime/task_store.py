@@ -366,6 +366,37 @@ class TaskStore:
                         )
                     else:
                         recovery = attempt_blocker_recovery(task)
+                    try:
+                        from orchestrator_integration.turn_context import (
+                            looks_like_login_captcha_screenshot_ask,
+                        )
+
+                        _shot_ask = looks_like_login_captcha_screenshot_ask(msg)
+                    except Exception:
+                        _shot_ask = False
+                    _keep_code = str(
+                        (recovery or {}).get("blocker_code")
+                        or blocker.get("blocker_code")
+                        or ""
+                    )
+                    # 用户要登录验证码截图：business_steps_incomplete 不得 keep_blocked
+                    # 把截图请求直接打回任务卡。缺 Skill / 详情上限仍保持阻塞。
+                    if (
+                        _shot_ask
+                        and (recovery or {}).get("action") == "keep_blocked"
+                        and _keep_code
+                        not in {
+                            "waiting_skill_authorization",
+                            "detail_read_limit",
+                        }
+                    ):
+                        recovery = _clear_no_progress_stall_on_resume(
+                            task,
+                            stage=str(
+                                getattr(task, "current_stage", "") or ""
+                            ),
+                            code=_keep_code or "business_steps_incomplete",
+                        )
                     # recovery 会 _save_facts，可能丢掉上面刚写的 resume_plan
                     prior_plan = dict(facts.get("resume_plan") or {})
                     facts = dict(task.facts or {})
