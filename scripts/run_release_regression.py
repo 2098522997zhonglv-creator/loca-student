@@ -50,6 +50,7 @@ RELEASE_TEST_LABELS = [
     "orchestrator_integration.test_kb_qa_short_not_exec",
     "orchestrator_integration.test_login_captcha_screenshot_resume",
     "orchestrator_integration.test_timeout_reconcile_deadlock",
+    "orchestrator_integration.test_continue_queue_admin_goto",
 ]
 
 
