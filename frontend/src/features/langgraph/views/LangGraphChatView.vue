@@ -2385,7 +2385,8 @@ const handleNormalMessage = async (requestData: ChatRequest, originalMessage: st
 
 // 监听项目变化，重新加载数据
 watch(() => projectStore.currentProjectId, async (newProjectId, oldProjectId) => {
-  if (newProjectId && newProjectId !== oldProjectId) {
+  // 刷新后项目从空恢复到已保存项目，不能当成切换项目清掉会话。
+  if (newProjectId && oldProjectId && newProjectId !== oldProjectId) {
     // 项目切换时清空当前状态
     messages.value = [];
     chatSessions.value = [];

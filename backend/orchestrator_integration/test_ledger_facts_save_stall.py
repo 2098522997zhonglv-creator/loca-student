@@ -36,11 +36,9 @@ class LedgerFactsSaveStallTests(SimpleTestCase):
             for s in shots
             if isinstance(s, dict)
         ]
-        self.assertTrue(
-            any("SCREENSHOT_DIR" in blob and "callie-i18n" in p for p in paths)
-            or any("skill_runtime" in p.replace("/", "\\") for p in paths)
-            or any(p.endswith("callie-i18n_x") or "screenshots" in p for p in paths),
-            msg=f"expected SCREENSHOT_DIR absorbed, got {paths}",
+        self.assertFalse(
+            any("callie-i18n" in p or "skill_runtime" in p.replace("/", "\\") for p in paths),
+            msg=f"SCREENSHOT_DIR directory itself is not a screenshot file: {paths}",
         )
         self.assertFalse(
             any("cloudfront.net" in p or p.startswith("uploads/") for p in paths),

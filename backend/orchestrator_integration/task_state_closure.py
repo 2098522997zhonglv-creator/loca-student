@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
+from django.db.models import Q
 from django.utils import timezone
 
 # 对外统一名；DB 仍兼容 pending / awaiting_approval
@@ -1945,15 +1946,18 @@ def reconcile_stale_running_tasks(
 
     from orchestrator_integration.models import AgentTask
 
-    cutoff = timezone.now() - timedelta(seconds=max(60, older_than_seconds))
+    now = timezone.now()
+    cutoff = now - timedelta(seconds=max(60, older_than_seconds))
+    # 告警写入会刷新 updated_at；租约已过期的 running 仍须回收，避免悬挂被账面刷新掩盖。
     qs = (
-        AgentTask.objects.filter(status="running", updated_at__lt=cutoff)
+        AgentTask.objects.filter(status="running")
+        .filter(Q(updated_at__lt=cutoff) | Q(lease_expires_at__lt=now))
         .order_by("updated_at")[:limit]
     )
     closed = []
     for task in qs:
         lease_exp = getattr(task, "lease_expires_at", None)
-        if lease_exp and lease_exp > timezone.now():
+        if lease_exp and lease_exp > now:
             continue
         marked = {"unknown_writes": []}
         try:

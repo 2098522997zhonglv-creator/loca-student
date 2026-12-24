@@ -70,6 +70,95 @@ _SCREENSHOT_PATH_RE = re.compile(
     # 勿匹配 https://host/…/xxx.png（host. 前的 `.` 也要挡）
     r"(?<![:=\w./])((?:/|\./|[a-z]:[\\/])?[\w./\\-]+\.(?:png|jpe?g|webp)))"
 )
+_SCREENSHOT_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+_SCREENSHOT_DIR_MARK_RE = re.compile(r"(?i)\[SCREENSHOT_DIR\]\s*(\S+)")
+
+
+def screenshot_search_dirs(blob: str = "") -> List[str]:
+    """截图落盘搜索目录：工具输出里的 SCREENSHOT_DIR 优先，其次进程环境。"""
+    dirs: List[str] = []
+    seen = set()
+
+    def _add(raw: str) -> None:
+        value = str(raw or "").strip().rstrip(".,;）)'\"")
+        if not value:
+            return
+        abs_path = os.path.abspath(value)
+        if abs_path in seen:
+            return
+        seen.add(abs_path)
+        dirs.append(abs_path)
+
+    mark = _SCREENSHOT_DIR_MARK_RE.search(blob or "")
+    if mark:
+        _add(mark.group(1))
+    for key in (
+        "SCREENSHOT_DIR",
+        "PLAYWRIGHT_SCREENSHOT_DIR",
+        "AGENT_BROWSER_SCREENSHOT_DIR",
+        "ARTIFACT_DIR",
+    ):
+        _add(os.environ.get(key) or "")
+    return dirs
+
+
+def resolve_screenshot_disk_entry(path: str, blob: str = "") -> Dict[str, Any]:
+    """确认截图文件已落盘。相对路径按 SCREENSHOT_DIR 解析；目录本身不算截图。"""
+    raw = str(path or "").strip().rstrip(".,;）)'\"")
+    ext = os.path.splitext(raw.replace("\\", "/"))[1].lower()
+    entry: Dict[str, Any] = {
+        "path": raw,
+        "exists": False,
+        "resolved_path": raw,
+        "bytes": 0,
+    }
+    if not raw or ext not in _SCREENSHOT_IMAGE_EXTS:
+        return entry
+    candidates = [raw]
+    if not os.path.isabs(raw):
+        for folder in screenshot_search_dirs(blob):
+            candidates.append(os.path.join(folder, os.path.basename(raw)))
+            if raw not in {os.path.basename(raw)}:
+                candidates.append(os.path.join(folder, raw))
+    seen = set()
+    for candidate in candidates:
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            if os.path.isfile(candidate):
+                size = int(os.path.getsize(candidate) or 0)
+                if size <= 0:
+                    continue
+                entry["exists"] = True
+                entry["resolved_path"] = os.path.abspath(candidate)
+                entry["bytes"] = size
+                return entry
+        except OSError:
+            continue
+    return entry
+
+
+def refresh_screenshot_disk_entries(
+    shots: Optional[List[Any]], blob: str = ""
+) -> List[Dict[str, Any]]:
+    """已记录的截图路径在文件随后落盘时补记 exists=true。"""
+    out: List[Dict[str, Any]] = []
+    for item in shots or []:
+        if isinstance(item, dict):
+            path = str(item.get("path") or item.get("resolved_path") or "")
+        else:
+            path = str(item or "")
+        resolved = resolve_screenshot_disk_entry(path, blob)
+        if isinstance(item, dict) and item.get("exists") and not resolved.get("exists"):
+            # 先前已确认落盘的绝对路径，本轮解析失败时保留原确认
+            if os.path.isfile(str(item.get("resolved_path") or item.get("path") or "")):
+                kept = dict(item)
+                kept["exists"] = True
+                out.append(kept)
+                continue
+        out.append(resolved)
+    return out
 _PAGE_TITLE_RE = re.compile(
     r'(?i)"(?:title|page_title)"\s*:\s*"([^"]{1,120})"|'
     r"(?:page\.title|document\.title)\s*[:=]\s*[\"']([^\"']{1,120})|"
@@ -5422,16 +5511,30 @@ def absorb_discovery_into_facts(
             _first,
         ):
             continue
-        exists = False
-        try:
-            exists = bool(p and (os.path.isdir(p) or os.path.isfile(p)))
-        except OSError:
-            exists = False
-        entry = {"path": p, "exists": exists}
-        if entry not in shot_paths and p not in {
-            x.get("path") for x in shot_paths if isinstance(x, dict)
-        }:
+        resolved = resolve_screenshot_disk_entry(p, blob)
+        if not resolved.get("path") or os.path.splitext(
+            str(resolved.get("path") or "").replace("\\", "/")
+        )[1].lower() not in _SCREENSHOT_IMAGE_EXTS:
+            continue
+        entry = {
+            "path": resolved.get("path") or p,
+            "exists": bool(resolved.get("exists")),
+            "resolved_path": resolved.get("resolved_path") or p,
+            "bytes": int(resolved.get("bytes") or 0),
+        }
+        existing = next(
+            (
+                x
+                for x in shot_paths
+                if isinstance(x, dict) and str(x.get("path") or "") == entry["path"]
+            ),
+            None,
+        )
+        if existing is None:
             shot_paths.append(entry)
+        elif entry["exists"] and not existing.get("exists"):
+            existing.update(entry)
+    shot_paths = refresh_screenshot_disk_entries(shot_paths, blob)
     if shot_paths != list(disc.get("screenshot_paths") or []):
         disc["screenshot_paths"] = shot_paths[:30]
         changed = True
@@ -5581,14 +5684,7 @@ def absorb_discovery_into_facts(
             ):
                 p = m.group(1).strip().rstrip(".,;）)'\"")
                 if p:
-                    shot_entries.append(
-                        {
-                            "path": p,
-                            "exists": bool(
-                                p and (os.path.isdir(p) or os.path.isfile(p))
-                            ),
-                        }
-                    )
+                    shot_entries.append(resolve_screenshot_disk_entry(p, blob))
             if shot_entries:
                 verify["screenshot_paths"] = shot_entries[:10]
             if verify:
