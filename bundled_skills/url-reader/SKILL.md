@@ -17,6 +17,8 @@ description: 读取和分析任意在线 URL，包括普通网页、文章、产
 
 ```bash
 python scripts/read_url.py "https://example.com/page"
+
+execute_skill_script 优先传 action="read", params={"url": "https://example.com/page"}。工具会拆成 argv 执行。
 python scripts/read_url.py "https://example.com/swagger-ui/index.html" --api-discovery always
 python scripts/read_url.py "https://example.com/openapi.json" --output url-summary.json
 

@@ -90,7 +90,7 @@ class RemainingPlatformArgvTests(SimpleTestCase):
             self.assertFalse(out.get("shell"), skill)
             self.assertEqual((out.get("argv") or [None, None])[1], script)
 
-    def test_url_reader_and_playwright_keep_shell(self):
+    def test_platform_parser_leaves_url_reader_and_playwright_alone(self):
         url_out = parse_platform_argv(
             "url-reader",
             'python scripts/read_url.py "https://example.com/page"',

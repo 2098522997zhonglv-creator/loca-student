@@ -61,6 +61,7 @@ RELEASE_TEST_LABELS = [
     "orchestrator_integration.test_phase4_structured_tools",
     "orchestrator_integration.test_phase5_platform_argv_exec",
     "orchestrator_integration.test_phase6_acceptance_recheck",
+    "orchestrator_integration.test_phase7_remaining_argv",
 ]
 
 
