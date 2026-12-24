@@ -230,6 +230,16 @@ class TaskStore:
 
             plan = build_resume_plan(task)
             facts = dict(task.facts or {})
+            struct_before = (
+                facts.get("structured_results")
+                if isinstance(facts.get("structured_results"), dict)
+                else {}
+            )
+            facts["resume_progress_before"] = int(
+                struct_before.get("checkpoint_passed")
+                or (task.budget or {}).get("completed_business_steps")
+                or 0
+            )
             # 用户续跑：重置无证据墙钟，避免隔夜空档在首个工具立刻触发
             # no_evidence_progress（即使尚无 unique_blocker 也要重置）
             try:

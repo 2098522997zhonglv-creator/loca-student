@@ -518,6 +518,16 @@ def requeue_independent_task(task, *, reason: str = "process_interrupted") -> bo
             task.facts = facts
             return False
         budget = dict(getattr(task, "budget", None) or {})
+        struct_before = (
+            facts.get("structured_results")
+            if isinstance(facts.get("structured_results"), dict)
+            else {}
+        )
+        facts["resume_progress_before"] = int(
+            struct_before.get("checkpoint_passed")
+            or budget.get("completed_business_steps")
+            or 0
+        )
         budget["resume_count"] = int(budget.get("resume_count") or 0) + 1
         facts["resume_count"] = budget["resume_count"]
         task.budget = budget

@@ -89,7 +89,7 @@ def readonly_continue_env_ok(task, skill_name: str) -> bool:
         )
     except Exception:
         logger.debug("readonly continue env recheck skipped", exc_info=True)
-        return True
+        return False
 
 
 def readonly_history_unfinished(task) -> bool:

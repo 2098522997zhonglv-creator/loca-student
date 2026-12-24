@@ -54,6 +54,10 @@ RELEASE_TEST_LABELS = [
     "orchestrator_integration.test_phase1_terminal_scope_tools",
     "orchestrator_integration.test_phase2_resume_scope_reconcile",
     "orchestrator_integration.test_resume_policy",
+    "orchestrator_integration.test_phase1_acceptance",
+    "orchestrator_integration.test_phase3_tool_auth",
+    "orchestrator_integration.test_readonly_three_step_plan",
+    "orchestrator_integration.test_task_state_closure",
 ]
 
 

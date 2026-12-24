@@ -296,3 +296,76 @@ class Phase5ObservabilityAcceptance(TestCase):
             and "completion_rate" in m,
             f"keys={[k for k in ('ops','anomalies','hanging_task_count','resume_success_rate','duplicate_op_rate','avg_duration_ms') if k in m]}",
         )
+
+    def test_v7_resume_success_counts_real_progress(self):
+        """续跑成功率：只统计真正续跑，成功看推进或完成，不把 resume_plan 草稿算进去。"""
+        from orchestrator_integration.production_observability import (
+            compute_ops_metrics,
+            detect_anomalies,
+        )
+
+        plan_only = self._task(
+            status="blocked",
+            facts={"resume_plan": {"hint": "续跑草稿"}},
+        )
+        failed = self._task(
+            status="blocked",
+            budget={
+                "expected_business_steps": 3,
+                "completed_business_steps": 0,
+                "resume_count": 1,
+            },
+            facts={
+                "resume_count": 1,
+                "resume_progress_before": 0,
+                "structured_results": {"checkpoint_passed": 0},
+                "unique_blocker": {"blocker_code": "missing_evidence"},
+            },
+        )
+        advanced = self._task(
+            status="blocked",
+            budget={
+                "expected_business_steps": 3,
+                "completed_business_steps": 1,
+                "resume_count": 1,
+            },
+            facts={
+                "resume_count": 1,
+                "resume_progress_before": 0,
+                "structured_results": {"checkpoint_passed": 1},
+                "unique_blocker": {"blocker_code": "missing_evidence"},
+            },
+        )
+        waiting = self._task(
+            status="blocked",
+            budget={
+                "expected_business_steps": 3,
+                "completed_business_steps": 0,
+                "resume_count": 1,
+            },
+            facts={
+                "resume_count": 1,
+                "resume_progress_before": 0,
+                "structured_results": {"checkpoint_passed": 0},
+                "unique_blocker": {"blocker_code": "waiting_skill_authorization"},
+            },
+        )
+        metrics = compute_ops_metrics(user_id=plan_only.user_id, limit=50)
+        failed_m = compute_ops_metrics(user_id=failed.user_id, limit=50)
+        advanced_m = compute_ops_metrics(user_id=advanced.user_id, limit=50)
+        waiting_m = compute_ops_metrics(user_id=waiting.user_id, limit=50)
+        alerts = detect_anomalies(hanging_older_than_seconds=900)
+        self._record(
+            "P5-V7-resume-success-progress",
+            metrics.get("resume_attempts") == 0
+            and failed_m.get("resume_attempts") == 1
+            and failed_m.get("resume_success_rate") == 0.0
+            and advanced_m.get("resume_success_rate") == 1.0
+            and waiting_m.get("resume_success_rate") == 1.0
+            and "low_resume_success_rate"
+            not in {a.get("code") for a in (alerts.get("alerts") or [])},
+            f"plan_only={metrics.get('resume_attempts')} "
+            f"failed={failed_m.get('resume_success_rate')} "
+            f"advanced={advanced_m.get('resume_success_rate')} "
+            f"waiting={waiting_m.get('resume_success_rate')}",
+        )

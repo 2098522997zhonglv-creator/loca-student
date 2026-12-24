@@ -352,26 +352,57 @@ def compute_ops_metrics(
         )
     )
 
-    # 续跑：有 resume_plan / continue 事件，且最终 completed 或仍可恢复
+    # 续跑：只统计真正发生过续跑的任务。成功看是否推进，不只看最终 completed。
     resume_tasks = set()
     resume_success = set()
     for e in events:
         et = e.get("event_type") or ""
-        if et in {"resume_plan", "task_resumed", "continuation_budget_topup"} or (
+        if et in {"task_resumed", "continuation_budget_topup"} or (
             et == AUDIT_STATUS_TRANSITION
             and isinstance(e.get("payload"), dict)
             and "续跑" in str((e.get("payload") or {}).get("reason") or "")
         ):
             resume_tasks.add(e["task_id"])
-    # 也把 facts.resume_plan / budget.resume_count 算入
+    human_wait = {
+        "waiting_skill_authorization",
+        "skill_not_authorized",
+        "waiting_approval",
+        "awaiting_approval",
+        "waiting_user_captcha",
+        "captcha_required",
+        "missing_environment",
+        "environment_unreachable",
+    }
     for t in recent:
         facts = t.facts or {}
         budget = t.budget or {}
-        if facts.get("resume_plan") or budget.get("resume_count"):
+        if int(budget.get("resume_count") or facts.get("resume_count") or 0) > 0:
             resume_tasks.add(t.id)
-        if t.id in resume_tasks and t.status == "completed":
+        if t.id not in resume_tasks:
+            continue
+        before = facts.get("resume_progress_before")
+        struct = (
+            facts.get("structured_results")
+            if isinstance(facts.get("structured_results"), dict)
+            else {}
+        )
+        now_passed = int(
+            struct.get("checkpoint_passed")
+            or budget.get("completed_business_steps")
+            or 0
+        )
+        advanced = before is not None and now_passed > int(before or 0)
+        unique_blocker = facts.get("unique_blocker")
+        blocker = str(
+            (unique_blocker or {}).get("blocker_code")
+            if isinstance(unique_blocker, dict)
+            else ""
+        )
+        if t.status == "completed" or advanced or t.status in {"running", "queued"}:
             resume_success.add(t.id)
-        # 续跑后 blocked 但有 recovery 不算成功；仅 completed
+        elif t.status == "blocked" and blocker in human_wait:
+            # 续跑后停在等人，不算推进失败
+            resume_success.add(t.id)
     resume_total = len(resume_tasks) or 0
     resume_success_rate = (
         round(len(resume_success) / resume_total, 4) if resume_total else None
