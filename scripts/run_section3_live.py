@@ -29,12 +29,55 @@ def _setup_django():
     django.setup()
 
 
+def _find_chrome() -> str:
+    for name in (
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+        "chrome",
+        "chrome.exe",
+        "msedge",
+        "msedge.exe",
+    ):
+        found = shutil.which(name)
+        if found:
+            return found
+    if sys.platform == "win32":
+        for candidate in (
+            os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"),
+            os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
+        ):
+            if candidate and os.path.isfile(candidate):
+                return candidate
+    return ""
+
+
+def _stop_browser(proc) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt" or not hasattr(os, "killpg"):
+        proc.terminate()
+    else:
+        try:
+            os.killpg(proc.pid, 15)
+        except OSError:
+            proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+
+
 def _chrome_shot(dest: Path) -> dict:
-    chrome = (
-        shutil.which("google-chrome")
-        or shutil.which("google-chrome-stable")
-        or shutil.which("chromium")
-    )
+    chrome = _find_chrome()
     if not chrome:
         return {"ok": False, "reason": "chrome_missing"}
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -57,14 +100,7 @@ def _chrome_shot(dest: Path) -> dict:
     deadline = time.time() + 20
     while time.time() < deadline and not (dest.is_file() and dest.stat().st_size > 100):
         time.sleep(0.2)
-    try:
-        os.killpg(proc.pid, 15)
-    except OSError:
-        proc.kill()
-    try:
-        proc.wait(timeout=5)
-    except Exception:
-        proc.kill()
+    _stop_browser(proc)
     ok = dest.is_file() and dest.stat().st_size > 100 and dest.read_bytes()[:4] == b"\x89PNG"
     return {
         "ok": ok,

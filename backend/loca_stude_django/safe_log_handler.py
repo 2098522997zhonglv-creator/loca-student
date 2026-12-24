@@ -117,3 +117,14 @@ class SafeTimedRotatingFileHandler(TimedRotatingFileHandler):
         except Exception:
             # 任何检查错误都返回 False，继续写入当前文件
             return False
+
+    def emit(self, record):
+        """写入前若文件流已关闭则重新打开，避免把日志故障抬成测试异常。"""
+        try:
+            stream = self.stream
+            if stream is None or getattr(stream, "closed", False):
+                self.stream = self._open()
+        except Exception:
+            self.handleError(record)
+            return
+        super().emit(record)

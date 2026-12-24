@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -45,6 +46,7 @@ RELEASE_TEST_LABELS = [
     "orchestrator_integration.test_screenshot_relpath_screen_dir",
     "orchestrator_integration.test_ledger_facts_save_stall",
     "orchestrator_integration.test_section3_independent_recheck",
+    "orchestrator_integration.test_windows_skill_stdout",
 ]
 
 
@@ -52,6 +54,10 @@ def main() -> int:
     python = sys.executable
     env = os.environ.copy()
     env.setdefault("DJANGO_DEBUG", "True")
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    # 发布回归与正在运行的服务隔离日志目录，避免 Windows 上共用 app.log。
+    env["LOG_DIR"] = tempfile.mkdtemp(prefix="loca-release-logs-")
     cmd = [python, "manage.py", "test", *RELEASE_TEST_LABELS, "-v1"]
     print("release regression:", " ".join(RELEASE_TEST_LABELS), flush=True)
     proc = subprocess.run(cmd, cwd=str(BACKEND), env=env)
