@@ -54,7 +54,7 @@ def _should_stop_execution(session_id: str = "") -> bool:
 
 
 def _run_shell_cancellable(
-    exec_command: str,
+    exec_command,
     *,
     cwd: str,
     env: dict,
@@ -62,7 +62,7 @@ def _run_shell_cancellable(
     text_mode: bool = True,
     session_id: str = "",
 ):
-    """可取消的 shell 执行：并发读管道 + 轮询停止信号（FR07.3 / R22）。"""
+    """可取消执行：平台 Skill 走 argv，其余命令仍走 shell。并发读管道 + 轮询停止信号。"""
     import signal
     import threading
 
@@ -70,9 +70,10 @@ def _run_shell_cancellable(
     if _should_stop_execution(sid):
         raise SkillExecutionCancelled("任务已停止，拒绝启动新的工具动作")
 
+    use_shell = not isinstance(exec_command, (list, tuple))
     popen_kwargs = {
-        "args": exec_command,
-        "shell": True,
+        "args": list(exec_command) if not use_shell else exec_command,
+        "shell": use_shell,
         "cwd": cwd,
         "env": env,
         "stdout": subprocess.PIPE,
@@ -4475,8 +4476,63 @@ def get_skill_tools(
                 or looks_like_playwright_raw_js(command)
                 or extract_runjs_args(command) is not None
             )
+            platform_argv = None
+            try:
+                from orchestrator_integration.skill_command_guard import (
+                    parse_platform_argv,
+                )
+
+                _parsed_argv = parse_platform_argv(
+                    skill_name or "", exec_command or ""
+                )
+                if not _parsed_argv.get("ok"):
+                    return _finalize_skill_result(
+                        json.dumps(_parsed_argv, ensure_ascii=False),
+                        skill_dir=skill_dir,
+                        artifacts_dir=artifacts_dir,
+                        artifacts_before=artifacts_before,
+                        screenshots_dir=screenshots_dir,
+                        screenshots_before=screenshots_before,
+                        exit_code=1,
+                        skill_name=skill_name or "",
+                        command=command or "",
+                    )
+                if _parsed_argv.get("argv"):
+                    platform_argv = list(_parsed_argv.get("argv") or [])
+                    exec_command = platform_argv
+            except Exception as argv_err:
+                from orchestrator_integration.skill_command_guard import (
+                    looks_like_platform_tools_command,
+                )
+
+                if looks_like_platform_tools_command(skill_name or "", exec_command or ""):
+                    return _finalize_skill_result(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "status": "failed",
+                                "error_kind": "platform_command_invalid",
+                                "error": str(argv_err),
+                                "recoverable": True,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        skill_dir=skill_dir,
+                        artifacts_dir=artifacts_dir,
+                        artifacts_before=artifacts_before,
+                        screenshots_dir=screenshots_dir,
+                        screenshots_before=screenshots_before,
+                        exit_code=1,
+                        skill_name=skill_name or "",
+                        command=command or "",
+                    )
+                logger.debug("platform argv parse skipped: %s", argv_err)
             # 裸 JS 不得经 cmd.exe 转换（首行 // 会被当成批处理注释/命令）
-            if platform.system() == "Windows" and not _pw_raw_js:
+            if (
+                platform.system() == "Windows"
+                and not _pw_raw_js
+                and platform_argv is None
+            ):
                 converted = windows_shell_command(exec_command)
                 if converted != exec_command:
                     logger.info("[execute_skill_script] Windows 命令转换完成")
