@@ -887,6 +887,7 @@ def record_step_result(
     live_status = str(db_status or getattr(task, "status", "") or "")
     if live_status in {
         "completed",
+        "blocked",
         "failed",
         "cancelled",
     }:
@@ -1337,26 +1338,36 @@ def apply_acceptance(task, acceptance: Dict[str, Any]) -> Dict[str, Any]:
 
     ok = bool(acceptance.get("ok"))
     status = "completed" if ok else "blocked"
-    terminal = ("completed", "failed", "cancelled")
+    terminal = ("completed", "failed", "cancelled", "blocked")
     prior_status = ""
     with transaction.atomic():
         row = AgentTask.objects.select_for_update().filter(pk=task.pk).first()
         if row is None:
             return {"type": "error", "error_code": "task_missing"}
         prior_status = str(row.status or "")
-        # RC10：取消中/已终态不得被迟到验收复活为 completed/blocked
+        sealed = (dict(row.facts or {})).get("terminal_delivery")
+        sealed_blocked = (
+            row.status == "blocked"
+            and isinstance(sealed, dict)
+            and str(sealed.get("final_response") or "").strip()
+        )
+        # RC10：取消中/已终态不得被迟到验收复活为 completed/blocked。
+        # blocked 在本执行轮次也是终态；恢复须先领取新 generation 并把状态改回 running。
         if row.status in terminal or row.status == "cancelling":
-            return {
-                "type": "task_status",
-                "status": row.status,
-                "task_id": row.public_task_id or str(row.id),
-                "ignored": True,
-                "error_code": (
-                    "task_cancelling"
-                    if row.status == "cancelling"
-                    else "already_terminal"
-                ),
-            }
+            if row.status == "blocked" and not sealed_blocked:
+                pass
+            else:
+                return {
+                    "type": "task_status",
+                    "status": row.status,
+                    "task_id": row.public_task_id or str(row.id),
+                    "ignored": True,
+                    "error_code": (
+                        "task_cancelling"
+                        if row.status == "cancelling"
+                        else "already_terminal"
+                    ),
+                }
         if ok:
             already = TaskEvent.objects.filter(
                 task=row, event_type="task_completed"
@@ -1458,6 +1469,24 @@ def apply_acceptance(task, acceptance: Dict[str, Any]) -> Dict[str, Any]:
                 "error_message": update_fields.get("error_message") or "",
             },
         )
+        facts_row, _record = seal_terminal_delivery(
+            row,
+            status=status,
+            final_response=final_text or str(row.final_response or ""),
+            event_id=str(evt.get("event_id") or ""),
+            event_sequence=int(evt.get("sequence") or 0),
+            reason="" if ok else str(acceptance.get("root_cause") or ""),
+        )
+        AgentTask.objects.filter(pk=row.pk).update(
+            facts=facts_row,
+            final_response=final_text or row.final_response or "",
+            updated_at=timezone.now(),
+        )
+        row.facts = facts_row
+        task.facts = facts_row
+        if final_text:
+            row.final_response = final_text
+            task.final_response = final_text
     # 阶段5：状态迁移 + 最终交付审计
     try:
         from orchestrator_integration.production_observability import (
@@ -1501,6 +1530,54 @@ def sequence_after_event_id(task, event_id: str) -> int:
     return int(seq or 0)
 
 
+GENERATION_TERMINAL_STATES = frozenset({"completed", "blocked", "failed", "cancelled"})
+
+
+def seal_terminal_delivery(
+    row,
+    *,
+    status: str,
+    final_response: str,
+    event_id: str = "",
+    event_sequence: int = 0,
+    reason: str = "",
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """把当前执行轮次的终态交付写成一份不可变记录。"""
+    facts = dict(getattr(row, "facts", None) or {})
+    prev = facts.get("terminal_delivery") if isinstance(facts.get("terminal_delivery"), dict) else {}
+    version = int(facts.get("delivery_version") or prev.get("delivery_version") or 0)
+    if version <= 0:
+        version = 1
+        facts["delivery_version"] = version
+    text = str(final_response or prev.get("final_response") or "")[:20000]
+    record = {
+        "status": str(status or getattr(row, "status", "") or ""),
+        "final_response": text,
+        "reason": str(reason or prev.get("reason") or "")[:2000],
+        "acceptance_ok": str(status or "") == "completed",
+        "event_id": str(event_id or prev.get("event_id") or ""),
+        "event_sequence": int(event_sequence or prev.get("event_sequence") or 0),
+        "delivery_version": version,
+        "lease_generation": int(getattr(row, "lease_generation", 0) or 0),
+    }
+    facts["terminal_delivery"] = record
+    if text:
+        facts["last_final_report"] = text[:8000]
+    return facts, record
+
+
+def committed_terminal_text(task) -> str:
+    facts = dict(getattr(task, "facts", None) or {})
+    delivery = facts.get("terminal_delivery") if isinstance(facts.get("terminal_delivery"), dict) else {}
+    text = str(delivery.get("final_response") or getattr(task, "final_response", "") or "").strip()
+    if text:
+        return text
+    acceptance = getattr(task, "acceptance", None) or {}
+    if isinstance(acceptance, dict):
+        return str(acceptance.get("final_report") or acceptance.get("summary") or "").strip()
+    return ""
+
+
 def commit_user_delivery(
     task,
     text: str,
@@ -1522,6 +1599,14 @@ def commit_user_delivery(
         if raw:
             facts["model_final_raw"] = raw
         facts["last_final_report"] = delivery
+        if str(row.status or "") in GENERATION_TERMINAL_STATES:
+            facts, _record = seal_terminal_delivery(
+                row,
+                status=str(row.status or ""),
+                final_response=delivery,
+            )
+            if raw:
+                facts["model_final_raw"] = raw
         row.facts = facts
         row.final_response = delivery
         row.save(update_fields=["facts", "final_response", "updated_at"])
@@ -1665,7 +1750,11 @@ def task_snapshot(
         acceptance["evidence_summary"] = progress_view.get("evidence_summary")
     facts = dict(task.facts or {})
     committed = str(getattr(task, "final_response", "") or "").strip()
-    last_report = committed or str(facts.get("last_final_report") or "").strip()
+    if str(getattr(task, "status", "") or "") in GENERATION_TERMINAL_STATES:
+        # 终态快照只读本轮已提交终答，不回退到迟到回执改写过的 last_final_report。
+        last_report = committed_terminal_text(task) or committed
+    else:
+        last_report = committed or str(facts.get("last_final_report") or "").strip()
     bound_project = facts.get("bound_project") if isinstance(
         facts.get("bound_project"), dict
     ) else {

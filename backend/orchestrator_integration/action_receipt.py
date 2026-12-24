@@ -703,12 +703,29 @@ def apply_action_receipts(
         if row is None:
             return {"ok": False, "error_code": "task_missing"}
         if str(row.status or "") in {"cancelled", "cancelling"}:
+            facts = dict(row.facts or {})
+            late = list(facts.get("late_receipts") or [])
+            late.append(
+                {
+                    "status": row.status,
+                    "source": source,
+                    "lease_owner": lease_owner or "",
+                    "lease_generation": lease_generation,
+                    "at": timezone.now().isoformat(),
+                    "finalize": bool(finalize),
+                }
+            )
+            facts["late_receipts"] = late[-40:]
+            AgentTask.objects.filter(pk=row.pk).update(
+                facts=facts, updated_at=timezone.now()
+            )
             return {
                 "ok": False,
                 "error_code": "task_cancelling"
                 if row.status == "cancelling"
                 else "already_terminal",
                 "status": row.status,
+                "audited": True,
             }
         held = str(row.lease_owner or "")
         if lease_owner and held and held != str(lease_owner):
@@ -730,6 +747,35 @@ def apply_action_receipts(
 
         facts = dict(row.facts or {})
         ledger = dict(facts.get("action_receipts") or {})
+        if str(row.status or "") in {"blocked", "failed"}:
+            late = list(facts.get("late_receipts") or [])
+            late.append(
+                {
+                    "status": row.status,
+                    "source": source,
+                    "lease_owner": lease_owner or "",
+                    "lease_generation": lease_generation,
+                    "incoming_can_complete": bool(outcome.get("can_complete")),
+                    "at": timezone.now().isoformat(),
+                    "finalize": bool(finalize),
+                }
+            )
+            facts["late_receipts"] = late[-40:]
+            AgentTask.objects.filter(pk=row.pk).update(
+                facts=facts, updated_at=timezone.now()
+            )
+            return {
+                "ok": False,
+                "error_code": "already_terminal",
+                "status": row.status,
+                "idempotent": False,
+                "audited": True,
+                "report": str(
+                    ((facts.get("terminal_delivery") or {}) if isinstance(facts.get("terminal_delivery"), dict) else {}).get("final_response")
+                    or row.final_response
+                    or ""
+                ),
+            }
         if str(row.status or "") == "completed":
             conflict = False
             for item in normalized:
@@ -1136,8 +1182,27 @@ def apply_action_receipts(
                         "can_complete": outcome["can_complete"],
                         "counts": outcome["counts"],
                         "source": source,
+                        "final_response": final_response or report,
                     },
                 )
+                if next_status in {"completed", "blocked", "failed", "cancelled"}:
+                    from orchestrator_integration.agent_runtime import (
+                        seal_terminal_delivery,
+                    )
+
+                    row.facts = facts
+                    row.status = next_status
+                    sealed_facts, _record = seal_terminal_delivery(
+                        row,
+                        status=next_status,
+                        final_response=final_response or report,
+                        reason=_root_cause_for(outcome) if next_status != "completed" else "",
+                    )
+                    AgentTask.objects.filter(pk=row.pk).update(
+                        facts=sealed_facts,
+                        final_response=final_response or report,
+                        updated_at=timezone.now(),
+                    )
 
     task.refresh_from_db()
     snapshot = {}

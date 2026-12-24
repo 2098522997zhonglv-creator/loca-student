@@ -1085,7 +1085,7 @@ def _extract_cmd_context(command: str = "") -> Dict[str, Any]:
     lim = re.search(r"(?i)--(?:limit|page_size)\s+(\d+)", cmd)
     if lim:
         out["limit"] = int(lim.group(1))
-    od = re.search(r"(?i)--ordering\s+(\S+)", cmd)
+    od = re.search(r"(?i)--ordering(?:=|\s+)(\S+)", cmd)
     if od:
         out["ordering"] = od.group(1)
     if re.search(r"(?i)(?:^|\s)--all(?:\s|$)", cmd):
@@ -3371,6 +3371,17 @@ def required_detail_count_from_facts(facts: Optional[Dict[str, Any]] = None) -> 
 def business_checkpoint_ids_from_facts(facts: Optional[Dict[str, Any]]) -> List[str]:
     """从任务计划提取业务检查点 id（排除 KB/清理/断言等内部节点）。"""
     facts = dict(facts or {})
+    contract = facts.get("scope_contract")
+    if not isinstance(contract, dict):
+        plan_blob = facts.get("task_plan") if isinstance(facts.get("task_plan"), dict) else {}
+        contract = plan_blob.get("scope_contract") if isinstance(plan_blob.get("scope_contract"), dict) else {}
+    required = [
+        str(item).strip()
+        for item in (contract.get("required_checkpoints") or [])
+        if str(item).strip() and is_business_checkpoint_stage(str(item).strip())
+    ]
+    if required:
+        return required
     # 单步只读已按实际调用收敛时，以收敛结果为准
     pinned = facts.get("single_step_checkpoint")
     if isinstance(pinned, str) and pinned.strip() and is_business_checkpoint_stage(

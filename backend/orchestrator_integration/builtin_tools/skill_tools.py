@@ -3715,6 +3715,16 @@ def get_skill_tools(
             logger.debug("credential ref resolve skipped: %s", cred_err)
 
         try:
+            from orchestrator_integration.skill_command_guard import prepare_skill_command
+
+            _prepared = prepare_skill_command(skill_name or "", command or "")
+            if not _prepared.get("ok"):
+                return json.dumps(_prepared, ensure_ascii=False)
+            command = str(_prepared.get("command") or command or "")
+        except Exception as guard_err:
+            logger.debug("skill command guard skipped: %s", guard_err)
+
+        try:
             from orchestrator_integration.models import AgentTask as _ATContract
             from orchestrator_integration.query_contract import apply_goal_query_contract
             from orchestrator_integration.telemetry_context import get_telemetry_context
@@ -3728,6 +3738,16 @@ def get_skill_tools(
                     command = apply_goal_query_contract(
                         command or "", dict(_task_contract.facts or {})
                     )
+                    from orchestrator_integration.skill_command_guard import (
+                        prepare_skill_command as _prepare_after_contract,
+                    )
+
+                    _prepared_after = _prepare_after_contract(
+                        skill_name or "", command or ""
+                    )
+                    if not _prepared_after.get("ok"):
+                        return json.dumps(_prepared_after, ensure_ascii=False)
+                    command = str(_prepared_after.get("command") or command or "")
         except Exception as contract_err:
             logger.debug("query contract rewrite skipped: %s", contract_err)
 

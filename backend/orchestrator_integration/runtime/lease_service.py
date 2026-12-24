@@ -153,7 +153,12 @@ def _try_claim_execution_once(
         task.lease_generation = next_generation
         task.version = row.version + 1
         task.status = new_status
-        facts = dict(getattr(task, "facts", None) or getattr(row, "facts", None) or {})
+        facts = dict(getattr(row, "facts", None) or getattr(task, "facts", None) or {})
+        if str(row.status or "") == "blocked" and isinstance(facts.get("terminal_delivery"), dict):
+            history = list(facts.get("terminal_delivery_history") or [])
+            history.append(dict(facts.get("terminal_delivery") or {}))
+            facts["terminal_delivery_history"] = history[-10:]
+            facts.pop("terminal_delivery", None)
         facts["claim_lease_generation"] = next_generation
         facts["claim_lease_owner"] = owner
         AgentTask.objects.filter(pk=row.pk).update(facts=facts)
@@ -174,6 +179,47 @@ def _try_claim_execution_once(
         except Exception:
             pass
     return claimed
+
+
+def reopen_generation_for_resume(task) -> Dict[str, Any]:
+    """显式恢复时开启新的执行轮次。blocked/failed 的旧终答归档，迟到回执不得借此改写。"""
+    from orchestrator_integration.models import AgentTask
+
+    if task is None:
+        return {"ok": False, "error_code": "task_missing"}
+    with transaction.atomic():
+        row = AgentTask.objects.select_for_update().filter(pk=task.pk).first()
+        if row is None:
+            return {"ok": False, "error_code": "task_missing"}
+        status = str(row.status or "")
+        if status not in {"blocked", "failed"}:
+            return {"ok": True, "reopened": False, "status": status}
+        facts = dict(row.facts or {})
+        delivery = facts.get("terminal_delivery")
+        if isinstance(delivery, dict) and delivery:
+            history = list(facts.get("terminal_delivery_history") or [])
+            history.append(dict(delivery))
+            facts["terminal_delivery_history"] = history[-10:]
+            facts.pop("terminal_delivery", None)
+        next_generation = int(getattr(row, "lease_generation", 0) or 0) + 1
+        AgentTask.objects.filter(pk=row.pk).update(
+            status="running",
+            lease_generation=next_generation,
+            facts=facts,
+            error_message="",
+            updated_at=timezone.now(),
+            version=int(row.version or 0) + 1,
+        )
+        task.status = "running"
+        task.lease_generation = next_generation
+        task.facts = facts
+        task.version = int(row.version or 0) + 1
+        return {
+            "ok": True,
+            "reopened": True,
+            "status": "running",
+            "lease_generation": next_generation,
+        }
 
 
 def acquire_lease(task, owner: str, ttl_minutes: int = 15) -> bool:

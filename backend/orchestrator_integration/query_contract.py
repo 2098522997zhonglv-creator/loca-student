@@ -54,15 +54,23 @@ def history_list_command(goal: Dict[str, Any], case_id: str = "") -> str:
     return cmd
 
 
+def _flag_assignment(flag: str, value: str) -> str:
+    # argparse 会把「--ordering -id」里的 -id 当成新选项，负号值必须写成 --ordering=-id。
+    if str(value).startswith("-"):
+        return f"{flag}={value}"
+    return f"{flag} {value}"
+
+
 def _set_flag(command: str, flag: str, value: str) -> str:
-    pattern = re.compile(rf"(?i)({re.escape(flag)})\s+\S+")
+    pattern = re.compile(rf"(?i)({re.escape(flag)})(?:=|\s+)\S+")
+    rendered = _flag_assignment(flag, value)
     if pattern.search(command):
-        return pattern.sub(rf"\1 {value}", command, count=1)
-    return command.rstrip() + f" {flag} {value}"
+        return pattern.sub(rendered, command, count=1)
+    return command.rstrip() + f" {rendered}"
 
 
 def _drop_flag(command: str, flag: str) -> str:
-    return re.sub(rf"(?i)\s*{re.escape(flag)}(?:\s+\S+)?", "", command).strip()
+    return re.sub(rf"(?i)\s*{re.escape(flag)}(?:=|\s+)\S+|\s*{re.escape(flag)}(?=\s|$)", "", command).strip()
 
 
 def apply_goal_query_contract(command: str, facts: Optional[Dict[str, Any]] = None) -> str:

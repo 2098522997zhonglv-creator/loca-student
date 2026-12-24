@@ -1372,6 +1372,27 @@ ACTIONS = {
 }
 
 
+def _normalize_ordering_argv(argv):
+    """argparse 不接受「--ordering -id」，改写成「--ordering=-id」。"""
+    raw = list(argv or [])
+    out = []
+    idx = 0
+    while idx < len(raw):
+        token = raw[idx]
+        if (
+            token == "--ordering"
+            and idx + 1 < len(raw)
+            and str(raw[idx + 1]).startswith("-")
+            and not str(raw[idx + 1]).startswith("--")
+        ):
+            out.append("--ordering=" + str(raw[idx + 1]))
+            idx += 2
+            continue
+        out.append(token)
+        idx += 1
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(description="loca_stude 测试管理平台工具")
     parser.add_argument("--action", required=True, choices=ACTIONS.keys(), help="要执行的操作")
@@ -1429,7 +1450,7 @@ def main():
     parser.add_argument("--auto_delete_on_unbind", help="解绑时自动删除无引用文件 (true/false)")
     parser.add_argument("--auto_delete_zero_refs", help="引用为0时自动删除 (true/false)")
 
-    args = parser.parse_args()
+    args = parser.parse_args(_normalize_ordering_argv(sys.argv[1:]))
     args.project_id = resolve_project_id(args.project_id)
     result = ACTIONS[args.action](args)
     print(json.dumps(result, indent=2, ensure_ascii=False))
