@@ -50,6 +50,7 @@ _READ_INSPECT_MARKERS = (
     "title()",
     "final_url",
     "http_status",
+    "get_execution_record",
     "get_execution_records",
     "--action get_",
     "--action list_",

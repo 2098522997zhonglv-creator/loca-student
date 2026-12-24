@@ -2229,6 +2229,65 @@ def _reconcile_identity(text: str = "") -> tuple:
     return ids, hosts
 
 
+_SESSION_LOST_RE = re.compile(
+    r"about:blank|page_session_lost|open_tabs\s*=\s*about:blank|"
+    r"tabs?\s*=\s*\[?\s*[\"']?about:blank",
+    re.I,
+)
+_RECORD_RECONCILE_RE = re.compile(
+    r"get_execution_records?|get_batch_records|--action\s+get_",
+    re.I,
+)
+
+
+def _pending_is_browser_action(pending: Dict[str, Any]) -> bool:
+    """浏览器超时与用例执行超时分开：空白页只能证明页面现场已丢。"""
+    blob = " ".join(
+        str(pending.get(key) or "")
+        for key in ("skill_name", "command_preview")
+    )
+    if re.search(r"execute_testcase|run_testcase", blob, re.I):
+        return False
+    skill = str(pending.get("skill_name") or "").strip()
+    if skill in {"playwright-skill", "playwright-cli", "browser-use"}:
+        return True
+    return bool(
+        re.search(
+            r"page\.|fill\s*\(|click\s*\(|submit|add_to_cart|login",
+            blob,
+            re.I,
+        )
+    )
+
+
+def _reconcile_observes_session_lost(command: str = "", summary: str = "") -> bool:
+    """只读核对看到空白页或会话丢失：原超时动作已无法在当前页上留下现场。"""
+    if not _is_timeout_reconcile_read(command or ""):
+        return False
+    if _RECORD_RECONCILE_RE.search(command or ""):
+        return False
+    return bool(_SESSION_LOST_RE.search(f"{command or ''}\n{summary or ''}"))
+
+
+def _record_reconcile_matches_pending(
+    pending: Dict[str, Any],
+    *,
+    command: str = "",
+    summary: str = "",
+) -> bool:
+    """执行记录查询对上原 operation_id / 用例号时，视为已核对。"""
+    if not _RECORD_RECONCILE_RE.search(command or ""):
+        return False
+    blob = f"{command or ''}\n{summary or ''}"
+    op_id = str(pending.get("operation_id") or "").strip()
+    if op_id and op_id in blob:
+        return True
+    object_id = str(pending.get("object_id") or "").strip()
+    if object_id and object_id in blob:
+        return True
+    return False
+
+
 def reconcile_matches_pending(
     pending: Optional[Dict[str, Any]],
     *,
@@ -2240,6 +2299,15 @@ def reconcile_matches_pending(
         return True
     if not _is_timeout_reconcile_read(command or ""):
         return False
+    # 浏览器会话已丢：再要求核对到原 URL/对象会把登录导航永久锁死
+    if _pending_is_browser_action(pending) and _reconcile_observes_session_lost(
+        command, summary
+    ):
+        return True
+    if _record_reconcile_matches_pending(
+        pending, command=command, summary=summary
+    ):
+        return True
     want_ids, want_hosts = _reconcile_identity(
         " ".join(
             str(pending.get(key) or "")
@@ -2249,9 +2317,11 @@ def reconcile_matches_pending(
     if pending.get("object_id"):
         want_ids.add(str(pending.get("object_id")))
     got_ids, got_hosts = _reconcile_identity(f"{command or ''}\n{summary or ''}")
-    # 身份缺失时保留未知，禁止用无关 page.title 放行。
+    # 原超时命令没留下对象/域名时，成功的只读核对即可放行，避免永远无法 goto
     if not want_ids and not want_hosts:
-        return False
+        return _pending_is_browser_action(pending) or bool(
+            _RECORD_RECONCILE_RE.search(command or "")
+        )
     if want_ids and not (want_ids & got_ids):
         return False
     if want_hosts and not (want_hosts & got_hosts):
@@ -2286,6 +2356,8 @@ def _clear_pending_timeout_if_matched(
 def _is_timeout_reconcile_read(command: str = "") -> bool:
     """超时后仅允许这些只读核对；page.goto / inspect_form 导航不算核对完成。"""
     blob = (command or "").lower()
+    if _RECORD_RECONCILE_RE.search(command or ""):
+        return True
     markers = (
         "page_info",
         "page.url",
@@ -2300,6 +2372,8 @@ def _is_timeout_reconcile_read(command: str = "") -> bool:
         "console.log(`final_url",
         "final_url:",
         "http_status",
+        "tabs=",
+        "cookies=",
     )
     if any(m in blob for m in markers):
         # 含 goto/fill/click 的「顺带 title」仍不算纯核对
@@ -2381,6 +2455,31 @@ def preflight_side_effect_after_timeout(
             "pending": pending,
         }
 
+    # 待核对期间仍允许非导航、非写入的只读发现，避免把列表/记录查询一并锁死
+    try:
+        from orchestrator_integration.resume_execution import (
+            is_side_effect_command,
+        )
+
+        browser_mutate = bool(
+            re.search(
+                r"(?i)page\.goto\s*\(|page\.reload|location\.href\s*=|"
+                r"fill\s*\(|click\s*\(|inspect_form|run_form_test|"
+                r"add_to_cart|execute_testcase|run_testcase",
+                command or "",
+            )
+        )
+        if not browser_mutate and not is_side_effect_command(
+            skill_name or "", command or ""
+        ):
+            return {
+                "ok": True,
+                "reconcile_read_allowed": True,
+                "pending": pending,
+            }
+    except Exception:
+        pass
+
     hint = str(pending.get("hint") or "") or browser_timeout_reconcile_hint(
         skill_name
     )
@@ -2393,7 +2492,8 @@ def preflight_side_effect_after_timeout(
             "上一轮浏览器/工具调用已超时，结果未知"
             + ("（可能已产生页面副作用）" if side_unknown else "")
             + "；请先用持久会话只读核对 page.url / title / 截图，"
-            "确认状态后再决定是否重试；禁止直接 page.goto / inspect_form / 填写提交。"
+            "或查询原执行记录；确认状态后再决定是否重试；"
+            "禁止直接 page.goto / inspect_form / 填写提交。"
             + (f" {hint}" if hint else "")
         ),
         "recovery": hint
