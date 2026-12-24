@@ -34,6 +34,9 @@ class DomainKnowledgeQaRoutingTests(SimpleTestCase):
             "是否翻译是什么意思",
             "翻译标识必填吗？",
             "这个字段怎么用",
+            "166站点地址是什么",
+            "166站点地址是什么？",
+            "测试环境地址是什么",
         ):
             with self.subTest(msg=msg):
                 self.assertTrue(is_domain_knowledge_qa(msg), msg)
@@ -51,11 +54,12 @@ class DomainKnowledgeQaRoutingTests(SimpleTestCase):
 
     def test_site_supplement_still_preserves(self):
         prior = self._exec_prior()
-        msg = "美站"
-        self.assertFalse(is_domain_knowledge_qa(msg))
-        rel = classify_turn_relation(msg, prior, open_count=1)
-        self.assertEqual(rel, TURN_SUPPLEMENT)
-        self.assertTrue(should_preserve_execution(prior, rel))
+        for msg in ("美站", "后台用测试环境，站点选美站。"):
+            with self.subTest(msg=msg):
+                self.assertFalse(is_domain_knowledge_qa(msg), msg)
+                rel = classify_turn_relation(msg, prior, open_count=1)
+                self.assertEqual(rel, TURN_SUPPLEMENT, msg)
+                self.assertTrue(should_preserve_execution(prior, rel), msg)
 
     def test_diagnosis_why_not_run_not_domain_kb(self):
         msg = "为什么其余用例没有运行 给我具体原因"

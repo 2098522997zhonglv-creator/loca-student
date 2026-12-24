@@ -604,10 +604,21 @@ def looks_like_open_execute_followup(text: str) -> bool:
     return bool(_FOLLOWUP_REACH_RE.search(t))
 
 
+def _looks_like_question(text: str) -> bool:
+    """问句：以是什么/怎么用等收尾，或短句带问号。"""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if _PURE_QA_TAIL.search(t):
+        return True
+    return bool(re.search(r"[？?]$", t) and len(t) <= 80)
+
+
 def is_domain_knowledge_qa(text: str) -> bool:
     """领域概念问答：不得被 pending 账本强制绑回浏览器执行环。
 
     任务进度/阻塞诊断追问返回 False，仍续跑原执行卡。
+    问「站点地址是什么」仍是知识问答；只有「美站」「站点选美站」这类补参才排除。
     """
     t = (text or "").strip()
     if not t or len(t) < 4:
@@ -622,8 +633,9 @@ def is_domain_knowledge_qa(text: str) -> bool:
         return False
     if any(k in t for k in _CONTINUE_CUES):
         return False
-    # 短句里的补参 cue 才排除；长问答偶含「环境」等词不挡
-    if len(t) <= 80 and any(k in t for k in _SUPPLEMENT_CUES):
+    asking = _looks_like_question(t)
+    # 短句补参 cue 才排除；问句里出现「站点/环境」仍按问答处理
+    if (not asking) and len(t) <= 80 and any(k in t for k in _SUPPLEMENT_CUES):
         return False
     if _PURE_QA_TAIL.search(t):
         return True
@@ -733,9 +745,14 @@ def classify_turn_relation(
         return TURN_NEW
 
     # 补参 cue 仅短句生效；长文里出现「站点」不得整篇当补参
-    supplement_hit = len(text) <= 80 and any(k in text for k in _SUPPLEMENT_CUES)
-    pure_qa = bool(_PURE_QA_TAIL.search(text)) and not supplement_hit
-    # 短知识问句（如「是否翻译是什么意思」）不得因 len≤12 落到 SUPPLEMENT→长浏览器环
+    asking = _looks_like_question(text)
+    supplement_hit = (
+        (not asking)
+        and len(text) <= 80
+        and any(k in text for k in _SUPPLEMENT_CUES)
+    )
+    pure_qa = bool(_PURE_QA_TAIL.search(text))
+    # 短知识问句（如「是否翻译是什么意思」「166站点地址是什么」）不得落到 SUPPLEMENT→长浏览器环
     if pure_qa and len(text) >= 4:
         # 仅任务进度/阻塞类追问绑回执行；领域概念问答开短 kb_qa
         if prior.has_incomplete_execute_ledger and _TASK_META_QA_RE.search(text):
