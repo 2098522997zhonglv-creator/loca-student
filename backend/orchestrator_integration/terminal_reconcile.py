@@ -11,11 +11,128 @@ TERMINAL_STATUSES = frozenset({"completed", "blocked", "failed", "cancelled"})
 def _terminal_events(task) -> List[Any]:
     from orchestrator_integration.models import TaskEvent
 
-    return list(
+    events = list(
         TaskEvent.objects.filter(
             task=task, event_type__in=TERMINAL_EVENT_TYPES
         ).order_by("sequence")
     )
+    live = [
+        ev
+        for ev in events
+        if not (isinstance(ev.payload, dict) and ev.payload.get("superseded"))
+    ]
+    return live or events
+
+
+def supersede_live_terminal_events(task) -> int:
+    """任务从终态恢复执行时，上一轮终态事件不再参与本轮对账。"""
+    from orchestrator_integration.models import TaskEvent
+
+    changed = 0
+    for ev in TaskEvent.objects.filter(task=task, event_type__in=TERMINAL_EVENT_TYPES):
+        payload = dict(ev.payload or {}) if isinstance(ev.payload, dict) else {}
+        if payload.get("superseded"):
+            continue
+        payload["superseded"] = True
+        ev.payload = payload
+        ev.save(update_fields=["payload"])
+        changed += 1
+    return changed
+
+
+def _status_event_type(status: str) -> str:
+    return {
+        "completed": "task_completed",
+        "blocked": "task_blocked",
+        "failed": "task_failed",
+        "cancelled": "task_cancelled",
+    }.get(str(status or ""), "")
+
+
+def repair_terminal_task(task) -> Dict[str, Any]:
+    """回填历史终态任务的终答，并把同轮重复终态事件标成 superseded。"""
+    from django.utils import timezone
+
+    from orchestrator_integration.agent_runtime import seal_terminal_delivery
+    from orchestrator_integration.models import AgentTask, TaskEvent
+
+    status = str(getattr(task, "status", "") or "")
+    if status not in TERMINAL_STATUSES:
+        return {"ok": True, "repaired": False, "status": status}
+    facts = dict(getattr(task, "facts", None) or {})
+    delivery = (
+        facts.get("terminal_delivery")
+        if isinstance(facts.get("terminal_delivery"), dict)
+        else {}
+    )
+    events = list(
+        TaskEvent.objects.filter(
+            task=task, event_type__in=TERMINAL_EVENT_TYPES
+        ).order_by("sequence")
+    )
+    expected_type = _status_event_type(status)
+    matching = [ev for ev in events if ev.event_type == expected_type]
+    keep = matching[-1] if matching else (events[-1] if events else None)
+    changed = False
+    for ev in events:
+        payload = dict(ev.payload or {}) if isinstance(ev.payload, dict) else {}
+        should_keep = keep is not None and ev.pk == keep.pk
+        if should_keep and payload.get("superseded"):
+            payload.pop("superseded", None)
+            ev.payload = payload
+            ev.save(update_fields=["payload"])
+            changed = True
+        elif not should_keep and not payload.get("superseded"):
+            payload["superseded"] = True
+            ev.payload = payload
+            ev.save(update_fields=["payload"])
+            changed = True
+    text = str(
+        delivery.get("final_response")
+        or getattr(task, "final_response", "")
+        or facts.get("last_final_report")
+        or ""
+    ).strip()
+    if not text:
+        acceptance = getattr(task, "acceptance", None) or {}
+        if isinstance(acceptance, dict):
+            text = str(
+                acceptance.get("final_report") or acceptance.get("summary") or ""
+            ).strip()
+    if not text and keep is not None:
+        payload = keep.payload if isinstance(keep.payload, dict) else {}
+        text = str(payload.get("final_response") or "").strip()
+        if not text:
+            acc = payload.get("acceptance") if isinstance(payload.get("acceptance"), dict) else {}
+            text = str(acc.get("final_report") or acc.get("summary") or "").strip()
+    if text and str(getattr(task, "final_response", "") or "").strip() != text:
+        task.final_response = text[:8000]
+        changed = True
+    if text:
+        facts["last_final_report"] = text[:8000]
+        facts, _record = seal_terminal_delivery(
+            task,
+            status=status,
+            final_response=text,
+            event_id=str(getattr(keep, "event_id", "") or ""),
+            event_sequence=int(getattr(keep, "sequence", 0) or 0),
+        )
+        if keep is not None:
+            payload = dict(keep.payload or {}) if isinstance(keep.payload, dict) else {}
+            if str(payload.get("final_response") or "").strip() != text:
+                payload["final_response"] = text[:8000]
+                keep.payload = payload
+                keep.save(update_fields=["payload"])
+                changed = True
+        task.facts = facts
+        changed = True
+    if changed:
+        AgentTask.objects.filter(pk=task.pk).update(
+            facts=task.facts,
+            final_response=str(getattr(task, "final_response", "") or "")[:8000],
+            updated_at=timezone.now(),
+        )
+    return {"ok": True, "repaired": changed, "final_response": text, "status": status}
 
 
 def check_terminal_consistency(task) -> Dict[str, Any]:
@@ -30,6 +147,12 @@ def check_terminal_consistency(task) -> Dict[str, Any]:
             "status": status,
             "reasons": [],
         }
+    try:
+        repair_terminal_task(task)
+        if hasattr(task, "refresh_from_db"):
+            task.refresh_from_db()
+    except Exception:
+        pass
     facts = dict(getattr(task, "facts", None) or {})
     delivery = facts.get("terminal_delivery") if isinstance(facts.get("terminal_delivery"), dict) else {}
     card_text = str(getattr(task, "final_response", "") or "").strip()
@@ -75,6 +198,13 @@ def reconcile_terminal_tasks(tasks: Iterable[Any]) -> Dict[str, Any]:
     stale_rejected = 0
     for task in tasks:
         status = str(getattr(task, "status", "") or "")
+        if status in TERMINAL_STATUSES:
+            try:
+                repair_terminal_task(task)
+                if hasattr(task, "refresh_from_db"):
+                    task.refresh_from_db()
+            except Exception:
+                pass
         facts = dict(getattr(task, "facts", None) or {})
         late = list(facts.get("late_receipts") or [])
         if late:

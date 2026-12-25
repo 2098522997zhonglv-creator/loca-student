@@ -912,6 +912,27 @@ def factual_blocked_reply_from_task(task) -> str:
     facts = dict(getattr(task, "facts", None) or {})
     unique = dict(facts.get("unique_blocker") or {})
     budget = dict(getattr(task, "budget", None) or {})
+    completed_steps = int(budget.get("completed_business_steps") or 0)
+    expected_steps = int(budget.get("expected_business_steps") or 0)
+    used_tools = int(
+        budget.get("used_tool_actions") or budget.get("used_tool_steps") or 0
+    )
+    max_tools = int(budget.get("max_tool_actions") or budget.get("max_tool_steps") or 0)
+    try:
+        from orchestrator_integration.task_state_closure import public_progress_view
+
+        progress = public_progress_view(task)
+        biz = dict(progress.get("business_progress") or {})
+        if biz.get("expected") not in (None, ""):
+            expected_steps = int(biz.get("expected") or 0)
+            completed_steps = int(biz.get("completed") or 0)
+        tools = dict(progress.get("tool_budget") or {})
+        if tools.get("used") not in (None, ""):
+            used_tools = int(tools.get("used") or 0)
+        if tools.get("max") not in (None, ""):
+            max_tools = int(tools.get("max") or 0)
+    except Exception:
+        pass
     recovery_msg = ""
     last = dict(facts.get("last_blocker_recovery") or {})
     if last.get("message"):
@@ -948,16 +969,10 @@ def factual_blocked_reply_from_task(task) -> str:
     return factual_blocked_reply(
         acceptance=acc,
         current_stage=str(getattr(task, "current_stage", "") or ""),
-        completed_business_steps=int(budget.get("completed_business_steps") or 0),
-        expected_business_steps=int(budget.get("expected_business_steps") or 0),
-        used_tool_actions=int(
-            budget.get("used_tool_actions")
-            or budget.get("used_tool_steps")
-            or 0
-        ),
-        max_tool_actions=int(
-            budget.get("max_tool_actions") or budget.get("max_tool_steps") or 0
-        ),
+        completed_business_steps=completed_steps,
+        expected_business_steps=expected_steps,
+        used_tool_actions=used_tools,
+        max_tool_actions=max_tools,
         unique_blocker=unique,
         evidence_summary_text=evidence_text,
         facts=facts,

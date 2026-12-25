@@ -772,7 +772,7 @@ def create_task_event(
 
     from orchestrator_integration.models import AgentTask, TaskEvent
 
-    safe_payload = _redact(payload or {})
+    safe_payload = dict(_redact(payload or {}) or {})
     last_error = None
     for attempt in range(32):
         try:
@@ -786,6 +786,57 @@ def create_task_event(
                 AgentTask.objects.filter(pk=task.pk).update(
                     lease_owner=F("lease_owner")
                 )
+                terminal_types = {
+                    "task_completed",
+                    "task_blocked",
+                    "task_failed",
+                    "task_cancelled",
+                }
+                current_gen = int(getattr(locked, "lease_generation", 0) or 0)
+                if event_type in terminal_types:
+                    if safe_payload.get("lease_generation") in (None, ""):
+                        safe_payload["lease_generation"] = current_gen
+                    expected_type = {
+                        "completed": "task_completed",
+                        "blocked": "task_blocked",
+                        "failed": "task_failed",
+                        "cancelled": "task_cancelled",
+                    }.get(str(locked.status or ""), "")
+                    existing_terminal = list(
+                        TaskEvent.objects.filter(
+                            task_id=task.pk, event_type__in=terminal_types
+                        ).order_by("sequence")
+                    )
+                    live_terminal = [
+                        ev
+                        for ev in existing_terminal
+                        if not (
+                            isinstance(ev.payload, dict) and ev.payload.get("superseded")
+                        )
+                    ]
+
+                    def _same_generation(ev) -> bool:
+                        payload = ev.payload if isinstance(ev.payload, dict) else {}
+                        ev_gen = payload.get("lease_generation")
+                        if ev_gen in (None, ""):
+                            return current_gen == 0
+                        return int(ev_gen or 0) == current_gen
+
+                    same_type = [
+                        ev
+                        for ev in live_terminal
+                        if ev.event_type == event_type and _same_generation(ev)
+                    ]
+                    if same_type:
+                        return same_type[-1]
+                    if expected_type and event_type != expected_type:
+                        matching = [
+                            ev for ev in live_terminal if ev.event_type == expected_type
+                        ]
+                        if matching:
+                            return matching[-1]
+                        if live_terminal:
+                            return live_terminal[-1]
                 current = (
                     TaskEvent.objects.filter(task_id=task.pk).aggregate(
                         top=Max("sequence")
@@ -796,7 +847,7 @@ def create_task_event(
                 event_id = (
                     f"{task.public_task_id or task.id}-{seq}-{uuid.uuid4().hex[:6]}"
                 )
-                return TaskEvent.objects.create(
+                created = TaskEvent.objects.create(
                     task_id=task.pk,
                     event_id=event_id,
                     sequence=seq,
@@ -805,6 +856,17 @@ def create_task_event(
                     status=status or "",
                     payload=safe_payload,
                 )
+                if event_type in terminal_types:
+                    for ev in TaskEvent.objects.filter(
+                        task_id=task.pk, event_type__in=terminal_types
+                    ).exclude(pk=created.pk):
+                        payload = dict(ev.payload or {}) if isinstance(ev.payload, dict) else {}
+                        if payload.get("superseded"):
+                            continue
+                        payload["superseded"] = True
+                        ev.payload = payload
+                        ev.save(update_fields=["payload"])
+                return created
         except (IntegrityError, OperationalError) as exc:
             last_error = exc
             time.sleep(min(0.02 * (attempt + 1), 0.25))
@@ -1345,33 +1407,27 @@ def apply_acceptance(task, acceptance: Dict[str, Any]) -> Dict[str, Any]:
         if row is None:
             return {"type": "error", "error_code": "task_missing"}
         prior_status = str(row.status or "")
-        sealed = (dict(row.facts or {})).get("terminal_delivery")
-        sealed_blocked = (
-            row.status == "blocked"
-            and isinstance(sealed, dict)
-            and str(sealed.get("final_response") or "").strip()
-        )
         # RC10：取消中/已终态不得被迟到验收复活为 completed/blocked。
         # blocked 在本执行轮次也是终态；恢复须先领取新 generation 并把状态改回 running。
         if row.status in terminal or row.status == "cancelling":
-            if row.status == "blocked" and not sealed_blocked:
-                pass
-            else:
-                return {
-                    "type": "task_status",
-                    "status": row.status,
-                    "task_id": row.public_task_id or str(row.id),
-                    "ignored": True,
-                    "error_code": (
-                        "task_cancelling"
-                        if row.status == "cancelling"
-                        else "already_terminal"
-                    ),
-                }
+            return {
+                "type": "task_status",
+                "status": row.status,
+                "task_id": row.public_task_id or str(row.id),
+                "ignored": True,
+                "error_code": (
+                    "task_cancelling"
+                    if row.status == "cancelling"
+                    else "already_terminal"
+                ),
+            }
         if ok:
-            already = TaskEvent.objects.filter(
-                task=row, event_type="task_completed"
-            ).exists()
+            already = any(
+                not (isinstance(ev.payload, dict) and ev.payload.get("superseded"))
+                for ev in TaskEvent.objects.filter(
+                    task=row, event_type="task_completed"
+                )
+            )
             if already:
                 return {
                     "type": "task_completed",
@@ -1467,6 +1523,7 @@ def apply_acceptance(task, acceptance: Dict[str, Any]) -> Dict[str, Any]:
                 "acceptance": acceptance,
                 "final_response": final_text,
                 "error_message": update_fields.get("error_message") or "",
+                "lease_generation": int(getattr(row, "lease_generation", 0) or 0),
             },
         )
         facts_row, _record = seal_terminal_delivery(
@@ -1617,12 +1674,17 @@ def commit_user_delivery(
             event_type = "task_blocked"
         event = None
         if event_type:
-            event = (
+            event = None
+            for candidate in (
                 TaskEvent.objects.select_for_update()
                 .filter(task=row, event_type=event_type)
                 .order_by("-sequence")
-                .first()
-            )
+            ):
+                payload = candidate.payload if isinstance(candidate.payload, dict) else {}
+                if payload.get("superseded"):
+                    continue
+                event = candidate
+                break
             if event is not None:
                 payload = dict(event.payload or {})
                 payload["final_response"] = delivery
@@ -1642,6 +1704,16 @@ def task_snapshot(
     task, *, after_event_id: str = "", after_sequence: int = 0, limit: int = 200
 ) -> Dict[str, Any]:
     from orchestrator_integration.models import AgentStep, ApprovalRequest, TaskEvent
+
+    if str(getattr(task, "status", "") or "") in GENERATION_TERMINAL_STATES:
+        try:
+            from orchestrator_integration.terminal_reconcile import repair_terminal_task
+
+            repair_terminal_task(task)
+            if hasattr(task, "refresh_from_db"):
+                task.refresh_from_db()
+        except Exception:
+            pass
 
     steps = list(
         AgentStep.objects.filter(task=task).order_by("step_number").values(
