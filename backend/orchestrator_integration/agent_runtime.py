@@ -1667,11 +1667,12 @@ def commit_user_delivery(
         row.facts = facts
         row.final_response = delivery
         row.save(update_fields=["facts", "final_response", "updated_at"])
-        event_type = ""
-        if str(row.status or "") == "completed":
-            event_type = "task_completed"
-        elif str(row.status or "") == "blocked":
-            event_type = "task_blocked"
+        event_type = {
+            "completed": "task_completed",
+            "blocked": "task_blocked",
+            "failed": "task_failed",
+            "cancelled": "task_cancelled",
+        }.get(str(row.status or ""), "")
         event = None
         if event_type:
             event = None
@@ -1690,6 +1691,25 @@ def commit_user_delivery(
                 payload["final_response"] = delivery
                 event.payload = payload
                 event.save(update_fields=["payload"])
+        delivery_version = int(
+            ((facts.get("terminal_delivery") or {}) if isinstance(facts.get("terminal_delivery"), dict) else {}).get(
+                "delivery_version"
+            )
+            or facts.get("delivery_version")
+            or 0
+        )
+        for audit_event in (
+            TaskEvent.objects.select_for_update()
+            .filter(task=row, event_type="final_delivery")
+            .order_by("-sequence")
+        ):
+            payload = dict(audit_event.payload or {}) if isinstance(audit_event.payload, dict) else {}
+            payload["final_response"] = delivery
+            if delivery_version:
+                payload["delivery_version"] = delivery_version
+            audit_event.payload = payload
+            audit_event.save(update_fields=["payload"])
+            break
         task.facts = facts
         task.final_response = delivery
     return {

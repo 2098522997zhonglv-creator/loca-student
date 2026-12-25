@@ -8,6 +8,81 @@ TERMINAL_EVENT_TYPES = ("task_completed", "task_blocked", "task_failed", "task_c
 TERMINAL_STATUSES = frozenset({"completed", "blocked", "failed", "cancelled"})
 
 
+def last_chat_assistant_text(task) -> str:
+    """终态任务缺少终答时，回退到会话 checkpoint 里最后一条助手正文。"""
+    session = getattr(task, "session", None)
+    session_id = str(getattr(session, "session_id", "") or "")
+    user_id = getattr(task, "user_id", None)
+    project_id = getattr(task, "project_id", None)
+    thread_ids = []
+    checkpoint_ref = str(getattr(task, "checkpoint_ref", "") or "").strip()
+    if checkpoint_ref:
+        thread_ids.append(checkpoint_ref)
+    if user_id and project_id and session_id:
+        thread_ids.append(f"{user_id}_{project_id}_{session_id}")
+    if not thread_ids:
+        return ""
+    try:
+        from loca_stude_django.checkpointer import get_sync_checkpointer
+    except Exception:
+        return ""
+    try:
+        with get_sync_checkpointer() as checkpointer:
+            for thread_id in thread_ids:
+                try:
+                    tup = checkpointer.get_tuple(
+                        {"configurable": {"thread_id": thread_id}}
+                    )
+                except Exception:
+                    continue
+                if tup is None:
+                    continue
+                checkpoint = getattr(tup, "checkpoint", None) or {}
+                values = (
+                    checkpoint.get("channel_values")
+                    if isinstance(checkpoint, dict)
+                    else {}
+                ) or {}
+                messages = values.get("messages") if isinstance(values, dict) else None
+                text = _last_ai_text(messages)
+                if text:
+                    return text
+    except Exception:
+        return ""
+    return ""
+
+
+def _last_ai_text(messages) -> str:
+    if not isinstance(messages, (list, tuple)):
+        return ""
+    for msg in reversed(list(messages)):
+        role = str(
+            getattr(msg, "type", None)
+            or (msg.get("type") if isinstance(msg, dict) else "")
+            or (msg.get("role") if isinstance(msg, dict) else "")
+            or ""
+        ).lower()
+        if role not in {"ai", "assistant"}:
+            continue
+        content = (
+            getattr(msg, "content", None)
+            if not isinstance(msg, dict)
+            else msg.get("content")
+        )
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict) and item.get("text"):
+                    parts.append(str(item.get("text")))
+            content = "".join(parts)
+        text = str(content or "").strip()
+        if text:
+            return text[:8000]
+    return ""
+
+
 def _terminal_events(task) -> List[Any]:
     from orchestrator_integration.models import TaskEvent
 
@@ -105,6 +180,8 @@ def repair_terminal_task(task) -> Dict[str, Any]:
         if not text:
             acc = payload.get("acceptance") if isinstance(payload.get("acceptance"), dict) else {}
             text = str(acc.get("final_report") or acc.get("summary") or "").strip()
+    if not text:
+        text = last_chat_assistant_text(task)
     if text and str(getattr(task, "final_response", "") or "").strip() != text:
         task.final_response = text[:8000]
         changed = True
@@ -135,7 +212,7 @@ def repair_terminal_task(task) -> Dict[str, Any]:
     return {"ok": True, "repaired": changed, "final_response": text, "status": status}
 
 
-def check_terminal_consistency(task) -> Dict[str, Any]:
+def check_terminal_consistency(task, *, repair: bool = True) -> Dict[str, Any]:
     """核对单个终态任务的卡片、快照和终态事件。非终态任务视为尚未交付。"""
     from orchestrator_integration.agent_runtime import task_snapshot
 
@@ -147,12 +224,13 @@ def check_terminal_consistency(task) -> Dict[str, Any]:
             "status": status,
             "reasons": [],
         }
-    try:
-        repair_terminal_task(task)
-        if hasattr(task, "refresh_from_db"):
-            task.refresh_from_db()
-    except Exception:
-        pass
+    if repair:
+        try:
+            repair_terminal_task(task)
+            if hasattr(task, "refresh_from_db"):
+                task.refresh_from_db()
+        except Exception:
+            pass
     facts = dict(getattr(task, "facts", None) or {})
     delivery = facts.get("terminal_delivery") if isinstance(facts.get("terminal_delivery"), dict) else {}
     card_text = str(getattr(task, "final_response", "") or "").strip()
@@ -193,6 +271,7 @@ def reconcile_terminal_tasks(tasks: Iterable[Any]) -> Dict[str, Any]:
     checked = 0
     consistent = 0
     duplicates = 0
+    repaired = 0
     mismatches: List[Dict[str, Any]] = []
     stale_receipts = 0
     stale_rejected = 0
@@ -200,7 +279,9 @@ def reconcile_terminal_tasks(tasks: Iterable[Any]) -> Dict[str, Any]:
         status = str(getattr(task, "status", "") or "")
         if status in TERMINAL_STATUSES:
             try:
-                repair_terminal_task(task)
+                result = repair_terminal_task(task)
+                if result.get("repaired"):
+                    repaired += 1
                 if hasattr(task, "refresh_from_db"):
                     task.refresh_from_db()
             except Exception:
@@ -239,5 +320,6 @@ def reconcile_terminal_tasks(tasks: Iterable[Any]) -> Dict[str, Any]:
         "duplicate_terminal_event": duplicates,
         "stale_receipt_count": stale_receipts,
         "stale_receipt_rejection_rate": reject_rate,
+        "terminal_repaired": repaired,
         "mismatches": mismatches[:20],
     }
