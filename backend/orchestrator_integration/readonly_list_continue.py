@@ -754,6 +754,32 @@ def format_readonly_query_reply(task) -> str:
     detail_text = ""
     if reads:
         detail_text = f"已核详情 {len(reads)} 条：{'、'.join(reads)}。"
+        records = _as_dict(disc.get("detail_records"))
+        extras = []
+        for cid in reads:
+            rec = _as_dict(records.get(str(cid)) or records.get(cid))
+            pre = str(rec.get("precondition") or "").strip()
+            step = str(rec.get("first_step") or "").strip()
+            expected = str(rec.get("expected_result") or "").strip()
+            if not (pre or step or expected):
+                try:
+                    from orchestrator_integration.execute_flow_guard import (
+                        extract_detail_delivery_fields,
+                    )
+
+                    fields = extract_detail_delivery_fields(str(rec.get("content") or ""))
+                    pre = str(fields.get("precondition") or "").strip()
+                    step = str(fields.get("first_step") or "").strip()
+                    expected = str(fields.get("expected_result") or "").strip()
+                except Exception:
+                    pass
+            if pre or step or expected:
+                extras.append(
+                    f"用例 {cid}：前置条件：{pre or '无'}；"
+                    f"第一步操作：{step or '无'}；预期结果：{expected or '无'}。"
+                )
+        if extras:
+            detail_text += "".join(extras)
     if unread:
         detail_text += f"详情尚缺 {len(unread)} 条：{'、'.join(unread)}。"
     if scope == "detail":
