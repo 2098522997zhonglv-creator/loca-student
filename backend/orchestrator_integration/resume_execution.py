@@ -299,6 +299,19 @@ def load_task_steps(task) -> List[Dict[str, Any]]:
 
 def is_side_effect_command(skill_name: str = "", command: str = "") -> bool:
     blob = (command or "").lower()
+    if not blob.strip():
+        # 空命令无法证明是写入；结构化 action/params 必须先编译再判定
+        return False
+    try:
+        from orchestrator_integration.skill_catalog import resolve_action_side_effect
+
+        effect = resolve_action_side_effect(skill_name or "", command or "")
+        if effect == "read":
+            return False
+        if effect in {"write", "irreversible", "execute"}:
+            return True
+    except Exception:
+        pass
     if any(m in blob for m in _READ_INSPECT_MARKERS):
         return False
     if not should_inject_idempotency(skill_name or "", command or ""):
@@ -718,12 +731,32 @@ def format_execution_diagnosis_hint(task) -> str:
 
 def _command_from_input(tool_input: Any) -> str:
     if isinstance(tool_input, dict):
-        return str(
+        command = str(
             tool_input.get("command")
             or tool_input.get("script")
             or tool_input.get("raw")
             or ""
         )
+        if command.strip():
+            return command
+        action = str(tool_input.get("action") or "").strip()
+        if action:
+            try:
+                from orchestrator_integration.skill_command_guard import (
+                    resolve_skill_invocation,
+                )
+
+                resolved = resolve_skill_invocation(
+                    str(tool_input.get("skill_name") or ""),
+                    command="",
+                    action=action,
+                    params=tool_input.get("params"),
+                )
+                if resolved.get("ok"):
+                    return str(resolved.get("command") or "")
+            except Exception:
+                return command
+        return command
     return str(tool_input or "")
 
 

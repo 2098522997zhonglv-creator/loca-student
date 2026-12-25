@@ -255,9 +255,18 @@ def audit_final_delivery(
     acceptance: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     acceptance = acceptance or getattr(task, "acceptance", None) or {}
-    delivery = acceptance.get("delivery") or (getattr(task, "facts", None) or {}).get(
-        "delivery_report"
+    facts = dict(getattr(task, "facts", None) or {})
+    delivery = acceptance.get("delivery") or facts.get("delivery_report")
+    terminal = (
+        facts.get("terminal_delivery")
+        if isinstance(facts.get("terminal_delivery"), dict)
+        else {}
     )
+    final_text = str(
+        terminal.get("final_response")
+        or getattr(task, "final_response", "")
+        or ""
+    )[:8000]
     return _append_audit(
         task,
         AUDIT_FINAL_DELIVERY,
@@ -269,6 +278,10 @@ def audit_final_delivery(
             if isinstance(delivery, dict)
             else {},
             "lifecycle": task_lifecycle(task),
+            "final_response": final_text,
+            "delivery_version": int(
+                terminal.get("delivery_version") or facts.get("delivery_version") or 0
+            ),
         },
     )
 

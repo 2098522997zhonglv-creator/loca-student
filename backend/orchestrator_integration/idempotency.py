@@ -63,6 +63,16 @@ def should_inject_idempotency(skill_name: str, command: str = "") -> bool:
     effect = entry.side_effect or "unknown"
     if effect in {"read"}:
         return False
+    try:
+        from orchestrator_integration.skill_catalog import resolve_action_side_effect
+
+        action_effect = resolve_action_side_effect(skill_name or "", command or "")
+        if action_effect == "read":
+            return False
+        if action_effect in {"write", "irreversible", "execute"}:
+            return True
+    except Exception:
+        pass
     # 命令像只读 action 时跳过
     blob = (command or "").lower()
     if any(
