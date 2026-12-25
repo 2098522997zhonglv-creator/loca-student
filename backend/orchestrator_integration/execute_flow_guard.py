@@ -1287,6 +1287,7 @@ def build_absorb_text_from_tool_result(
                         "project_id",
                         "steps",
                         "expected_result",
+                        "precondition",
                         "name",
                         "status",
                     )
@@ -2072,6 +2073,230 @@ def update_checkpoint_evidence(
     return out
 
 
+_SYNTHETIC_BATCH_OP_RE = re.compile(r"^(?:skip|err|batch)-\d+$")
+
+
+def extract_batch_sub_operation_id(row: Optional[Dict[str, Any]]) -> str:
+    """从批量子结果取出真实 operation_id，忽略 skip-/err-/batch- 占位。"""
+    item = row if isinstance(row, dict) else {}
+    candidates = [item.get("operation_id")]
+    text = str(item.get("result") or item.get("error") or "")
+    parsed = _parse_jsonish(text)
+    if isinstance(parsed, dict):
+        candidates.append(parsed.get("operation_id"))
+        data = parsed.get("data") if isinstance(parsed.get("data"), dict) else {}
+        candidates.append(data.get("operation_id"))
+        evidence = (
+            parsed.get("evidence") if isinstance(parsed.get("evidence"), dict) else {}
+        )
+        candidates.append(evidence.get("operation_id"))
+    match = re.search(r'(?i)"operation_id"\s*:\s*"([^"]+)"', text)
+    if match:
+        candidates.append(match.group(1))
+    match = re.search(r"(?i)operation_id=([A-Za-z0-9_-]{8,})", text)
+    if match:
+        candidates.append(match.group(1))
+    for raw in candidates:
+        value = str(raw or "").strip()
+        if value and not _SYNTHETIC_BATCH_OP_RE.match(value):
+            return value
+    return ""
+
+
+def _parse_jsonish(text: str) -> Any:
+    blob = (text or "").strip()
+    if not blob:
+        return None
+    if blob.startswith("{") or blob.startswith("["):
+        try:
+            return json.loads(blob)
+        except Exception:
+            pass
+    start = blob.find("{")
+    end = blob.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            return json.loads(blob[start : end + 1])
+        except Exception:
+            return None
+    return None
+
+
+def extract_detail_delivery_fields(text: str) -> Dict[str, Any]:
+    """从详情正文取出前置条件、第一步操作和预期结果，供终答直接交付。"""
+    parsed = _parse_jsonish(text)
+    payload = parsed if isinstance(parsed, dict) else {}
+    if isinstance(payload.get("data"), dict) and (
+        payload["data"].get("steps") or payload["data"].get("case_id")
+    ):
+        payload = payload["data"]
+    elif isinstance(payload.get("data"), dict) and isinstance(
+        payload["data"].get("raw_text"), str
+    ):
+        nested = _parse_jsonish(payload["data"].get("raw_text") or "")
+        if isinstance(nested, dict):
+            payload = nested.get("data") if isinstance(nested.get("data"), dict) else nested
+    steps = payload.get("steps") if isinstance(payload.get("steps"), list) else []
+    first = steps[0] if steps and isinstance(steps[0], dict) else {}
+    expected = (
+        first.get("expected_result")
+        or payload.get("expected_result")
+        or payload.get("expected")
+        or ""
+    )
+    return {
+        "precondition": str(payload.get("precondition") or "").strip(),
+        "first_step": str(
+            first.get("description") or first.get("action") or first.get("step") or ""
+        ).strip(),
+        "expected_result": str(expected or "").strip(),
+        "name": str(payload.get("name") or "").strip(),
+        "case_id": payload.get("case_id") or payload.get("id"),
+        "module_id": payload.get("module_id") or payload.get("module"),
+        "project_id": payload.get("project_id") or payload.get("project"),
+    }
+
+
+def batch_sub_absorb_text(row: Optional[Dict[str, Any]], command: str = "") -> str:
+    """批量子结果入账文本：解开 ToolResult 包装，保留列表/详情正文。"""
+    item = row if isinstance(row, dict) else {}
+    text = str(item.get("result") or item.get("error") or "")
+    parsed = _parse_jsonish(text)
+    if not isinstance(parsed, dict):
+        return text
+    data = parsed.get("data") if isinstance(parsed.get("data"), dict) else None
+    if data is None and not parsed.get("status") and not parsed.get("operation_id"):
+        return text
+    payload = data if isinstance(data, dict) else parsed
+    raw = payload.get("raw_text") if isinstance(payload, dict) else ""
+    built = build_absorb_text_from_tool_result(
+        summary=str(parsed.get("summary") or ""),
+        data=payload,
+        command=command,
+    )
+    built_has_fields = bool(
+        built
+        and re.search(
+            r'(?i)"(?:cases|steps|case_id|precondition|expected_result)"\s*:',
+            built,
+        )
+    )
+    if built_has_fields:
+        return built
+    if isinstance(raw, str) and raw.strip():
+        return raw
+    return built or text
+
+
+def complete_detail_delivery_evidence(
+    facts: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """用已入账详情正文补全前置条件、第一步操作和预期结果。"""
+    out = dict(facts or {})
+    disc = dict(out.get("discovery_evidence") or {})
+    records = _detail_records_map(disc)
+    changed = False
+    for cid, rec in list(records.items()):
+        fields = extract_detail_delivery_fields(str(rec.get("content") or ""))
+        for key in ("precondition", "first_step", "expected_result"):
+            if not rec.get(key) and fields.get(key):
+                rec[key] = fields.get(key)
+                changed = True
+        records[cid] = rec
+    if changed or records:
+        disc["detail_records"] = records
+        out["discovery_evidence"] = disc
+    return out
+
+
+def required_details_already_complete(facts: Optional[Dict[str, Any]]) -> bool:
+    """计划要求的详情对象都已有成功凭证。无明确详情目标时不得提前收口。"""
+    blob = dict(facts or {})
+    goal = blob.get("task_goal") if isinstance(blob.get("task_goal"), dict) else {}
+    scope = str(goal.get("readonly_scope") or "")
+    has_detail_goal = bool(
+        goal.get("detail_count") not in (None, "")
+        or scope in {"detail", "list_detail", "modules_detail", "three_step"}
+        or (goal.get("filters") or {}).get("case_ids")
+    )
+    if not has_detail_goal:
+        return False
+    filled = complete_detail_delivery_evidence(blob)
+    agg = aggregate_detail_object_results(filled)
+    required_n = int(agg.get("required_detail_count") or 0)
+    return bool(
+        agg.get("complete")
+        and required_n > 0
+        and int(agg.get("complete_count") or 0) >= required_n
+    )
+
+
+def cached_detail_reuse_payload(
+    facts: Optional[Dict[str, Any]],
+    case_id: Any = None,
+) -> str:
+    """把已成功读取的详情复用为本次工具结果，避免再撞读取上限。"""
+    filled = complete_detail_delivery_evidence(facts)
+    disc = (
+        filled.get("discovery_evidence")
+        if isinstance(filled.get("discovery_evidence"), dict)
+        else {}
+    )
+    records = _detail_records_map(disc)
+    rec = dict(records.get(str(case_id)) or {}) if case_id not in (None, "") else {}
+    if not rec:
+        for item in records.values():
+            if item.get("complete") and item.get("operation_id"):
+                rec = dict(item)
+                break
+    first_step = str(rec.get("first_step") or "")
+    expected = str(rec.get("expected_result") or "")
+    payload = {
+        "status": "succeeded",
+        "operation_id": rec.get("operation_id") or "",
+        "reused": True,
+        "summary": f"复用已读取的用例 {rec.get('case_id') or case_id} 详情",
+        "data": {
+            "case_id": rec.get("case_id") or case_id,
+            "module_id": (rec.get("affiliation") or {}).get("module_id"),
+            "project_id": (rec.get("affiliation") or {}).get("project_id"),
+            "precondition": rec.get("precondition") or "",
+            "steps": [
+                {
+                    "description": first_step,
+                    "expected_result": expected,
+                }
+            ]
+            if first_step or expected
+            else [],
+            "expected_result": expected,
+            "content": rec.get("content") or "",
+        },
+    }
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def detail_case_already_complete(
+    facts: Optional[Dict[str, Any]], case_id: Any
+) -> bool:
+    """该用例已有成功详情凭证，再次读取应复用而不是撞上限。"""
+    if case_id in (None, ""):
+        return False
+    disc = (
+        (facts or {}).get("discovery_evidence")
+        if isinstance((facts or {}).get("discovery_evidence"), dict)
+        else {}
+    )
+    records = _detail_records_map(disc)
+    rec = records.get(str(case_id)) or {}
+    reads = {str(x) for x in (disc.get("detail_reads") or []) if x not in (None, "")}
+    return bool(
+        str(case_id) in reads
+        and rec.get("complete")
+        and rec.get("operation_id")
+    )
+
+
 def absorb_batch_sub_results_into_facts(
     facts: Optional[Dict[str, Any]],
     batch_payload: Any,
@@ -2101,9 +2326,25 @@ def absorb_batch_sub_results_into_facts(
         if not isinstance(r, dict):
             continue
         status = str(r.get("status") or "").lower()
-        text = str(r.get("result") or r.get("error") or "")
         cmd = str(r.get("command") or "")
         skill = str(r.get("skill_name") or "")
+        raw_text = str(r.get("result") or r.get("error") or "")
+        text = batch_sub_absorb_text(r, cmd) or raw_text
+        cmd_ctx = _extract_cmd_context(cmd)
+        delivery_from_text = extract_detail_delivery_fields(text)
+        delivery_from_raw = extract_detail_delivery_fields(raw_text)
+        delivery = {
+            key: delivery_from_text.get(key) or delivery_from_raw.get(key)
+            for key in (
+                "precondition",
+                "first_step",
+                "expected_result",
+                "name",
+                "case_id",
+                "module_id",
+                "project_id",
+            )
+        }
         entry = {
             "index": r.get("index"),
             "step_id": r.get("step_id"),
@@ -2111,10 +2352,12 @@ def absorb_batch_sub_results_into_facts(
             "command": cmd[:240],
             "status": status,
             "at": _utcnow_iso(),
+            "project_id": cmd_ctx.get("project_id") or delivery.get("project_id"),
+            "module_id": cmd_ctx.get("module_id") or delivery.get("module_id"),
+            "case_id": cmd_ctx.get("case_id") or delivery.get("case_id"),
+            "content": (text or raw_text)[:800],
         }
-        sub_op_id = str(
-            r.get("operation_id") or r.get("step_id") or ""
-        ).strip()
+        sub_op_id = extract_batch_sub_operation_id(r)
         if sub_op_id:
             entry["operation_id"] = sub_op_id
         if status in {"succeeded", "success", "ok"}:
@@ -2219,6 +2462,27 @@ def absorb_batch_sub_results_into_facts(
         )
         detail_ops_b = list((disc_b or {}).get("detail_operation_ids") or [])
         list_op_b = (disc_b or {}).get("list_operation_id") or ""
+        if not list_op_b:
+            for entry in sub_ledger:
+                if not isinstance(entry, dict):
+                    continue
+                cmd_l = str(entry.get("command") or "")
+                if not re.search(r"(?i)get_testcases|list_testcases", cmd_l):
+                    continue
+                if re.search(r"(?i)get_testcase_detail|get_case_detail", cmd_l):
+                    continue
+                if str(entry.get("status") or "").lower() not in {
+                    "succeeded",
+                    "success",
+                    "ok",
+                }:
+                    continue
+                list_op_b = str(entry.get("operation_id") or "").strip()
+                if list_op_b:
+                    disc_b = dict(disc_b or {})
+                    disc_b["list_operation_id"] = list_op_b
+                    out["discovery_evidence"] = disc_b
+                    break
         # 列表检查点
         if list_failed and not list_ok:
             out = update_checkpoint_evidence(
@@ -2233,6 +2497,15 @@ def absorb_batch_sub_results_into_facts(
                 reason="list_query_failed",
             )
         elif list_ok:
+            list_entry = next(
+                (
+                    entry
+                    for entry in reversed(sub_ledger)
+                    if isinstance(entry, dict)
+                    and str(entry.get("operation_id") or "") == str(list_op_b)
+                ),
+                {},
+            )
             out = update_checkpoint_evidence(
                 out,
                 stage_id="query_case_list",
@@ -2241,6 +2514,11 @@ def absorb_batch_sub_results_into_facts(
                     "op_kind": "batch",
                     "list_operation_id": list_op_b,
                     "operation_id": list_op_b,
+                    "project_id": (list_entry or {}).get("project_id")
+                    or (disc_b or {}).get("list_project_id"),
+                    "module_id": (list_entry or {}).get("module_id")
+                    or (disc_b or {}).get("list_module_id"),
+                    "content": (list_entry or {}).get("content") or "",
                     "ids": list((disc_b or {}).get("list_case_ids") or [])[:10],
                     "summary": f"batch list ok={ok_n}",
                 },
@@ -2275,6 +2553,8 @@ def absorb_batch_sub_results_into_facts(
                 reason="detail_read_failed",
             )
         elif detail_reads and detail_ops_b and not out.get("detail_read_failed"):
+            out = complete_detail_delivery_evidence(out)
+            disc_b = out.get("discovery_evidence") or disc_b
             out = update_checkpoint_evidence(
                 out,
                 stage_id="query_case_detail",
@@ -2284,6 +2564,21 @@ def absorb_batch_sub_results_into_facts(
                     "detail_reads": detail_reads[:10],
                     "detail_operation_ids": detail_ops_b[:10],
                     "operation_id": detail_ops_b[-1],
+                    "objects": [
+                        {
+                            "case_id": rec.get("case_id"),
+                            "operation_id": rec.get("operation_id"),
+                            "project_id": (rec.get("affiliation") or {}).get("project_id"),
+                            "module_id": (rec.get("affiliation") or {}).get("module_id"),
+                            "status": "succeeded" if rec.get("complete") else "pending",
+                        }
+                        for rec in (
+                            ((disc_b or {}).get("detail_records") or {}).values()
+                            if isinstance((disc_b or {}).get("detail_records"), dict)
+                            else []
+                        )
+                        if isinstance(rec, dict)
+                    ][:10],
                     "summary": f"batch detail ok={ok_n}",
                 },
                 reason="batch_list_and_detail",
@@ -4225,6 +4520,7 @@ def absorb_discovery_into_facts(
                         dop.append(op_id)
                     disc["detail_operation_ids"] = dop[-500:]
                 aff = extract_case_affiliation(blob, cid)
+                delivery_fields = extract_detail_delivery_fields(blob)
                 records_now[str(cid)] = {
                     "case_id": cid,
                     "operation_id": op_id,
@@ -4235,9 +4531,17 @@ def absorb_discovery_into_facts(
                     + ([] if op_id else ["operation_id"]),
                     "affiliation": {
                         "case_id": aff.get("case_id") or cid,
-                        "module_id": aff.get("module_id"),
-                        "project_id": aff.get("project_id"),
+                        "module_id": aff.get("module_id")
+                        or delivery_fields.get("module_id")
+                        or cmd_ctx.get("module_id"),
+                        "project_id": aff.get("project_id")
+                        or delivery_fields.get("project_id")
+                        or cmd_ctx.get("project_id"),
                     },
+                    "precondition": delivery_fields.get("precondition") or "",
+                    "first_step": delivery_fields.get("first_step") or "",
+                    "expected_result": delivery_fields.get("expected_result") or "",
+                    "content": (blob or "")[:800],
                     "required_fields": ["steps", "expected_result"],
                 }
                 disc["detail_records"] = records_now

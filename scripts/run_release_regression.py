@@ -64,6 +64,7 @@ RELEASE_TEST_LABELS = [
     "orchestrator_integration.test_phase8_detail_delivery",
     "orchestrator_integration.test_phase9_acceptance_followup",
     "orchestrator_integration.test_readonly_detail_env_probe",
+    "orchestrator_integration.test_batch_detail_ledger",
 ]
 
 

@@ -545,6 +545,24 @@ def classify_skill_output(
     op_id = new_operation_id()
     observed = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     _cmd_meta = command_action_param_summary(command)
+    if re.search(
+        r"(?is)(?:param_validation_failed|工具参数校验失败|"
+        r"validation error for|Input should be a valid|"
+        r"Error invoking tool)",
+        raw,
+    ):
+        return ToolResult(
+            status="failed",
+            operation_id=op_id,
+            data={"raw_text": raw, "execution_status": "failed"},
+            error_code="param_validation_failed",
+            retryable=True,
+            evidence={"skill_name": skill_name, "command": command},
+            duration_ms=duration_ms,
+            exit_code=exit_code,
+            summary=("工具参数校验失败：" + raw)[:300],
+            observed_at=observed,
+        )
     reference_text = skill_name in {"read_skill_content", "knowledge_search"} and not raw.startswith(("{", "错误:", "错误：", "Error", "Traceback", "TimeoutError"))
     if reference_text and exit_code in (None, 0):
         # Retrieved procedures contain conditions such as “ID 不存在”, failure

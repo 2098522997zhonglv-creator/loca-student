@@ -408,7 +408,7 @@ def detect_user_write_approval(message: Optional[str]) -> bool:
     return len(text) <= _SHORT_APPROVAL_MAX_CHARS and bool(_SHORT_APPROVAL_RE.match(text))
 
 
-def normalize_commands_arg(raw: str) -> list[dict[str, str]]:
+def normalize_commands_arg(raw: str) -> list[dict[str, Any]]:
     """把 JSON 字符串形式的 commands 解析为列表；单个对象包装成单元素列表。"""
     text = (raw or "").strip()
     if not text:
@@ -425,6 +425,21 @@ def normalize_commands_arg(raw: str) -> list[dict[str, str]]:
     if not isinstance(data, list) or not all(isinstance(c, dict) for c in data):
         raise ValueError("commands 必须是由 {skill_name, command} 对象组成的列表")
     return data
+
+
+def _execute_skill_script_validation_error(exc: Exception) -> str:
+    """参数校验失败必须记为失败，并给出明确原因。"""
+    reason = str(exc or "").strip() or "工具参数不符合定义"
+    return json.dumps(
+        {
+            "status": "failed",
+            "error_code": "param_validation_failed",
+            "error_kind": "param_validation_failed",
+            "error": reason[:800],
+            "message": f"工具参数校验失败：{reason[:400]}",
+        },
+        ensure_ascii=False,
+    )
 
 
 def _write_allowed(user_confirmed: bool, user_write_approved: Optional[bool]) -> bool:
@@ -4975,7 +4990,7 @@ def get_skill_tools(
         skill_name: Optional[str] = None,
         command: Optional[str] = None,
         session_id: Optional[str] = None,
-        commands: Optional[Union[list[dict[str, str]], str]] = None,
+        commands: Optional[Union[list[dict[str, Any]], str]] = None,
         parallel: bool = False,
         max_workers: int = 5,
         user_confirmed: bool = False,
@@ -5186,6 +5201,21 @@ def get_skill_tools(
                         compiled_commands.append(item)
                         continue
                     row = dict(item)
+                    params_val = row.get("params")
+                    if isinstance(params_val, str) and params_val.strip().startswith("{"):
+                        try:
+                            row["params"] = json.loads(params_val)
+                        except Exception:
+                            return json.dumps(
+                                {
+                                    "status": "failed",
+                                    "error_code": "param_validation_failed",
+                                    "error_kind": "structured_params_invalid",
+                                    "error": "批量 params 不是合法 JSON 对象",
+                                    "message": "工具参数校验失败：批量 params 不是合法 JSON 对象",
+                                },
+                                ensure_ascii=False,
+                            )
                     if str(row.get("action") or "").strip():
                         resolved = resolve_skill_invocation(
                             str(row.get("skill_name") or ""),
@@ -5488,7 +5518,7 @@ def get_skill_tools(
 
             outputs_by_step: dict[str, dict] = {}
 
-            def execute_single(idx: int, cmd: dict[str, str]) -> dict[str, object]:
+            def execute_single(idx: int, cmd: dict[str, Any]) -> dict[str, object]:
                 cmd_skill_name = cmd.get("skill_name")
                 cmd_command = cmd.get("command")
                 cmd_session_id = cmd.get("session_id")
@@ -5615,6 +5645,29 @@ def get_skill_tools(
                             "resource_id": resource_id,
                             "resource_type": resource_type,
                         }
+                    sub_op_id = ""
+                    if isinstance(parsed_data, dict):
+                        sub_op_id = str(parsed_data.get("operation_id") or "").strip()
+                    if not sub_op_id:
+                        try:
+                            from orchestrator_integration.execute_flow_guard import (
+                                extract_batch_sub_operation_id,
+                            )
+
+                            sub_op_id = extract_batch_sub_operation_id(
+                                {"result": result, "operation_id": ""}
+                            )
+                        except Exception:
+                            sub_op_id = ""
+                    cmd_ctx = {}
+                    try:
+                        from orchestrator_integration.execute_flow_guard import (
+                            _extract_cmd_context,
+                        )
+
+                        cmd_ctx = _extract_cmd_context(str(cmd_command or ""))
+                    except Exception:
+                        cmd_ctx = {}
                     return {
                         "index": idx,
                         "step_id": step_id or None,
@@ -5622,6 +5675,10 @@ def get_skill_tools(
                         "command": cmd_command,
                         "result": result,
                         "status": status,
+                        "operation_id": sub_op_id or None,
+                        "project_id": cmd_ctx.get("project_id"),
+                        "module_id": cmd_ctx.get("module_id"),
+                        "case_id": cmd_ctx.get("case_id"),
                     }
                 except Exception as e:
                     if step_id:
@@ -6280,10 +6337,39 @@ def get_skill_tools(
                     pass
                 _reads = list(_disc.get("detail_reads") or [])
                 from orchestrator_integration.execute_flow_guard import (
+                    cached_detail_reuse_payload as _cached_detail_reuse,
+                    complete_detail_delivery_evidence as _complete_detail_ev,
+                    detail_case_already_complete as _detail_already_ok,
                     is_case_detail_read_command as _is_detail_cmd_fn,
+                    required_details_already_complete as _required_details_ok,
                 )
 
                 _is_detail = _is_detail_cmd_fn(command or "")
+                if _is_detail:
+                    _facts_p = _complete_detail_ev(_facts_p)
+                    _disc = dict(_facts_p.get("discovery_evidence") or {})
+                    _reads = list(_disc.get("detail_reads") or [])
+                _attempted_cid = _cmd_ctx.get("case_id")
+                _already_ids = {str(x) for x in _reads if x not in (None, "")}
+                _already_read = (
+                    _attempted_cid not in (None, "")
+                    and str(_attempted_cid) in _already_ids
+                )
+                if _is_detail and (
+                    (
+                        _already_read
+                        and _detail_already_ok(_facts_p, _attempted_cid)
+                    )
+                    or (
+                        _required_details_ok(_facts_p)
+                        and not _already_read
+                    )
+                ):
+                    _reuse = _cached_detail_reuse(_facts_p, _attempted_cid)
+                    _facts_p.pop("detail_read_limit", None)
+                    _taskp.facts = _facts_p
+                    _taskp.save(update_fields=["facts", "updated_at"])
+                    return _reuse
                 _cap = detail_read_cap(
                     _facts_p,
                     _cmd_ctx.get("case_id"),
@@ -6291,6 +6377,7 @@ def get_skill_tools(
                 )
                 if (
                     _is_detail
+                    and (not _already_read)
                     and len(_reads) >= _cap
                 ):
                     from orchestrator_integration.execution_loop_control import (
@@ -6639,4 +6726,7 @@ def get_skill_tools(
 
     # 始终挂载 execute：allow_execute=False / 分区门在 invoke 时拦截。
     # 若此处省略，remount 扩权后模型仍看不到 execute_skill_script（绑定盲区）。
+    execute_skill_script.handle_validation_error = (
+        _execute_skill_script_validation_error
+    )
     return [read_skill_content, execute_skill_script]
